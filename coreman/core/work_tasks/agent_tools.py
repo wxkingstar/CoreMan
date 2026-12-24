@@ -55,6 +55,7 @@ from coreman.core.work_tasks import (
     progress,
     repo_card,
     ship,
+    trial_env,
 )
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
@@ -107,10 +108,13 @@ SETTLED_DISAGREE = "不同意，备注里写怎么定"
 # 牵头的调度员停下来等人答，要说清为什么非他定不可（ask_human 的 must）；都不是的先按推荐做，
 # 放进 settled 发给他看。
 MUST = {
-    "risky": "动正式环境的数据或配置、花钱、对外发出、删了恢复不了",
+    "risky": "动正式环境（含共用的库）的数据或配置、改测试库里已有的字段或数据、花钱、对外发出、"
+    "删了恢复不了",
     "his_call": "他说过这件事要自己定",
     "only_he": "只有他知道，或要他本人看过、动手",
     "unsure": "业务取舍，判断不出该推荐哪个",
+    trial_env.CLEANUP: "要不要清理测试数据、临时分支、测试环境，而且查不到是谁建的"
+    "（没人答不挡事：不用等，交付时平台收掉、东西留着）",
 }
 # 验收卡上的选项和要看的东西都有固定的写法，这些参数不能一起用。
 NOT_WITH_ACCEPTANCE = (
@@ -234,11 +238,15 @@ Ending a turn: do exactly one of these.
 - Needs a person's confirmation before you take an action with consequences (changing data,
   creating scheduled jobs; not merging or releasing code, which has its own cards, see
   Questions): do not do it and do not submit; call request_approval with
-  what you will do, its impact, how you will verify it and how to roll back, then make the first
+  what you will do, its impact, how you will verify it and how to roll back (when it writes to a
+  business system, also list those writes in writes, so one click covers them), then make the first
   line "<code> 待确认：" plus exactly what you will do. One click gives you another turn as that
   person; stay inside the approved scope and do not ask again for it. This turn's context may
   say which actions need no confirmation (for example work inside a test environment that
   belongs to a goal a dispatcher is leading) and which always do; follow it exactly.
+  Test data, temporary branches and test environments this task created itself (they are listed
+  in this turn's context) can be cleaned up without asking: record what you create with
+  update_task created, and what you removed with cleaned. Leave alone anything with no record.
 - Waiting for someone to approve in an approval system (an access request, a release gate, a
   change order) and the result has not come within this turn: call wait_for_approval and end the
   turn, passing the request's id as ref when the approval system gave one. The platform gives
@@ -294,6 +302,13 @@ Other rules:
 # 阶段名的长度上限：任务页上当小标题用。
 PHASE_MAX = 12
 
+# request_approval 和 proposal 都能带的清单（见 approval.WRITES_SCHEMA）。
+WRITES_HELP = (
+    "要写业务系统的（会发确认卡的那种），把已经定好参数的写操作逐条写进 writes，卡上会列给他看："
+    f"他点同意后 24 小时内照原样提交就直接执行，不用再点确认卡（最多 {approval.WRITES_MAX} 条，"
+    "每条用一次；参数有任何不同照旧发确认卡）。测试系统在任务里本来就直接执行，不用写。"
+)
+
 DESCRIPTIONS = {
     "list_attachments": (
         "列出这件事的附件：群里发给这件事的文件、任务页上传的（整件事共用，子任务也看得到）。"
@@ -322,6 +337,7 @@ DESCRIPTIONS = {
         "卡上是「同意，交给 AI 做」"
         "「我自己做」「不同意」，他点同意后平台立刻以他的身份交给那位员工，结果交回你；"
         "bot_id 要选确实有工具和权限做这件事的员工。"
+        f"proposal 里{WRITES_HELP}"
         f"确实只能由人动手的写 {by_hand.HOW}。他的卡一直留着，做完点「已完成」就交回你，"
         "也可能点「交给 AI 试试」或「不该我做」；要合并或发布代码的不派给人，只认合并卡、发布卡。"
         "你自己做之前要人批准的不用拆子任务，用 request_approval 或 ask_human；"
@@ -442,6 +458,9 @@ DESCRIPTIONS = {
         "notify_user_id 可选（牵头群里发起的事时）：有人在等这条进展（他点名要的报告、文件、"
         "答复出来了）时填他的同事 id，平台在群里新发一条 @ 他的消息，内容就是 human_text"
         "（写结论和链接）；更新卡片本身不会提醒任何人。只是例行进展不要填。"
+        "created 可选：这一轮新建了测试数据、临时分支、测试环境时逐项写（是什么、编号或名字、在哪，"
+        f"每项 ≤{trial_env.ITEM_MAX} 字），以后这件事里谁都能凭它清理；"
+        "直接写测试系统的平台已经记了，不用再写。cleaned 可选：清理掉了哪几项，照创建时写的写。"
     ),
     "submit_result": (
         "交付当前任务：result ≤60 字给人看，一句人话说清现在怎样了，"
@@ -468,6 +487,8 @@ DESCRIPTIONS = {
         "missing 可选：核心问题还答不了（缺资料、缺权限、要人补信息）时写缺什么、要谁补"
         "（≤60 字，如「两份 PDF 没收到，请发起人补发」）；填了就不算做完，这件事停在等人补充，"
         "补了平台交回你接着做。先用 list_attachments 看看是不是已经有了。"
+        "还有问题没人答时不能交付牵头的事；只问要不要清理的（ask_human 的 must=cleanup）不挡，"
+        "交付时平台收掉并写明没清理、留着。"
         "next_batch 可选（你牵头的开发类任务）：这一批原来要做的都已经上线、后来新报的还没做完时，"
         "按批交付：写没做完的和新报的，第一行一句话说下一批做什么"
         "（显示在卡上），后面每件一行：谁报的、PR、做到哪、下一步。平台把这一批记成完成，"
@@ -600,6 +621,7 @@ DESCRIPTIONS = {
         "（哪个环境、哪些数据、多少条），to_user_id 不填时问代表人。"
         "他在卡片上点「同意，交给 AI 做」后平台以他的身份交回你去做，这份范围内不用再问；"
         "也可能自己做或不同意，都会交回你。之后结束这一轮，第一行写「<编号> 待确认：」加要做什么。"
+        f"{WRITES_HELP}"
         "ships_code 照实写这一步会不会合并代码、或把代码发布到测试以外的环境：会的不用它，"
         "任务直接派给你的用 ask_human 发合并卡、发布卡，子任务用 submit_result 交回上级去问；"
         "要别的员工去做的用 create_task 的 proposal。"
@@ -770,6 +792,18 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "items": _STR,
                 "maxItems": gate.OWNERS_MAX,
                 "description": "需求负责人的完整名单（同事 id，主要的那位在前），可选",
+            },
+            "created": {
+                "type": "array",
+                "items": _STR,
+                "maxItems": trial_env.ITEMS_MAX,
+                "description": "新建的测试数据、临时分支、测试环境，可选",
+            },
+            "cleaned": {
+                "type": "array",
+                "items": _STR,
+                "maxItems": trial_env.ITEMS_MAX,
+                "description": "清理掉的那几项，可选",
             },
             "notify_user_id": {
                 "type": "string",
@@ -1348,7 +1382,12 @@ async def create_task(
                 label="proposal.bot_id",
                 principal=person.id,
             )
-            proposal = approval.with_bot(proposal, doer.id, doer.name)
+            try:
+                proposal = await approval.with_bot(
+                    session, proposal, doer, args["proposal"].get("writes"), "proposal."
+                )
+            except approval.Invalid as exc:
+                raise Invalid(str(exc)) from None
         child.assignee_user_id, child.start_mode = person.id, "manual"
         session.add(child)
         await session.flush()
@@ -1611,6 +1650,15 @@ async def ask_human(
         if leading and not (card or accepting or items)
         else ""
     )
+    # 只问要不要清理的：不挡事（见 trial_env）。混着别的问题、或还有替他定下的，照普通问题等他。
+    asked_items = args.get("items") or []
+    whys = [x.get("must") for x in asked_items] if asked_items else [args.get("must")]
+    cleaning = (
+        card is None
+        and not accepting
+        and not settled_raw
+        and all(why == trial_env.CLEANUP for why in whys)
+    )
     if gated is not None:
         person = gated[0]
     else:
@@ -1720,6 +1768,8 @@ async def ask_human(
     elif card is None and (decide := gate.deciders(top)):
         # 合并之前的事：需求负责人、技术负责人谁答都算数。
         child.ask["deciders"] = decide
+    if cleaning:
+        child.ask[trial_env.CLEANUP] = True
     # 都填完再查库：查库会先把它存下来，之后就地改的存不进去。
     child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
     if not notice:
@@ -1795,7 +1845,11 @@ async def ask_human(
             "next": f"已经发给{who}看，不用等他：按你定的接着往下做；他要改，平台会交回你",
         }
     then = "调用 wait_for 后结束这一轮，答复会交回你"
-    if accepting:
+    if cleaning:
+        then = "不用等他答：接着做，做完照常交付。交付时他还没答，平台收掉这张卡、东西留着" + (
+            "；在那之前答了会交回你" if leading else ""
+        )
+    elif accepting:
         then += "；他点通过时平台已经记好 accepted"
     elif leading and settled_raw:
         then += "；settled 的几条不用等，先按你定的做，他改了会随答复交回你"
@@ -1852,11 +1906,22 @@ async def _name_requirement_owners(session: AsyncSession, row: WorkTask, me: Bot
     )
 
 
+def _item_list(args: dict[str, Any], key: str) -> list[str]:
+    raw = args.get(key) or []
+    if not isinstance(raw, list) or len(raw) > trial_env.ITEMS_MAX:
+        raise Invalid(f"{key} 是列表，最多 {trial_env.ITEMS_MAX} 项")
+    out = [" ".join(str(item).split()) for item in raw]
+    if any(not item or len(item) > trial_env.ITEM_MAX for item in out):
+        raise Invalid(f"{key} 每项 1～{trial_env.ITEM_MAX} 字，写清是什么、编号或名字")
+    return out
+
+
 async def update_task(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
 ) -> dict[str, Any]:
     detail = _long(args, "detail", "细节")
     human = _text(args, "human_text", LINE_MAX, "给人看的一句", required=False)
+    created, cleaned = _item_list(args, "created"), _item_list(args, "cleaned")
     raw = args.get("plan")
     steps: list[str] | None = None
     if raw is not None:
@@ -1958,6 +2023,14 @@ async def update_task(
             actor_id=str(me.id),
             detail={"steps": steps},
         )
+    if created or cleaned:
+        unknown = await trial_env.note_items(session, row, me, created, cleaned)
+        if unknown:
+            return {
+                "ok": True,
+                "unknown": f"没有创建记录的：{'、'.join(unknown)}。"
+                "以后查不到创建记录、也没有人说过删的留着，不要删",
+            }
     return {"ok": True}
 
 
@@ -1982,7 +2055,12 @@ async def _check_batch(session: AsyncSession, row: WorkTask, args: dict[str, Any
 
 
 async def submit_result(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], chat_task_id: int
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    chat_task_id: int,
+    base_url: str = "",
 ) -> dict[str, Any]:
     result = _text(args, "result", SUMMARY_MAX, "结果")
     output = _long(args, "output", "完整输出")
@@ -2018,7 +2096,12 @@ async def submit_result(
         )
     if not batch and progress.group_root(row) and is_lead(row):
         # 牵头的事还有问题挂在群里的卡上没人答：这时交付，卡片变成「已完成」，问题和按钮就没了。
-        open_asks = [q for q in await progress.pending_asks(session, row) if q.id != row.id]
+        # 只问要不要清理的不算：没人答就留着，不为它挡着交付。
+        open_asks = [
+            q
+            for q in await progress.pending_asks(session, row)
+            if q.id != row.id and not trial_env.cleanup(q)
+        ]
         if open_asks:
             codes = "、".join(q.code for q in open_asks[:5])
             raise Invalid(
@@ -2056,6 +2139,9 @@ async def submit_result(
             "到下一批里用 ask_human 问"
         )
     missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
+    if not batch and not missing:
+        # 按批交付的带到下一批去，缺东西停下的还没交付：都先不收。
+        await trial_env.close_unanswered(session, row, me, base_url)
     row.digest, row.report, row.artifacts = digest, report, artifacts[:ARTIFACTS_MAX]
     add_event(
         session,
@@ -2265,6 +2351,10 @@ async def request_approval(
     person = await _person(session, raw, "to_user_id")
     if not await allowed_to_use(session, me, person.id):
         raise Invalid(f"{name_of(person)}不在你的可用名单里，没法以他的身份做：换能批准的人")
+    try:
+        proposal = await approval.with_bot(session, plan, me, args.get("writes"))
+    except approval.Invalid as exc:
+        raise Invalid(str(exc)) from None
     add_event(
         session,
         row,
@@ -2272,7 +2362,7 @@ async def request_approval(
         actor_type="bot",
         actor_id=str(me.id),
         human_text=f"请{name_of(person)}批准：{plan['action']}",
-        detail={"to": str(person.id), "proposal": approval.with_bot(plan, me.id, me.name)},
+        detail={"to": str(person.id), "proposal": proposal},
         chat_task_id=chat_task_id,
     )
     return {
@@ -3023,7 +3113,7 @@ async def invoke(
                 await progress.refresh(session, row, base_url=base_url)
                 return updated
             if name == "submit_result":
-                return await submit_result(session, row, me, args, chat_task_id)
+                return await submit_result(session, row, me, args, chat_task_id, base_url)
             if name == "handoff_task":
                 return await handoff_task(session, row, me, args)
             if name == "request_approval":

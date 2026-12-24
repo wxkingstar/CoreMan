@@ -1618,6 +1618,8 @@ def print_task(data: dict[str, Any]) -> None:
             print(f"影响范围：{plan['impact']}")
             print(f"怎么核对：{plan['verify']}")
             print(f"怎么回滚：{plan['rollback']}")
+            for line in plan.get("writes") or []:
+                print(line)
         if doing := ask.get("doing"):
             print(
                 f"照这个做：{doing['action']}（影响范围：{doing['impact']}；核对：{doing['verify']}）"

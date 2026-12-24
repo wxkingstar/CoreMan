@@ -22,7 +22,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import aftercare, progress, service
+from coreman.core.work_tasks import aftercare, approval, progress, service
 
 
 async def names_of(
@@ -121,7 +121,7 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "context": ask.get("context") or "",
         "context_full": _ask_context_full(row) if ask.get("context") else "",
         # 点同意之前要看清的方案（见 approval），或为什么只能由人做。
-        "proposal": ask.get("proposal"),
+        "proposal": approval.shown(ask.get("proposal")),
         "human_only": ask.get("human_only") or "",
         # 他自己做时照着做的方案；卡住要人处理时写明的要他做什么、去哪做。
         "doing": ask.get("doing"),

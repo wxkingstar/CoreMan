@@ -115,7 +115,9 @@ async def parse(
                         raise approval.Invalid(
                             f"{label}「{doer.name}」没有开启接受其他 AI 员工的协作"
                         )
-                    proposal = approval.with_bot(proposal, doer.id, doer.name)
+                    proposal = await approval.with_bot(
+                        session, proposal, doer, item["proposal"].get("writes"), f"{label}proposal."
+                    )
             except approval.Invalid as exc:
                 raise Invalid(str(exc)) from None
             except WorkTaskError as exc:

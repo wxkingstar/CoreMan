@@ -363,7 +363,7 @@ def ask_accept(
     by_name: str,
     said: str = "",
     *,
-    proposal: dict[str, str] | None = None,
+    proposal: dict[str, Any] | None = None,
     human_only: str = "",
 ) -> dict[str, Any]:
     """`said`：交给他的人附的话，写在问题下面。`proposal`、`human_only` 见 approval，不给时
@@ -466,7 +466,7 @@ async def hand_card(
     by_name: str,
     said: str = "",
     *,
-    proposal: dict[str, str] | None = None,
+    proposal: dict[str, Any] | None = None,
     human_only: str = "",
     resume_by: Bot | None = None,
 ) -> dict[str, Any]:
@@ -560,7 +560,7 @@ def ask_approve(
     to_user_id: uuid.UUID,
     question: str,
     *,
-    proposal: dict[str, str] | None = None,
+    proposal: dict[str, Any] | None = None,
     context: str = "",
 ) -> None:
     """AI 员工做之前要人批准：停下等他，点了同意它接着做。没有 `proposal` 时是它只在回复里写了

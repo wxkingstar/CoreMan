@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, cascade, execute, progress
+from coreman.core.work_tasks import cards, cascade, execute, progress, trial_env
 from coreman.core.work_tasks.service import (
     ACCEPT,
     PLAN_BRIEF_PREFIX,
@@ -45,9 +45,17 @@ CHANGED = (
 
 
 def settled(row: WorkTask) -> bool:
-    """子任务有没有结果：完成、取消，或停下来等人（卡住、被拒）。等人批准的不算（见 holds）。"""
-    return row.status in ("done", "cancelled") or (
-        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "human" and not holds(row)
+    """子任务有没有结果：完成、取消，或停下来等人（卡住、被拒）。等人批准的不算（见 holds）。
+
+    只问要不要清理的不用等，也当它有结果了（见 trial_env）。"""
+    return (
+        row.status in ("done", "cancelled")
+        or trial_env.cleanup(row)
+        or (
+            row.status == "waiting"
+            and (row.waiting_on or {}).get("kind") == "human"
+            and not holds(row)
+        )
     )
 
 

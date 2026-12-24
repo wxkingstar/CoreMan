@@ -26,10 +26,12 @@ from coreman.core.chat import solo_group
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     Bot,
+    BusinessSystem,
     InboundEvent,
     InteractionState,
     OutboxItem,
     Task,
+    User,
     UserReached,
 )
 from coreman.core.systems_catalog import card_view, uploads
@@ -260,14 +262,27 @@ async def work_origin(
 
 
 async def staged_where(
-    session: AsyncSession, task_id: int, user_id: uuid.UUID, origin: tuple[str, str]
+    session: AsyncSession,
+    task_id: int,
+    user_id: uuid.UUID,
+    origin: tuple[str, str],
+    systems: list[BusinessSystem | None],
 ) -> dict[str, Any]:
-    """What a batch keeps about where its card goes; `origin` is what `confirmable_origin` said."""
+    """What a batch keeps about where its card goes; `origin` is what `confirmable_origin` said.
+
+    In a work task, a batch that only writes test systems (`systems`: those it writes) is marked:
+    the task's deciders may confirm it too (`work_writes.stands_in`)."""
     from coreman.core.systems_catalog import work_writes
+    from coreman.core.work_tasks.service import name_of
 
     task = await session.get(Task, task_id)
     if task is not None and task.kind == "chat" and (task.payload or {}).get("work_task_id"):
-        if (place := await work_writes.where(session, task, user_id)) is not None:
+        keys = sorted({one.key for one in systems if one is not None and one.environment == "test"})
+        test = bool(keys) and all(one is not None and one.key in keys for one in systems)
+        if (place := await work_writes.where(session, task, user_id, test=test)) is not None:
+            if test:
+                name = name_of(await session.get(User, user_id))
+                return {**place, "test_systems": keys, "runs_as": name}
             return place
     return {"chat_id": origin[0], "chat_type": origin[1]}
 
@@ -297,12 +312,15 @@ async def _unsent(session: AsyncSession, task_id: int) -> InteractionState | Non
 
 
 async def awaiting_where(session: AsyncSession, task_id: int) -> str:
-    """Where the card for this turn's unsent writes will go: `group` (the chat the turn replied
-    in) or `single` (the person's private chat with the bot); `mention` (the task's group, by its
-    dispatcher) or `dm` (a dispatcher's private chat); empty when it staged none."""
+    """Where the card for this turn's unsent writes will go: `direct` (no card: a batch on a test
+    system that runs once the turn ends), `group` (the chat the turn replied in) or `single` (the
+    person's private chat with the bot); `mention` (the task's group, by its dispatcher) or `dm` (a
+    dispatcher's private chat); empty when it staged none."""
     state = await _unsent(session, task_id)
     if state is None:
         return ""
+    if state.state.get("direct"):
+        return "direct"
     if via := state.state.get("via"):
         return "mention" if via == "group" else str(via)
     return str(state.state.get("chat_type") or "")
@@ -411,7 +429,13 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     sealed = {
         "origin_task_id": member.task_id,
         "user_id": str(member.user.id),
-        **await staged_where(session, member.task_id, member.user.id, origin),
+        **await staged_where(
+            session,
+            member.task_id,
+            member.user.id,
+            origin,
+            [ctx.system(item["system"]) for item in items],
+        ),
         "count": len(items),
         "enc": seal(cipher, member.task_id, items),
     }
@@ -630,9 +654,10 @@ def _bytes(body: dict[str, Any]) -> int:
     return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
 
 
+ONLY_ASKER = "只有发起人能确认"
 FOOTER = (
     "一句话说明、对象名称、原值和影响由 AI 整理，新值取自实际发出的请求，以详情为准。"
-    "只有发起人能确认，60 分钟内有效。"
+    f"{ONLY_ASKER}，60 分钟内有效。"
 )
 
 

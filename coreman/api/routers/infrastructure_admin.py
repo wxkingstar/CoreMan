@@ -102,6 +102,8 @@ class SystemIn(BaseModel):
     batch_interval_ms: int = Field(default=PROXY_LIMITS["batch_interval_ms"][0])
     # 系统自带审批：契约里声明 approval: system 的 write 操作不再发确认卡；更新时不传沿用库里的值。
     own_approval: bool = False
+    # 测试环境写入也要确认：任务里写测试系统本来直接执行，打开后仍发确认卡；更新时不传沿用库里的值。
+    test_write_confirm: bool = False
 
     @field_validator(*PROXY_LIMITS)
     @classmethod
@@ -278,6 +280,7 @@ def system_out(row: BusinessSystem) -> dict[str, Any]:
             "allowed_bot_ids",
             *PROXY_LIMITS,
             "own_approval",
+            "test_write_confirm",
             "version",
         )
     } | {
@@ -676,6 +679,7 @@ async def update_system(
         "environment",
         *PROXY_LIMITS,
         "own_approval",
+        "test_write_confirm",
     ):
         if field not in body.model_fields_set:
             values[field] = getattr(row, field)
@@ -685,7 +689,7 @@ async def update_system(
     validate_provider_settings(request, values, row.token_provider)
     await validate_delivery(session, values)
     await validate_proxy(session, values, row)
-    audited = (*provider_fields, "environment", *PROXY_LIMITS, "own_approval")
+    audited = (*provider_fields, "environment", *PROXY_LIMITS, "own_approval", "test_write_confirm")
     provider_diff = diff_dict(
         {field: getattr(row, field) for field in audited}
         | delivery_audit(

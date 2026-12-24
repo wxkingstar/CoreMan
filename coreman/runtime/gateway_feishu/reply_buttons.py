@@ -45,7 +45,7 @@ from coreman.core.feishu_cards.reply_buttons import (
 )
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuError
-from coreman.core.systems_catalog import member_writes
+from coreman.core.systems_catalog import member_writes, work_writes
 from coreman.core.wecom.cards import parse_task_id
 from coreman.core.wecom.messages import InboundMessage
 from coreman.runtime.gateway_common.inbound import InboundBot, enqueue_inbound
@@ -319,13 +319,18 @@ async def _initiator_clicked(
     if kind != "personal" or not raw_id.isdigit():
         return None
     origin = await session.get(Task, int(raw_id))
+    level = str((message.card_action or {}).get("level") or "")
+    try:
+        staged = await session.get(InteractionState, uuid.UUID(level.partition(":")[2]))
+    except ValueError:
+        staged = None
+    if staged is not None and await work_writes.clicker_counts(
+        session, staged, message.sender.platform_user_id
+    ):
+        # 测试系统的写操作：需求负责人、技术负责人也能点。
+        return True
     if origin is not None and origin.bot_id != bot_id:
         # 任务里的写操作由调度员代发的确认卡：等谁确认记在那一批上。
-        level = str((message.card_action or {}).get("level") or "")
-        try:
-            staged = await session.get(InteractionState, uuid.UUID(level.partition(":")[2]))
-        except ValueError:
-            return None
         if staged is None or staged.state.get("card_bot_id") != str(bot_id):
             return None
         return bool(staged.state.get("platform_user_id") == message.sender.platform_user_id)

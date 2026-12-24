@@ -20,6 +20,7 @@ export interface BusinessSystem {
   batch_write_max?: number; batch_destructive_max?: number; proxy_calls_per_turn?: number; batch_interval_ms?: number
   /** 平台代理：契约声明 approval: system 的 write 操作由系统自己审批，不再发确认卡；旧后端不返回。 */
   own_approval?: boolean
+  test_write_confirm?: boolean
   /** 只在保存的响应里出现：保存后立即拉取目录的结果，未配置 OpenAPI 地址或地址未改动时为 null。 */
   catalog?: SystemCatalog | CatalogSkipped | null
 }

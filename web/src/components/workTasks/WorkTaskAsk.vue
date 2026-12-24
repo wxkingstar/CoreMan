@@ -213,6 +213,13 @@ async function submit(option: string): Promise<void> {
       </template>
     </dl>
     <div
+      v-if="ask.proposal?.writes?.length"
+      class="task-ask-writes"
+      data-test="ask-proposal-writes"
+    >
+      {{ ask.proposal.writes.join('\n') }}
+    </div>
+    <div
       v-if="ask.human_only"
       class="task-ask-said"
       data-test="ask-human-only"
@@ -495,6 +502,7 @@ async function submit(option: string): Promise<void> {
 .task-ask-question { font-weight: 600; }
 .task-ask-said { font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-ask-proposal { display: grid; grid-template-columns: max-content 1fr; gap: 4px 10px; margin: 0; font-size: 13px; line-height: 1.6; }
+.task-ask-writes { margin: 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-ask-proposal dt { color: var(--el-text-color-secondary); }
 .task-ask-proposal dd { margin: 0; overflow-wrap: anywhere; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }

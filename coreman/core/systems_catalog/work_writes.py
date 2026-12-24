@@ -12,6 +12,13 @@
 换地方之后，暂存批次上记着 `card_bot_id`（谁发的这张卡：更新卡片、通知都用它）、`via`（group 或
 dm）、`brief`（只写摘要）。权限和执行照旧用执行员工（`InteractionState.bot_id`）的授权。没有这些
 键的旧批次按原来的走。
+
+测试环境的系统另有两条：
+
+- 任务里写它直接执行、不发卡（`direct`、`proxy.test_direct`），做了什么记进任务经过（`noted`）。
+- 仍要确认的（涉及资金的、系统登记要求确认的），需求负责人、技术负责人也能点（`stands_in`），卡
+  优先发到任务群里让他们看得到；执行身份不变，还是这一轮以其身份做事的人。这样的批次上记着
+  `test_systems`。
 """
 
 from __future__ import annotations
@@ -20,6 +27,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+import httpx
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,10 +37,12 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
+    BusinessSystem,
     InboundEvent,
     InteractionState,
     Task,
     User,
+    UserIdentity,
     UserReached,
     WorkTask,
     WorkTaskEvent,
@@ -51,6 +61,11 @@ NOWHERE = (
     "也没有调度员能私聊到他）。如实说明这个原因，请他先私聊你一句话，再重新提交。"
 )
 ONLY_HIM = "具体内容不在群里显示，只有本人能在任务页看全文。只有本人能确认，60 分钟内有效。"
+WITH_DECIDERS = "{name}和这件事的需求负责人、技术负责人都能确认，确认后以{name}的身份执行"
+# 任务经过里的一条：这一轮在测试系统里直接做了哪些写操作。
+TEST_WRITE = "test_write"
+# 一条经过里最多逐项列多少项，多的只算数。
+NOTED_MAX = 50
 
 
 async def _root(session: AsyncSession, row: WorkTask) -> WorkTask:
@@ -116,17 +131,213 @@ async def _acting(
     return bot, event, await session.get(WorkTask, int(payload["work_task_id"]))
 
 
-async def may_confirm(session: AsyncSession, task: Task, user_id: uuid.UUID) -> bool:
-    """点确认卡的人算不算数：暂存之后这一轮的身份、他的权限没有变。"""
-    acting = await _acting(session, task, user_id)
+async def may_confirm(
+    session: AsyncSession, task: Task, user_id: uuid.UUID, staged: dict[str, Any]
+) -> bool:
+    """点确认卡的人算不算数：暂存之后这一轮的身份、他的权限没有变；点的是他本人，或测试系统上
+    能替他点的人（`stands_in`）。`staged` 是暂存的那一批。"""
+    if task.user_id is None:
+        return False
+    acting = await _acting(session, task, task.user_id)
     if acting is None:
         return False
     row = acting[2]
-    return row is None or not await refused(session, row, user_id, task.payload or {})
+    if row is not None and await refused(session, row, task.user_id, task.payload or {}):
+        return False
+    return user_id == task.user_id or await stands_in(session, row, user_id, staged)
 
 
-async def where(session: AsyncSession, task: Task, user_id: uuid.UUID) -> dict[str, Any] | None:
-    """确认卡发到哪（记在暂存批次上的那几个键）；没有人能确认时返回 None。"""
+async def stands_in(
+    session: AsyncSession, row: WorkTask | None, user_id: uuid.UUID, staged: dict[str, Any]
+) -> bool:
+    """整批都写测试系统时，需求负责人、技术负责人也能点：合并之前的事他们本来就能拍板。
+    暂存之后有系统改成了别的环境的，只认本人。"""
+    from coreman.core.work_tasks import gate
+
+    keys = staged.get("test_systems")
+    if not keys or row is None or str(user_id) not in gate.deciders(await _root(session, row)):
+        return False
+    environments = await session.scalars(
+        select(BusinessSystem.environment).where(BusinessSystem.key.in_(keys))
+    )
+    found = list(environments)
+    return len(found) == len(set(keys)) and set(found) == {"test"}
+
+
+async def clicker_counts(
+    session: AsyncSession, state: InteractionState, platform_user_id: str | None
+) -> bool:
+    """点卡的人不是本人时，是不是能替他点的人（见 `stands_in`）：只给点击后的提示用。"""
+    if not state.state.get("test_systems") or not platform_user_id:
+        return False
+    origin = await session.get(Task, int(state.state.get("origin_task_id") or 0))
+    code = (origin.payload or {}).get("work_task_id") if origin is not None else None
+    user_id = await session.scalar(
+        select(UserIdentity.user_id).where(
+            UserIdentity.platform == "feishu", UserIdentity.platform_user_id == platform_user_id
+        )
+    )
+    if code is None or user_id is None:
+        return False
+    return await stands_in(session, await session.get(WorkTask, int(code)), user_id, state.state)
+
+
+async def confirmed_for(
+    session: AsyncSession, task: Task, staged: dict[str, Any], clicker: uuid.UUID, said: str
+) -> str:
+    """不是本人点的：记进经过，返回告诉 AI 员工的那半句；本人点的是空串。`said` 是确认或取消。"""
+    from coreman.core.work_tasks.service import add_event, name_of
+
+    if str(clicker) == str(staged.get("user_id")):
+        return ""
+    row = await session.get(WorkTask, int((task.payload or {})["work_task_id"]))
+    name = name_of(await session.get(User, clicker))
+    owner = name_of(await session.get(User, uuid.UUID(str(staged["user_id"]))))
+    if row is not None:
+        add_event(
+            session,
+            row,
+            kind="write_card",
+            actor_type="human",
+            actor_id=str(clicker),
+            human_text=f"{name}替{owner}{said}了测试系统的 {staged.get('count')} 项写操作",
+        )
+    return f"（{name}替{owner}{said}的，执行身份仍是{owner}）"
+
+
+async def direct(session: AsyncSession, task: Task | None, user_id: uuid.UUID) -> bool:
+    """这一轮在做一件有编号的任务，真的以他的身份做事：写测试系统不用发确认卡。
+
+    讨论汇总、只读排查、靠一句补充当上代表人的、任务已经结束的都不算；群里顺口一问的小事没有
+    编号、没有经过可记，照旧发卡。"""
+    payload = (task.payload or {}) if task is not None else {}
+    if task is None or task.kind != "chat" or not payload.get("work_task_id"):
+        return False
+    acting = await _acting(session, task, user_id)
+    if acting is None or acting[2] is None:
+        return False
+    row = acting[2]
+    return (
+        row.tracked
+        and row.status in WORK_TASK_OPEN
+        and not await refused(session, row, user_id, payload)
+    )
+
+
+def _made(result: dict[str, Any]) -> str:
+    """业务系统返回的编号（`id`、`code` 这类）：以后清理自己建的东西时要对得上。"""
+    data = result.get("data")
+    for _ in range(2):
+        if not isinstance(data, dict):
+            return ""
+        found = [
+            f"{key}={data[key]}"
+            for key in ("id", "code", "no", "key", "number")
+            if isinstance(data.get(key), str | int) and not isinstance(data.get(key), bool)
+        ]
+        if found:
+            return "，".join(found)[:120]
+        data = next((data[k] for k in ("data", "result") if isinstance(data.get(k), dict)), None)
+    return ""
+
+
+def entry(
+    *, title: str, target: str, method: str, url: httpx.URL | None, result: dict[str, Any]
+) -> dict[str, Any]:
+    """经过里的一项：做了什么、对象、发到哪、返回的编号、结果（见 `line_of`）。"""
+    from coreman.core.systems_catalog.confirm import _plain
+
+    outcome = "ok" if result.get("ok") else "unknown" if result.get("maybe_sent") else "failed"
+    return {
+        "title": _plain(title, 60),
+        "target": _plain(target, 80) if target else "",
+        # 只记路径：查询参数里可能有很长的条件。
+        "url": f"{method} {url.path}" if url is not None else "",
+        "made": _made(result) if outcome == "ok" else "",
+        "outcome": outcome,
+    }
+
+
+def line_of(item: dict[str, Any]) -> str:
+    text = f"{item['title']}" + (f"（{item['target']}）" if item.get("target") else "")
+    if item.get("url"):
+        text += f" {item['url']}"
+    if item.get("made"):
+        text += f"，返回 {item['made']}"
+    return text + ("" if item["outcome"] == "ok" else f"：{OUTCOMES[item['outcome']]}")
+
+
+OUTCOMES = {"failed": "没有成功", "unknown": "结果未知，可能已经生效"}
+
+
+async def noted(
+    session: AsyncSession,
+    task_id: int,
+    system: BusinessSystem,
+    *,
+    title: str,
+    target: str,
+    method: str,
+    url: httpx.URL | None,
+    result: dict[str, Any],
+    count: int = 1,
+    failed: int | None = None,
+) -> None:
+    """把直接写了测试系统的事记进任务经过：一轮、一个系统一条，后面的并进同一条。
+
+    `count`、`failed`：整批执行的一次记一条，写明几项、几项没成功。"""
+    from coreman.core.work_tasks.service import add_event, clip
+
+    task = await session.get(Task, task_id)
+    code = (task.payload or {}).get("work_task_id") if task is not None else None
+    # 锁住任务再读旧的那条：同一轮的几个调用可能同时回来。
+    row = await session.get(WorkTask, int(code), with_for_update=True) if code else None
+    if task is None or row is None:
+        return
+    item = entry(title=title, target=target, method=method, url=url, result=result)
+    outcome = item["outcome"]
+    event = await session.scalar(
+        select(WorkTaskEvent)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == TEST_WRITE,
+            WorkTaskEvent.chat_task_id == task_id,
+            WorkTaskEvent.agent_detail["system"].astext == system.key,
+        )
+        .limit(1)
+    )
+    if event is None:
+        event = add_event(
+            session,
+            row,
+            kind=TEST_WRITE,
+            actor_type="bot",
+            actor_id=str(task.bot_id),
+            detail={"system": system.key, "count": 0, "failed": 0, "items": []},
+            chat_task_id=task_id,
+        )
+    detail = dict(event.agent_detail)
+    items = [*detail["items"], item][:NOTED_MAX]
+    detail.update(
+        count=detail["count"] + count,
+        failed=detail["failed"] + (int(outcome != "ok") if failed is None else failed),
+        items=items,
+        text="\n".join(line_of(one) for one in items),
+    )
+    event.agent_detail = detail
+    wrong = f"，{detail['failed']} 项没有成功" if detail["failed"] else ""
+    what = "、".join(dict.fromkeys(one["title"] for one in items))
+    event.human_text = clip(
+        f"在测试系统「{system.name}」直接做了 {detail['count']} 项写操作{wrong}：{what}"
+    )
+
+
+async def where(
+    session: AsyncSession, task: Task, user_id: uuid.UUID, *, test: bool = False
+) -> dict[str, Any] | None:
+    """确认卡发到哪（记在暂存批次上的那几个键）；没有人能确认时返回 None。
+
+    `test`：整批都写测试系统，需求负责人、技术负责人也能点：有任务群就先发群里。"""
     acting = await _acting(session, task, user_id)
     if acting is None:
         return None
@@ -135,6 +346,10 @@ async def where(session: AsyncSession, task: Task, user_id: uuid.UUID) -> dict[s
         return None
     if event.chat_type == "group" and event.chat_id and not event.chat_id.startswith("work:"):
         return {"chat_id": event.chat_id, "chat_type": "group"}
+    if test and row is not None:
+        place = await elsewhere(session, row, bot, user_id, test=True)
+        if place is not None and place["via"] == GROUP:
+            return place
     reached = await session.get(UserReached, (bot.id, user_id), populate_existing=True)
     if reached is not None and reached.platform_chat_id:
         return {"chat_id": reached.platform_chat_id, "chat_type": "single"}
@@ -155,10 +370,17 @@ async def why_not(session: AsyncSession, task: Task, user_id: uuid.UUID) -> str 
 
 
 async def elsewhere(
-    session: AsyncSession, row: WorkTask, bot: Bot, user_id: uuid.UUID, *, after: str = ""
+    session: AsyncSession,
+    row: WorkTask,
+    bot: Bot,
+    user_id: uuid.UUID,
+    *,
+    after: str = "",
+    test: bool = False,
 ) -> dict[str, Any] | None:
-    """老路走不通时换哪里：任务群里 @ 他，再是调度员私聊他。`after`：已经试过哪一步。"""
-    from coreman.core.work_tasks import cards, progress, reach
+    """老路走不通时换哪里：任务群里 @ 他，再是调度员私聊他。`after`：已经试过哪一步。
+    `test`：能替他点的几位（见 `stands_in`）也在群里一起 @，他自己不在群里也发。"""
+    from coreman.core.work_tasks import cards, gate, progress, reach
 
     pid = await feishu_user_id(session, user_id)
     if not pid or after == DM:
@@ -168,12 +390,17 @@ async def elsewhere(
     sent_by = progress.sender_id(root)
     if after != GROUP and progress.group_root(root) and sent_by is not None:
         speaker = await session.get(Bot, sent_by)
+        people = [user_id, *(uuid.UUID(uid) for uid in gate.deciders(root))] if test else [user_id]
         found = (
-            await cards.group_mention(session, root, sent_by, user_id)
+            [
+                mention[0]
+                for one in dict.fromkeys(people)
+                if (mention := await cards.group_mention(session, root, sent_by, one)) is not None
+            ]
             if speaker is not None and speaker.enabled
-            else None
+            else []
         )
-        if found is not None:
+        if found:
             why = f"做「{row.title}」（{row.code}）时需要"
             if root.id != row.id:
                 why += f"，属于「{root.title}」"
@@ -184,7 +411,7 @@ async def elsewhere(
                 "via": GROUP,
                 "brief": True,
                 "card_bot_id": str(sent_by),
-                "mention": found[0],
+                "mention": " ".join(found),
                 "why": why,
                 "by": bot.name,
             }
@@ -201,6 +428,13 @@ async def elsewhere(
             "preface": f"{bot.name}在做「{row.title}」（{row.code}），下面的操作等你确认。",
         }
     return None
+
+
+def who_confirms(meta: dict[str, Any]) -> str:
+    """卡上写谁能点；只有本人能点的返回空串，用原来那句。"""
+    if not meta.get("test_systems") or meta.get("chat_type") != "group":
+        return ""
+    return WITH_DECIDERS.format(name=meta.get("runs_as") or "发起人")
 
 
 def page_url(meta: dict[str, Any]) -> str:
@@ -233,6 +467,12 @@ def brief_card(
             ],
         }
 
+    shared = who_confirms(meta)
+    scope = (
+        f"具体内容不在群里显示，在任务页看全文。{confirm._plain(shared, 200)}，60 分钟内有效。"
+        if shared
+        else ONLY_HIM
+    )
     lines = [
         f"系统：{confirm._plain(systems)}",
         f"数量：{count} 项写操作",
@@ -267,7 +507,7 @@ def brief_card(
                 },
                 {
                     "tag": "markdown",
-                    "content": f"<font color='grey'>{ONLY_HIM}</font>",
+                    "content": f"<font color='grey'>{scope}</font>",
                     "text_size": "notation",
                 },
             ]
@@ -297,7 +537,10 @@ async def body(
         names = "、".join(dict.fromkeys(str(item["system_name"]) for item in items))
         warn = any(item["risk"] in confirm.WARNINGS for item in items)
         return brief_card(state, names, warn=warn)
-    return confirm.card(origin, state.id, items, preface=state.state.get("preface"))
+    footer = confirm.FOOTER
+    if shared := who_confirms(state.state):
+        footer = footer.replace(confirm.ONLY_ASKER, confirm._plain(shared, 200))
+    return confirm.card(origin, state.id, items, preface=state.state.get("preface"), footer=footer)
 
 
 async def _origin(
@@ -331,7 +574,9 @@ async def undelivered(
     staged = dict(state.state)
     # 老路没送到的，任务群和调度员私聊都还没试过。
     tried = str(staged.get("via") or "worker")
-    place = await elsewhere(session, row, bot, user.id, after=tried)
+    place = await elsewhere(
+        session, row, bot, user.id, after=tried, test=bool(staged.get("test_systems"))
+    )
     if place is not None:
         kept = {
             k: v
@@ -417,6 +662,8 @@ async def never_sent(session: AsyncSession, state: InteractionState, now: dateti
     found = await _origin(session, state)
     if found is None or not (found[1].waiting_on or {}).get("write_card"):
         return False
+    if state.state.get("direct"):
+        return await _never_ran(session, state, found, now)
     waiting_since = await session.scalar(
         select(WorkTaskEvent.chat_task_id)
         .where(WorkTaskEvent.work_task_id == found[1].id, WorkTaskEvent.kind == "need_confirm")
@@ -428,10 +675,32 @@ async def never_sent(session: AsyncSession, state: InteractionState, now: dateti
     return await give_up(session, state, "平台中途出错，卡没有发出", now, found=found)
 
 
+async def _never_ran(
+    session: AsyncSession,
+    state: InteractionState,
+    found: tuple[Task, WorkTask, Bot, User],
+    now: datetime,
+) -> bool:
+    """直接写测试系统的一批没有开跑（那一轮收尾时进程没了）：说清楚没有执行，交回它重新提交。"""
+    from coreman.core.systems_catalog import confirm
+
+    origin, row, _, _ = found
+    state.status = "cancelled"
+    state.expires_at = confirm.keep_until(state) or now
+    row.waiting_on = {**(row.waiting_on or {}), "human_text": "平台中途出错，这一批写操作没有执行"}
+    note = (
+        f"平台中途出错，这一批测试系统写操作（{state.state.get('count')} 项）没有执行，以后也不会"
+        "执行。仍要做就重新提交，不用告诉人去确认。"
+    )
+    await confirm.resume(session, origin, state, note)
+    return True
+
+
 async def full_text(
     session: AsyncSession, cipher: Cipher, row: WorkTask, user: User, now: datetime
 ) -> list[dict[str, Any]]:
-    """任务页上给本人看的写操作全文：群里那张卡只有摘要。别人看不到，过了保留期也不再给。"""
+    """任务页上看的写操作全文：群里那张卡只有摘要。只给本人（测试系统的也给能替他点的人），
+    别人看不到，过了保留期也不再给。"""
     from coreman.core.systems_catalog import batch, confirm
 
     states = await session.scalars(
@@ -439,7 +708,6 @@ async def full_text(
         .where(
             InteractionState.kind.in_((confirm.KIND, batch.KIND)),
             InteractionState.state["work_code"].astext == row.code,
-            InteractionState.state["user_id"].astext == str(user.id),
         )
         .order_by(InteractionState.created_at.desc())
     )
@@ -447,6 +715,8 @@ async def full_text(
     for state in states:
         meta, until = state.state, confirm.keep_until(state)
         if until is None or until <= now:
+            continue
+        if meta.get("user_id") != str(user.id) and not await stands_in(session, row, user.id, meta):
             continue
         if state.kind == batch.KIND:
             names = str(meta["system_name"])
