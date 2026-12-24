@@ -36,6 +36,7 @@ from coreman.core.db.models import (
     Bot,
     ChatLog,
     ModelCatalog,
+    RelayProviderBinding,
     RelayServer,
     RuntimeNode,
     Team,
@@ -43,6 +44,11 @@ from coreman.core.db.models import (
 )
 from coreman.core.relay import accounts, probe
 from coreman.core.relay.client import RelayClient
+from coreman.core.relay.custom_providers import (
+    binding_summary,
+    load_bindings,
+    load_bindings_for_relay,
+)
 from coreman.core.relay.labels import relay_label
 from coreman.core.relay.models import effective_models, relay_default_model
 from coreman.core.runtime_nodes.transport import online
@@ -68,12 +74,18 @@ async def relay_out(
     catalog: Sequence[ModelCatalog],
     team_names: dict[uuid.UUID, str],
     bot_counts: dict[uuid.UUID, int],
+    *,
+    bindings: Sequence[RelayProviderBinding] | None = None,
+    node: RuntimeNode | None = None,
 ) -> dict[str, Any]:
     """对外视图。目录、团队名、bot 计数由调用方批量查好传进来，避免列表里逐行查库。"""
     from coreman.core.relay.observations import telemetry_view
 
-    eff = effective_models(relay, catalog)
-    node = await session.get(RuntimeNode, relay.runtime_node_id) if relay.runtime_node_id else None
+    if node is None and relay.runtime_node_id:
+        node = await session.get(RuntimeNode, relay.runtime_node_id)
+    if bindings is None:
+        bindings = await load_bindings_for_relay(session, relay.id)
+    eff = effective_models(relay, catalog, bindings, node=node)
     cap = ((node.capabilities or {}).get(relay.model_provider) or {}) if node else {}
     return {
         "id": str(relay.id),
@@ -83,13 +95,15 @@ async def relay_out(
         "workspace_root": node.workspace_root if node else None,
         # 节点心跳是否新鲜，与运行时页的「在线」同源。
         "runtime_online": bool(node and online(node)),
-        "unavailable_reason": backend_unavailable_reason(relay, node),
+        "unavailable_reason": backend_unavailable_reason(relay, node, bindings),
         "relay_url": relay.relay_url,
         "model_provider": relay.model_provider,
         "supported_models_mode": relay.supported_models_mode,
         "supported_models": relay.supported_models,
+        "allow_subscription_models": relay.allow_subscription_models is not False,
         "effective_models": eff,
-        "default_model": relay_default_model(relay, catalog),
+        "default_model": relay_default_model(relay, catalog, bindings, node=node),
+        "provider_bindings": [binding_summary(relay, b) for b in bindings],
         "team_id": str(relay.team_id) if relay.team_id else None,
         "team_name": team_names.get(relay.team_id) if relay.team_id else None,
         "visibility": relay.visibility,
@@ -204,7 +218,11 @@ async def list_relays(
     catalog = await load_catalog(session)
     names = await team_names(session, {r.team_id for r in relays if r.team_id})
     counts = await bot_counts(session, {r.id for r in relays})
-    items = [await relay_out(session, r, catalog, names, counts) for r in relays]
+    bindings = await load_bindings(session, {r.id for r in relays})
+    items = [
+        await relay_out(session, r, catalog, names, counts, bindings=bindings.get(r.id, []))
+        for r in relays
+    ]
     return {"code": 0, "data": {**page, "items": items}}
 
 
@@ -378,12 +396,16 @@ async def relay_models(
 ) -> dict[str, Any]:
     relay = await _visible_relay(session, relay_id, user)
     catalog = await load_catalog(session, relay.model_provider)
+    bindings = await load_bindings_for_relay(session, relay.id)
+    node = await session.get(RuntimeNode, relay.runtime_node_id) if relay.runtime_node_id else None
     return {
         "code": 0,
         "data": {
             "provider": relay.model_provider,
             "mode": relay.supported_models_mode,
-            "models": effective_models(relay, catalog),
-            "default": relay_default_model(relay, catalog),
+            "allow_subscription_models": relay.allow_subscription_models is not False,
+            "models": effective_models(relay, catalog, bindings, node=node),
+            "default": relay_default_model(relay, catalog, bindings, node=node),
+            "provider_bindings": [binding_summary(relay, b) for b in bindings],
         },
     }

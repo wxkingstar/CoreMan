@@ -1236,6 +1236,9 @@ class OpenStage(ChatStageBase):
                 ctx.session_store_ready,
             )
         )
+        from coreman.core.relay.custom_providers import resolve_provider_config
+
+        provider_config = await resolve_provider_config(session, relay, intake.model, ctx.cipher)
         request = ChatRequest(
             model=intake.model,
             system_prompt=system_prompt,
@@ -1256,6 +1259,7 @@ class OpenStage(ChatStageBase):
             live_deadline=live.deadline if live else None,
             live_join=joined,
             state_mirror=mirror,
+            provider_config=provider_config,
         )
         if reuse is not None:
             # 正文沿用已经组装好的那一份（含下载好的媒体）。

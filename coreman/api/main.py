@@ -54,6 +54,7 @@ from coreman.api.routers import (
     infrastructure_admin,
     metrics,
     model_catalog,
+    model_providers,
     notification_settings,
     oauth,
     objects,
@@ -61,6 +62,7 @@ from coreman.api.routers import (
     personal_credentials,
     personal_schedules,
     platform_apps,
+    provider_bindings,
     relay_agent,
     relay_servers,
     repo_gates,
@@ -215,7 +217,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(teams.router)
     app.include_router(departments.router)
     app.include_router(model_catalog.router)
+    app.include_router(model_providers.router)
     app.include_router(relay_servers.router)
+    app.include_router(provider_bindings.router)
     app.include_router(relay_agent.router)
     from coreman.api.routers import bot_workspace
 
