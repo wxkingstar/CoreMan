@@ -55,6 +55,12 @@ export const router = createRouter({
           component: () => import('@/views/AutoSwitchEventsView.vue'),
           meta: { roles: ['ai_committee', 'platform_admin'] },
         },
+        {
+          path: 'model-providers',
+          name: 'model-providers',
+          component: () => import('@/views/ModelProvidersView.vue'),
+          meta: { roles: ['ai_committee', 'platform_admin'] },
+        },
         { path: 'skills', name: 'skills', component: () => import('@/views/SkillsView.vue') },
         { path: 'skill-approvals', name: 'skill-approvals', component: () => import('@/views/SkillApprovalsView.vue'), meta: { roles: ['ai_committee', 'platform_admin'] } },
         { path: 'cron', name: 'cron', component: () => import('@/views/CronView.vue') },

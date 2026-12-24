@@ -9,7 +9,7 @@ import { bots, relays } from '@/api/admin'
 import type { BotOut, RelayOut, SwitchJobOut, SwitchRelayOut } from '@/api/types'
 import QuotaBar from '@/components/QuotaBar.vue'
 import { pctNum } from '@/utils/format'
-import { BACKENDS, backendOf, providerIcon, providerLabel, selectableRelays } from '@/utils/models'
+import { BACKENDS, backendOf, providerIcon, providerLabel, relayUnavailable, selectableRelays } from '@/utils/models'
 
 const props = defineProps<{ bot: BotOut; visible: boolean }>()
 const emit = defineEmits<{ 'update:visible': [boolean]; switched: [SwitchRelayOut] }>()
@@ -126,11 +126,11 @@ const typeOptions = computed(() => {
 })
 const shownRelays = computed(() => relayList.value
   .filter(r => !typeFilter.value || r.model_provider === typeFilter.value)
-  .filter(r => !onlyAmple.value || r.id === props.bot.relay_server_id || r.id === targetId.value || (r.unavailable_reason === null && ample(r))))
+  .filter(r => !onlyAmple.value || r.id === props.bot.relay_server_id || r.id === targetId.value || (!relayUnavailable(r) && ample(r))))
 /** 状态列与运行时页同源（节点心跳里的在线与 CLI 登录状态），不用推理检查的结果。 */
 function runtimeState(row: RelayOut): { type: 'success' | 'danger' | 'warning'; label: string } {
   if (!row.runtime_online) return { type: 'danger', label: t('runtimeNodes.offline') }
-  if (row.unavailable_reason) return { type: 'warning', label: t('runtimeNodes.unavailable.' + row.unavailable_reason) }
+  if (relayUnavailable(row)) return { type: 'warning', label: t('runtimeNodes.unavailable.' + (row.unavailable_reason ?? 'unknown')) }
   return { type: 'success', label: t('relays.health.healthy') }
 }
 
@@ -162,7 +162,8 @@ function defaultDirectory(id: string): string {
 
 /** 选中一台 relay：载入它的有效模型集，当前模型还在集合里就留着，否则落到该 relay 的默认模型。 */
 async function pick(id: string): Promise<void> {
-  if (id !== props.bot.relay_server_id && relayList.value.find(r => r.id === id)?.unavailable_reason !== null) return
+  const picked = relayList.value.find(r => r.id === id)
+  if (id !== props.bot.relay_server_id && picked && relayUnavailable(picked)) return
   targetId.value = id
   preview.value = undefined
   checkError.value = null
@@ -211,7 +212,7 @@ async function cancelJob(): Promise<void> {
 }
 
 async function confirm(): Promise<void> {
-  if (!targetId.value || !model.value || unchanged.value || targetBlocked.value || (targetId.value !== props.bot.relay_server_id && target.value?.unavailable_reason !== null)) return
+  if (!targetId.value || !model.value || unchanged.value || targetBlocked.value || (targetId.value !== props.bot.relay_server_id && !!target.value && relayUnavailable(target.value))) return
   saving.value = true
   steps.value = [{ phase: t('workspaceFiles.starting'), at: Date.now() }]
   progressTimer = setInterval(() => { now.value = Date.now() }, 1000)
@@ -326,7 +327,7 @@ defineExpose({ pick, confirm, checkTarget })
         <template #default="{ row }: { row: RelayOut }">
           <el-radio
             :model-value="targetId"
-            :disabled="saving || (row.id !== bot.relay_server_id && row.unavailable_reason !== null)"
+            :disabled="saving || (row.id !== bot.relay_server_id && relayUnavailable(row))"
             :value="row.id"
             :data-test="'pick-' + row.id"
             @change="pick(row.id)"
@@ -359,7 +360,7 @@ defineExpose({ pick, confirm, checkTarget })
               {{ t('bots.switch.current') }}
             </el-tag>
             <span
-              v-if="row.unavailable_reason !== null"
+              v-if="relayUnavailable(row)"
               class="muted"
             >
               {{ t('runtimeNodes.unavailable.' + (row.unavailable_reason ?? 'unknown')) }}
@@ -656,7 +657,7 @@ defineExpose({ pick, confirm, checkTarget })
       <el-button
         type="primary"
         :loading="saving"
-        :disabled="!target || !model || unchanged || targetBlocked || (targetId !== bot.relay_server_id && target.unavailable_reason !== null)"
+        :disabled="!target || !model || unchanged || targetBlocked || (targetId !== bot.relay_server_id && relayUnavailable(target))"
         data-test="switch-confirm"
         @click="confirm"
       >
