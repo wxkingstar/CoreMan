@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +18,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.work_tasks import service
 from tests.api.conftest import _attach_session, login_as
+from tests.api.my_assistant_helpers import as_bot_token, as_cli
 from tests.integration.worker_helpers import seed_bot
 
 
@@ -284,6 +286,34 @@ async def _member(db_session: AsyncSession, name: str) -> User:
     db_session.add(user)
     await db_session.flush()
     return user
+
+
+@pytest.mark.parametrize("by", ["page", "command line", "bot token"])
+async def test_an_answer_says_whether_the_person_was_on_the_page(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """命令行、令牌可能在 Agent 手里：和本人在页面上点的分开记。"""
+    bob = await _member(db_session, "bob")
+    await login_as(client, db_session, display_name="alice")
+    made = await client.post(
+        "/api/admin/work-tasks",
+        json={"title": "整理名单", "assignee": {"type": "human", "id": str(bob.id)}},
+    )
+    task = made.json()["data"]
+    await _attach_session(client, db_session, bob)
+    if by == "command line":
+        await as_cli(client, db_session, bob)
+    elif by == "bot token":
+        as_bot_token(client, monkeypatch, bob)
+    ok = await client.post(
+        f"/api/admin/work-tasks/{task['code']}/answer",
+        json={"ask_id": task["ask"]["id"], "option": "accept"},
+    )
+    assert ok.status_code == 200, ok.text
+    event = await db_session.scalar(
+        select(WorkTaskEvent).where(WorkTaskEvent.kind == "accept_accept")
+    )
+    assert event.agent_detail["channel"] == ("web" if by == "page" else "api")
 
 
 async def _feishu_bot(db_session: AsyncSession):

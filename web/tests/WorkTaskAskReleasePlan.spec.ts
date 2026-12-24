@@ -36,6 +36,16 @@ describe('WorkTaskAsk release plan', () => {
     expect(plan.find('a').attributes('href')).toBe('https://github.com/o/r/pull/7')
   })
 
+  it('warns about live commits that would go away even when no PR matches them', () => {
+    const shown = (plan: NonNullable<Ask['release']>['plan']) => mountAsk(ask(plan)).find('[data-test="ask-release-plan"]').text()
+    const only = shown({ prs: [], count: 0, rolled_back_commits: 2 })
+    expect(only).toContain('会撤下线上已有的 2 个提交')
+    expect(only).not.toContain('和线上一样')
+    const both = shown({ prs: [{ number: 7, title: '改退货页面', url: '', by: '' }], count: 1, rolled_back_commits: 2 })
+    expect(both).toContain('会撤下线上已有的 2 个提交')
+    expect(both).toContain('#7 改退货页面')
+  })
+
   it('says why the PRs could not be listed, and hides it in the compact list', () => {
     const a = ask({ error: '无权限' })
     expect(mountAsk(a).find('[data-test="ask-release-plan"]').text()).toContain('列不出这次会一起上线哪些 PR：无权限')
