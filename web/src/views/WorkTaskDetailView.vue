@@ -8,7 +8,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { ArrowLeft } from '@element-plus/icons-vue'
 import LoadState from '@/components/LoadState.vue'
 import AssigneePicker from '@/components/workTasks/AssigneePicker.vue'
@@ -18,8 +18,9 @@ import WorkTaskOverview from '@/components/workTasks/WorkTaskOverview.vue'
 import WorkTaskTerm from '@/components/workTasks/WorkTaskTerm.vue'
 import WorkTaskStatusIcon from '@/components/workTasks/WorkTaskStatusIcon.vue'
 import WorkTaskText from '@/components/workTasks/WorkTaskText.vue'
+import { confirmClose } from '@/components/workTasks/confirmClose'
 import { eventTag, splitLead, type EventTagType } from '@/components/workTasks/eventTag'
-import { workTasks, type AssigneeIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent } from '@/api/workTasks'
+import { workTasks, type AssigneeIn, type HandoverIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent } from '@/api/workTasks'
 import { usePageMemory } from '@/composables/usePageMemory'
 import { useAuthStore } from '@/stores/auth'
 import { errorMessage } from '@/utils/errors'
@@ -40,6 +41,10 @@ const assignee = ref<AssigneeIn | null>(null)
 const assignNote = ref('')
 // 交给 AI 员工时默认马上开工。
 const assignStart = ref(true)
+// AI 员工牵头的事转交给人：默认只换个人点那张卡，AI 继续牵头；没有在等人的卡时只能整件事交给他。
+const handMode = ref<'card' | 'whole'>('card')
+const handCard = ref('')
+const handLeft = ref<'' | 'stop' | 'keep'>('')
 // 交付、取消、重开都要先写一句话：和指派一样在按钮下面出一个框，提交失败时框和写的内容都留着，可以直接再点。
 type NoteAction = 'complete' | 'cancel' | 'reopen'
 const NOTE_PROMPTS: Record<NoteAction, string> = {
@@ -48,8 +53,8 @@ const NOTE_PROMPTS: Record<NoteAction, string> = {
 const noting = ref<NoteAction | null>(null)
 const noteText = ref('')
 const noteInput = ref<{ focus: () => void } | null>(null)
-/** 交付说明和取消理由必填，重开的理由可以不写。 */
-const noteMissing = computed(() => noting.value !== 'reopen' && !noteText.value.trim())
+/** 取消理由必填；结果说明、重开的理由可以不写。 */
+const noteMissing = computed(() => noting.value === 'cancel' && !noteText.value.trim())
 const commentText = ref('')
 const allEvents = ref(false)
 const agentOpen = ref<string[]>([])
@@ -163,7 +168,29 @@ function startAssign(kind: 'any' | 'bot'): void {
   assignee.value = null
   assignNote.value = ''
   assignStart.value = true
+  const cards = detail.value?.handover?.cards ?? []
+  handMode.value = cards.length ? 'card' : 'whole'
+  // 有几张时先选中自己的那张；没有自己的就让人选。
+  handCard.value = (cards.length === 1 ? cards[0] : cards.find(c => c.to?.id === auth.user?.id))?.code ?? ''
+  handLeft.value = ''
   assigning.value = kind
+}
+/** 转交给人时要选的；交给 AI 员工、不是 AI 牵头的没有。 */
+const handing = computed(() => (assignee.value?.type === 'human' ? detail.value?.handover ?? null : null))
+const left = computed(() => [...(handing.value?.steps ?? []), ...(handing.value?.questions ?? [])])
+/** 选中的是合并卡、发布卡，而这个人不在放行名单里。 */
+const notAllowed = computed(() => {
+  const only = handMode.value === 'card' ? handing.value?.cards.find(c => c.code === handCard.value)?.only : null
+  return !!only && !!assignee.value && !only.includes(assignee.value.id)
+})
+const handMissing = computed(() => {
+  if (!handing.value) return false
+  return handMode.value === 'card' ? !handCard.value || notAllowed.value : left.value.length > 0 && !handLeft.value
+})
+function handover(): HandoverIn {
+  if (!handing.value) return {}
+  if (handMode.value === 'card') return { mode: 'card', card: handCard.value }
+  return { mode: 'whole', ...(handLeft.value ? { children: handLeft.value } : {}) }
 }
 
 async function submitAssign(): Promise<void> {
@@ -171,7 +198,7 @@ async function submitAssign(): Promise<void> {
   if (!d || !assignee.value) return
   const target = assignee.value
   const start = target.type === 'bot' && assignStart.value
-  if (!(await act(() => workTasks.assign(d.code, { assignee: target, note: assignNote.value.trim(), start })))) return
+  if (!(await act(() => workTasks.assign(d.code, { assignee: target, note: assignNote.value.trim(), start, ...handover() })))) return
   if (detail.value?.start_error) {
     ElMessage.warning({ message: t('workTasks.startFailed', { reason: detail.value.start_error }), duration: 8000 })
   }
@@ -183,20 +210,7 @@ async function startTask(): Promise<void> {
   if (d) await act(() => workTasks.start(d.code), t('workTasks.started'))
 }
 
-/** 关这件之前：下面还有在执行的子任务，会被一并叫停、取消，先让人确认。 */
-async function confirmRunning(d: WorkTaskDetail): Promise<boolean> {
-  const running = d.running_descendants ?? []
-  if (!running.length) return true
-  const codes = running.slice(0, 5).map((c) => `${c.code} ${c.title}`).join('；')
-  try {
-    await ElMessageBox.confirm(t('workTasks.runningChildrenWarn', { n: running.length, codes }), {
-      type: 'warning',
-    })
-    return true
-  } catch {
-    return false
-  }
-}
+const confirmRunning = (d: WorkTaskDetail): Promise<boolean> => confirmClose(d.running_descendants ?? [], t)
 
 function startNote(action: NoteAction): void {
   // 框已经开着时再点同一个按钮，不清掉写了一半的内容。
@@ -436,8 +450,9 @@ function commentKey(e: KeyboardEvent): void {
                 >
                   {{ detail.assignee ? t('workTasks.handoff') : t('workTasks.assign') }}
                 </el-button>
+                <!-- 问人的问题只能换个人答，不能交给 AI 员工。 -->
                 <el-button
-                  v-if="detail.assignee?.type !== 'bot'"
+                  v-if="detail.assignee?.type !== 'bot' && detail.ask?.kind !== 'question'"
                   size="small"
                   data-test="to-ai"
                   @click="startAssign('bot')"
@@ -487,6 +502,83 @@ function commentKey(e: KeyboardEvent): void {
                 :kind="assigning === 'bot' ? 'bot' : 'human'"
                 :lock-kind="assigning === 'bot'"
               />
+              <div
+                v-if="handing"
+                class="handover"
+                data-test="handover"
+              >
+                <el-radio-group v-model="handMode">
+                  <el-radio
+                    value="card"
+                    :disabled="!handing.cards.length"
+                    data-test="handover-card"
+                  >
+                    {{ t('workTasks.handCard') }}
+                  </el-radio>
+                  <el-radio
+                    value="whole"
+                    data-test="handover-whole"
+                  >
+                    {{ t('workTasks.handWhole') }}
+                  </el-radio>
+                </el-radio-group>
+                <template v-if="handMode === 'card'">
+                  <p class="muted">
+                    {{ t('workTasks.handCardHint') }}
+                  </p>
+                  <el-radio-group
+                    v-model="handCard"
+                    data-test="handover-cards"
+                  >
+                    <el-radio
+                      v-for="card in handing.cards"
+                      :key="card.code"
+                      :value="card.code"
+                    >
+                      {{ card.code }} {{ card.question }}{{ card.to ? t('workTasks.handNow', { name: card.to.name }) : '' }}
+                    </el-radio>
+                  </el-radio-group>
+                  <p
+                    v-if="notAllowed"
+                    class="not-allowed"
+                    data-test="handover-not-allowed"
+                  >
+                    {{ t('workTasks.handNotAllowed') }}
+                  </p>
+                </template>
+                <template v-else>
+                  <p class="muted">
+                    {{ t('workTasks.handWholeHint') }}
+                  </p>
+                  <template v-if="left.length">
+                    <ul
+                      class="handover-left"
+                      data-test="handover-left"
+                    >
+                      <li
+                        v-for="item in left"
+                        :key="item.code"
+                      >
+                        {{ item.code }} {{ item.title }}（{{ item.who || t('workTasks.unassigned') }}，{{ statusLabel(item.status) }}）
+                      </li>
+                    </ul>
+                    <el-radio-group v-model="handLeft">
+                      <el-radio
+                        value="stop"
+                        data-test="handover-stop"
+                      >
+                        {{ t('workTasks.handStop') }}
+                      </el-radio>
+                      <el-radio
+                        value="keep"
+                        data-test="handover-keep"
+                      >
+                        {{ t('workTasks.handKeep') }}
+                      </el-radio>
+                    </el-radio-group>
+                  </template>
+                </template>
+              </div>
               <el-input
                 v-model="assignNote"
                 type="textarea"
@@ -513,7 +605,7 @@ function commentKey(e: KeyboardEvent): void {
                 <el-button
                   size="small"
                   type="primary"
-                  :disabled="!assignee"
+                  :disabled="!assignee || handMissing"
                   data-test="assign-submit"
                   @click="submitAssign"
                 >
@@ -1005,6 +1097,10 @@ html.dark .event-tag.tag-subtask { --el-tag-text-color: #a5b4fc; --el-tag-bg-col
 .task-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .task-actions .el-button + .el-button { margin-left: 0; }
 .assign-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--el-border-color); border-radius: 10px; }
+.handover { display: flex; flex-direction: column; gap: 4px; }
+.handover .el-radio { height: auto; min-height: 28px; margin-right: 20px; white-space: normal; }
+.handover-left { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.7; }
+.not-allowed { margin: 0; color: var(--el-color-danger); font-size: 13px; }
 .assign-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .task-messages, .runs { padding-left: 20px; margin: 4px 0; }
 .runs li + li { margin-top: 8px; }

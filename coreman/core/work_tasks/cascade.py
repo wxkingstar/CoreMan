@@ -59,10 +59,12 @@ async def close_descendants(
     actor_type: str,
     actor_id: str | None,
     base_url: str = "",
+    because: str = "",
 ) -> Cascaded:
-    """`row` 刚完成或取消：取消它下面还开着的任务，停掉在跑的那一轮，收掉问人的卡片。"""
+    """`row` 刚完成或取消：取消它下面还开着的任务，停掉在跑的那一轮，收掉问人的卡片。
+    `because`：这件本身没结束、只停掉下面的（整件事转交给人时选了停掉），写明原因。"""
     result = Cascaded()
-    if row.status not in CLOSED:
+    if row.status not in CLOSED and not because:
         return result
     from coreman.core.bus import tasks as bus
     from coreman.core.chat import background_runs
@@ -70,6 +72,7 @@ async def close_descendants(
     from coreman.core.work_tasks import cards
 
     verb = "完成" if row.status == "done" else "取消"
+    head = because or f"上级任务 {row.code} 已{verb}"
     at = now()
     for child in await open_descendants(session, row):
         live: list[int] = []
@@ -84,7 +87,7 @@ async def close_descendants(
                 )
             )
             for turn_id in live:
-                await bus.request_cancel(session, turn_id, f"上级任务 {row.code} 已{verb}")
+                await bus.request_cancel(session, turn_id, head)
             await background_runs.close_for_session(
                 session, child.assignee_bot_id, work_session_key(child.code), "user"
             )
@@ -92,7 +95,7 @@ async def close_descendants(
             result.stopped.append(child.code)
         before_ask = child.ask
         child.status, child.ask, child.waiting_on, child.closed_at = "cancelled", None, None, at
-        text = f"上级任务 {row.code} 已{verb}，这件随之取消；还要做的话可以重开"
+        text = f"{head}，这件随之取消；还要做的话可以重开"
         add_event(
             session,
             child,
@@ -113,7 +116,7 @@ async def close_descendants(
             kind="cascade",
             actor_type=actor_type,
             actor_id=actor_id,
-            human_text=clip(result.line(f"{row.code} 已{verb}"), 200),
+            human_text=clip(result.line(because or f"{row.code} 已{verb}"), 200),
             detail={"closed": result.closed, "stopped": result.stopped},
         )
     return result

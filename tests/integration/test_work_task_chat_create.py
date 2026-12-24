@@ -144,7 +144,7 @@ async def test_a_task_is_created_only_after_the_person_confirms(db_session):
     )
     assert ask is not None and ask.bot_id == bot.id
     updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
-    assert "已请bob确认接受" in str(updated.payload["card"])
+    assert "卡片已发给bob，他做完点「已完成」" in str(updated.payload["card"])
     # 点过了：再点不会重复建。
     assert await _click(db_session, bot, turn, state.id, user="alice", verb="confirm") == "expired"
     assert len(list(await db_session.scalars(select(WorkTask.id)))) == 1

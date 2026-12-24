@@ -801,19 +801,24 @@ coreman tasks stats [--days 30]             # 积压、各来源处理时长、�
 coreman tasks create "整理供应商名单" [--summary 一句话] [--brief 文字 | --brief-file brief.md] \
   [--assignee bob] [--reviewer alice] [--review on|off] [--priority normal|high|urgent] [--due 2026-12-01T18:00] [--start]
 coreman tasks assign T-12 sales_bot [--note 交接说明] [--review on|off] [--start]
+coreman tasks assign T-12 bob [--mode card] [--card T-12-Q1]   # AI 员工牵头的事：只换个人点这张卡，AI 继续牵头
+coreman tasks assign T-12 bob --mode whole [--children stop|keep]  # 整件事由他负责，AI 停下
 coreman tasks start T-12                            # 叫任务上的 AI 员工开工或接着做，以你的身份做（同任务页的「开工」）
 
 # --start：交给 AI 员工时马上开工。开不了（例如你还没私聊过它，结果没处回报）时任务照样建好、派好，原因写到标准错误。
 
 # 处理
-coreman tasks answer T-12 accept                    # 接受；拒绝要写理由：answer T-12 decline "这周排不开"
-coreman tasks answer T-12 transfer "这块归他管" --to bob  # 转给别的同事，由他答接不接；提出人会收到通知
-coreman tasks answer T-12 other "要开到什么时候？"      # 有话要问：转给提出人回复，回复后再问你接不接
-coreman tasks answer T-12 reassign --to bob          # 没人接、退回来了（提出人）：改派；again "补充说明" 再问一次、self 自己做、cancel 取消
+coreman tasks answer T-12 done ["放进共享表了"]       # 派给你的事做完了；结果说明可以不写
+coreman tasks answer T-12 try_ai ["先核对清单"]       # 交给 AI 试试，以你的身份做（show 的选项里有才行）
+coreman tasks answer T-12 decline "不归我管"         # 不该我做，要写理由；写了方案的是「不同意」
+coreman tasks answer T-12 accept                    # 写了方案的：我自己做，做完再答 done
+coreman tasks answer T-12 transfer "这块归他管" --to bob  # 转给别的同事；提出人会收到通知
+coreman tasks answer T-12 other "要开到什么时候？"      # 有话要问：转给提出人回复，回复后再回到你手上
+coreman tasks answer T-12 reassign --to bob          # 说不该他做、退回来了（提出人）：改派；again "补充说明" 再问一次、self 自己做、cancel 取消
 coreman tasks answer T-12 reject "要按渠道拆开"      # 验收退回；通过是 pass；其他是 other "说明"
 coreman tasks answer T-12-Q1 items --pick q2=b --note q2="先放这里"   # 逐条答复：没写的按推荐
 coreman tasks comment T-12 "推荐 A 场地"
-coreman tasks complete T-12 ["交付说明"] [--yes]      # 下面有子任务正在执行时要加 --yes
+coreman tasks complete T-12 ["结果说明"] [--yes]      # 你手上的事已完成；下面有子任务正在执行时要加 --yes
 coreman tasks reopen T-12 ["原因"]
 coreman tasks cancel T-12 ["原因"] --yes
 coreman tasks update T-12 [--title …] [--summary …] [--brief-file …] [--priority …] [--due … | --no-due] \
@@ -830,6 +835,9 @@ coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理�
 - `answer` 默认回答任务当前的问题，选项 key 见 `show` 的「选项」行；问题已经变了会报错，重新 `show` 一下再答。
 - 截止时间不带时区时按本机时区。
 - 完成或取消一件任务时，它下面还没结束的子任务（含孙任务）一并取消；正在执行的先叫停。`complete` 遇到正在执行的子任务会先列出来，确认后加 `--yes`；`cancel` 本来就要 `--yes`。取消的子任务可以 `reopen`。
+- AI 员工牵头的事转给成员：不写 `--mode` 时，有卡在等人就只换个人点那张卡（几张卡要用 `--card` 写明哪件任务上的），
+  没有就是整件事由他负责。整件事由他负责时，下面还有没结束的子任务或没答的问题要写 `--children`：`stop` 停掉，
+  `keep` 继续、有了结果私聊告诉他。合并卡、发布卡只能换给放行名单里的人。
 - 指派给 AI 员工的任务不会自动开工：在飞书里对它说「做 T-12」叫它开工（`show` 的「现在」一行会提示），命令行不提供开工操作。
 - `followup` 的序号见 `show` 里「还要人处理的事」，从 1 开始；所有登录成员都能勾，`--as-task` 建出的新任务发起人是你，两边互相写上编号。
 - 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和管理员（AI 委员会、平台管理员）。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。

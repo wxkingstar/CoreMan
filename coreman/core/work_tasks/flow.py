@@ -20,6 +20,7 @@ from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
 from coreman.core.work_tasks import cards, cascade, execute, progress
 from coreman.core.work_tasks.service import (
+    ACCEPT,
     PLAN_BRIEF_PREFIX,
     WorkTaskError,
     add_event,
@@ -77,7 +78,7 @@ async def settle(
         actor_id=actor_id,
         base_url=base_url,
     )
-    if row.parent_id and settled(row) and not _was_settled(before_status, row):
+    if row.parent_id and settled(row) and not _was_settled(before_status, row, before_ask):
         await resume_parent(session, row.parent_id, base_url=base_url, child=row)
     elif row.parent_id and holds(row) and not (before_ask or {}).get("holds"):
         # 这件刚停下等人批准：别的都有结果了就先交回上级。
@@ -89,8 +90,10 @@ async def settle(
     await group_manage.mark_finished(session, row, before_status)
 
 
-def _was_settled(before_status: str, row: WorkTask) -> bool:
+def _was_settled(before_status: str, row: WorkTask, before_ask: dict[str, Any] | None) -> bool:
     # 之前就有结果（例如已完成或停下等人的子任务又被评论）：不再重复交回上级。
+    if before_ask and before_ask.get("kind") == ACCEPT and not row.ask:
+        return False  # 他先写了一句话、后来又点了「不该我做」「交给 AI 试试」：是新的结果
     return before_status == row.status and before_status in ("done", "cancelled", "waiting")
 
 
@@ -125,7 +128,17 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
             # ship：合并卡、发布卡点了同意后平台合并、发布的结果（见 ship）。
             # need_confirm：停下等确认的那一轮也带回复，不然交回的是更早一轮的旧细节。
             WorkTaskEvent.kind.in_(
-                ("answer", "done", "delivered", "submitted", "failed", "need_confirm", "ship")
+                (
+                    "answer",
+                    "done",
+                    "delivered",
+                    "submitted",
+                    "failed",
+                    "need_confirm",
+                    "ship",
+                    # 派给人的事他点了「交给 AI 试试」，交回拆活的调度员安排。
+                    "accept_try_ai",
+                )
             ),
         )
         .order_by(WorkTaskEvent.id.desc())
@@ -200,6 +213,11 @@ async def resume_parent(
     session: AsyncSession, parent_id: int, *, base_url: str, child: WorkTask | None = None
 ) -> None:
     parent = await session.get(WorkTask, parent_id, with_for_update=True)
+    if parent is not None and parent.assignee_bot_id is None and child is not None:
+        # 整件事已经转交给人负责：没有 AI 员工接着推，告诉他。
+        from coreman.core.work_tasks import handover  # handover 引用本模块
+
+        await handover.tell_holder(session, parent, child, base_url)
     if parent is None or parent.assignee_bot_id is None:
         return
     codes = list((parent.waiting_on or {}).get("codes") or [])

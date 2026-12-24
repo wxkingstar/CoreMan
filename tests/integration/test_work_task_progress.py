@@ -1041,6 +1041,7 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
                     "to_id": str(bob.id),
                     "text": "给正式库开读取授权",
                     "human_only": "要管理员授权",
+                    "human_reason": "account",
                 }
             ],
         },
@@ -1267,7 +1268,7 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
     }
     assert len(made) == 3
     todo = made["配好告警群"]
-    # 待办：派给 bob，问他接不接，有截止（到期照常提醒），进他的「待我处理」。
+    # 待办：派给 bob，卡留到他点「已完成」，有截止（到期照常提醒），进他的「待我处理」。
     assert todo.assignee_user_id == bob.id and todo.ask["kind"] == "accept"
     assert todo.due_at is not None and todo.parent_id is None
     assert todo.principal_user_id == alice.id

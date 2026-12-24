@@ -39,6 +39,7 @@ from coreman.core.work_tasks import (
     approval,
     attachments,
     batches,
+    by_hand,
     cards,
     carry,
     cascade,
@@ -70,8 +71,8 @@ from coreman.core.work_tasks.service import (
     TITLE_MAX,
     WorkTaskError,
     add_event,
-    ask_accept,
     clip,
+    hand_card,
     make_ask,
     name_of,
 )
@@ -138,6 +139,8 @@ CONTEXT_SHOWN = 300
 QUOTE_MAX = 100
 SPEAKER = re.compile(r"^([^：\n]{1,40})：", re.M)
 LINE_MAX = 80
+# 卡住要人动手时写的「要你做什么」「去哪做」各多长。
+STEP_MAX = 120
 LONG_MAX = 20000
 ARTIFACTS_MAX = 20
 ADD_MAX = 20
@@ -189,7 +192,10 @@ Subtasks (create_task):
 - For a person, choose one. If they only need to agree and an AI employee can then do it, give a
   proposal (which employee, action, impact, verify, rollback): one click hands it to that
   employee, acting as that person, and the result comes back to you. Otherwise give human_only:
-  why no AI employee can do it (no tool or access for it, contacting someone, work on site).
+  why no AI employee can do it, with human_reason (work on site, their own account or access, a
+  system outside the company, or an AI employee tried and failed: say who and the error). Their
+  card stays until they click "已完成"; then you get the result. Merging or releasing code is
+  never a person's subtask: that needs the merge or release card.
 
 Questions (ask_human):
 - Ask the person who actually knows; it goes to the principal if you name no one.
@@ -230,14 +236,15 @@ Ending a turn: do exactly one of these.
   you another turn when the result arrives, and periodically, to check the live result. Do not
   report stuck for this, and never report an approval state without checking it in that turn.
 - Stuck: a person must act with their own hands (if they only need to agree and you can then do
-  it, use request_approval instead). Call report_stuck, saying in human_only why only a person can
-  do it, then make the first line "<code> 卡住了：" plus where it is stuck
+  it, use request_approval instead). Call report_stuck, saying in human_only and human_reason
+  why only a person can do it, in todo what they must do and in where the place to do it (link
+  when there is one), then make the first line "<code> 卡住了：" plus where it is stuck
   and who must do what. Do not submit. The task goes into a person's hands: if you know exactly
   who must act (an admin who grants access, the owner of a system), name them as handler_id;
   otherwise leave handler_id out and give up to 3 likely people as candidate_ids, and the
   requester picks one. Look people up with find_assignees and a query; never guess an id. When
   what you need is a decision between options (release or not, plan A or B), give them as
-  choices so the card shows one button per option instead of "处理好了". When that person
+  choices so the card shows one button per option instead of "已完成". When that person
   replies, picks an option or marks it handled, you get another turn with what they said.
 - Handed off: handoff_task, then end the turn.
 - Waiting: wait_for, then end the turn.
@@ -304,7 +311,8 @@ DESCRIPTIONS = {
         f"rollback 怎么回滚，每项 ≤{approval.FIELD_MAX} 字），卡上是「同意，交给 AI 做」"
         "「我自己做」「不同意」，他点同意后平台立刻以他的身份交给那位员工，结果交回你；"
         "bot_id 要选确实有工具和权限做这件事的员工。"
-        f"确实只能由人动手的写 human_only（≤{approval.HUMAN_ONLY_MAX} 字，为什么 AI 员工做不了）。"
+        f"确实只能由人动手的写 {by_hand.HOW}。他的卡一直留着，做完点「已完成」就交回你，"
+        "也可能点「交给 AI 试试」或「不该我做」；要合并或发布代码的不派给人，只认合并卡、发布卡。"
         "你自己做之前要人批准的不用拆子任务，用 request_approval 或 ask_human；"
         "牵头的事里请人验收也不派任务，用 ask_human 发验收卡；"
         "要他定、要他回答的也不派任务，用 ask_human 问。"
@@ -417,7 +425,8 @@ DESCRIPTIONS = {
         f"{aftercare.AUTO_PASS_AFTER.days} 天没回自动通过；只能一位）；"
         "decide=请这位同事拍板（例如要不要另开任务修某个问题），平台另起一件事交回你去问他、"
         "按答复办；todo=要这位同事点头或亲手做的事，建成派给他的任务，和 create_task 派给同事一样"
-        "必须写 proposal（他点同意就由那位 AI 员工去做）或 human_only（为什么只能由人做）；"
+        "必须写 proposal（他点同意就由那位 AI 员工去做）或 human_only 加 human_reason"
+        "（为什么只能由人做），要合并或发布代码的不写成 todo；"
         "ai=这位 AI 员工接着做的事，建成派给它的任务、等人叫开工；"
         "notice=只是让他知道、不用做什么（在群里 @ 他说一声）。"
         "to_id 用 find_assignees 查（ai 填 AI 员工 id，其余填同事 id）；"
@@ -571,8 +580,9 @@ DESCRIPTIONS = {
         "人的 id 用 find_assignees 带 query 查，不要猜。"
         f"要人做决定（发不发布、选哪个方案）时用 choices 给 2–{CHOICES_MAX} 个选项"
         f"（每个 ≤{CHOICE_LABEL_MAX} 字，如「发布」「先不发」），卡上就是这几个按钮，"
-        "不出「处理好了」；要人动手处理的不给 choices，"
-        f"而要在 human_only 写为什么只能由人做（≤{approval.HUMAN_ONLY_MAX} 字，会显示在卡上）；"
+        "不出「已完成」；要人动手处理的不给 choices，"
+        "而要写 todo（要他做什么）、where（去哪做：哪个系统的哪一页，有链接写链接），"
+        f"各 ≤{STEP_MAX} 字，和 {by_hand.HOW}，都显示在卡上，他做完点「已完成」；"
         "他点头后你就能自己做的，不算卡住，用 request_approval。"
         "之后结束这一轮，第一行写「<编号> 卡住了：」；人处理好或补了话，平台交回你接着做。"
         "只差某人在审批系统（如 Tower）里确认、审批系统已经通知了他的（如发布门禁推了确认卡），"
@@ -614,10 +624,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "due_at": {"type": "string", "description": "ISO 8601，可选"},
             "phase": {"type": "string", "description": "这一步属于哪个阶段，可选"},
             "proposal": approval.PROPOSAL_SCHEMA,
-            "human_only": {"type": "string", "description": "派给同事时：为什么只能由人做"},
+            **by_hand.SCHEMAS,
             "on_behalf_of": {
                 "type": "string",
-                "description": "以谁的身份做：在这件事里回答过问题的同事 id，可选",
+                "description": (
+                    "以谁的身份做：在这件事里回答过问题、或点过「交给 AI 试试」的同事 id，可选"
+                ),
             },
         },
         "required": ["title", "brief", "assignee"],
@@ -747,7 +759,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                         "text": _STR,
                         "due_at": _STR,
                         "proposal": approval.PROPOSAL_SCHEMA,
-                        "human_only": _STR,
+                        **by_hand.SCHEMAS,
                     },
                     "required": ["kind", "to_id", "text"],
                 },
@@ -909,7 +921,9 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "handler_id": _STR,
             "candidate_ids": {"type": "array", "items": _STR, "maxItems": CANDIDATES_MAX},
             "choices": {"type": "array", "items": _STR, "minItems": 2, "maxItems": CHOICES_MAX},
-            "human_only": _STR,
+            "todo": {"type": "string", "description": "要人动手时：要他做什么"},
+            "where": {"type": "string", "description": "要人动手时：去哪做"},
+            **by_hand.SCHEMAS,
         },
         "required": ["reason"],
         "additionalProperties": False,
@@ -1114,7 +1128,7 @@ async def candidates(
 
 
 def _no_acceptance_task(row: WorkTask, root: WorkTask, title: str) -> None:
-    """牵头的事里请人验收不派任务：派了他先被问「接不接」，看完还要回来点完成、写结果。"""
+    """牵头的事里请人验收不派任务：派了他看完还要回来点「已完成」，点了也不算验收通过。"""
     if not (is_lead(root) and ACCEPTANCE_TITLE.search(title)):
         return
     if row.id != root.id:
@@ -1127,7 +1141,7 @@ def _no_acceptance_task(row: WorkTask, root: WorkTask, title: str) -> None:
 
 
 def _no_question_task(*texts: str) -> None:
-    """请他定、请他回答的不派任务：他先被问「接不接」，接了还要自己把答复写回来。"""
+    """请他定、请他回答的不派任务：卡上没有选项，他要自己把答复写回来。"""
     if found := ASKS_HIM.search("\n".join(texts)):
         raise Invalid(
             f"「{found[0]}」是在请他定：不派任务，用 ask_human 问（几件事放进 items 逐条点选）；"
@@ -1155,11 +1169,15 @@ async def create_task(
     await _check_room(session, row, person=kind == "human")
     child = _child(row, me, title=title, summary=summary, brief=brief)
     if args.get("on_behalf_of"):
+        root = await delivery.root_of(session, row)
         approved = await delivery.approver(
-            session, await delivery.root_of(session, row), args["on_behalf_of"]
-        )
+            session, root, args["on_behalf_of"]
+        ) or await by_hand.offered(session, root, args["on_behalf_of"])
         if approved is None:
-            raise Invalid("on_behalf_of 要是在这件事里用 ask_human 问过、而且回答了的同事")
+            raise Invalid(
+                "on_behalf_of 要是在这件事里用 ask_human 问过、而且回答了的同事，"
+                "或点过「交给 AI 试试」的同事"
+            )
         # 谁拍板就以谁的身份做（例如同意合并、发布的技术负责人）。
         child.principal_user_id = approved.id
     child.due_at = due_at
@@ -1201,11 +1219,13 @@ async def create_task(
         _no_acceptance_task(row, root, title)
         try:
             proposal, only = approval.choice(args)
+            if proposal is None:
+                _no_question_task(title, summary, brief, only)
+                by_hand.refuse_shipping([title, summary, brief, only], lead=is_lead(row))
+            only = by_hand.reason(args, only)
         except approval.Invalid as exc:
             raise Invalid(str(exc)) from None
-        if proposal is None:
-            _no_question_task(title, summary, brief, only)
-        else:
+        if proposal is not None:
             if approval.ships_code(proposal["action"]) and is_lead(root):
                 raise Invalid(approval.ASK_CARD if is_lead(row) else approval.HAND_BACK)
             doer = await _target_bot(
@@ -1220,7 +1240,9 @@ async def create_task(
         child.assignee_user_id, child.start_mode = person.id, "manual"
         session.add(child)
         await session.flush()
-        child.ask = ask_accept(child, person.id, me.name, proposal=proposal, human_only=only)
+        child.ask = await hand_card(
+            session, child, person.id, me.name, proposal=proposal, human_only=only
+        )
         add_event(
             session,
             child,
@@ -1895,7 +1917,9 @@ async def submit_result(
     if args.get("aftercare") and row.parent_id is not None:
         raise Invalid("子任务交付时不写 aftercare：还要别人做的事写进结果，交回上级安排")
     try:
-        after = await aftercare.parse(session, args.get("aftercare"), row.principal_user_id, me.id)
+        after = await aftercare.parse(
+            session, args.get("aftercare"), row.principal_user_id, me.id, lead=is_lead(row)
+        )
     except aftercare.Invalid as exc:
         raise Invalid(str(exc)) from None
     if is_lead(row) and any(
@@ -2159,13 +2183,21 @@ async def report_stuck(
     if any(not c or len(c) > CHOICE_LABEL_MAX for c in choices) or len(set(choices)) < len(choices):
         raise Invalid(f"choices 每项不能为空、不能重复，最多 {CHOICE_LABEL_MAX} 字")
     try:
-        only = approval.human_only(args.get("human_only"))
+        only = by_hand.reason(args, approval.human_only(args.get("human_only")))
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
     if not choices and not only:
         raise Invalid(
             "要写 human_only：为什么只能由人动手。他点头后你就能自己做的，改用 request_approval"
         )
+    steps = {
+        key: _text(args, key, STEP_MAX, name, required=not choices)
+        for key, name in cards.STEPS.items()
+    }
+    try:
+        by_hand.refuse_shipping([steps["todo"]], lead=is_lead(row))
+    except approval.Invalid as exc:
+        raise Invalid(str(exc)) from None
     # 任务这一轮结束时才转成等人（见 worker 的 final_transition）：和交付一样以这条记录为准。
     add_event(
         session,
@@ -2181,6 +2213,7 @@ async def report_stuck(
             "candidates": [str(p.id) for p in people],
             "choices": choices,
             "human_only": only,
+            "steps": {key: value for key, value in steps.items() if value},
         },
         chat_task_id=chat_task_id,
     )

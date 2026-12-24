@@ -152,7 +152,7 @@ async def _latest(session: AsyncSession, child: WorkTask, now: datetime) -> str:
 
 
 def held_by_person(row: WorkTask) -> bool:
-    """在成员手里还没交付：等他接手，或他接了正在处理。这时没有 AI 员工在跑，算在等人。"""
+    """在成员手里还没交付：等他点头或动手，或他自己正在做。这时没有 AI 员工在跑，算在等人。"""
     return row.assignee_user_id is not None and row.status in ("todo", "in_progress")
 
 
@@ -235,7 +235,8 @@ async def _line_text(
     if child.status == "review":
         return clip(f"🟡 {head}，等验收", LINE_MAX)
     if child.status == "todo" and child.assignee_user_id:
-        return clip(f"🟡 等 **{who}** 接手：{child.title}", LINE_MAX)
+        what = "批准" if (child.ask or {}).get("proposal") else "做"
+        return clip(f"🟡 等 **{who}** {what}：{child.title}", LINE_MAX)
     if held_by_person(child):
         text = clip(f"🟡 **{who}** 处理中：{child.title}", LINE_MAX)
         return f"{text} · {since} 开始"
@@ -387,8 +388,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             steps_done += 1
             finished.append(text)
         else:
-            if child.status == "in_progress" and child.assignee_user_id:
-                # 接了之后「要你做的」不再画在这张卡上，留一个打开它的链接。
+            if child.status == "in_progress" and child.assignee_user_id and not child.ask:
+                # 早先接下的事没有卡：「要你做的」不在这张卡上，留一个打开它的链接。
                 text += f" · [要做什么]({cards.task_url(base_url, child.code)})"
             doing.append(text)
     closed = root.status in ("done", "cancelled")
@@ -421,7 +422,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             continue
         mention, people = found
         allowed = await cards.answerers(session, ask, people, principal)
-        attn.append(f"ask:{ask.get('id')}")
+        if not ask.get("own"):
+            # 他说了自己做的：卡上留着「已完成」，不为它把卡挪到最新、再 @ 他一次。
+            attn.append(f"ask:{ask.get('id')}")
         questions.append((item, ask, mention, allowed))
     # 都是问同一个人：在「现在要你定」那一行点一次名，不在每个问题前面重复。
     one = questions[0][2] if len({q[2] for q in questions}) == 1 else ""

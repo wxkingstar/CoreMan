@@ -35,7 +35,15 @@ from coreman.core.logging import get_logger
 from coreman.core.object_store import MAX_SIZE
 from coreman.core.s3_store import S3ObjectStore
 from coreman.core.wecom.media import mime_for
-from coreman.core.work_tasks import attachments, execute, flow, markdown, progress, service
+from coreman.core.work_tasks import (
+    attachments,
+    execute,
+    flow,
+    handover,
+    markdown,
+    progress,
+    service,
+)
 from coreman.core.work_tasks import view as task_view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError
 
@@ -426,6 +434,13 @@ class AssignIn(BaseModel):
     review_required: bool | None = None
     # 交给 AI 员工时马上开工（以转交的人的身份）。
     start: bool = False
+    # AI 员工牵头的事转交给人（见 handover）：只换个人点卡，还是整件事由他负责、AI 停下；
+    # 不给时有待答的卡就只换点卡的人。
+    mode: Literal["card", "whole"] | None = None
+    # 整件事由他负责时，没结束的子任务停掉还是继续。
+    children: Literal["stop", "keep"] | None = None
+    # 有几张卡在等人时换哪一张（那件任务的编号）。
+    card: str = Field(default="", max_length=20)
 
 
 class AnswerIn(BaseModel):
@@ -543,13 +558,17 @@ async def assign_work_task(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     async def op(row: WorkTask) -> str:
-        await service.assign(
+        await handover.hand_over(
             session,
             row,
             user,
             body.assignee.value(),
             note=body.note,
             review_required=body.review_required,
+            mode=body.mode,
+            children=body.children,
+            card=body.card,
+            base_url=request.app.state.settings.public_base_url,
         )
         return await execute.start_now(session, row, user) if body.start else ""
 

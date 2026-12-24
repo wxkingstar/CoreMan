@@ -154,11 +154,20 @@ async def test_giving_a_person_work_needs_a_plan_or_a_reason(db_session):
         refused = await _use(db_session, parent, lead, turn, "create_task", base | extra)
         assert refused["error"] == "invalid_arguments", extra
     made = await _use(
-        db_session, parent, lead, turn, "create_task", base | {"human_only": "要到现场盘点"}
+        db_session,
+        parent,
+        lead,
+        turn,
+        "create_task",
+        base | {"human_only": "要到现场盘点", "human_reason": "offline"},
     )
     child = await _child(db_session, made)
-    assert [o["key"] for o in child.ask["options"]] == ["accept", "decline"]
-    assert "目前只能由你执行：要到现场盘点" in str(cards.ask_card(child, child.ask, BASE))
+    assert [o["label"] for o in service.options_of(child, child.ask)] == [
+        "已完成",
+        "交给 AI 试试",
+        "不该我做",
+    ]
+    assert "目前只能由你执行：线下动作：要到现场盘点" in str(cards.ask_card(child, child.ask, BASE))
 
 
 async def test_agreeing_hands_the_work_to_the_employee_as_the_person(db_session):
@@ -227,7 +236,13 @@ async def test_an_employee_that_cannot_finish_says_what_is_missing_on_the_card(d
         helper,
         queued,
         "report_stuck",
-        {"reason": "没有测试库的写权限", "human_only": "只有管理员能开权限"},
+        {
+            "reason": "没有测试库的写权限",
+            "todo": "给它开写权限",
+            "where": "数据库管理台",
+            "human_only": "只有管理员能开权限",
+            "human_reason": "account",
+        },
     )
     await _ends(db_session, child, helper, queued, f"{child.code} 卡住了：没有权限")
     assert "数据助手还没做完。卡住了：没有测试库的写权限" in (await _updates(db_session, child))[-1]
@@ -457,7 +472,7 @@ async def test_reassigning_the_whole_task_drops_the_plan_for_one_step(db_session
     lead, alice, row, turn = await _asked(db_session)
     bob = await _person(db_session, lead, "bob", "ou_b")
     ask = service.ask_accept(row, bob.id, "alice")
-    assert "proposal" not in ask and [o["key"] for o in ask["options"]] == ["accept", "decline"]
+    assert "proposal" not in ask and [o["key"] for o in ask["options"]] == ["done", "decline"]
 
 
 async def test_the_question_never_loses_who_acts_and_as_whom(db_session):
@@ -737,11 +752,11 @@ async def test_a_todo_plan_needs_an_employee_that_takes_requests(db_session):
         "text": "改状态",
         "proposal": PLAN | {"bot_id": str(helper.id)},
     }
-    assert await aftercare.parse(db_session, [item], alice.id, lead.id)
+    assert await aftercare.parse(db_session, [item], alice.id, lead.id, lead=False)
     helper.accept_bot_help = False
     await db_session.flush()
     with pytest.raises(aftercare.Invalid, match="没有开启"):
-        await aftercare.parse(db_session, [item], alice.id, lead.id)
+        await aftercare.parse(db_session, [item], alice.id, lead.id, lead=False)
 
 
 @pytest.mark.parametrize(

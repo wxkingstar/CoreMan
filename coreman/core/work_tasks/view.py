@@ -116,13 +116,16 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "id": ask["id"],
         "kind": ask["kind"],
         "to": actor_out(None, service.ask_to(row), names),
-        "question": ask["question"],
-        "why": ask.get("why") or "",
+        "question": service.question_of(ask),
+        "why": service.why_of(ask),
         "context": ask.get("context") or "",
         "context_full": _ask_context_full(row) if ask.get("context") else "",
         # 点同意之前要看清的方案（见 approval），或为什么只能由人做。
         "proposal": ask.get("proposal"),
         "human_only": ask.get("human_only") or "",
+        # 他自己做时照着做的方案；卡住要人处理时写明的要他做什么、去哪做。
+        "doing": ask.get("doing"),
+        "steps": ask.get("steps"),
         "merge": ask.get("merge"),
         "release": ask.get("release"),
         "acceptance": ask.get("acceptance") is not None,
@@ -373,7 +376,7 @@ def _step_note(child: WorkTask, kind: str, asked: list[str], names: dict[str, st
         return "等验收"
     if child.status == "in_progress":
         return f"{who}处理中"
-    return f"等{who}接手"
+    return f"等{who}批准" if (child.ask or {}).get("proposal") else f"等{who}做"
 
 
 async def overview(
@@ -585,7 +588,7 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
     for c in children:
         linked[c.code] = {"title": c.title, "status": c.status}
     # batches 引用本模块。
-    from coreman.core.work_tasks import batches
+    from coreman.core.work_tasks import batches, handover
 
     current = await batches.latest(session, row)
     if current is not row:
@@ -608,6 +611,12 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
             for t in tree[1:]
             if row.status in WORK_TASK_OPEN and t.status == "in_progress"
         ],
+        # AI 员工牵头的事转交给人时选（见 handover）：能换人的卡，和没结束的子任务、问题。
+        "handover": (
+            handover.out(await handover.below(session, row), names)
+            if row.assignee_bot_id and row.status in WORK_TASK_OPEN
+            else None
+        ),
         "overview": await overview(session, row, children, tree, events, names, user),
         "events": [event_out(e, names) for e in events],
         # 给 Agent 看的那一层：页面上默认折叠，所有人都能展开。

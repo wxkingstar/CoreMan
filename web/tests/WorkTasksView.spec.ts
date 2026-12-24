@@ -718,9 +718,77 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  // AI 牵头的事转交给人：默认只换个人点那张卡；选整件事由他负责的，没结束的要选停掉还是继续。
+  async function openHandover(handover: Record<string, unknown>) {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({ ...base, handover } as never)
+    vi.mocked(workTasks.assign).mockReset()
+    vi.mocked(workTasks.assign).mockResolvedValueOnce(base)
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, {
+      global: { plugins: [ElementPlus, i18n, router], stubs: { AssigneePicker: { template: '<button data-test="pick-human" @click="$emit(\'update:modelValue\', { type: \'human\', id: \'u9\' })" />' } } },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    await wrapper.find('[data-test="assign"]').trigger('click')
+    expect(wrapper.find('[data-test="handover"]').exists()).toBe(false)
+    await wrapper.find('[data-test="pick-human"]').trigger('click')
+    return wrapper
+  }
+  const card = { code: 'T-8', question: '用哪张图？', to: { type: 'human', id: 'u2', name: '韩梅梅' }, only: null }
+  const step = { code: 'T-10', title: '补图', status: 'in_progress', who: '数据助手' }
+  const to = { assignee: { type: 'human', id: 'u9' }, note: '', start: false }
+  const blocked = (w: Awaited<ReturnType<typeof openHandover>>) => w.find('[data-test="assign-submit"]').attributes('disabled') !== undefined
+
+  it('hands a task the AI leads to a person by only changing who answers the card', async () => {
+    const wrapper = await openHandover({ cards: [card], steps: [step], questions: [] })
+    expect(wrapper.find('[data-test="handover-cards"]').text()).toContain('现在问的是韩梅梅')
+    await wrapper.find('[data-test="assign-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.assign).toHaveBeenCalledWith('T-7', { ...to, mode: 'card', card: 'T-8' })
+    wrapper.unmount()
+  })
+
+  it('asks what to do with unfinished steps before handing over the whole task', async () => {
+    const wrapper = await openHandover({ cards: [card], steps: [step], questions: [{ ...step, code: 'T-8', title: '用哪张图？', status: 'waiting' }] })
+    await wrapper.find('[data-test="handover-whole"] input').setValue(true)
+    expect(wrapper.find('[data-test="handover-left"]').text()).toContain('T-10 补图')
+    expect(wrapper.find('[data-test="handover-left"]').text()).toContain('T-8 用哪张图？')
+    expect(blocked(wrapper)).toBe(true)
+    await wrapper.find('[data-test="handover-keep"] input').setValue(true)
+    expect(blocked(wrapper)).toBe(false)
+    await wrapper.find('[data-test="assign-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.assign).toHaveBeenCalledWith('T-7', { ...to, mode: 'whole', children: 'keep' })
+    wrapper.unmount()
+  })
+
+  it('has only the whole task to hand over when no card is waiting', async () => {
+    const wrapper = await openHandover({ cards: [], steps: [], questions: [] })
+    expect(wrapper.find('[data-test="handover-card"] input').attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-test="assign-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.assign).toHaveBeenCalledWith('T-7', { ...to, mode: 'whole' })
+    wrapper.unmount()
+  })
+
+  it('gives merge and release cards only to people on the approval list, and makes the choice explicit when several wait', async () => {
+    const wrapper = await openHandover({ cards: [{ ...card, only: ['u2'] }, { ...card, code: 'T-11' }], steps: [], questions: [] })
+    // 两张都不是我的：要自己选换哪张。
+    expect(blocked(wrapper)).toBe(true)
+    const radios = wrapper.findAll('[data-test="handover-cards"] input')
+    await radios[0].setValue(true)
+    expect(wrapper.find('[data-test="handover-not-allowed"]').exists()).toBe(true)
+    expect(blocked(wrapper)).toBe(true)
+    await radios[1].setValue(true)
+    expect(blocked(wrapper)).toBe(false)
+    wrapper.unmount()
+  })
+
   // 交付、取消、重开都要先写一句话：框在页面里，接口失败时框和写的字都留着，成功了才关、才清空。
   it.each([
-    { action: 'complete', button: 'deliver', required: true, patch: { assignee: { type: 'human', id: 'u1', name: '李雷' }, needs_drive: false } },
+    { action: 'complete', button: 'deliver', required: false, patch: { assignee: { type: 'human', id: 'u1', name: '李雷' }, needs_drive: false } },
     { action: 'cancel', button: 'cancel-task', required: true, patch: {} },
     { action: 'reopen', button: 'reopen', required: false, patch: { status: 'done' } },
   ] as const)('keeps the $action note and its box when the request fails, and closes it once it goes through', async ({ action, button, required, patch }) => {
@@ -739,7 +807,7 @@ describe('WorkTasksView', () => {
     const input = wrapper.find('[data-test="note-box"] textarea')
     // 框一出来光标就在里面，直接写。
     expect(document.activeElement).toBe(input.element)
-    // 交付说明、取消理由必填，没写不能提交；重开的理由可以不写。
+    // 取消理由必填，没写不能提交；结果说明、重开的理由可以不写。
     expect(wrapper.find('[data-test="note-submit"]').attributes('disabled') !== undefined).toBe(required)
     await input.setValue(' 写了很久的一段话 ')
     await wrapper.find('[data-test="note-submit"]').trigger('click')
