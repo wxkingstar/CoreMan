@@ -513,6 +513,12 @@ async def test_stuck_without_choices_cannot_ask_to_ship(
     out = await _use(db_session, root, lead, turn, "report_stuck", stuck)
     assert (out.get("error") == "invalid_arguments") is asks, out
     assert not asks or "pr_url" in out["message"]
+    if not asks:
+        # 问在「要他做什么」里的一样。
+        out = await _use(
+            db_session, root, lead, turn, "report_stuck", stuck | {"todo": "确认要不要合并 PR #12"}
+        )
+        assert out["error"] == "invalid_arguments" and "pr_url" in out["message"]
 
 
 @pytest.mark.parametrize(

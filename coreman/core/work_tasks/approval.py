@@ -344,9 +344,9 @@ def asks_ship(question: str, options: list[str]) -> bool:
 _ELSEWHERE = re.compile(r"GitHub(?!\.com)|权限|分支保护|保护规则|管理员|门禁|审批系统", re.I)
 
 
-def stuck_on_ship(reason: str, only: str) -> bool:
+def stuck_on_ship(*texts: str) -> bool:
     """「卡住了」写的其实是在等人点头合并或发布代码：那张卡只有「已完成」，点了不算同意。"""
-    return any(asks_ship(text, []) and not _ELSEWHERE.search(text) for text in (reason, only))
+    return any(asks_ship(text, []) and not _ELSEWHERE.search(text) for text in texts)
 
 
 def says_ship(text: str) -> bool:

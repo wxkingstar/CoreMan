@@ -2307,11 +2307,13 @@ async def report_stuck(
     if choices and approval.asks_ship(reason, choices):
         raise Invalid(_ship_words(row))
     try:
-        only = by_hand.reason(args, approval.human_only(args.get("human_only")))
+        said = approval.human_only(args.get("human_only"))
+        # 看他自己写的原话：归类加上的「要本人账号或权限」会被当成在别处动手。
+        if not choices and approval.stuck_on_ship(reason, said, str(args.get("todo") or "")):
+            raise Invalid(_ship_words(row))
+        only = by_hand.reason(args, said)
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
-    if not choices and approval.stuck_on_ship(reason, only):
-        raise Invalid(_ship_words(row))
     if not choices and not only:
         raise Invalid(
             "要写 human_only：为什么只能由人动手。他点头后你就能自己做的，改用 request_approval"
