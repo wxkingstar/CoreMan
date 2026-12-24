@@ -296,6 +296,20 @@ async def test_api_clients_and_jwt_keys(cli, db_session):
     assert code == 0, err
     row = await db_session.get(ApiClient, "demo-app")
     assert row is not None and (row.name, row.scopes, row.enabled) == ("演示", ["relay"], False)
+    alice = await add_user(db_session, "alice", "member")
+    alice.email = "alice@example.test"
+    await db_session.commit()
+    code, _, err = await cli(
+        "clients", "set", "demo-app", "--scope", "work_tasks", "--task-creator", "alice",
+        "--as", "ops",
+    )  # fmt: skip
+    assert code == 0, err
+    await db_session.refresh(row)
+    assert row.task_creator_ids == [alice.id]
+    code, _, err = await cli("clients", "set", "demo-app", "--no-task-creator", "--as", "ops")
+    assert code == 0, err
+    await db_session.refresh(row)
+    assert row.task_creator_ids == []
     code, out, _ = await cli("clients", "list", "--as", "ops")
     assert "demo-app" in out and first not in out
     code, _, err = await cli("clients", "rotate-secret", "demo-app", "--as", "ops")

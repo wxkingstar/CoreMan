@@ -9,6 +9,7 @@ import respx
 from sqlalchemy import select
 
 from coreman.core.db.models import FeishuAuthWait, FeishuPersonalGrant, OutboxItem
+from coreman.core.feishu_open import webpage
 from coreman.core.feishu_personal import endpoints, inflow, policy, service
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker.chat import personal
@@ -51,7 +52,7 @@ async def test_first_use_sends_a_one_click_card(app, db_session, monkeypatch):
     wait = (await db_session.scalars(select(FeishuAuthWait))).one()
     assert wait.status == "waiting" and wait.origin_task_id == task.id
     item = (await db_session.scalars(select(OutboxItem))).one()
-    assert "https://accounts.feishu.cn/verify" in str(item.payload["card"])
+    assert webpage("https://accounts.feishu.cn/verify") in str(item.payload["card"])
     row = await db_session.get(FeishuPersonalGrant, (bot.id, user.id))
     assert row.authorization_level == "all_except_send" and row.status == "pending"
 

@@ -73,6 +73,20 @@ def test_claude_refuses_a_token_about_to_expire(tmp_path):
     assert caught.value.code == "credential_expiring"
 
 
+def test_claude_margin_stays_within_the_window_where_the_cli_refreshes(tmp_path):
+    """剩 5～30 分钟时 CLI 还不肯刷新，拒绝只能白等：这段时间照常起。"""
+    for left, usable in ((6 * 60, True), (4 * 60, False)):
+        write(
+            tmp_path / ".credentials.json",
+            {"claudeAiOauth": {"accessToken": "a", "expiresAt": (NOW + left) * 1000}},
+        )
+        if usable:
+            assert creds.claude(tmp_path, {}, now=NOW).content
+        else:
+            with pytest.raises(creds.Unavailable):
+                creds.claude(tmp_path, {}, now=NOW)
+
+
 @pytest.mark.parametrize(
     ("content", "code"),
     [

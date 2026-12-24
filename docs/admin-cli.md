@@ -752,6 +752,7 @@ coreman clients set demo-app --scope relay --enabled off      # --scope 替换�
 coreman clients rotate-secret demo-app --yes                 # 旧密钥立即失效
 coreman clients silent-write-options                         # 可登记为静默执行的写操作
 coreman clients set intake --silent-write profile_admin.updateDraft   # 替换静默清单；--no-silent-write 清空
+coreman clients set monitor --scope work_tasks --task-creator alice    # 替换能以谁的名义建任务；--no-task-creator 清空
 coreman clients group-options --bot ops-bot                  # 群承接可选的群与服务账号
 coreman clients group-add growth --bot demo-bot --silent-only --service-user svc-demo   # 「仅静默」承接，不要群
 coreman clients group-add monitor --bot ops-bot --chat oc_xxx --service-user svc-ops
@@ -765,6 +766,8 @@ coreman clients token-providers
 调用方密钥只在 `create` 和 `rotate-secret` 时打印这一次，请立即保存；不给 `--secret-file` 时随机生成。
 
 群承接：调用方为某个 AI 员工配了群承接后，驱动它时不再指定员工，任务以配置的服务账号（必须是在用的 service 账号）在群的主会话里运行，确认卡发到群里按点卡人身份执行。AI 员工要先在调用方的可驱动列表里（`--bot`）。`--silent-only` 代替 `--chat` 是「仅静默」承接：不要群，只接受 `silent: true` 的任务，飞书里什么都不发。详见 [API 驱动 AI 员工](features/api-tasks.md#群承接模式)。
+
+任务创建人：`work_tasks` 接口组让业务系统给人建任务，创建人只能是这里登记的成员（在职、有邮箱），留空时一件都不能建。对方不接、有话要问、做完了都会通知创建人。详见 [基础设施接口](infrastructure-api.md)。
 
 静默清单：业务系统代员工发起任务时可以带 `silent: true`，只有清单里的写操作能不经员工确认直接执行。只登记「写进 AI 结果槽、之后人在业务系统里复核」的接口，涉及资金、收款账户的不要登记。详见 [API 驱动 AI 员工](features/api-tasks.md#静默执行)。
 

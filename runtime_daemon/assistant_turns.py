@@ -63,6 +63,8 @@ HELD_LIMIT = 64 * 1024
 TRANSFER_ID = re.compile(r"[0-9a-f]{32}")
 # 守护进程启动时定下的 AI 代理（daemon.apply_proxy 写进了环境）：模型接口经它出去。
 PROXY_ENV_KEYS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+# 登录令牌快到期时当场刷新（一次最小的模型探测）最多等多久，等不到就拒绝这一轮。
+REFRESH_DEADLINE = 60.0
 # 拒绝时回给平台的说明（只给运维看；助理的所有者看到的是平台的固定文案）。
 MESSAGES = {
     "sandbox_unavailable": "本节点不能在沙箱里运行个人助理",
@@ -71,7 +73,7 @@ MESSAGES = {
     "unsafe_mount": "只读挂载会把本轮目录、socket 目录或工作目录带进沙箱",
     "credential_missing": "节点上没有这种 AI 的登录",
     "credential_unreadable": "节点上的登录文件读不懂",
-    "credential_expiring": "节点上的登录令牌即将到期，等普通轮次刷新后再试",
+    "credential_expiring": "节点上的登录令牌即将到期，这次没能刷新，稍后再试",
     "transcript_unavailable": "取不到这个会话的转录",
     "extensions_unavailable": "无法加载本轮获批的技能",
     "workdir_missing": "工作目录已不在原处",
@@ -257,6 +259,8 @@ class AssistantTurns:
         # 轮次准入（登记工作目录并核对它还在原处）与删工作目录（核对 in_use 并改名进回收站）互斥：
         # 改名之后不会再有轮次挂上那棵树。只包住几次系统调用，不跨 await。
         self.admission = threading.Lock()
+        # 当场刷新登录令牌一次只做一个（见 _credential）。
+        self.refreshing = asyncio.Lock()
         self.loop_task: asyncio.Task | None = None
         self.background: set[asyncio.Task] = set()
         # background 里的收尾任务（_finish）：关停时从不取消。
@@ -595,7 +599,7 @@ class AssistantTurns:
             seat_env = self.daemon.seats.env(provider, self.daemon.seats.active(provider))
             home = Path(self.daemon.config.get("home", str(Path.home())))
             try:
-                credential = turn_credentials.for_provider(provider, seat_env, home)
+                credential = await self._credential(provider, seat_env, home)
             except turn_credentials.Unavailable as exc:
                 raise Refused(exc.code) from None
             try:
@@ -678,6 +682,35 @@ class AssistantTurns:
             self.daemon.task_info.pop(identity, None)
             if not handed_off:
                 await self._cleanup(layout, process, proxy, settled)
+
+    async def _credential(
+        self, provider: str, seat_env: dict[str, str], home: Path
+    ) -> turn_credentials.Credential:
+        """本轮的凭证副本。Claude 的令牌快到期时，先在沙箱外做一次模型探测让 CLI 刷新，再读一遍。
+
+        同时来的几轮只探测一次：后到的等前一个做完，读到新令牌就直接用。
+
+        Raises:
+            turn_credentials.Unavailable: 没登录、文件读不懂，或刷新后仍然快到期
+        """
+        try:
+            return turn_credentials.for_provider(provider, seat_env, home)
+        except turn_credentials.Unavailable as exc:
+            if provider != "claude" or exc.code != "credential_expiring":
+                raise
+        async with self.refreshing:
+            try:
+                return turn_credentials.for_provider(provider, seat_env, home)
+            except turn_credentials.Unavailable as exc:
+                if exc.code != "credential_expiring":
+                    raise
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(self.daemon.agents[provider].health_check), REFRESH_DEADLINE
+                )
+            except Exception as exc:  # noqa: BLE001 刷新不成就按读到的令牌判断
+                LOG.warning("Assistant credential refresh failed: %s", type(exc).__name__)
+            return turn_credentials.for_provider(provider, seat_env, home)
 
     async def _settle_later(
         self,
