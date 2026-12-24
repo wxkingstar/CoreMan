@@ -268,7 +268,7 @@ Other rules:
 - You cannot cancel this task itself, nor assign anyone a separate new task from here; people do
   that on the task page. The one exception is close_task, for the dispatcher leading the task
   when someone who owns it says to drop it. cancel_task only ends subtasks you gave out while
-  leading, and
+  leading, or a merge or release card you sent that needs replacing, and
   create_task only splits this task: when someone asks for another job on the side, put it in
   aftercare when you submit (in a subtask, in output).
 - Use update_task for milestones in long work or when your plan changes; write human_text only
@@ -500,6 +500,7 @@ DESCRIPTIONS = {
         "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
         "用于心跳断了、排队太久、方向不对或要换人做；取消后再派给别人或拆排障子任务。"
         "它下面还没结束的子任务会一并取消（在执行的先叫停），结果里的 cascaded 写了取消了哪些。"
+        "没有调度员牵头、任务直接派给你的，只能用它收回你发的合并卡、发布卡（要换一张新的时）。"
     ),
     "close_task": (
         "牵头时用：发起人、代表人、验收人或管理员说这件事整个不做了，就关掉它（记成已取消），"
@@ -2279,6 +2280,8 @@ async def report_stuck(
         only = approval.human_only(args.get("human_only"))
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
+    if not choices and approval.stuck_on_ship(reason, only):
+        raise Invalid(_ship_words(row))
     if not choices and not only:
         raise Invalid(
             "要写 human_only：为什么只能由人动手。他点头后你就能自己做的，改用 request_approval"
@@ -2308,16 +2311,18 @@ async def report_stuck(
 
 
 async def _own_child(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], *, card: bool = False
 ) -> WorkTask:
-    if not is_lead(row) or row.assignee_bot_id != me.id:
-        raise WorkTaskError(409, "只有牵头这件事的调度员能处理它派出的子任务")
+    """`card`：直接接了这件事的员工也能收回自己发的合并卡、发布卡（要换一张时），别的不行。"""
     code = args.get("code")
     child: WorkTask | None = None
     if isinstance(code, str):
         child = await session.scalar(
             select(WorkTask).where(WorkTask.code == code, WorkTask.parent_id == row.id)
         )
+    own_card = card and child is not None and any(map((child.ask or {}).get, ("merge", "release")))
+    if row.assignee_bot_id != me.id or not (is_lead(row) or own_card):
+        raise WorkTaskError(409, "只有牵头这件事的调度员能处理它派出的子任务")
     if child is None:
         raise Invalid(f"{code} 不是这件事直接派出的子任务")
     if child.status not in WORK_TASK_OPEN:
@@ -2402,8 +2407,9 @@ async def restart_task(
 async def cancel_task(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
 ) -> dict[str, Any]:
-    child = await _own_child(session, row, me, args)
+    child = await _own_child(session, row, me, args, card=True)
     reason = _text(args, "reason", LINE_MAX, "取消原因")
+    asked = child.ask
     platform = ship.dropped(child) if progress.shipping(child) else ""
     from coreman.core.bus import tasks as bus
     from coreman.core.db.models import WorkTaskRun
@@ -2436,6 +2442,9 @@ async def cancel_task(
         human_text=clip(f"{me.name}取消：{reason}", 200),
         detail={"reason": reason},
     )
+    if asked and asked.get("id") and base_url:
+        # 发出去的卡收掉：不收的话要换的那张还能点，点了没有用。
+        await cards.close_ask(session, child, asked["id"], f"已取消：{reason}", base_url)
     done = await cascade.close_descendants(
         session, child, actor_type="bot", actor_id=str(me.id), base_url=base_url
     )

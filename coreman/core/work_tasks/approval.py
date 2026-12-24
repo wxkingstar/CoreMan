@@ -207,7 +207,7 @@ _ABOUT = (
 )
 _MERGE_WORD = r"(?:合[并入进到上掉了]|并[入到])"
 _MERGE = re.compile(
-    rf"(?<![不别未没勿已整联综结配融符适组混集场]){_MERGE_WORD}"
+    rf"(?<![不别未没勿已整联综结配融符适组混集场])(?<!已经){_MERGE_WORD}"
     rf"(?!\s*(?:{_ABOUT}|冲突|请求|成|为)|.{{0,8}}单元格)|(?<![\u4e00-\u9fff])合\s*(?=PR\b|#\d)"
     r"|\b(?:merge|squash)\b(?!\s*(?:request|conflict))",
     re.I | re.A,
@@ -219,10 +219,31 @@ _CODE = re.compile(
 )
 _BUILD = re.compile(r"镜像|\bv\d+\.\d+", re.I | re.A)
 _LIVE = r"(?:正式|生产|线上|预发|仿真|\b(?:prod|production|staging|sand)\b)"
+_TRUNK = (
+    r"(?:(?:origin/)?\b(?:main|master|develop)\b|主干|主线)"
+    r"\s*(?:分支)?[的上]*(?:最新的?)?(?:代码|改动|提交)?"
+)
+# 把主干同步进自己的分支，不是合并 PR。
+_SYNC = re.compile(
+    rf"(?:[把将]\s*(?:最新的?)?\s*{_TRUNK}\s*{_MERGE_WORD}"
+    rf"|{_MERGE_WORD}\s*(?:最新的?)?\s*{_TRUNK}\s*[到进入])"
+    rf"(?!.{{0,20}}{_LIVE})(?=.{{0,20}}(?:分支|\bPR\b))",
+    re.I | re.A,
+)
+# 不说合并、发布，做的还是那件事：直接往主干、正式环境推。
+_PUSH = re.compile(
+    r"(?:\bpush\b|推送?).{0,12}(?:到|\borigin\b)\s*(?:(?:origin/)?\b(?:main|master)\b|主干|主线)"
+    r"|推送到\s*(?:(?:正式|生产|预发)(?:环境|$)|\b(?:prod|production|staging)\b)",
+    re.I | re.A,
+)
+# 换掉在跑的版本：说的是线上、正式才算。
+_SWAP = re.compile(
+    r"回[滚退].*(?:版本|镜像|代码)|镜像.*(?:更新|替换|换[成到])|(?:更新|替换|更换).*镜像"
+)
 # 合并、发布的不是代码。
 _THINGS = r"(?:商品|订单|公告|文章|活动|帖子|广告|优惠券|单元格)"
 _RELEASE = (
-    r"(?:(?<![不别未没勿已])(?:发布|部署|上线|发版|发到|推到)"
+    r"(?:(?<![不别未没勿已])(?<!已经)(?:发布|部署|上线|发版|发到|推到)"
     rf"(?!\s*(?:{_ABOUT})|\s*[一二两三几\d]*\s*[篇件条个张]?{_THINGS})"
     r"|\b(?:deploy|release)\b)"
 )
@@ -248,9 +269,11 @@ def ships_code(action: str) -> bool:
     """这一步是不是合并代码、或把代码发布到测试以外的环境：按一个个短句看。"""
     for part in re.split(r"[，。；、,;\n]", action):
         does = _LOOKS.sub("", part)
-        if _MERGE.search(does) and _CODE.search(part):
+        if _MERGE.search(_SYNC.sub("", does)) and _CODE.search(part):
             return True
-        if _TO_LIVE.search(does):
+        if _TO_LIVE.search(does) or _PUSH.search(does):
+            return True
+        if _SWAP.search(does) and re.search(_LIVE, part, re.I | re.A):
             return True
         if (
             _RELEASES.search(does)
@@ -271,13 +294,15 @@ _BARE = (
 )
 _BARE_OPTION = re.compile(rf"{_BARE}(?:[（(].*[）)])?", re.I)
 _ASKING = re.compile(
-    r"要不要|需不需要|是否|是不是|能不能|能否|可不可以|可否|可以|同意|批准|[吗么?？]"
+    r"要不要|需不需要|是否|是不是|能不能|能否|可不可以|可否|可以|同意|批准|确认|点头|[吗么?？]"
 )
 _BARE_QUESTION = re.compile(
-    rf"(?:要不要|需不需要|是否|是不是|能不能|能否|可不可以|可否|可以|同意|批准){_BARE}$"
+    rf"(?:要不要|需不需要|是否|是不是|能不能|能否|可不可以|可否|可以|同意|批准|确认){_BARE}(?:$|[要等由])"
     rf"|{_BARE}(?:[吗么]|可以吗|行吗|好吗|行不行|可不可以|要不要)$",
     re.I,
 )
+# 省掉了合并、发布这几个字的：「这个版本可以发了吗」。
+_GO = re.compile(r"(?:\bPR\b|#\d+|版本|代码|改动).*[发合][了掉]?[吗么]$", re.I | re.A)
 # 问的是怎么合、谁来发、什么时候上：不是在问要不要。
 _HOW = re.compile(r"怎么|如何|谁|哪|什么|何时|几点|多久|为什么|时间|顺序")
 _NOT_CODE = re.compile(_THINGS)
@@ -294,25 +319,45 @@ def asks_ship(question: str, options: list[str]) -> bool:
         return True
     if _NOT_CODE.search(question) and not _CODE.search(question):
         return False
-    if TRIAL.search(question) and not re.search(_LIVE, " ".join([question, *options]), re.I):
-        return False
-    if any(_nods(option) and (not how or "同意" in option) for option in options):
-        return True
+    # 说到测试环境的：「部署」「先不发布」这样的选项说的也是那里，合并、上线不是。
+    trial = TRIAL.search(question) and not re.search(_LIVE, " ".join([question, *options]), re.I)
+    for option in options:
+        if trial and not re.search(r"合|上线|投产", option):
+            continue
+        if _nods(option) and (not how or "同意" in option):
+            return True
     for part in re.findall(r"[^，。；,;!！?？\n]+[?？]?", question):
         if _HOW.search(part) or not _ASKING.search(part):
             continue
         asked = part.rstrip("?？ ")
+        if asked != part.rstrip() and _nods(asked):
+            return True
         # 「是否合并 PR」这样问的去掉「是否」再看：在问题里它问的就是做不做。
         if ships_code(re.sub(r"是否|有没有", "", asked)) or (
-            _BARE_QUESTION.search(asked) and not TRIAL.search(asked)
+            (_BARE_QUESTION.search(asked) or _GO.search(asked)) and not TRIAL.search(asked)
         ):
             return True
     return False
 
 
+# 说的是要谁在别处动手，不是问要不要合、要不要发。
+_ELSEWHERE = re.compile(r"GitHub(?!\.com)|权限|分支保护|保护规则|管理员|门禁|审批系统", re.I)
+
+
+def stuck_on_ship(reason: str, only: str) -> bool:
+    """「卡住了」写的其实是在等人点头合并或发布代码：那张卡只有「处理好了」，点了不算同意。"""
+    return any(asks_ship(text, []) and not _ELSEWHERE.search(text) for text in (reason, only))
+
+
+def says_ship(text: str) -> bool:
+    """整句就是点头合并、发布：「合并」「直接上线吧」（「先不发布」「上线了」「上线吗」都不是）。"""
+    other = r"[不别]|暂|等|[吗么]$|(?<!可以)(?:合并|上线|发布)了$"
+    return _nods(text) and not re.search(other, text)
+
+
 def decides_ship(decision: str) -> bool:
     """替他先定下的事里，定成了合并或发布代码（定成先不合、先不发的可以）。"""
-    return ships_code(decision) or (_nods(decision) and not re.search(r"[不别]|暂|等", decision))
+    return ships_code(decision) or says_ship(decision)
 
 
 # ---- 没用工具、只在回复里写了「待确认」的 ------------------------------------------------------

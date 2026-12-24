@@ -47,7 +47,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
 )
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
-from coreman.core.work_tasks import board, gate
+from coreman.core.work_tasks import approval, board, gate
 from coreman.core.work_tasks.service import (
     ask_to,
     can_manage,
@@ -1264,12 +1264,25 @@ SHIP_CARD_NOTE = (
     "release_env），回一句请他点一下就做，不解释规则、不另外再问；还差什么发不了的，"
     "说清差哪一步，好了马上发。"
 )
-_SHIP_DO = r"(?:合并|合入|合[了掉]?|上线|发布|部署|发版|[发上]到?(?:正式|生产|预发))"
+_SHIP_DO = (
+    r"(?:合并|合入|合[了掉]?|上线|发布|部署|发版|[发上]到?(?:正式|生产|预发))"
+    r"(?![之以]?[前后]|时间|的|单元格|冲突)"
+)
 _SHIP_SAID = re.compile(
-    rf"(?:(?:(?<!不)(?:可以|同意|批准)|没问题|直接|现在|马上|赶紧|尽快)[^，。；！？?\n]{{0,8}}{_SHIP_DO}"
+    rf"(?:(?:(?<!不)(?:可以|同意|批准)|没问题|(?<!别)(?<!不要)直接|现在|马上|赶紧|尽快)"
+    rf"[^，。；！？?\n不别没未]{{0,8}}{_SHIP_DO}"
     rf"|(?<!别)(?<!不要){_SHIP_DO}[^，。；！？?\n]{{0,8}}(?:吧|(?<!不)(?:可以|同意|批准)|没问题))"
     r"(?![^，。；！\n]{0,6}[吗么?？])"
 )
+
+
+def _says_ship(said: str) -> bool:
+    """像是在说可以合并、可以上线：半句话里带着点头，或整个短句就是「合并」「上线」。"""
+    return _SHIP_SAID.search(said) is not None or any(
+        approval.says_ship(part) for part in re.split(r"[，。；！,;!\n]", said)
+    )
+
+
 # 说的话里有点头的意思。
 _AGREES = re.compile(
     r"同意|批准|可以|没问题|通过|确认|好的|合并|合吧|发布|发吧|上线|\bok\b", re.I | re.A
@@ -1313,7 +1326,7 @@ async def _waiting_notes(
         )
     )
     asked = any((row.ask or {}).get(key) for row in waiting for key in ("merge", "release"))
-    ship = f"\n\n{SHIP_CARD_NOTE}" if not asked and _SHIP_SAID.search(said) else ""
+    ship = f"\n\n{SHIP_CARD_NOTE}" if not asked and _says_ship(said) else ""
     if not waiting:
         return ship
     holders = [to for row in waiting if (to := ask_to(row) or row.assignee_user_id)]

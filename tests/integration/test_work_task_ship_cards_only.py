@@ -230,11 +230,19 @@ async def _count(db_session, row) -> int:
         ("上线我批准了", True),
         ("可以上线了，辛苦", True),
         ("那就发正式吧", True),
+        ("OK，合并并上线", True),
+        ("可以，合并", True),
+        ("都没问题，上线", True),
         ("可以上线了吗？", False),
         ("先别上线吧", False),
         ("不同意合并", False),
         ("上线后导出报错", False),
         ("合并单元格不对", False),
+        ("可以先不上线", False),
+        ("不要直接合并", False),
+        ("现在还没上线", False),
+        ("上线时间可以改到明天", False),
+        ("发布后可以通知客服", False),
     ],
 )
 async def test_typing_yes_without_a_card_asks_for_one_right_away(
@@ -327,10 +335,12 @@ async def test_direct_work_goes_through_the_same_card_and_approvers(db_session, 
     assert question.ask["gate"]["approvers"] == [str(bob.id)]
     assert (await _use(db_session, row, lead, turn, "wait_for", {}))["ok"]
     await _finish_runs(db_session, row)
+    # 管理员、代表人能代答别的问题，这张卡不行。
+    alice.role, row.principal_user_id = "platform_admin", alice.id
     await db_session.commit()
     with pytest.raises(WorkTaskError) as refused:
         await _click(db_session, question, alice, "merge_ok")
-    assert refused.value.status == 403
+    assert refused.value.status == 403 and "不能代点" in refused.value.message
     await db_session.rollback()
     for one in (question, row):
         await db_session.refresh(one)
@@ -342,6 +352,41 @@ async def test_direct_work_goes_through_the_same_card_and_approvers(db_session, 
     assert resumed is not None and "提交 ccccccc" in resumed.payload["work_note"]
     # 平台做过的，不再叫员工做一遍。
     assert await ship.cleared(db_session, row, bob) == []
+
+
+async def test_direct_work_replaces_its_own_card(db_session, monkeypatch):
+    """PR 有了新提交要换一张卡：直接接活的员工能取消自己那张没答的，旧卡收掉，不会一直等下去。
+    只限这两种卡，别的子任务照旧只有牵头的能取消。"""
+    lead, bob, alice, turn, row, _ = await _setup(db_session, monkeypatch)
+    row.dispatcher_bot_id, row.goal_kind, row.delivery = None, None, None
+    row.owners, row.principal_pinned = None, False
+    await db_session.commit()
+    old = await _card(db_session, row, lead, turn, bob, MERGE_CARD)
+    closed: list[tuple[str, str]] = []
+
+    async def close(session, task, ask_id, text, base_url, **_: Any) -> None:
+        closed.append((task.code, ask_id))
+
+    monkeypatch.setattr(cards, "close_ask", close)
+    before = old.ask["id"]
+    drop = {"code": old.code, "reason": "PR 有新提交，换一张"}
+    done = await _use(db_session, row, lead, turn, "cancel_task", drop)
+    assert done.get("ok"), done
+    assert old.status == "cancelled" and closed == [(old.code, before)]
+    with pytest.raises(WorkTaskError):
+        await service.answer(db_session, old, bob, ask_id=before, option="merge_ok")
+    await db_session.rollback()
+    for one in (old, row, turn, lead, bob, alice):
+        await db_session.refresh(one)
+
+    ask = {"question": "按哪个口径？", "options": ["新", "旧"], "must": "only_he", "context": "x"}
+    plain = await _use(
+        db_session, row, lead, turn, "ask_human", ask | {"to_user_id": str(alice.id)}
+    )
+    refused = await _use(
+        db_session, row, lead, turn, "cancel_task", {"code": plain["code"], "reason": "不问了"}
+    )
+    assert refused["error"] == "refused", refused
 
 
 async def test_direct_work_that_only_writes_the_question_is_told_to_send_the_card(db_session):
@@ -440,6 +485,30 @@ async def test_stuck_choices_cannot_ask_to_ship(db_session):
 
 
 @pytest.mark.parametrize(
+    ("reason", "only", "asks"),
+    [
+        ("等 alice 确认合并 PR #12", "要她拍板", True),
+        ("请 alice 确认合并 https://github.com/o/r/pull/12", "要她拍板", True),
+        ("测试都过了，能上线吗？", "要她拍板", True),
+        ("PR #12 做好了", "是否合并要她点头", True),
+        ("GitHub 要求 alice 批准 PR #12 才能合并", "只有她是评审人", False),
+        ("合并 PR #12 没有权限，要管理员同意开通", "只有管理员能开通", False),
+        ("等 alice 给一份退货样例", "样例只有她有", False),
+    ],
+)
+async def test_stuck_without_choices_cannot_ask_to_ship(
+    db_session, reason: str, only: str, asks: bool
+):
+    """卡住了的卡上写「确认合并」、只有「处理好了」一个按钮：点了说不清同意了什么，也没核对放行人。"""
+    lead, helper, alice, root = await _direct(db_session, source="web")
+    turn = await _lead_turn(db_session, root, lead)
+    stuck = {"handler_id": str(alice.id), "reason": reason, "human_only": only}
+    out = await _use(db_session, root, lead, turn, "report_stuck", stuck)
+    assert (out.get("error") == "invalid_arguments") is asks, out
+    assert not asks or "pr_url" in out["message"]
+
+
+@pytest.mark.parametrize(
     ("question", "options"),
     [
         ("退货页改动合并吗？", ["同意合并", "先不合并"]),
@@ -447,6 +516,16 @@ async def test_stuck_choices_cannot_ask_to_ship(db_session):
         ("退货页要不要发正式？", []),
         ("PR 准备好了", ["合并并上线", "先不上线"]),
         ("是否合并 PR #12", []),
+        # 说到测试通过、说到测试环境的，问的仍然是合不合、上不上。
+        ("测试通过了，能上线吗？", []),
+        ("评审、测试都过了，能不能直接合掉？", []),
+        ("合并并上线？", ["是", "否"]),
+        ("请确认：合并 PR #12 并发布正式", []),
+        ("请确认合并", []),
+        ("合并 PR #12 需要你点头", []),
+        ("这个版本可以发了吗？", []),
+        ("PR #12 在测试环境验过了", ["同意合并", "再等等"]),
+        ("测试环境验过了", ["现在上线", "再等等"]),
     ],
 )
 def test_questions_that_ask_to_ship(question: str, options: list[str]):
@@ -462,10 +541,39 @@ def test_questions_that_ask_to_ship(question: str, options: list[str]):
         ("要不要合并单元格？", ["合并", "不合并"]),
         ("PR 的合并冲突怎么解？", ["保留新的", "保留旧的"]),
         ("要不要部署到测试环境？", ["部署到测试环境", "先不部署"]),
+        ("要不要发测试环境？", ["发布", "先不发布"]),
+        ("是否可以在测试环境部署？", ["部署", "先不部署"]),
+        ("要不要先把主干合并到你的分支再验？", ["要", "不要"]),
+        ("这条通知可以发了吗？", ["发", "不发"]),
+        ("请确认 PR #12 是否已经合并", []),
     ],
 )
 def test_questions_that_only_mention_it(question: str, options: list[str]):
     assert not approval.asks_ship(question, options)
+
+
+@pytest.mark.parametrize(
+    ("action", "ships"),
+    [
+        ("推送到生产环境", True),
+        ("直接 push 到 main 分支", True),
+        ("把正式环境回滚到上一个版本", True),
+        ("把线上镜像更新到 v1.2.3", True),
+        ("同步主干后合并 PR #12", True),
+        ("把 main 合并到 staging 分支", True),
+        # 把主干同步进自己的分支，不是合并 PR。
+        ("把 main 合并到 feature 分支并解决冲突", False),
+        ("合并主干到 PR 分支", False),
+        ("把主干最新代码合并进这个分支", False),
+        ("推送到生产线上的 3 位同事", False),
+        ("回滚线上那 3 条订单状态", False),
+        ("核对发布结果", False),
+        ("盯发布", False),
+        ("合并单元格", False),
+    ],
+)
+def test_actions_that_ship_code(action: str, ships: bool):
+    assert approval.ships_code(action) is ships
 
 
 @pytest.mark.parametrize("ships", [None, "false", True])
