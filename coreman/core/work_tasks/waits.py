@@ -7,6 +7,9 @@
 停下等人批准、填凭证、点写操作的确认卡时也收在 `kept` 里：他办完之前别的有了结果也不叫醒，
 那一轮说不清还在等他；他办完交回员工，再接着等。
 
+`events` 是用 `wait_for` 等的别的事（别的 PR 合并、别的任务有结果、某个环境发布，见 awaits）：
+和只约了时间的一样写成 `task`、`codes` 为空，旧进程认得。
+
 同时等几个 PR 的 CI 时，第一个仍写在 `ci`，其余写在 `ci_more`：发布期间还在跑的旧进程只认 `ci`。
 """
 
@@ -26,7 +29,7 @@ _CARDS = ("approve", "handle", "pick")
 # 这几种 `waiting_on` 本身写的就是在等什么；其余（排队、暂停、等额度……），和停下等人时先放一边
 # 的（见 aside），在等的收在 `kept` 里。
 _WAITS = ("human", "task", "ci")
-PARTS = ("codes", "wake_on", "wake_at", "ci", "ci_more")
+PARTS = ("codes", "wake_on", "wake_at", "ci", "ci_more", "events")
 # 断了还没重来的几轮（见 turns）：写在 `waiting_on` 最外面，不是在等的事，不跟着收进 `kept`，
 # 不然已经交出去的说明等摆回来时又会再交一遍。
 _TURNS = "turns"
@@ -63,8 +66,16 @@ def with_cis(waiting: dict[str, Any], left: list[dict[str, Any]]) -> dict[str, A
     return out
 
 
+def events(waiting: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """在等哪几样别的事发生（见 awaits），收在 `kept` 里的也算。"""
+    waiting = waiting or {}
+    if _nested(waiting):
+        waiting = waiting.get(KEPT) or {}
+    return list(waiting.get("events") or [])
+
+
 def text(waiting: dict[str, Any]) -> str:
-    """给人看的一句：等哪几件事、哪几个 PR 的 CI、到什么时候再看。"""
+    """给人看的一句：等哪几件事、哪几个 PR 的 CI、别的什么事、到什么时候再看。"""
     codes, prs = waiting.get("codes") or [], cis(waiting)
     when = ""
     if waiting.get("wake_at"):
@@ -76,6 +87,10 @@ def text(waiting: dict[str, Any]) -> str:
         numbers = [f"#{ci.get('number')}" for ci in prs]
         said = f"等 PR {'、'.join(numbers)} 的 CI 结果"
     else:
+        said = ""
+    if others := [str(event["what"]) for event in waiting.get("events") or []]:
+        said += ("；也在等 " if said else "等 ") + "、".join(others)
+    if not said:
         return f"{when}再接着做"
     return clip(said + (f"，{when}再看" if when else ""), SUMMARY_MAX)
 
@@ -89,7 +104,7 @@ def shape(parts: dict[str, Any]) -> dict[str, Any]:
     out = {key: parts[key] for key in PARTS if parts.get(key)}
     if parts.get("kind") == "human":
         return {**{k: v for k, v in parts.items() if k not in PARTS}, **out}
-    if out.get("codes") or out.get("wake_at"):
+    if out.get("codes") or out.get("wake_at") or out.get("events"):
         out = {"kind": "task", "codes": [], **out}
     elif out.get("ci"):
         out = {"kind": "ci", **{k: v for k, v in out.items() if k != "wake_on"}}
@@ -144,18 +159,32 @@ def drop(
     codes: Iterable[str] = (),
     wake_at: bool = False,
     prs: Iterable[str] = (),
+    events: Iterable[str] = (),
 ) -> None:
-    """等到了：只去掉这几样（子任务编号、约好的时间、PR 链接），其余照旧等。"""
-    waiting = row.waiting_on or {}
-    nested = _nested(waiting)
-    parts = dict((waiting.get(KEPT) or {}) if nested else waiting)
-    gone_codes, gone_prs = set(codes), set(prs)
+    """等到了：只去掉这几样（子任务编号、约好的时间、PR 链接、`events` 的 key），其余照旧等。"""
+    parts = _parts(row)
+    gone_codes, gone_prs, gone = set(codes), set(prs), set(events)
     parts["codes"] = [c for c in parts.get("codes") or [] if c not in gone_codes]
     parts = with_cis(parts, [ci for ci in cis(parts) if ci.get("pr_url") not in gone_prs])
     if wake_at:
         parts.pop("wake_at", None)
-    left = shape(parts)
-    if not nested:
+    parts["events"] = [event for event in parts.get("events") or [] if event["key"] not in gone]
+    _put(row, parts)
+
+
+def put_events(row: WorkTask, waiting: list[dict[str, Any]]) -> None:
+    """`events` 换成这几样，别的在等的不动。"""
+    _put(row, {**_parts(row), "events": waiting})
+
+
+def _parts(row: WorkTask) -> dict[str, Any]:
+    waiting = row.waiting_on or {}
+    return dict((waiting.get(KEPT) or {}) if _nested(waiting) else waiting)
+
+
+def _put(row: WorkTask, parts: dict[str, Any]) -> None:
+    waiting, left = row.waiting_on or {}, shape(parts)
+    if not _nested(waiting):
         row.waiting_on = left or None
         return
     outer = {k: v for k, v in waiting.items() if k != KEPT}

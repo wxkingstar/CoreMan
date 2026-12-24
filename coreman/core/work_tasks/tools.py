@@ -37,6 +37,7 @@ from coreman.core.work_tasks.service import (
     add_event,
     drive,
     name_of,
+    readable,
     restartable,
     start_refusal,
 )
@@ -469,9 +470,7 @@ async def get_task(
     任何任务都能读——成员在任务页上本来就看得到所有任务，把链接甩给它就是要它读。
     """
     row = await session.scalar(select(WorkTask).where(WorkTask.code == args["code"]))
-    if row is None or (
-        bot.id not in (row.assignee_bot_id, row.requester_bot_id) and capability.actor_id is None
-    ):
+    if row is None or not readable(row, bot, capability.actor_id):
         return {
             "error": "not_found",
             "message": "没有这个任务，或这一轮没有人叫你、不能读别人的任务",

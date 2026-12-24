@@ -396,6 +396,8 @@ async def waiting_note(session: AsyncSession, row: WorkTask, head: str) -> str:
     wake_at = (row.waiting_on or {}).get("wake_at")
     if wake_at:
         lines.append(f"你定过到 {wake_at} 叫醒你。")
+    if others := waits.events(row.waiting_on):
+        lines.append(f"你还在等：{'、'.join(str(event['what']) for event in others)}。")
     # wakeups 引用本模块。
     from coreman.core.work_tasks import wakeups
 

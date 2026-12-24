@@ -1008,6 +1008,8 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
                 name = name_of(await session.get(User, child.assignee_user_id))
             if name and name not in names:
                 names.append(name)
+        if not names and waiting.get("events"):
+            return f"⏳ 进行中 · {waiting.get('human_text')}，有结果我接着做"
         if not names:
             return "⏳ 进行中"
         count = f"的 {len(pending)} 件事" if len(pending) > 1 else ""
@@ -1119,8 +1121,8 @@ async def _lead_continues(
     base_url: str,
 ) -> str | None:
     """牵头的事这一轮没交付：还有没结束的子任务就接着等（有一件有结果就交回），原来在等的 CI、
-    约好的时间、没答的卡也接着等；什么都没有就是没安排下一步，马上再叫它一轮（见 patrol.nudge）。
-    这一轮本身就是被叫起来的，不连着叫：停在进行中，巡检过一阵再叫。"""
+    约好的时间、别的事、没答的卡也接着等；什么都没有就是没安排下一步，马上再叫它一轮
+    （见 patrol.nudge）。这一轮本身就是被叫起来的，不连着叫：停在进行中，巡检过一阵再叫。"""
     open_codes = list(
         await session.scalars(
             select(WorkTask.code)
@@ -1141,7 +1143,7 @@ async def _lead_continues(
         same = set(codes) <= set(left.get("codes") or [])
         if wake_on := left.get("wake_on") if same else "any":
             waiting["wake_on"] = wake_on
-    if left.get("kind") == "human" or left.get("ci") or left.get("wake_at"):
+    if left.get("kind") == "human" or any(left.get(k) for k in ("ci", "wake_at", "events")):
         rest = {k: v for k, v in left.items() if k not in ("codes", "wake_on")}
         waiting = waits.shape({**waiting, **rest})
     row.status, row.waiting_on = ("waiting", waiting) if waiting else ("in_progress", None)
