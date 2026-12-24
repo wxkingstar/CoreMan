@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import feishu_open
 from coreman.core import personal_schedules as schedules
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat.identity import resolve_speaker
@@ -182,7 +183,12 @@ async def handle_selection(
                 "tag": "button",
                 "type": "primary",
                 "text": {"tag": "plain_text", "content": "前往飞书授权"},
-                "behaviors": [{"type": "open_url", "default_url": result["authorization_url"]}],
+                "behaviors": [
+                    {
+                        "type": "open_url",
+                        "default_url": feishu_open.webpage(result["authorization_url"]),
+                    }
+                ],
             },
         ]
         outcome = "personal_authorization_pending"

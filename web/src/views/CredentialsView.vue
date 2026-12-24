@@ -2,12 +2,14 @@
 import { errorMessage } from '@/utils/errors'
 import LoadState from '@/components/LoadState.vue'
 import ApiTaskModes from '@/components/ApiTaskModes.vue'
+import UserPicker from '@/components/UserPicker.vue'
 import { useListQuery } from '@/composables/useListQuery'
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { credentials, type ApiClient, type ApiClientGroupRoute, type GroupRouteOptions, type JwtKey, type SilentWriteOption } from '@/api/infrastructure'
-import { bots as botsApi } from '@/api/admin'
+import { bots as botsApi, users as usersApi } from '@/api/admin'
+import type { UserOut } from '@/api/types'
 import { formatDateTime } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 const { t } = useI18n()
@@ -17,14 +19,16 @@ const rows = ref<ApiClient[]>([]), keys = ref<JwtKey[]>([])
 const tab = ref('clients')
 const page = ref(1), total = ref(0), busy = ref(false), visible = ref(false), secret = ref('')
 const editing = ref<ApiClient | null>(null)
-const form = reactive({ app_key: '', name: '', scopes: [] as string[], bot_ids: [] as string[], silent_writes: [] as string[], enabled: true })
+const form = reactive({ app_key: '', name: '', scopes: [] as string[], bot_ids: [] as string[], silent_writes: [] as string[], task_creator_ids: [] as string[], enabled: true })
+// 已登记的任务创建人：名字要单独取，选择器里才不显示成一串 id。
+const creators = ref<UserOut[]>([])
 // 允许静默执行的写操作：从经平台代理的业务系统目录里选，也可直接输入「系统标识.operationId」。
 const silentOptions = ref<SilentWriteOption[]>([])
 // `tasks` 接口组能驱动的 AI 员工：只有飞书 AI 员工能代员工下任务。
 const botOptions = ref<{ id: string; label: string }[]>([])
 const formRef = ref<FormInstance>()
 const formSession = ref(0)
-const scopes = ['relay', 'org', 'notify', 'push', 'systems', 'memories', 'escalations', 'tasks']
+const scopes = ['relay', 'org', 'notify', 'push', 'systems', 'memories', 'escalations', 'tasks', 'work_tasks']
 function fail(e: unknown) { if (e !== 'cancel' && e !== 'close') ElMessage.error(errorMessage(e)) }
 const listLoading = ref(false), listError = ref('')
 const { persist: persistQuery } = useListQuery({ page, tab }, () => { void load() })
@@ -40,7 +44,9 @@ async function edit(row: ApiClient | null) {
   formSession.value += 1
   editing.value = row
   // 已下线的接口组（如旧的 cron）不再提供勾选，编辑时丢弃，保存才不会被后端当作未知接口组拒绝。
-  Object.assign(form, row ? { ...row, scopes: row.scopes.filter((s) => scopes.includes(s)), bot_ids: [...(row.bot_ids ?? [])], silent_writes: [...(row.silent_writes ?? [])] } : { app_key: '', name: '', scopes: [], bot_ids: [], silent_writes: [], enabled: true })
+  Object.assign(form, row ? { ...row, scopes: row.scopes.filter((s) => scopes.includes(s)), bot_ids: [...(row.bot_ids ?? [])], silent_writes: [...(row.silent_writes ?? [])], task_creator_ids: [...(row.task_creator_ids ?? [])] } : { app_key: '', name: '', scopes: [], bot_ids: [], silent_writes: [], task_creator_ids: [], enabled: true })
+  creators.value = []
+  try { creators.value = await Promise.all(form.task_creator_ids.map((id) => usersApi.get(id))) } catch (e) { fail(e) }
   try { await loadBotOptions() } catch (e) { fail(e) }
   try { silentOptions.value = await credentials.silentWriteOptions() } catch (e) { fail(e) }
   visible.value = true
@@ -54,7 +60,7 @@ async function save() {
     form.name = form.name.trim()
     if (!await formRef.value?.validate().catch(() => false)) return
     if (editing.value) await credentials.update({ ...editing.value, ...form })
-    else secret.value = (await credentials.create({ app_key: form.app_key, name: form.name, scopes: form.scopes, bot_ids: form.bot_ids, silent_writes: form.silent_writes, enabled: form.enabled })).secret
+    else secret.value = (await credentials.create({ app_key: form.app_key, name: form.name, scopes: form.scopes, bot_ids: form.bot_ids, silent_writes: form.silent_writes, task_creator_ids: form.task_creator_ids, enabled: form.enabled })).secret
     visible.value = false; ElMessage.success(t('common.saved')); await load()
   } catch (e) { fail(e) } finally { busy.value = false }
 }
@@ -395,6 +401,20 @@ onMounted(load)
             {{ t('infra.silentWritesHint') }}
           </p>
           <ApiTaskModes />
+        </template>
+        <template v-if="form.scopes.includes('work_tasks')">
+          <el-form-item
+            :label="t('infra.taskCreators')"
+            data-test="client-task-creators"
+          >
+            <UserPicker
+              v-model="form.task_creator_ids"
+              :initial="creators"
+            />
+          </el-form-item>
+          <p class="field-hint">
+            {{ t('infra.taskCreatorsHint') }}
+          </p>
         </template>
         <el-form-item :label="t('infra.enabled')">
           <el-switch v-model="form.enabled" />
