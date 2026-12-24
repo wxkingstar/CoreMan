@@ -105,6 +105,8 @@ export interface WorkTaskAsk {
   /** 点「同意，交给 AI 做」之前要看清的方案：谁、做什么、影响、怎么核对和回滚。 */
   proposal?: {
     bot_id: string; bot_name: string; action: string; impact: string; verify: string; rollback: string
+    /** 同意后 AI 直接执行、不再另发确认卡的业务系统操作，给人看的几行；老的批准没有。 */
+    writes?: string[]
   } | null
   /** 只能由人动手的事：为什么 AI 员工做不了。 */
   human_only?: string

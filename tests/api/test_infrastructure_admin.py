@@ -361,6 +361,35 @@ async def test_own_approval_is_off_by_default_kept_when_omitted_and_audited(
     assert audits[0].diff is not None and audits[0].diff["own_approval"] == [False, True]
 
 
+async def test_test_write_confirm_is_off_by_default_kept_when_omitted_and_audited(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="ai_committee")
+    created = await client.post(
+        "/api/admin/systems", json={"key": "auth_test", "name": "Auth", "environment": "test"}
+    )
+    data = created.json()["data"]
+    assert data["test_write_confirm"] is False
+    path = "/api/admin/systems/auth_test"
+    r = await client.put(
+        path,
+        json={"name": "Auth", "test_write_confirm": True},
+        headers={"If-Match": str(data["version"])},
+    )
+    assert r.status_code == 200 and r.json()["data"]["test_write_confirm"] is True
+    r = await client.put(
+        path, json={"name": "Auth 2"}, headers={"If-Match": str(r.json()["data"]["version"])}
+    )
+    assert r.status_code == 200 and r.json()["data"]["test_write_confirm"] is True
+    audit = await db_session.scalar(
+        select(AuditLog)
+        .where(AuditLog.action == "system.update", AuditLog.target_id == "auth_test")
+        .order_by(AuditLog.id)
+    )
+    assert audit is not None and audit.diff is not None
+    assert audit.diff["test_write_confirm"] == [False, True]
+
+
 async def test_system_grants_if_match_is_checked_against_the_locked_version(
     client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

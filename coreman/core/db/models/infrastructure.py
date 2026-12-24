@@ -93,6 +93,9 @@ class BusinessSystem(TimestampMixin, Base):
     # 平台代理：契约里声明 `approval: system` 的 write 操作由系统自己审批，平台不再发确认卡。
     # 声明来自业务系统，信不信由管理员在这里决定。
     own_approval: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # 平台代理、测试环境：任务里的写操作本来直接执行；登录、权限这类改了会影响所有人的测试系统
+    # 打开它，仍然先发确认卡。
+    test_write_confirm: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     __mapper_args__ = {"version_id_col": version}
 

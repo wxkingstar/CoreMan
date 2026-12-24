@@ -66,6 +66,17 @@ describe('WorkTaskAsk', () => {
     expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', { ask_id: 'a1', option: 'approve', text: '' })
   })
 
+  it('批准后 AI 以他的身份要做的写操作逐条列在卡上；旧卡没有这一项的不显示', () => {
+    const proposal = { bot_id: 'b1', bot_name: '数据助手', action: '建两张草稿', impact: '', verify: '', rollback: '' }
+    const writes = ['1. 【演示系统】新建草稿：标题=甲', '2. 【演示系统】新建草稿：标题=乙']
+    const shown = mountIt({ ask: ask({ kind: 'approve', proposal: { ...proposal, writes } }) })
+    const text = shown.get('[data-test="ask-proposal-writes"]').text()
+    for (const line of writes) expect(text).toContain(line)
+    for (const old of [proposal, { ...proposal, writes: [] }]) {
+      expect(mountIt({ ask: ask({ kind: 'approve', proposal: old }) }).find('[data-test="ask-proposal-writes"]').exists()).toBe(false)
+    }
+  })
+
   it('只能由人做的写明为什么', () => {
     expect(mountIt({ ask: ask({ human_only: '要到现场盘点' }) }).get('[data-test="ask-human-only"]').text()).toContain('要到现场盘点')
   })

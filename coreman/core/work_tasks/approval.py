@@ -8,6 +8,9 @@
 合并代码、把代码发布到测试以外的环境不走这里：那两步要过验收、评审报告和按仓库登记的放行人，
 只认合并卡、发布卡。请批准的人必须自己写明会不会（方案的 `ships_code`），再按文字核对一遍
 （同名函数）：只靠认文字会漏，只靠它自己填会填错。
+
+方案里可以带要执行的业务系统写操作清单（`writes`，见 systems_catalog.approved_writes）：点了同意
+之后照原样提交就直接执行，不再发第二张确认卡。
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import WorkTask, WorkTaskEvent
+from coreman.core.db.models import Bot, WorkTask, WorkTaskEvent
 
 FIELDS = {"action": "做什么", "impact": "影响范围", "verify": "怎么核对", "rollback": "怎么回滚"}
 FIELD_MAX = 120
@@ -45,6 +48,30 @@ UNSENT = "approval_unsent"
 
 _STR = {"type": "string"}
 SHIPS = "ships_code"
+WRITES_MAX = 10
+_OBJECT = {"type": "object"}
+WRITES_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "maxItems": WRITES_MAX,
+    "description": "批准后要执行的业务系统写操作（平台代理的系统），逐条写全参数，和之后 "
+    "systems_call 要传的一模一样；卡上逐条列给他看，也显示在任务页，不要写个人信息。"
+    "涉及资金、整批提交、带文件的，和合并、发布代码的不收",
+    "items": {
+        "type": "object",
+        "properties": {
+            "system": _STR,
+            "operation_id": _STR,
+            "path_params": _OBJECT,
+            "query": _OBJECT,
+            "headers": _OBJECT,
+            "body": {},
+            "title": {"type": "string", "description": "这一步做什么，一句人话（≤60 字）"},
+            "target": {"type": "string", "description": "改的是哪个对象，用他认得的叫法，可选"},
+        },
+        "required": ["system", "operation_id", "title"],
+        "additionalProperties": False,
+    },
+}
 FIELD_SCHEMAS: dict[str, Any] = {
     **{key: _STR for key in FIELDS},
     SHIPS: {
@@ -52,6 +79,7 @@ FIELD_SCHEMAS: dict[str, Any] = {
         "description": "这一步会不会合并代码、或把代码发布到测试以外的环境（预发、正式都算）。"
         "照实填；会的不能这样批准，要发合并卡、发布卡",
     },
+    "writes": WRITES_SCHEMA,
 }
 PROPOSAL_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -128,8 +156,40 @@ def choice(
     return fields(raw, f"{label}proposal.", instead), ""
 
 
-def with_bot(plan: dict[str, str], bot_id: uuid.UUID, name: str) -> dict[str, str]:
-    return {"bot_id": str(bot_id), "bot_name": name, **plan}
+async def with_bot(
+    session: AsyncSession, plan: dict[str, str], bot: Bot, writes: Any, label: str = ""
+) -> dict[str, Any]:
+    """方案写上由谁执行；`writes`（他写的业务系统写操作清单）核对过再放进去。"""
+    from coreman.core.systems_catalog import approved_writes
+
+    try:
+        listed = await approved_writes.plan(session, bot, writes)
+    except Invalid as exc:
+        raise Invalid(f"{label}{exc}") from None
+    out = {"bot_id": str(bot.id), "bot_name": bot.name, **plan}
+    return {**out, "writes": listed} if listed else out
+
+
+WRITES_HEAD = (
+    "要执行的业务系统操作（同意后 24 小时内 AI 照这里写的直接执行，不再另发确认卡，每条一次；"
+    "有任何出入照旧请你确认）："
+)
+
+
+def write_lines(plan: dict[str, Any]) -> list[str]:
+    """方案里列明的业务系统写操作，给人看的；没有就是空的。"""
+    writes = plan.get("writes") or []
+    rows = [
+        f"{n}. {line}" if i == 0 else line
+        for n, item in enumerate(writes, start=1)
+        for i, line in enumerate(item["lines"])
+    ]
+    return [WRITES_HEAD, *rows] if rows else []
+
+
+def shown(plan: dict[str, Any] | None) -> dict[str, Any] | None:
+    """任务页、命令行看到的方案：清单换成给人看的那几行。"""
+    return {**plan, "writes": write_lines(plan)} if plan and plan.get("writes") else plan
 
 
 def lines(plan: dict[str, Any]) -> list[str]:
@@ -138,6 +198,7 @@ def lines(plan: dict[str, Any]) -> list[str]:
         f"做什么：{plan['action']}",
         f"谁执行：{plan['bot_name']}（以点同意的人的身份）",
         *(f"{FIELDS[key]}：{plan[key]}" for key in ("impact", "verify", "rollback")),
+        *write_lines(plan),
     ]
 
 
@@ -154,6 +215,29 @@ async def last(
     if event is None or event.kind != APPROVED or row.assignee_bot_id is None:
         return None
     return event if (event.agent_detail or {}).get("bot_id") == str(row.assignee_bot_id) else None
+
+
+async def valid(session: AsyncSession, row: WorkTask, actor: uuid.UUID) -> list[WorkTaskEvent]:
+    """他批给现在做这件事的员工、还没被推翻也还没交付的几次批准，新的在前。
+
+    又批了别的不算推翻前一次：两张卡上列明的写操作都还能用。"""
+    events = await session.scalars(
+        select(WorkTaskEvent)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind.in_((APPROVED, *_ENDED, *_USED)),
+        )
+        .order_by(WorkTaskEvent.id.desc())
+        .execution_options(populate_existing=True)
+    )
+    found: list[WorkTaskEvent] = []
+    for event in events:
+        if event.kind != APPROVED:
+            break
+        bot_id = (event.agent_detail or {}).get("bot_id")
+        if event.actor_id == str(actor) and bot_id == str(row.assignee_bot_id):
+            found.append(event)
+    return found
 
 
 async def superseded(session: AsyncSession, event: WorkTaskEvent) -> bool:
@@ -186,13 +270,21 @@ async def note(session: AsyncSession, row: WorkTask, actor: uuid.UUID | None) ->
         return None
     detail = event.agent_detail or {}
     plan = detail.get("proposal")
-    scope = "\n".join(lines(plan)) if plan else str(detail.get("question") or "")
+    from coreman.core.systems_catalog import approved_writes
+
+    # 清单按还剩哪几条另外写（带完整参数），不照卡上的样子再抄一遍。
+    scoped = {key: value for key, value in (plan or {}).items() if key != "writes"}
+    scope = "\n".join(lines(scoped)) if plan else str(detail.get("question") or "")
+    writes = approved_writes.left_note(await valid(session, row, actor))
+    if writes:
+        scope += f"\n{writes}"
     return (
         f"已批准（平台记录，{event.created_at:%m-%d %H:%M} UTC）：{event.human_text}\n{scope}\n"
         "这份范围内的事直接做，不要再请人确认；已经做过的不要重复做。超出范围、或发现情况和方案"
         "写的不一样，先停下用 request_approval 重新请批准。"
         "合并 PR、把代码发布到测试以外的环境不在批准范围内，只认合并卡、发布卡。"
-        "批准不替代平台的业务系统确认卡和审批系统，碰到了照常走。"
+        + ("除了上面列明的写操作，" if writes else "")
+        + "批准不替代平台的业务系统确认卡和审批系统，碰到了照常走。"
         "做完按「怎么核对」查过再交付：result 写核对到的结果，证据放 artifacts；"
         "做不成用 report_stuck 写明缺什么。"
     )

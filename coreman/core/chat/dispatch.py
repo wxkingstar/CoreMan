@@ -48,7 +48,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
 )
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
-from coreman.core.work_tasks import approval, board, gate
+from coreman.core.work_tasks import approval, board, gate, trial_env
 from coreman.core.work_tasks.service import (
     ask_to,
     borrows,
@@ -324,8 +324,10 @@ LEAD_POLICY = (
     "用 ask_human 只填 settled 发给他看：发出去就接着做，不等他答，他要改平台会交回你，"
     "照他说的改回来。额度、运行时、排队这类平台自己的状态自己查、自己处理。\n"
     "- 除上面各步写明要问的，只有这些才停下来问人：动正式环境的数据或配置、花钱或对外发出东西、"
-    "删除等恢复不了的操作；他说过要自己定的；只有他知道、要他本人动手的；"
+    "删除等恢复不了的操作（测试环境的看下面两条）；他说过要自己定的；只有他知道、要他本人动手的；"
     "以及确实判断不出该推荐哪个的业务取舍。拿不准能不能改回来的，按改不回来算，先问。\n"
+    "- " + trial_env.db_rule(trial_env.ASK_LEAD) + "员工交回来要改的，你按这条统一问。\n"
+    "- " + trial_env.CLEAN_RULE + "一定要问的写 must=cleanup：不用等，没人答也能交付，东西留着。\n"
     "- 需求方在这件事里说过要他自己确认或拍板的（例如「有出入的发我确认」「这个我来定」），"
     "你不能代定，哪怕你有推荐、哪怕看着能改回来：放进 items 等他答，写上你推荐的。\n"
     "- 员工交回的报告、方案、设计稿里列出的待定问题（包括写明「需要某某拍板」的），"

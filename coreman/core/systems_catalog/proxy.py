@@ -4,7 +4,9 @@ The platform calls the system on the member's behalf, so the token never reaches
 Only operations in the catalog that the member can see are callable and arguments are validated
 against the operation's schemas. Reads run at once. `write`, `destructive` and `financial` need
 the AI employee's grant to allow writes and are only staged: the member confirms them on a card and
-the platform then runs exactly what was staged (see `confirm`). A `financial` operation is staged
+the platform then runs exactly what was staged (see `confirm`). In a work task, a write to a test
+system, or one listed on an approval card the member clicked, runs at once (see `work_writes` and
+`approved_writes`). A `financial` operation is staged
 one at a time, alone on its card, and never in a batch or without a card. The
 response is bounded and every call that reaches a policy decision is recorded without arguments,
 bodies or the token.
@@ -32,7 +34,7 @@ from sqlalchemy import func, select
 
 from coreman.core.auth.token_providers import TokenProviderError
 from coreman.core.config import get_settings
-from coreman.core.db.models import BusinessSystem, StoredObject, SystemCall
+from coreman.core.db.models import BusinessSystem, StoredObject, SystemCall, WorkTaskEvent
 from coreman.core.logging import get_logger
 from coreman.core.object_store import MAX_SIZE as STORE_MAX
 from coreman.core.object_store import disk_io
@@ -171,6 +173,9 @@ DESCRIPTION = (
     "employee's write permission and only join this turn's confirmation list: when the turn "
     "ends the member gets one card for all of them, and the platform runs them once confirmed. "
     "A financial operation is confirmed on a card of its own, one at a time, never in a batch. "
+    "Inside a work task, writes to a test system run at once without a card and are noted in the "
+    "task's history (unless systems_describe says otherwise), and so does a write listed on an "
+    "approval card the member already approved, submitted with exactly those arguments. "
     "Operations that take files: upload each file first "
     "as systems_describe shows and pass its upload_id. Many items of one write operation: put "
     "them in a JSON Lines file, upload it and pass batch, one call for the whole batch."
@@ -559,6 +564,35 @@ def caller_refused(ctx: Context, system_key: str, operation_id: str, op: dict[st
 APPROVED_PREFIX = "approved_"
 
 
+# Recorded outcomes of a write to a test system a work task ran without a card.
+TEST_PREFIX = "work_test_"
+TEST_NOTE = (
+    "这是测试系统：任务里的写操作不用人确认，已经直接执行并记进任务经过，不用再请人确认，也不要说在等"
+    "确认。没有成功的先看返回内容，结果未知的先用读操作核对，不要直接重做。"
+)
+# 是不是这件事自己建的，以后清理时要凭记录（见 trial_env）。
+TEST_MADE = "返回的编号已经记成这件事自己建的，以后清理凭它，不用再写 created。"
+TEST_NOT_MADE = (
+    "平台没有从返回里认出新建的编号：这一步要是新建了以后要清理的东西，用 update_task 的 created "
+    "写明是什么、编号。"
+)
+
+
+def test_direct(system: BusinessSystem, op: dict[str, Any]) -> bool:
+    """A write to a test system that needs nobody's confirmation inside a work task.
+
+    `sand` runs on production data, so only `test` counts. Money (`financial`) always needs the
+    card, and so does a system an admin marked (`test_write_confirm`): sign-in and permission
+    systems, where one wrong change locks everybody out. The rest of the rule is the turn's
+    (`Context.in_work`).
+    """
+    return (
+        system.environment == "test"
+        and not system.test_write_confirm
+        and op["risk"] in ("write", "destructive")
+    )
+
+
 # Recorded outcomes of a write sent without a card because the business system approves it itself.
 SYSTEM_APPROVAL_PREFIX = "system_approval_"
 SYSTEM_APPROVAL_NOTE = (
@@ -596,8 +630,8 @@ def policy_error(ctx: Context, system: BusinessSystem, op: dict[str, Any]) -> st
 
 
 DENIALS = {
-    "write_not_allowed": "这个 AI 员工没有该系统的写入权限。需要管理员在 AI 员工的「系统权限」里"
-    "为这个系统开启「允许写入」；在此之前不要尝试其他写入方式。",
+    "write_not_allowed": "这个 AI 员工没有该系统的写入权限。需要平台管理员在 AI 员工的"
+    "「系统权限」里为这个系统开启「允许写入」；在此之前不要尝试其他写入方式。" + context.ASK_ADMIN,
     "owner_turn_required": "这一轮是个人助理在所有者不在场时跑的，业务系统只能查询，不能做写操作；"
     "把要做的写操作写进给所有者的结论里，由所有者在私聊里亲自让助理去做。",
     "confirmation_required": "这一轮是所有者批准后由个人助理调度来的，没有人能逐项确认："
@@ -644,7 +678,7 @@ async def operation(
     """
     system = ctx.system(system_key)
     if system is None:
-        return context.no_system(system_key)
+        return context.no_system(ctx, system_key)
     if system.token_delivery != "proxy":
         return {
             "error": "not_proxied",
@@ -706,27 +740,36 @@ async def prepare(ctx: Context, args: Call) -> Prepared | dict[str, Any]:
     return await build(ctx, system, loaded, op, args)
 
 
+def request_of(
+    system: BusinessSystem, loaded: Any, op: dict[str, Any], args: Call
+) -> tuple[httpx.URL | None, dict[str, str], list[str]]:
+    """(URL with the query, headers, problems); no URL when there are problems, or when the
+    catalog predates a change of the system URL: the old origin is never called."""
+    defs = loaded.compiled.get("defs") or {}
+    path, pairs, _, problems = build_request(op, defs, args)
+    headers, header_problems = build_headers(op, defs, args)
+    problems += header_problems
+    target = str(loaded.compiled.get("server") or system.base_url or "") + path
+    if problems or not same_origin(target, system.base_url or ""):
+        return None, headers, problems
+    url = httpx.URL(target)
+    return (url.copy_with(params=pairs) if pairs else url), headers, []
+
+
 async def build(
     ctx: Context, system: BusinessSystem, loaded: Any, op: dict[str, Any], args: Call
 ) -> Prepared | dict[str, Any]:
     """The request of one call to an operation that passed `operation` and the policy."""
-    defs = loaded.compiled.get("defs") or {}
-    path, pairs, body, problems = build_request(op, defs, args)
-    headers, header_problems = build_headers(op, defs, args)
-    problems += header_problems
+    url, headers, problems = request_of(system, loaded, op, args)
     if problems:
         return {
             "error": "invalid_arguments",
             "invalid": problems[:10],
             "message": "参数不符合该操作的定义。用 systems_describe 查看参数后再调用。",
         }
-    target = str(loaded.compiled.get("server") or system.base_url or "") + path
-    # The catalog may predate a change of the system URL: never call the old origin.
-    if not same_origin(target, system.base_url or ""):
+    if url is None:
         return context.unavailable(system)
-    url = httpx.URL(target)
-    if pairs:
-        url = url.copy_with(params=pairs)
+    body = args.body
     files: list[tuple[str, StoredObject]] = []
     for name, upload_id in form_files(op, body):
         row = await uploads.resolve(ctx, upload_id)
@@ -923,6 +966,52 @@ async def _submit(ctx: Context, p: Prepared) -> dict[str, Any]:
     return await send(ctx, p, prefix=SYSTEM_APPROVAL_PREFIX)
 
 
+async def _in_test(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
+    """A write to a test system inside a work task: sent now and noted in the task's history."""
+    from coreman.core.systems_catalog import confirm, work_writes
+
+    assert ctx.member.task_id is not None
+    result = await send(ctx, p, prefix=TEST_PREFIX)
+    if result.get("error") == "token_unavailable":
+        return result
+    item = {
+        "operation_id": p.operation_id,
+        "summary": p.op.get("summary"),
+        "path_params": args.path_params,
+        "note": args.note.model_dump(exclude_none=True) if args.note else None,
+    }
+    new = await work_writes.noted(
+        ctx.session,
+        ctx.member.task_id,
+        p.system,
+        title=confirm.lead(item),
+        target=confirm.target(item),
+        method=p.op["method"],
+        url=p.url,
+        result=result,
+        # 路径里的一律当编号看，纯数字的也是。
+        sent={"id": list((args.path_params or {}).values()), "rest": [args.query, args.body]},
+    )
+    await ctx.session.commit()
+    note = TEST_NOTE
+    if result.get("ok") and p.op["method"].upper() == "POST":
+        note += TEST_MADE if new else TEST_NOT_MADE
+    return {**result, "note": note}
+
+
+async def _approved(
+    ctx: Context, p: Prepared, event: WorkTaskEvent, item: dict[str, Any]
+) -> dict[str, Any]:
+    """A write listed on an approval card the member clicked: sent now, noted with that card."""
+    from coreman.core.systems_catalog import approved_writes
+
+    assert ctx.member.task_id is not None
+    result = await send(ctx, p, prefix=approved_writes.PREFIX)
+    await approved_writes.noted(ctx.session, ctx.member.task_id, event, item, p, result)
+    await ctx.session.commit()
+    return {**result, "note": approved_writes.NOTE}
+
+
 async def _preapproved_spent(ctx: Context) -> bool:
     """A turn whose writes the owner approved in advance runs them without a card, so it gets
     only as many as one card could hold: counted from the calls this task already made."""
@@ -967,10 +1056,14 @@ async def call(ctx: Context, args: Call) -> dict[str, Any]:
         # 以员工身份当场执行，记录带 `silent_` 前缀。
         return await send(ctx, prepared, prefix=SILENT_PREFIX)
     if prepared.op["risk"] in CONFIRMED_RISKS and not ctx.writes_preapproved:
-        from coreman.core.systems_catalog import confirm
+        from coreman.core.systems_catalog import approved_writes, confirm
 
         if system_approves(prepared.system, prepared.op):
             return await _submit(ctx, prepared)
+        if ctx.in_work and test_direct(prepared.system, prepared.op):
+            return await _in_test(ctx, prepared, args)
+        if (approved := await approved_writes.take(ctx, prepared)) is not None:
+            return await _approved(ctx, prepared, *approved)
         return await confirm.propose(ctx, prepared, args)
     if prepared.op["risk"] in CONFIRMED_RISKS and await _preapproved_spent(ctx):
         await record(ctx, prepared.system, prepared.operation_id, prepared.op, "denied")

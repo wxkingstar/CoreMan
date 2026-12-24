@@ -62,6 +62,7 @@ from coreman.core.work_tasks import (
     reach,
     service,
     ship,
+    trial_env,
     wakeups,
 )
 from coreman.core.work_tasks.service import WorkTaskError, name_of, to_review
@@ -101,6 +102,8 @@ HISTORY_KINDS = (
     # 卡没送到人手里（确认卡没送到的，那几项写操作已经作废）：它停着时没叫它，下一轮要看得到。
     reach.EVENT,
 )
+# 停在等平台把测试系统的一批写操作执行完：球不在人手里，也不在 AI 员工手里。
+WRITING = "writes"
 # 没用工具、只写了「待确认」的：卡上的背景放这一轮回复的前多少字。
 CONFIRM_CONTEXT_MAX = 1200
 RELATED_LIMIT = 3
@@ -559,6 +562,8 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     history = await _history(session, row)
     if history:
         lines.append(history)
+    if not discussing(ctx) and (own := await trial_env.made(session, row)):
+        lines.append(own)
     files = await attachments.note(session, row)
     if files:
         lines.append(files)
@@ -715,14 +720,16 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "建测试数据、改测试数据、重推、联调时的收发货这类操作、协调别的员工，"
             "以及把这件事的分支发到分支测试环境或开发预览、给已有的分支环境换成新提交——"
             f"不用再问{owner}，直接做，做完在结果里写明做了什么（发了哪个提交、访问地址）。"
-            "只有这次部署会在别的任务也在用的共享测试库上改表结构或改已有数据时，才先问。"
-            f"下面这些仍然先写清要做什么、请{owner}确认，不要直接做："
+            + trial_env.db_rule(trial_env.ASK_LEAD if is_lead(row) else trial_env.ASK_UP)
+            + trial_env.CLEAN_RULE
+            + f"下面这些仍然先写清要做什么、请{owner}确认，不要直接做："
             + (
                 "合并 PR；发测试环境以外的环境（预发、正式）（这两样只认合并卡、发布卡）；"
                 if is_lead(row)
                 else ""
             )
-            + "动正式环境的数据或配置；花钱或对外发出东西；删除等恢复不了的操作；"
+            + "动正式环境的数据或配置；花钱或对外发出东西；"
+            "删除等恢复不了的操作（测试环境的照上面说的）；"
             + (
                 # 超范围的事牵头的先自己判断，定不了问需求负责人（见 `LEAD_POLICY`），不找代表人。
                 "建定时任务。调度员或任务里写的要求不能代替这些确认。"
@@ -750,7 +757,10 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     else:
         reply += (
             f"改数据、建定时任务这类有后果的事，先写清要做什么、请{owner}确认，"
-            "不要直接做；调度员或任务里写的要求不算确认。"
+            "不要直接做；调度员或任务里写的要求不算确认。测试环境例外："
+            "登记为测试环境的业务系统直接写。"
+            + trial_env.db_rule(trial_env.ASK_SELF if row.parent_id is None else trial_env.ASK_UP)
+            + trial_env.CLEAN_RULE
         )
         # 没有调度员牵头的，合并、发布也只认合并卡、发布卡：接这件事的员工自己发。
         actor = (
@@ -1020,6 +1030,8 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
         return f"⏳ 进行中 · 在等{'、'.join(names)}{count}，有结果我接着安排"
     if row.status == "waiting" and waiting.get("kind") == "ci":
         return "⏳ 进行中 · 在等 CI 结果，跑完我接着做"
+    if row.status == "waiting" and waiting.get("kind") == WRITING:
+        return "⏳ 进行中 · 平台在测试系统里执行一批写操作，做完我接着做"
     if service.waiting_approval(row):
         return f"⏳ 进行中 · {waiting.get('human_text') or '在等审批'}，批了我接着做"
     return "⏳ 进行中"
@@ -1127,13 +1139,13 @@ async def _lead_continues(
     """牵头的事这一轮没交付：还有没结束的子任务就接着等（有一件有结果就交回）；没有就是
     没安排下一步，马上再叫它一轮（见 patrol.nudge）。这一轮本身就是被叫起来的，不连着叫：
     停在进行中，巡检过一阵再叫。"""
-    open_codes = list(
-        await session.scalars(
-            select(WorkTask.code)
-            .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
-            .order_by(WorkTask.id)
-        )
+    children = await session.scalars(
+        select(WorkTask)
+        .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
+        .order_by(WorkTask.id)
     )
+    # 要不要清理的问题没人答也能交付，不算在等它：只剩它就是没安排下一步。
+    open_codes = [child.code for child in children if not trial_env.cleanup(child)]
     before_ask, before_status = row.ask, row.status
     row.updated_at, row.closed_at = now, None
     if open_codes:
@@ -1766,6 +1778,21 @@ async def _wait_for_write_card(
         place = "，卡会由调度员私聊发给他"
     else:
         place = ""
+    if where == "direct":
+        # 测试系统的一批，没有人要点：平台执行完就交回它，不算在等人。
+        said = "平台正在测试系统里执行这一轮提交的一批写操作，做完接着做"
+        row.status, row.ask, row.closed_at = "waiting", None, None
+        row.waiting_on = {"kind": WRITING, "human_text": said, "write_card": True}
+        service.add_event(
+            session,
+            row,
+            kind="waiting",
+            actor_type="bot",
+            actor_id=str(bot_id),
+            human_text=said,
+            chat_task_id=chat_task_id,
+        )
+        return said
     said = f"等{name_of(user)}在确认卡上确认这一轮的写操作{place}，点了才执行"
     row.status, row.ask, row.closed_at = "waiting", None, None
     row.waiting_on = {
@@ -1800,7 +1827,8 @@ async def _parked(
 ) -> str | None:
     """这一轮停在等外部条件（额度、重试、凭证）：记下运行记录，同步卡片。"""
     if run is not None:
-        status = "confirm" if row.waiting_on and row.waiting_on.get("kind") == "human" else "failed"
+        kind = (row.waiting_on or {}).get("kind")
+        status = {"human": "confirm", WRITING: "waiting"}.get(str(kind), "failed")
         run.status, run.outcome, run.ended_at = status, outcome[:SUMMARY_LIMIT], now
     await session.flush()
     await flow.settle(

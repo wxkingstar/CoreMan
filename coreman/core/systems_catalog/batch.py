@@ -131,6 +131,11 @@ WORK_NOTE = (
     "提交结果。"
 )
 
+DIRECT_HINT = (
+    "已整批暂存。这是测试系统，任务里不用人确认：本轮结束后平台直接逐项执行并记进任务经过，结果交回"
+    "你接着做。这一轮不要提交结果，也不要说已经完成，不要请人确认。"
+)
+
 Scalar = proxy.Scalar
 
 
@@ -348,8 +353,17 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         await proxy.record(ctx, system, args.operation_id, op, "denied")
         return unavailable
     assert member.task_id is not None
-    origin = await confirm.confirmable_origin(
-        session, member.task_id, member.user.id, api_tasks=True, work_tasks=True
+    # 任务里写测试系统：不发卡，本轮结束后直接执行（见 `release`）。
+    direct = ctx.in_work and proxy.test_direct(system, op)
+    if direct:
+        # 和 `confirmable_origin` 一样锁住这一轮：同一轮只暂存一批。
+        await session.get(Task, member.task_id, with_for_update=True, populate_existing=True)
+    origin = (
+        ("", "")
+        if direct
+        else await confirm.confirmable_origin(
+            session, member.task_id, member.user.id, api_tasks=True, work_tasks=True
+        )
     )
     if origin is None:
         message = await confirm.unavailable(session, member.task_id, member.user.id)
@@ -364,7 +378,11 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         await session.commit()
         return _error(
             "batch_exists",
-            "本轮已经提交过一批，一轮只能提交一批。等用户确认后再让用户另发一条消息提交下一批。",
+            "本轮已经提交过一批，一轮只能提交一批。这一批执行完平台会把结果交回你，那一轮再提交"
+            "下一批。"
+            if direct
+            else "本轮已经提交过一批，一轮只能提交一批。等用户确认后再让用户另发一条消息提交"
+            "下一批。",
         )
     upload = await uploads.resolve(ctx, args.batch.upload_id)
     if upload is None:
@@ -435,7 +453,13 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         "origin_task_id": member.task_id,
         "user_id": str(member.user.id),
         "open_id": await _asker_open_id(session, member.task_id),
-        **await confirm.staged_where(session, member.task_id, member.user.id, origin),
+        **(
+            {"direct": True}
+            if direct
+            else await confirm.staged_where(
+                session, member.task_id, member.user.id, origin, [system]
+            )
+        ),
         "system": system.key,
         "system_name": system.name,
         "operation_id": args.operation_id,
@@ -448,7 +472,7 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         "count": len(items),
     }
     # 卡片放不下就当场说，不等飞书拒收之后才让用户知道。
-    if not fits(meta, sealed):
+    if not direct and not fits(meta, sealed):
         await session.commit()
         return _error(
             "batch_card_too_large",
@@ -483,6 +507,8 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         )
     state.state = {**meta, "enc": cipher.encrypt(_dump(sealed), _aad(state.id))}
     await proxy.record(ctx, system, args.operation_id, op, "batch_proposed")
+    if direct:
+        return {"status": "queued", "count": len(items), "hint": DIRECT_HINT}
     task = await session.get(Task, member.task_id)
     work = task is not None and bool((task.payload or {}).get("work_task_id"))
     return {
@@ -637,6 +663,12 @@ def _link(url: str | None, label: str) -> list[dict[str, Any]]:
     return [{"tag": "markdown", "content": f"[{label}]({url})"}]
 
 
+def _who(meta: dict[str, Any]) -> str:
+    from coreman.core.systems_catalog import work_writes
+
+    return confirm._plain(work_writes.who_confirms(meta), 200) or confirm.ONLY_ASKER
+
+
 def _title(meta: dict[str, Any]) -> str:
     return confirm.title({"summary": meta.get("summary"), "operation_id": meta["operation_id"]})
 
@@ -774,7 +806,7 @@ def _card_body(
                     "content": (
                         "<font color='grey'>对象与修改前的值由 AI 整理，以明细中的请求为准。"
                         "平台逐项执行，某一项失败会继续执行其余各项。"
-                        "只有发起人能确认，60 分钟内有效。</font>"
+                        f"{_who(meta)}，60 分钟内有效。</font>"
                     ),
                     "text_size": "notation",
                 },
@@ -918,13 +950,17 @@ NO_DETAIL = (
 async def release(
     session: AsyncSession, cipher: Cipher, *, bot_id: uuid.UUID, task_id: int, send: bool
 ) -> bool:
-    """At the end of a turn: send the card of its batch, or drop it when the turn did not finish
-    normally. True when a card was queued."""
+    """At the end of a turn: send the card of its batch (one a work task writes to a test system
+    runs right away), or drop it when the turn did not finish normally. True when a card was
+    queued."""
     state = await confirm._batch(session, bot_id, task_id, kind=KIND)
     if state is None or state.status != "open" or state.state.get("sent"):
         return False
     if not send:
         state.status = "cancelled"
+        return False
+    if state.state.get("direct"):
+        await start(session, state)
         return False
     body = await card(session, cipher, state)
     if body is None:
@@ -969,7 +1005,7 @@ async def start(session: AsyncSession, state: InteractionState) -> None:
         "progress_at": now,
         "progress_done": 0,
     }
-    if int(meta["count"]) > TRIAL_OVER:
+    if int(meta["count"]) > TRIAL_OVER and not meta.get("direct"):
         meta["trial"] = TRIAL_ITEMS
     state.state = meta
     await _enqueue(session, state, 1)
@@ -1183,6 +1219,15 @@ async def checked(pctx: Context, state: InteractionState) -> tuple[Any, Any, dic
     # 确认的是「这个地址下的这个操作」：目录里的服务器前缀变了，请求就会发到别处。
     if "server" in meta and _server(system, loaded) != meta["server"]:
         raise Halt("业务系统的接口地址已经变化")
+    if meta.get("direct"):
+        # 没有人点过确认，执行前再看一遍：还是测试系统，任务也还在做。
+        from coreman.core.systems_catalog import work_writes
+
+        origin = await pctx.session.get(Task, int(meta["origin_task_id"]), populate_existing=True)
+        if not proxy.test_direct(system, op) or not await work_writes.direct(
+            pctx.session, origin, pctx.member.user.id
+        ):
+            raise Halt("这一批已经不能不经确认直接执行（系统不再是测试环境，或任务已经暂停、结束）")
     return system, loaded, op
 
 
@@ -1288,7 +1333,12 @@ async def run_chunk(
         await session.commit()
         seq = item.seq
         try:
-            result = await proxy.send(pctx, prepared, key=item.idempotency_key, prefix="confirmed_")
+            result = await proxy.send(
+                pctx,
+                prepared,
+                key=item.idempotency_key,
+                prefix=proxy.TEST_PREFIX if meta.get("direct") else "confirmed_",
+            )
         except Exception as exc:
             raise ItemCrashed(seq, type(exc).__name__) from exc
         if result.get("error") == "token_unavailable":
@@ -1786,7 +1836,7 @@ async def finish(
     }
     url = (
         None
-        if meta.get("brief")
+        if meta.get("brief") or meta.get("direct")
         else await _csv_link(
             session,
             f"{meta['operation_id']}-结果.csv",
@@ -1916,10 +1966,20 @@ async def finish(
             f"finished:{round_}",
             f"批量操作已结束，共 {total} 项：{tally(found)}。详情见上面的结果卡片。",
         )
-    note = [
-        f"用户已确认，平台按确认内容逐项执行了 {meta['system']}.{meta['operation_id']}，"
-        f"共 {total} 项：{tally(found)}。"
-    ]
+    direct = bool(meta.get("direct"))
+    how = (
+        "测试系统，没有请人确认，平台逐项执行了"
+        if direct
+        else f"用户已确认{meta.get('confirmed_by') or ''}，平台按确认内容逐项执行了"
+    )
+    note = [f"{how} {meta['system']}.{meta['operation_id']}，共 {total} 项：{tally(found)}。"]
+    if direct:
+        await _note_direct(session, cipher, locked, found)
+        if found["ok"] and str(meta["method"]).upper() == "POST":
+            note.append(
+                "整批的编号平台没有逐个记下来：这一批要是新建了以后要清理的数据，用 update_task 的 "
+                "created 写明是什么、编号范围，以后才清得掉。"
+            )
     if halted:
         note.append(f"中途停下：{halted}。剩下的没有执行。")
     elif stopped:
@@ -1941,9 +2001,36 @@ async def finish(
     note.append(
         "抽查读回几项关键字段核对后如实汇报。"
         if all_ok
+        else "没有成功和未执行的项先查清原因，能改好的改好后重新提交，做不了的在任务里写明。"
+        if direct
         else "没有成功和未执行的项不要自行重试，先告诉用户。"
     )
     return "\n".join(note)
+
+
+async def _note_direct(
+    session: AsyncSession, cipher: Cipher, state: InteractionState, found: Counter[str]
+) -> None:
+    """A batch that ran without a card: one line in the task's history."""
+    from coreman.core.systems_catalog import work_writes
+
+    meta = state.state
+    system = await session.get(BusinessSystem, meta["system"])
+    done = sum(found[status] for status in ("ok", *NOT_OK))
+    if system is None or not done:
+        return
+    await work_writes.noted(
+        session,
+        int(meta["origin_task_id"]),
+        system,
+        title=(_sealed(cipher, state).get("note") or {}).get("title") or _title(meta),
+        target=f"整批 {meta['count']} 项：{tally(found)}",
+        method=meta["method"],
+        url=None,
+        result={"ok": found["ok"] == done, "maybe_sent": bool(found["unknown"])},
+        count=done,
+        failed=done - found["ok"],
+    )
 
 
 async def _handled(session: AsyncSession, batch_id: uuid.UUID) -> int:

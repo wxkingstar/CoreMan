@@ -26,7 +26,9 @@ from coreman.runtime.worker.systems_write_cards import (
     _answerer,
     _clicker,
     _context,
+    _stood_in,
     _update,
+    runs_as,
     staged_by,
     taken,
 )
@@ -73,7 +75,7 @@ async def handle(
     staged = state.state
     if staged.get("origin_task_id") != origin.id or not staged.get("sent"):
         return "ignored"
-    clicked = await _clicker(session, origin, inbound, str(staged.get("chat_type")), ctx.cipher)
+    clicked = await _clicker(session, origin, inbound, staged, ctx.cipher)
     group = await writes.group_origin(session, origin)
     # 群承接模式：确认前群里有权限的人都能答；确认后这一批按确认人执行，停止、继续只认他。
     who = _answerer(staged, state.status, clicked, group, anyone_while=("open", "expired"))
@@ -146,18 +148,23 @@ async def handle(
         return "expired"
     if verb == "cancel":
         state.status = "cancelled"
+        by = await _stood_in(session, origin, staged, who[0], group, "取消")
         await _update(session, bot, inbound, "已取消，没有执行。")
-        await batch.resume(session, origin, state, "用户取消了这批写操作，都没有执行。不要重试。")
+        note = f"用户取消了这批写操作{by}，都没有执行。不要重试。"
+        await batch.resume(session, origin, state, note)
         return "systems_batch_cancelled"
     # 先落库再复查：复查会提交事务、放掉行锁，状态必须先离开「待确认」，之后的取消、过期、
     # 再点确认才都不会生效。进程在这之后没了的话，这一批不会执行，保留期满后留档、不能再开跑。
     state.status = "submitted"
     state.expires_at = now + confirm.KEEP
-    if str(who[0]) != staged.get("user_id"):
+    actor = runs_as(staged, who[0], group)
+    if by := await _stood_in(session, origin, staged, who[0], group, "确认"):
+        state.state = {**staged, "confirmed_by": by}
+    elif str(actor) != staged.get("user_id"):
         # 群承接模式由群里的人确认：之后各段都按确认人的身份执行。
-        state.state = {**staged, "user_id": str(who[0])}
+        state.state = {**staged, "user_id": str(actor)}
     await session.commit()
-    user = await session.get(User, who[0])
+    user = await session.get(User, actor)
     # 用暂存这一批的员工的授权；卡是调度员代发的也一样。
     pctx = (
         await _context(session, ctx, owner, origin, user)
@@ -269,6 +276,10 @@ class SystemsBatchRunHandler:
                 await session.commit()
                 ctx.log.info("systems_batch_chunk", outcome=outcome)
                 return
+            if outcome == batch.PAUSE_FAILURES and meta.get("direct"):
+                # 没有卡片可以问要不要继续：停在这里，把原因交回 AI 员工。
+                halted = f"连续 {batch.FAIL_STREAK} 项没有成功"
+                outcome = batch.DONE
             if outcome in (batch.PAUSE_TRIAL, batch.PAUSE_FAILURES):
                 await batch.pause(session, ctx.cipher, state, outcome, chunk=chunk)
             elif outcome == batch.DONE:
