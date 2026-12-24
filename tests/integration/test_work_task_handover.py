@@ -18,6 +18,7 @@ from tests.integration.test_work_task_group_create import BASE, _person
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_nudges import _progress_card_sent
 from tests.integration.test_work_task_patrol import _finish_runs, _use
+from tests.integration.test_work_task_reach import _dispatcher, _events, _fail, _tick
 
 
 async def _ask(db_session, row, lead, turn, person, question="退货口径按哪个？") -> WorkTask:
@@ -315,6 +316,34 @@ async def test_the_holder_hears_about_results_either_way(db_session, monkeypatch
     )
     text = str(told.payload["card"])
     assert question.code in text and ("交给 AI 接着做" in text) is resumable
+
+
+async def test_a_result_he_cannot_receive_is_sent_by_someone_who_can(db_session, monkeypatch):
+    """牵头的员工私聊不到负责的人：结果通知换调度员补发，还不行就在经过里写明、告诉提出人。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    other = await _dispatcher(db_session, "小通")
+    question = await _ask(db_session, row, lead, turn, alice)
+    await _hand_over(db_session, row, alice, bob, mode="whole", children="keep")
+    await db_session.refresh(question)
+    await _answer(db_session, question, alice, question.ask["options"][0]["key"])
+
+    async def told() -> list[OutboxItem]:
+        found = await db_session.scalars(
+            select(OutboxItem)
+            .where(OutboxItem.dedupe_key.like(f"work-task:{row.id}:child:%"))
+            .order_by(OutboxItem.id)
+        )
+        return list(found)
+
+    (first,) = await told()
+    await _fail(db_session, first)
+    await _tick(db_session)
+    _, again = await told()
+    assert again.bot_id == other.id and again.payload["card"] == first.payload["card"]
+    await _fail(db_session, again)
+    await _tick(db_session)
+    (event,) = await _events(db_session, row)
+    assert "bob没收到这张卡" in event.human_text and event.agent_detail["told"] == "owner"
 
 
 async def test_what_he_answered_himself_is_not_reported_to_him(db_session, monkeypatch):

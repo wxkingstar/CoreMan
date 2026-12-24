@@ -51,6 +51,7 @@ from coreman.core.db.models import (
     WORK_TASK_OPEN,
     BusinessSystem,
     CredentialRequest,
+    OutboxItem,
     RepoGate,
     User,
     WorkTask,
@@ -1951,18 +1952,21 @@ async def _ask_token(
     session: AsyncSession, row: WorkTask, job: _Job, *, base_url: str
 ) -> Later | Failed:
     from coreman.core.personal_credentials import service as credentials
-    from coreman.core.work_tasks import cards
+    from coreman.core.work_tasks import cards, reach
 
     waiting, word = job.waiting, WORDS[job.action]
+    asked, lost = int(waiting.get("asked") or 0), ""
     if waiting.get("request_id"):
         open_one = await session.get(
             CredentialRequest, uuid.UUID(str(waiting["request_id"])), populate_existing=True
         )
-        if open_one is not None and open_one.status == "open":
+        if open_one is not None and (lost := await _form_lost(session, open_one)):
+            # 他没收到：这份作废，换发得到他的员工再发，不算请他填过一次。
+            open_one.status, asked = "expired", asked - 1
+        elif open_one is not None and open_one.status == "open":
             # 又试了一次还是不行：接着等那份表单，不再发一份。
             waiting.update(state="token", memo={}, token_since=job.at.isoformat())
             return Later(TOKEN_POLL, _token_line(job))
-    asked = int(waiting.get("asked") or 0)
     if asked >= TOKEN_ASKS_MAX:
         return Failed(
             f"{job.who}填的 GitHub 令牌没有权限，没有{word}：换一份有 repo、workflow 权限的",
@@ -1970,6 +1974,10 @@ async def _ask_token(
         )
     user = await session.get(User, job.user_id)
     bot = await cards.sender(session, row, to=user.id if user is not None else None)
+    pid = await feishu_user_id(session, user.id) if user is not None else None
+    stuck = lost and not lost.startswith(reach.NOT_VISIBLE)
+    if bot is not None and pid and (stuck or await reach.unreached(session, bot.id, pid)):
+        bot = None  # 谁都私聊不到他，或重试完了还是发不出去：马上说清，让他自己去存
     purpose = (
         "你存的令牌没有权限或已经失效：换一份，或在 GitHub 上给它补好权限，平台会自动再试。"
         if job.gh.armed
@@ -1998,6 +2006,15 @@ async def _ask_token(
     return Later(TOKEN_POLL, _token_line(job))
 
 
+async def _form_lost(session: AsyncSession, request: CredentialRequest) -> str:
+    """请他填令牌的表单还开着，但私聊没发出去：为什么（多半是发表单的员工对他不可见）；发出去了、
+    还在发的是空。"""
+    if request.status != "open" or request.request_outbox_id is None:
+        return ""
+    item = await session.get(OutboxItem, request.request_outbox_id, populate_existing=True)
+    return (item.last_error or "failed") if item is not None and item.status == "failed" else ""
+
+
 def _token_line(job: _Job) -> str:
     return f"等{job.who}填 GitHub 令牌（表单已私信），填好平台接着{WORDS[job.action]}"
 
@@ -2016,6 +2033,8 @@ async def _filled(
         waiting["state"] = "queued"
         waiting["human_text"] = _doing(job.who, waiting["steps"])
         return None
+    if request is not None and await _form_lost(session, request):
+        return NeedToken()
     if status == "open":
         if "probe" in job.fresh:
             return None
@@ -2445,6 +2464,20 @@ async def asked(session: AsyncSession, row: WorkTask) -> bool:
         .limit(1)
     )
     return found is not None
+
+
+async def ended(session: AsyncSession, row: WorkTask) -> bool:
+    """这件点过同意，平台去做、已经有了结果（成没成都算）。"""
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == "ship",
+            WorkTaskEvent.agent_detail.has_key("ok"),
+        )
+        .limit(1)
+    )
+    return row.status == "done" and found is not None
 
 
 async def tell_dropped(

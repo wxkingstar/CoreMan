@@ -208,7 +208,10 @@ async def _remind(
             kind="send",
             dedupe_key=f"work-task:{row.id}:{key}:{row.due_at.isoformat() if row.due_at else ''}",
             target={"user_id": pid},
-            payload={"card": due_card(row, to, names, base, now), **reach.mark([row], to)},
+            payload={
+                "card": due_card(row, to, names, base, now),
+                **reach.mark([row], to, remind=True),
+            },
         )
     add_event(session, row, kind=key, actor_type="system", actor_id=None, human_text=line)
 

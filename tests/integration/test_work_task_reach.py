@@ -322,6 +322,8 @@ async def test_the_morning_digest_falls_back_too(db_session, monkeypatch: pytest
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     carol = await _person(db_session, "carol")
     question = await _ask(db_session, row, lead, turn, carol)
+    # 这件事不在群里：他只有私聊看得到。
+    row.chat_id = None
     other = await _dispatcher(db_session, "小通")
     db_session.add(Setting(key=cards.NOTIFIER_SETTING, value=str(other.id)))
     await waiting_digest.tick(db_session, TEN, BASE)
@@ -336,6 +338,31 @@ async def test_the_morning_digest_falls_back_too(db_session, monkeypatch: pytest
     await _fail(db_session, again)
     await _tick(db_session)
     assert len(await _events(db_session, question)) == 1
+
+
+@pytest.mark.parametrize("by", ["digest", "due"])
+async def test_a_reminder_he_missed_does_not_say_he_cannot_see_the_group_card(
+    db_session, monkeypatch: pytest.MonkeyPatch, by: str
+):
+    """问题画在群里的进展卡上，他在群里看得到、点得了：只是汇总、截止提醒私聊发不到，不说他没收到，
+    也不叫醒牵头的调度员换人。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    question = await _ask(db_session, row, lead, turn, bob)
+    row.status, row.waiting_on = "waiting", {"kind": "task", "codes": [question.code]}
+    await db_session.commit()
+    assert await progress.shows_ask(db_session, question, bob.id)
+    if by == "digest":
+        await waiting_digest.tick(db_session, TEN, BASE)
+    else:
+        question.due_at = utcnow() + timedelta(hours=1)
+        await due._remind(db_session, question, "明天到期", "due_soon", BASE, utcnow())
+    await db_session.commit()
+    (item,) = [i for i in await _sends(db_session, "bob") if reach.MARK in i.payload]
+    before = set(await db_session.scalars(select(Task.id)))
+    await _fail(db_session, item)
+    assert await _tick(db_session) == 1
+    assert not await _events(db_session, question)
+    assert set(await db_session.scalars(select(Task.id))) == before
 
 
 async def test_parking_from_the_resent_digest_still_works(
@@ -417,6 +444,42 @@ async def test_a_held_parent_only_gets_a_line_in_its_story(db_session, monkeypat
     assert await woken() == [] and row.ask == ask
     history = await work._history(db_session, row)
     assert history is not None and "carol没收到这张卡" in history and question.code in history
+
+
+@pytest.mark.parametrize("holder", ["bob", "carol"])
+async def test_the_person_in_charge_is_told_when_there_is_no_ai_above(
+    db_session, monkeypatch, holder: str
+):
+    """整件事已经转交给人负责：没有上级 AI，告诉负责的人；没收到的就是他自己时，告诉提出人。经过里
+    记的是真的告诉了谁。"""
+    row, (question,), woken = await _unseen(db_session, monkeypatch, "问一")
+    row.assignee_bot_id = None
+    row.assignee_user_id = await db_session.scalar(
+        select(User.id).where(User.display_name == holder)
+    )
+    row.status, row.waiting_on = "in_progress", None
+    await db_session.commit()
+    already = len(await _sends(db_session, "bob")), len(await _sends(db_session, "alice"))
+    assert await _tick(db_session) == 1
+    told = "bob" if holder == "bob" else "alice"
+    sent = await _sends(db_session, told)
+    assert len(sent) == already[told == "alice"] + 1
+    assert "carol没收到这张卡" in str(sent[-1].payload["card"])
+    (event,) = await _events(db_session, question)
+    assert event.agent_detail["told"] == "holder" and await woken() == []
+
+
+async def test_nobody_told_is_not_recorded_as_told(db_session):
+    """自己派给自己的：没有别人可告诉，不记成说过了；同样的话也不反复记。"""
+    _, _, alice, bob, row = await _asked(db_session, dispatcher=False)
+    row.requester_user_id = bob.id
+    (first,) = await _sends(db_session, "bob")
+    await _fail(db_session, first)
+    await _tick(db_session)
+    (event,) = await _events(db_session, row)
+    assert event.agent_detail["told"] == ""
+    await reach.record(db_session, row, bob, "bob没收到这张卡", BASE)
+    assert len(await _events(db_session, row)) == 1
 
 
 async def test_only_recent_failures_decide_who_sends(db_session):

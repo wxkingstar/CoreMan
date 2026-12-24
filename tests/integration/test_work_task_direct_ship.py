@@ -265,3 +265,35 @@ async def test_who_closes_it_himself_is_not_told_again(db_session, monkeypatch: 
         db_session, case.row, actor_type="human", actor_id=str(case.bob.id), base_url=BASE
     )
     assert "没做的不做了" in done.line("关掉了") and await _told(db_session) == []
+
+
+# ---- 整件事转给点同意的那个人 ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("ok", [True, False])
+async def test_the_one_who_clicked_hears_how_it_went_when_he_is_in_charge(
+    db_session, monkeypatch: pytest.MonkeyPatch, ok: bool
+):
+    """他点了同意，整件事又转给了他：没有 AI 员工接着推，合并、发布成没成都要告诉他。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.ask(MERGE_CARD)
+    await _click(db_session, question, case.bob, "ship_ok")
+    to = Assignee("human", case.bob.id)
+    await handover.hand_over(
+        db_session, case.row, case.alice, to, mode="whole", children="keep", base_url=BASE
+    )
+    await db_session.commit()
+    if ok:
+        await _done(case)
+    else:
+        case.github.pushes = [_push()]
+        await case.tick()
+        case.github.finish(42, "failure")
+        await case.tick(20)
+    await db_session.refresh(question)
+    assert question.status == "done"
+    (told,) = await db_session.scalars(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{case.row.id}:child:%"))
+    )
+    assert told.target == {"user_id": "ou_bob"}
+    assert question.code in str(told.payload["card"])

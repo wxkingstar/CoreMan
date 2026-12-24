@@ -23,7 +23,7 @@ from coreman.core.bus import tasks as bus
 from coreman.core.chat import background_runs
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask
-from coreman.core.work_tasks import cards, cascade, delivery, flow, gate, service, ship, view
+from coreman.core.work_tasks import cards, cascade, delivery, flow, gate, reach, service, ship, view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, human_event, name_of
 
 CARD = "card"
@@ -272,15 +272,13 @@ async def tell_holder(
     session: AsyncSession, parent: WorkTask, child: WorkTask, base_url: str
 ) -> None:
     """整件事已经由人负责、还在继续的子任务有了结果：私聊告诉他，能交回 AI 员工的
-    带「交给 AI 接着做」。他自己答的、自己做完的不用再告诉他。"""
-    if (
-        not base_url
-        or parent.assignee_user_id is None
-        or parent.assignee_user_id == child.assignee_user_id
-        or parent.status not in service.HELD
-    ):
+    带「交给 AI 接着做」。他自己答的、自己做完的不用再告诉他；他点了同意、平台去合并发布的，
+    做没做成他不知道，照样告诉他。"""
+    if not base_url or parent.assignee_user_id is None or parent.status not in service.HELD:
         return
-    bot = await cards.sender(session, parent)
+    if parent.assignee_user_id == child.assignee_user_id and not await ship.ended(session, child):
+        return
+    bot = await cards.sender(session, parent, to=parent.assignee_user_id)
     pid = await feishu_user_id(session, parent.assignee_user_id)
     if bot is None or not pid:
         return
@@ -296,5 +294,8 @@ async def tell_holder(
         kind="send",
         dedupe_key=f"work-task:{parent.id}:child:{child.id}:{child.status}:{mark.isoformat()}",
         target={"user_id": pid},
-        payload={"card": cards.child_card(parent, child, said, base_url)},
+        payload={
+            "card": cards.child_card(parent, child, said, base_url),
+            **reach.mark([parent], parent.assignee_user_id),
+        },
     )

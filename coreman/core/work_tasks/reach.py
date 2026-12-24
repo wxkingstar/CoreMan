@@ -5,7 +5,8 @@
 
 - 用这件事牵头的调度员、没有就用默认的调度员，把同一张卡补发一次。按钮回调和之后更新卡片都按
   发出它的员工走，不用另外处理。
-- 补发也不行：在经过里记一条谁没收到、为什么，并告诉派活的人；AI 员工派的交给它的上级 AI。
+- 补发也不行：在经过里记一条谁没收到、为什么，并告诉派活的人；AI 员工派的交给它的上级 AI，
+  整件事已经由人负责的告诉那个人。
   同一件事同一个人只说一次。
 
 只认「对他不可见」这一种原因；网络、限流照旧由出站箱自己重试。没有记号的旧记录不管。
@@ -45,7 +46,7 @@ from coreman.core.work_tasks.service import (
 )
 
 NOTIFIER_SETTING = "work_task_notifier_bot_id"
-# 出站记录里的记号：{tasks, user_id, ask_id, tell}；补发的那条带 resent，处理过的带 done。
+# 出站记录里的记号：{tasks, user_id, ask_id, tell, remind}；补发的那条带 resent，处理过的带 done。
 MARK = "_reach"
 # 补发那条的幂等键后缀：同一张卡只补一次。
 RESENT = ":resent"
@@ -65,16 +66,23 @@ class _Busy(Exception):
 
 
 def mark(
-    rows: Iterable[WorkTask], user_id: uuid.UUID, *, ask_id: str = "", tell: bool = True
+    rows: Iterable[WorkTask],
+    user_id: uuid.UUID,
+    *,
+    ask_id: str = "",
+    tell: bool = True,
+    remind: bool = False,
 ) -> dict[str, Any]:
     """发任务卡时放进出站内容里的记号。`ask_id`：这张卡问的是哪个问题，答过了就不再补发。
-    `tell`：补发也不行时要不要告诉派活的人（完成、取消这类只是知会的不用）。"""
+    `tell`：补发也不行时要不要告诉派活的人（完成、取消这类只是知会的不用）。
+    `remind`：只是催一下的（每日汇总、截止提醒），群里的进展卡上看得到的那几件没送到也不要紧。"""
     return {
         MARK: {
             "tasks": [row.id for row in rows],
             "user_id": str(user_id),
             **({"ask_id": ask_id} if ask_id else {}),
             **({"tell": True} if tell else {}),
+            **({"remind": True} if remind else {}),
         }
     }
 
@@ -172,6 +180,8 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
 
 
 async def _settle(session: AsyncSession, item: OutboxItem, base_url: str) -> None:
+    from coreman.core.work_tasks import progress
+
     marker = dict(item.payload[MARK])
     item.payload = {**item.payload, MARK: {**marker, "done": True}}
     user = await session.get(User, uuid.UUID(str(marker["user_id"])))
@@ -204,6 +214,9 @@ async def _settle(session: AsyncSession, item: OutboxItem, base_url: str) -> Non
     names = [str(marker.get("resent") or ""), tried.name if tried else ""]
     line = clip(f"{name_of(user)}没收到这张卡：{_reason([n for n in names if n])}")
     for row in rows:
+        if marker.get("remind") and await progress.shows_ask(session, row, user.id):
+            # 他在群里看得到、点得了：说他没收到，牵头的 AI 员工会白白换人。
+            continue
         await record(session, row, user, line, base_url, tell=bool(marker.get("tell")))
 
 
@@ -242,19 +255,32 @@ async def record(
     seen = await session.scalar(
         select(WorkTaskEvent.id).where(WorkTaskEvent.work_task_id == row.id, *about).limit(1)
     )
-    whom = "ai" if bot_subtask(row) else "owner"
+    parent = await session.get(WorkTask, row.parent_id) if bot_subtask(row) else None
+    whom, owner = "owner", None
+    if parent is None:
+        owner = await owner_of(session, row)
+    elif parent.assignee_bot_id is not None:
+        whom = "ai"
+    else:
+        # 整件事已经转交给人负责：没有上级 AI 可以换人，告诉负责的人；没收到的就是他时找提出人。
+        whom, owner = "holder", await _holder(session, parent, user)
     top = row.root_id or row.id
     family = select(WorkTask.id).where(or_(WorkTask.id == top, WorkTask.root_id == top))
     told = await session.scalar(
         select(WorkTaskEvent.id)
         .where(
-            WorkTaskEvent.work_task_id.in_(family if whom == "owner" else [row.id]),
+            WorkTaskEvent.work_task_id.in_([row.id] if whom == "ai" else family),
             *about,
             WorkTaskEvent.agent_detail["told"].astext == whom,
         )
         .limit(1)
     )
     tell = tell and told is None and not (always and whom == "ai")
+    if tell and whom == "ai":
+        tell = await _tell_ai(session, row, line)
+    elif tell:
+        tell = await _tell_owner(session, row, user, owner, line, base_url)
+    # 没有真的告诉到人的不能记成说过了：下次还要再说。
     if seen is not None and not tell and not always:
         return
     add_event(
@@ -266,26 +292,31 @@ async def record(
         human_text=line,
         detail={"user_id": str(user.id), "told": whom if tell else ""},
     )
-    if not tell:
-        return
-    if whom == "ai":
-        await _tell_ai(session, row, line)
-    else:
-        await _tell_owner(session, row, user, line, base_url)
+
+
+async def _holder(session: AsyncSession, parent: WorkTask, user: User) -> User | None:
+    held = (
+        await session.get(User, parent.assignee_user_id)
+        if parent.assignee_user_id and parent.assignee_user_id != user.id
+        else None
+    )
+    if held is not None and held.status == "active":
+        return held
+    return await owner_of(session, parent)
 
 
 async def _tell_owner(
-    session: AsyncSession, row: WorkTask, user: User, line: str, base_url: str
-) -> None:
+    session: AsyncSession, row: WorkTask, user: User, owner: User | None, line: str, base_url: str
+) -> bool:
+    """私聊告诉派活的人（整件事由人负责的，是负责的人）；没有人可告诉返回 False。"""
     from coreman.core.work_tasks import cards
 
-    owner = await owner_of(session, row)
     pid = await feishu_user_id(session, owner.id) if owner is not None else None
     if owner is None or owner.id == user.id or not pid:
-        return
+        return False
     bot = await cards.sender(session, row, origin_first=True, to=owner.id)
     if bot is None:
-        return
+        return False
     text = f"{line}。请换个人做，或请管理员把他加进这几个员工的飞书可用范围后再发一次。"
     # 这一条不带记号：发不到就算了，不再为它补发、再告诉别人。
     await outbox.add(
@@ -297,10 +328,11 @@ async def _tell_owner(
         target={"user_id": pid},
         payload={"card": cards.result_card(row, text, base_url)},
     )
+    return True
 
 
-async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> None:
-    """AI 员工派出去的：交回在等它的上级 AI，由它换人或另想办法。
+async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> bool:
+    """AI 员工派出去的：交回在等它的上级 AI，由它换人或另想办法；没有上级可说的返回 False。
 
     它暂停着、自己有卡在等人（叫醒会冲掉那张卡）、或交不回去时不叫醒，只记进它的经过，
     下一轮看得到。"""
@@ -309,7 +341,7 @@ async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> None:
     parent = await session.get(WorkTask, row.parent_id, with_for_update=True)
     root = await session.get(WorkTask, row.root_id) if row.root_id else parent
     if parent is None or parent.assignee_bot_id is None or parent.status not in WORK_TASK_OPEN:
-        return
+        return False
     paused = progress.is_paused(parent) or (root is not None and progress.is_paused(root))
     if (
         not paused
@@ -319,7 +351,7 @@ async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> None:
         raise _Busy
     bot = await session.get(Bot, parent.assignee_bot_id)
     if bot is None:
-        return
+        return False
     asked = str((row.ask or {}).get("question") or row.title)
     note = (
         f"子任务 {row.code}「{row.title}」：{line}。卡上写的是：{clip(asked, 200)}\n"
@@ -339,7 +371,7 @@ async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> None:
                     silent=parent.requester_bot_id is not None or progress.group_root(parent),
                     wake=True,
                 )
-            return
+            return True
         except WorkTaskError as exc:
             log.info("work_task_card_unreached_not_woken", code=parent.code, reason=exc.message)
     add_event(
@@ -351,3 +383,4 @@ async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> None:
         human_text=f"{row.code}：{line}",
         detail={"note": note},
     )
+    return True
