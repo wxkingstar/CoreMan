@@ -158,6 +158,24 @@ describe('WorkTaskAsk', () => {
     confirm.mockRestore()
   })
 
+  it('先让他确认的是点了就结束的那几个：要验收的「已完成」不拦，「通过」要拦', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
+    const running = [{ code: 'T-9', title: '补图' }]
+    vi.mocked(workTasks.answer).mockClear()
+    const handed = mountIt({ ask: ask({ ...mine, closes: [] }), running })
+    await handed.get('[data-test="ask-option-done"]').trigger('click')
+    await flushPromises()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(workTasks.answer).toHaveBeenCalledTimes(1)
+    const options = [{ key: 'pass', label: '通过' }, { key: 'reject', label: '退回' }]
+    const review = mountIt({ ask: ask({ ...mine, kind: 'review', options, closes: ['pass', 'pass_only'] }), running })
+    await review.get('[data-test="ask-option-pass"]').trigger('click')
+    await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('T-9 补图')
+    expect(workTasks.answer).toHaveBeenCalledTimes(1)
+    confirm.mockRestore()
+  })
+
   it('他自己做的列出方案，AI 卡住的写明要他做什么、去哪做', () => {
     const own = mountIt({ compact: true, ask: ask({ ...mine, doing: { action: '更新 12 条记录', verify: '再查一遍' } }) })
     expect(own.get('[data-test="ask-proposal"]').text()).toBe('做什么更新 12 条记录怎么核对再查一遍')

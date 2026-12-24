@@ -50,7 +50,9 @@ async def test_additive_changes_to_a_test_database_need_no_question(db_session) 
     lead, helper, alice, root, child = await _with_child(db_session)
     sub = await _note(db_session, child, helper, alice.id)
     own = await _note(db_session, root, lead, alice.id)
-    for text in (sub, own):
+    # 牵头的规则里有全文，本轮块只指过去，不再抄一遍。
+    assert "照「牵头一件事」的规则" in own and trial_env.CLEAN_RULE not in own
+    for text in (sub, dispatch.LEAD_POLICY):
         assert "只加新表、新字段（可空或有默认值）、不影响旧数据的，直接做" in text
         assert "删字段、改类型、改已有数据" in text and "加唯一限制的先问" in text
         assert "和正式环境共用的库按正式库处理" in text and "先查清楚" in text
@@ -58,7 +60,7 @@ async def test_additive_changes_to_a_test_database_need_no_question(db_session) 
         assert "改表结构或改已有数据时，才先问" not in text
     # 子任务交回上级统一问，不直接问人；牵头的带上背景问。
     assert "交回上级" in sub and "不要直接问人" in sub
-    assert "带上背景" in own and "不要直接问人" not in own
+    assert "带上背景" in dispatch.LEAD_POLICY and "不要直接问人" not in own
 
 
 async def test_work_without_a_dispatcher_follows_the_same_rule(db_session) -> None:
@@ -209,7 +211,7 @@ async def test_earlier_batches_records_still_count(db_session) -> None:
 async def test_nothing_made_says_so_plainly(db_session) -> None:
     lead, _, alice, root = await _setup(db_session)
     text = await _note(db_session, root, lead, alice.id)
-    assert "查不到创建记录的留着" in text and trial_env.MADE_HEAD not in text
+    assert "测试数据怎么清照「牵头一件事」的规则" in text and trial_env.MADE_HEAD not in text
 
 
 # ---- 清理的问题不拦交付 ----------------------------------------------------------------------

@@ -98,7 +98,7 @@ async def test_card_says_the_day_then_reminds_once_then_passes(db_session):
     (card,) = await _progress_items(db_session, root)
     assert any("还没人验收就自动通过" in text for text in _blocks(card))
     await _mark_sent(db_session, card, "om_card")
-    start = datetime.fromisoformat(root.ask["auto_pass_at"]) - service.AUTO_PASS_AFTER
+    start = datetime.fromisoformat(root.ask[service.PASS_AT]) - service.AUTO_PASS_AFTER
 
     assert await _tick(db_session, start + DAY) == 0
     # 前一天提醒一次，回复在进展卡下面、@ 验收人。
@@ -136,7 +136,7 @@ async def test_private_review_is_reminded_and_its_card_follows(db_session):
     )
     assert "还没人验收就自动通过" in str(sent.payload["card"])
     await _mark_sent(db_session, sent, "om_dm")
-    await _tick(db_session, datetime.fromisoformat(root.ask["auto_pass_at"]) - DAY / 2)
+    await _tick(db_session, datetime.fromisoformat(root.ask[service.PASS_AT]) - DAY / 2)
     [told] = await _reminders(db_session)
     assert told.target == {"user_id": "ou_bob"}
     # PR 读不到当没合并：原来那张卡改成写明为什么先不自动通过。
@@ -169,7 +169,7 @@ async def test_auto_pass_is_not_acceptance_nor_approval(db_session):
     service.to_review(step, "页面改好了")
     await db_session.commit()
     before = dict(root.delivery)
-    at = datetime.fromisoformat(step.ask["auto_pass_at"])
+    at = datetime.fromisoformat(step.ask[service.PASS_AT])
     await _tick(db_session, at - DAY)
     await _tick(db_session, at + timedelta(minutes=1))
     assert step.status == "done"
@@ -188,7 +188,7 @@ async def test_open_or_unreadable_pr_holds_it_back(db_session, github, state):
     github[PR] = state
     lead, alice, root = await _review(db_session, f"改好了 {PR}")
     await _mark_sent(db_session, (await _progress_items(db_session, root))[0], "om_card")
-    at = datetime.fromisoformat(root.ask["auto_pass_at"])
+    at = datetime.fromisoformat(root.ask[service.PASS_AT])
     await _tick(db_session, at - DAY)
     await _tick(db_session, at + timedelta(minutes=1))
     assert root.status == "review" and root.ask["held"] == "PR #7 还没合并或关闭"
@@ -201,7 +201,7 @@ async def test_open_or_unreadable_pr_holds_it_back(db_session, github, state):
     now = at + 2 * DAY + timedelta(minutes=5)
     await _tick(db_session, now)
     assert root.status == "review" and not root.ask["held"]
-    assert datetime.fromisoformat(root.ask["auto_pass_at"]) == now + DAY
+    assert datetime.fromisoformat(root.ask[service.PASS_AT]) == now + DAY
     said = (await _reminders(db_session))[1:]
     assert len(said) == 1 and "还没人验收就自动通过" in said[0].payload["markdown"]
     await _tick(db_session, now + DAY)
@@ -296,7 +296,7 @@ async def test_paused_goal_is_not_nagged_about(db_session):
     service.to_review(step, "页面改好了")
     root.status, root.ask, root.waiting_on = "waiting", None, {"kind": "paused"}
     await db_session.commit()
-    at = datetime.fromisoformat(step.ask["auto_pass_at"])
+    at = datetime.fromisoformat(step.ask[service.PASS_AT])
     await _tick(db_session, at - DAY)
     await _tick(db_session, at + timedelta(minutes=1))
     assert (
@@ -363,7 +363,7 @@ async def test_one_row_is_not_locked_while_reading_for_the_next(db_session, monk
 
     monkeypatch.setattr(review_pass, "blocked", blocked)
     monkeypatch.setattr(type(db_session), "commit", committed)
-    await _tick(db_session, datetime.fromisoformat(root.ask["auto_pass_at"]) - DAY / 2)
+    await _tick(db_session, datetime.fromisoformat(root.ask[service.PASS_AT]) - DAY / 2)
     assert open_changes == [False, False]
 
 
@@ -380,11 +380,11 @@ async def test_what_a_person_delivered_never_passes_itself(db_session):
     await service.answer(db_session, row, bob, ask_id=row.ask["id"], option=service.DONE)
     root.status, root.ask = "done", None
     await db_session.commit()
-    assert row.status == "review" and "auto_pass_at" not in row.ask
+    assert row.status == "review" and service.PASS_AT not in row.ask
     assert "自动通过" not in str(cards.ask_card(row, row.ask, BASE))
     for days in (0, 3, 30):
         assert await _tick(db_session, datetime.now(UTC) + days * DAY) == 0
-    assert row.status == "review" and "auto_pass_at" not in row.ask
+    assert row.status == "review" and service.PASS_AT not in row.ask
 
 
 @pytest.mark.parametrize("dated", [False, True])
@@ -394,12 +394,13 @@ async def test_reviews_from_before_count_from_now(db_session, dated: bool):
     (card,) = await _progress_items(db_session, root)
     await _mark_sent(db_session, card, "om_card")
     now = datetime.now(UTC)
-    old = {k: v for k, v in root.ask.items() if k not in ("auto_pass_at", "reminded")}
+    old = {k: v for k, v in root.ask.items() if k not in (service.PASS_AT, "reminded")}
     root.ask = {**old, **({"auto_pass_at": (now - DAY).isoformat()} if dated else {})}
     await db_session.commit()
     assert await _tick(db_session, now) == 0
     assert root.status == "review"
-    assert datetime.fromisoformat(root.ask["auto_pass_at"]) == now + service.AUTO_PASS_AFTER
+    assert datetime.fromisoformat(root.ask[service.PASS_AT]) == now + service.AUTO_PASS_AFTER
+    assert "auto_pass_at" not in root.ask  # 退回旧版也不会按旧日期直接通过
     await _tick(db_session, now + 2 * DAY + timedelta(minutes=1))
     assert root.status == "review" and len(await _reminders(db_session)) == 1
     await _tick(db_session, now + 3 * DAY + timedelta(minutes=2))
@@ -409,7 +410,7 @@ async def test_reviews_from_before_count_from_now(db_session, dated: bool):
 async def test_a_late_reminder_still_leaves_a_day(db_session):
     """平台停了几天：先提醒，再留一天，不会没提醒就通过。"""
     lead, alice, root = await _review(db_session)
-    late = datetime.fromisoformat(root.ask["auto_pass_at"]) + 2 * DAY
+    late = datetime.fromisoformat(root.ask[service.PASS_AT]) + 2 * DAY
     await _tick(db_session, late)
     assert root.status == "review"
-    assert datetime.fromisoformat(root.ask["auto_pass_at"]) == late + DAY
+    assert datetime.fromisoformat(root.ask[service.PASS_AT]) == late + DAY

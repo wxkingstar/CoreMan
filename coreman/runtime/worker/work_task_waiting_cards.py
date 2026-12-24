@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox
 from coreman.core.db.models import Bot, InboundEvent, User, WorkTask
-from coreman.core.work_tasks import execute, flow, progress, service, waiting_digest
+from coreman.core.work_tasks import execute, flow, progress, review_pass, service, waiting_digest
 from coreman.core.work_tasks.service import human_event, name_of
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.work_task_cards import clicker
@@ -86,7 +86,9 @@ async def handle(
         result = "not_allowed"
     elif item is not None and item.root.status == "review":
         item.row.ask = {**(item.row.ask or {}), "parked": True}
-        human_event(session, item.row, user, "comment", f"{name_of(user)}先放着，不再每天提醒验收")
+        said = f"{name_of(user)}先放着：不再提醒验收，也不自动通过"
+        human_event(session, item.row, user, "comment", said)
+        await review_pass.redraw(session, item.row, ctx.public_base_url)
         result = "work_task_parked"
     elif item is not None:
         await pause(session, item.root, user, reason="有人在汇总卡上点了先放着")

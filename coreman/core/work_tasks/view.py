@@ -22,7 +22,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import aftercare, approval, progress, service
+from coreman.core.work_tasks import aftercare, approval, progress, review_pass, service
 
 
 async def names_of(
@@ -128,13 +128,14 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "steps": ask.get("steps"),
         # 点「通过」会一起开工的；哪天自动通过、为什么先不自动通过（见 review_pass）。
         "follow": ask.get("follow") or [],
-        "auto_pass_at": ask.get("auto_pass_at"),
-        "held": ask.get("held") or "",
+        "auto_pass_at": ask.get(service.PASS_AT),
+        "held": review_pass.PARKED if ask.get("parked") else ask.get("held") or "",
         "merge": ask.get("merge"),
         "release": ask.get("release"),
         "acceptance": ask.get("acceptance") is not None,
         "notice": service.is_notice(row),
         "options": service.options_of(row, ask),
+        "closes": service.closing(row, ask),
         # 选了要再选交给谁的选项。
         "needs_assignee": sorted(service.NEEDS_ASSIGNEE),
         "other_label": service.other_label(row, ask),
@@ -142,7 +143,7 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "said": ask.get("said") or "",
         "noted": ask.get("noted") or "",
         "items": ask.get("items") or [],
-        "other": bool(ask.get("other")),
+        "other": service.takes_words(row, ask),
         "needs_text": sorted(service.NEEDS_TEXT),
         "mine": viewer is not None and str(viewer.id) == ask.get("to_user_id"),
         "can_answer": viewer is not None and service.can_answer(row, viewer),

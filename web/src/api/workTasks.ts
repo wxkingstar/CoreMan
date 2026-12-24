@@ -124,6 +124,8 @@ export interface WorkTaskAsk {
   /** 点「通过」会一起开工的事；AI 员工交付的到什么时候自动通过，`held` 是为什么先不自动通过。 */
   follow?: { code: string; to_name: string; text: string }[]
   auto_pass_at?: string | null; held?: string
+  /** 点了这几个选项这件事就结束、下面没结束的一并取消。 */
+  closes?: string[]
   /** 验收卡：选项是「验收通过」，不通过的写哪里有问题。 */
   acceptance?: boolean
   /** 调度员先定下、不等人答的：每条默认是它定的那样，还能改。 */

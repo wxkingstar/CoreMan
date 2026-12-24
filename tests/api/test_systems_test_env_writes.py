@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import (
+    Bot,
     BotSystemGrant,
     BusinessSystem,
     InboundEvent,
@@ -25,7 +26,7 @@ from coreman.core.systems_catalog import batch as systems_batch
 from coreman.core.systems_catalog import confirm, proxy, work_writes
 from coreman.core.timeutils import utcnow
 from coreman.core.wecom.messages import InboundMessage, Sender
-from coreman.core.work_tasks import trial_env
+from coreman.core.work_tasks import progress, trial_env
 from coreman.runtime.gateway_feishu import reply_buttons
 from coreman.runtime.worker.chat import work
 from tests.api import test_systems_write_confirm as single
@@ -636,3 +637,250 @@ def test_the_public_catalog_does_not_send_callers_to_the_task_tools() -> None:
 
     outside = SimpleNamespace(anonymous=True, own_agent=False)
     assert "report_stuck" not in context.no_system(outside, "billing")["message"]  # type: ignore[arg-type]
+
+
+# ---- 换人、暂停、借用身份 --------------------------------------------------------------------
+
+
+async def _texts(db_session: AsyncSession, row: WorkTask) -> str:
+    return "\n".join(str(event.human_text) for event in await _all(db_session, row))
+
+
+async def _new_hands(db_session: AsyncSession, row: WorkTask, who: str) -> None:
+    """这件事换了人负责：另一位 AI 员工，或一位同事。"""
+    bot = await db_session.get(Bot, row.assignee_bot_id)
+    assert bot is not None
+    if who == "bot":
+        other = Bot(
+            bot_key="other",
+            platform="feishu",
+            name="小王",
+            created_by=bot.created_by,
+            model="vllm/test",
+            working_dir="/o",
+            credentials_enc=bot.credentials_enc,
+        )
+        db_session.add(other)
+        await db_session.flush()
+        row.assignee_bot_id = other.id
+    else:
+        carol = await _person(db_session, "carol", "carol")
+        row.assignee_bot_id, row.assignee_user_id = None, carol.id
+    row.status, row.waiting_on = "todo", None
+    await db_session.commit()
+
+
+@pytest.mark.parametrize("who", ["bot", "human"])
+async def test_a_batch_stops_once_someone_else_has_the_task(
+    client, app, db_session, db_engine, fake, who
+) -> None:
+    """换了人负责：没跑完的不再以原来那个人的身份写，接手的人看得到停在哪。"""
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    await submit(client, app, task, user, lines(line("SKU-1"), line("SKU-2")))
+    await release_batch(app, task)
+    await _new_hands(db_session, row, who)
+    await run_all(db_session, db_engine)
+    assert posts(fake) == []
+    said = await _texts(db_session, row)
+    assert "换人负责" in said and "批量建草稿单" in said and "2 项没有执行" in said
+    # 原来那位员工已经不管这件事：不再叫它。
+    assert await resumed(db_session) == []
+    told = [
+        str(item.payload)
+        for item in await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))
+        if item.target.get("user_id") == "carol"
+    ]
+    assert len(told) == (who == "human") and all("换人负责" in one for one in told)
+
+
+async def test_a_batch_stops_halfway_when_the_task_changes_hands(
+    client, app, db_session, db_engine, fake
+) -> None:
+    """正在一项项写的时候换了人：写完手上这一项就停，不等这一段跑完。"""
+    import httpx
+    from sqlalchemy import update
+
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    carol = await _person(db_session, "carol", "carol")
+    code, carol_id = row.id, carol.id
+
+    async def created(request: httpx.Request) -> httpx.Response:
+        async with app.state.session_factory() as session:
+            await session.execute(
+                update(WorkTask)
+                .where(WorkTask.id == code)
+                .values(assignee_bot_id=None, assignee_user_id=carol_id, status="todo")
+            )
+            await session.commit()
+        return httpx.Response(200, json={"id": "D9"})
+
+    fake.routes[("POST", "/api/stock/documents")] = created
+    await submit(client, app, task, user, lines(*(line(f"SKU-{n}") for n in range(3))))
+    await release_batch(app, task)
+    await run_all(db_session, db_engine)
+    assert len(posts(fake)) == 1 and await resumed(db_session) == []
+    said = await _texts(db_session, row)
+    assert "做完 1 项" in said and "2 项没有执行" in said
+    # 做了的那一项照样记着。
+    assert (await _notes(db_session, row))[0].agent_detail["count"] == 1
+
+
+async def test_a_turn_that_lost_the_task_no_longer_writes_at_once(
+    client, app, db_session, fake
+) -> None:
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    await _new_hands(db_session, row, "bot")
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert "ok" not in out and posts(fake) == []
+
+
+async def test_a_batch_stops_when_the_whole_thing_is_paused(
+    client, app, db_session, db_engine, fake
+) -> None:
+    """暂停记在牵头的那件上：子任务的一批写也停下，写明停在哪，不接着排下一轮。"""
+    _, _, user, task, root, row = await _work(db_session, app)
+    await _env(db_session)
+    await submit(client, app, task, user, lines(line("SKU-1"), line("SKU-2")))
+    row.status = "waiting"
+    row.waiting_on = {"kind": work.WRITING, "human_text": "正在执行", "write_card": True}
+    await release_batch(app, task)
+    root.status, root.waiting_on = "waiting", {"kind": "paused", "human_text": "alice暂停了"}
+    await db_session.commit()
+    assert "测试系统" in await progress.pause_note(db_session, root)
+    await run_all(db_session, db_engine)
+    assert posts(fake) == [] and await resumed(db_session) == []
+    assert "暂停" in await _texts(db_session, row)
+    await db_session.refresh(row)
+    # 继续以后牵头的看得到它停在哪、怎么接着做。
+    assert "2 项没有执行" in row.waiting_on["human_text"]
+
+
+async def test_pausing_after_the_last_item_starts_no_new_round(
+    client, app, db_session, db_engine, fake
+) -> None:
+    import httpx
+    from sqlalchemy import update
+
+    _, _, user, task, root, row = await _work(db_session, app)
+    await _env(db_session)
+    root_id = root.id
+
+    async def created(request: httpx.Request) -> httpx.Response:
+        async with app.state.session_factory() as session:
+            await session.execute(
+                update(WorkTask)
+                .where(WorkTask.id == root_id)
+                .values(waiting_on={"kind": "paused", "human_text": "alice暂停了"})
+            )
+            await session.commit()
+        return httpx.Response(200, json={"id": "D9"})
+
+    fake.routes[("POST", "/api/stock/documents")] = created
+    await submit(client, app, task, user, lines(line("SKU-1")))
+    await release_batch(app, task)
+    await run_all(db_session, db_engine)
+    assert len(posts(fake)) == 1 and await resumed(db_session) == []
+    assert (await _notes(db_session, row))[0].agent_detail["count"] == 1
+
+
+async def test_a_card_that_waits_for_him_wins_over_a_running_batch(
+    client, app, db_session, fake
+) -> None:
+    """同一轮既有直接执行的一批、又有要人确认的：任务上写在等谁点卡。"""
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    assert (await submit(client, app, task, user, lines(line("SKU-1"))))["status"] == "queued"
+    (out,) = await stage(client, app, task, user, REFUND)
+    assert out["status"] == "pending_confirmation"
+    async with app.state.session_factory() as session:
+        assert await confirm.awaiting_where(session, task.id) != "direct"
+        fresh = await session.get(WorkTask, row.id)
+        who = await confirm.awaiting(session, task.id)
+        said = await work._wait_for_write_card(session, fresh, who, task.bot_id, "", task.id)
+    assert said.startswith("等Reader在确认卡上确认")
+
+
+async def test_a_decider_hint_for_test_systems(client, app, db_session, fake) -> None:
+    """整批都是测试系统的，负责人也能点：不能跟员工说只有他能点。"""
+    _, _, user, task, _, _ = await _work(db_session, app)
+    await _env(db_session, test_write_confirm=True)
+    (one,) = await stage(client, app, task, user, draft("SKU-1"))
+    many = await submit(client, app, task, user, lines(line("SKU-2")))
+    for out in (one, many):
+        assert "技术负责人都能点" in out["hint"] and "只有他能点" not in out["hint"]
+    await _env(db_session, "production")
+    task2 = await _another_turn(db_session, task)
+    (one,) = await stage(client, app, task2, user, draft("SKU-1"))
+    many = await submit(client, app, task2, user, lines(line("SKU-2")))
+    for out in (one, many):
+        assert "只有他能点" in out["hint"] and "技术负责人都能点" not in out["hint"]
+
+
+async def _another_turn(db_session: AsyncSession, task: Any) -> Any:
+    from coreman.core.db.models import Task
+
+    fields = ("bot_id", "kind", "user_id", "session_key", "inbound_event_id", "status")
+    new = Task(**{key: getattr(task, key) for key in fields}, payload=dict(task.payload))
+    task.status = "succeeded"
+    await db_session.flush()
+    db_session.add(new)
+    await db_session.commit()
+    return new
+
+
+async def _lent(db_session: AsyncSession, row: WorkTask, task: Any, name: str = "carol") -> User:
+    """调度员拿她的身份派的活（on_behalf_of）：她只答过一个问题。"""
+    carol = await _person(db_session, name, name)
+    row.principal_user_id, task.user_id = carol.id, carol.id
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=row.id,
+            kind="created",
+            actor_type="bot",
+            agent_detail={work_writes.LENT: str(carol.id)},
+        )
+    )
+    await db_session.commit()
+    return carol
+
+
+async def test_someone_who_only_answered_a_question_still_confirms(
+    client, app, db_session, fake
+) -> None:
+    _, _, _, task, root, row = await _work(db_session, app)
+    await _env(db_session)
+    carol = await _lent(db_session, row, task)
+    (out,) = await stage(client, app, task, carol, draft("SKU-1"))
+    assert out["status"] == "pending_confirmation", out
+    assert posts(fake) == []
+    # 她本来就能拍板的，照旧直接写。
+    root.owners = {"tech": {"id": str(carol.id), "name": "carol"}}
+    await db_session.commit()
+    (out,) = await stage(client, app, task, carol, draft("SKU-2"))
+    assert out["ok"], out
+
+
+async def test_work_split_from_a_lent_task_still_confirms(client, app, db_session, fake) -> None:
+    """再往下拆的子任务跟着用她的身份，一样要她确认。"""
+    _, _, _, task, root, row = await _work(db_session, app)
+    await _env(db_session)
+    carol = await _lent(db_session, row, task)
+    child = WorkTask(
+        title="建单据",
+        status="in_progress",
+        source="dispatch",
+        assignee_bot_id=row.assignee_bot_id,
+        principal_user_id=carol.id,
+        parent_id=row.id,
+        root_id=root.id,
+        tracked=True,
+    )
+    db_session.add(child)
+    await db_session.flush()
+    task.payload = {**task.payload, "work_task_id": child.id}
+    await db_session.commit()
+    (out,) = await stage(client, app, task, carol, draft("SKU-1"))
+    assert out["status"] == "pending_confirmation" and posts(fake) == []

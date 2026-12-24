@@ -52,6 +52,8 @@ from coreman.core.db.models import (
 GROUP, DM = "group", "dm"
 # 经过里记着谁是靠一句补充成为代表人的、他原本没有权限推进这件事。
 BORROWED = "borrowed_by"
+# 派活时用的是谁的身份：他只在这件事里答过问题，没说过可以拿他的身份写数据。
+LENT = "lent"
 NOT_HIS = (
     "没有加入确认列表，也没有执行：这一轮以{name}的身份做，但他不是这件事的发起人、代表人、验收人"
     "或负责人，只是在这件事上补了话，不能借这件事改业务系统。告诉他这一步要由有权限推进这件事的人"
@@ -80,22 +82,20 @@ async def refused(
     """他是靠一句补充成为代表人的、原本没有权限推进这件事：不能借它写业务系统。
 
     查整件事（连同子任务）的经过：他成了代表人之后派出去的子任务、自动接着做的轮次也算。"""
-    from coreman.core.work_tasks import gate
+    from coreman.core.work_tasks import delivery
     from coreman.core.work_tasks.service import MANAGER_ROLES
 
-    by = payload.get("work_triggered_by") or {}
-    asked = payload.get("work_trigger") in ("approved", "try_ai")
-    approved = by.get("user_id") if asked else None
-    if str(user_id) in (by.get("act_as"), approved):
-        # 平台问了他、他答了、点了同意或「交给 AI 试试」，这一轮才以他的身份做：答的时候已经核对过。
+    if _asked_himself(payload, user_id):
         return False
     root = await _root(session, row)
+    # 前面各批也算：接着开下一批，他还是靠那句补充当上的代表人。
+    ids = delivery.batches(root)
     detail = WorkTaskEvent.agent_detail
     found = await session.scalar(
         select(WorkTaskEvent.id)
         .where(
             WorkTaskEvent.work_task_id.in_(
-                select(WorkTask.id).where(or_(WorkTask.id == root.id, WorkTask.root_id == root.id))
+                select(WorkTask.id).where(or_(WorkTask.id.in_(ids), WorkTask.root_id.in_(ids)))
             ),
             or_(
                 detail[BORROWED].astext == str(user_id),
@@ -109,9 +109,49 @@ async def refused(
     user = await session.get(User, user_id)
     if user is not None and user.role in MANAGER_ROLES:
         return False
-    # 不看代表人：他就是靠补充当上的。
+    return not _pushes(root, user_id)
+
+
+def _asked_himself(payload: dict[str, Any], user_id: uuid.UUID) -> bool:
+    """平台问了他、他答了、点了同意或「交给 AI 试试」，这一轮才以他的身份做：答的时候已经核对过。"""
+    by = payload.get("work_triggered_by") or {}
+    asked = payload.get("work_trigger") in ("approved", "try_ai")
+    return str(user_id) in (by.get("act_as"), by.get("user_id") if asked else None)
+
+
+def _pushes(root: WorkTask, user_id: uuid.UUID) -> bool:
+    """他本来就能推进这件事。不看代表人：那可能是靠补充当上的。"""
+    from coreman.core.work_tasks import gate
+
     own = {root.requester_user_id, root.assignee_user_id, root.reviewer_user_id}
-    return user_id not in own and str(user_id) not in gate.deciders(root)
+    return user_id in own or str(user_id) in gate.deciders(root)
+
+
+async def _lent(
+    session: AsyncSession, row: WorkTask, user_id: uuid.UUID, payload: dict[str, Any]
+) -> bool:
+    """他只答过一个问题，调度员就拿他的身份派了这件事（或上级那件）：写测试系统也要他确认，
+    不然他不知道有人在以他的身份写数据。"""
+    if _asked_himself(payload, user_id):
+        return False
+    chain = [row.id]
+    up = row
+    while up.parent_id is not None and up.parent_id not in chain:
+        above = await session.get(WorkTask, up.parent_id)
+        if above is None:
+            break
+        chain.append(above.id)
+        up = above
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id.in_(chain),
+            WorkTaskEvent.kind == "created",
+            WorkTaskEvent.agent_detail[LENT].astext == str(user_id),
+        )
+        .limit(1)
+    )
+    return found is not None and not _pushes(await _root(session, row), user_id)
 
 
 async def _acting(
@@ -209,8 +249,8 @@ async def confirmed_for(
 async def direct(session: AsyncSession, task: Task | None, user_id: uuid.UUID) -> bool:
     """这一轮在做一件有编号的任务，真的以他的身份做事：写测试系统不用发确认卡。
 
-    讨论汇总、只读排查、靠一句补充当上代表人的、任务已经结束或被人暂停的都不算；群里顺口一问的
-    小事没有编号、没有经过可记，照旧发卡。"""
+    讨论汇总、只读排查、靠一句补充当上代表人的、只答过问题就被拿来派活的、任务已经结束、换人负责
+    或被人暂停的都不算；群里顺口一问的小事没有编号、没有经过可记，照旧发卡。"""
     from coreman.core.work_tasks.progress import is_paused
 
     payload = (task.payload or {}) if task is not None else {}
@@ -223,8 +263,10 @@ async def direct(session: AsyncSession, task: Task | None, user_id: uuid.UUID) -
     return (
         row.tracked
         and row.status in WORK_TASK_OPEN
+        and row.assignee_bot_id == task.bot_id
         and not is_paused(row)
         and not await refused(session, row, user_id, payload)
+        and not await _lent(session, row, user_id, payload)
     )
 
 
@@ -234,6 +276,57 @@ async def stopped(session: AsyncSession, row: WorkTask) -> bool:
 
     root = await _root(session, row)
     return any(one.status not in WORK_TASK_OPEN or is_paused(one) for one in (row, root))
+
+
+async def moved_on(session: AsyncSession, task_id: int) -> str:
+    """直接执行的一批不该再写下去的原因：任务结束、暂停（整件事暂停也算）、换人负责了；没有的返回
+    空串。没有人点过卡，每写一项之前都重新看一眼。"""
+    from coreman.core.work_tasks.progress import is_paused
+
+    origin = await session.get(Task, task_id)
+    code = (origin.payload or {}).get("work_task_id") if origin is not None else None
+    row = await session.get(WorkTask, int(code), populate_existing=True) if code else None
+    if origin is None or row is None:
+        return "这件事已经不在了"
+    root = row
+    if row.root_id and row.root_id != row.id:
+        root = await session.get(WorkTask, row.root_id, populate_existing=True) or row
+    if row.status not in WORK_TASK_OPEN or root.status not in WORK_TASK_OPEN:
+        return "这件事已经结束"
+    if row.assignee_bot_id != origin.bot_id:
+        return "这件事已经换人负责"
+    return "这件事已经暂停" if is_paused(row) or is_paused(root) else ""
+
+
+async def left_off(
+    session: AsyncSession, state: InteractionState, title: str, *, done: int, rest: int
+) -> bool:
+    """直接执行的一批收尾时任务已经不归它了（见 `moved_on`）：不叫原来的员工接着做，把停在哪写进
+    经过；现在由人负责的，私聊告诉他。还归它的返回 False。"""
+    from coreman.core.work_tasks import handover
+    from coreman.core.work_tasks.service import add_event
+
+    origin_id = int(state.state["origin_task_id"])
+    why = await moved_on(session, origin_id)
+    origin = await session.get(Task, origin_id)
+    if not why or origin is None:
+        return False
+    code = int((origin.payload or {}).get("work_task_id") or 0)
+    row = await session.get(WorkTask, code, with_for_update=True)
+    if row is None:
+        return True
+    said = (
+        f"{why}，在测试系统里整批执行的「{title}」停下了：做完 {done} 项，剩下 {rest} 项没有执行"
+        if rest
+        else f"在测试系统里整批执行的「{title}」做完了（{done} 项）；{why}，没有接着往下做"
+    )
+    add_event(session, row, kind="write_card", actor_type="system", actor_id=None, human_text=said)
+    if (row.waiting_on or {}).get("kind") == "writes":
+        # 继续以后，牵头的从这里看到它停在哪。
+        row.waiting_on = {**(row.waiting_on or {}), "human_text": said}
+    key = f"batch:{state.id}"
+    await handover.tell_news(session, row, said, key, get_settings().public_base_url)
+    return True
 
 
 _ID_KEYS = ("id", "code", "no", "key", "number")
@@ -621,6 +714,9 @@ async def undelivered(
     if found is None:
         return False
     origin, row, bot, user = found
+    if await stopped(session, row):
+        # 事情已经停了：再发一张，点了就会照着写。作废，不换地方再发。
+        return await give_up(session, state, reason, now, found=found)
     staged = dict(state.state)
     # 老路没送到的，任务群和调度员私聊都还没试过。
     tried = str(staged.get("via") or "worker")
@@ -662,7 +758,7 @@ async def give_up(
 ) -> bool:
     """确认卡最终没能送到：作废这一批，告诉派活的人，把真实原因交回 AI 员工。"""
     from coreman.core.systems_catalog import confirm
-    from coreman.core.work_tasks import progress, reach
+    from coreman.core.work_tasks import reach
     from coreman.core.work_tasks.service import name_of
 
     found = found or await _origin(session, state)
@@ -673,6 +769,8 @@ async def give_up(
     state.status = "cancelled"
     state.expires_at = confirm.keep_until(state) or now
     count, name = state.state.get("count"), name_of(user)
+    halted = await stopped(session, row)
+    why = "；这件事已经暂停或结束，没有再发" if halted else ""
     if (row.waiting_on or {}).get("write_card"):
         # 不再等那张卡：暂停着不叫它的，等它接着推时看到的也是真实情况。
         row.waiting_on = {
@@ -683,17 +781,12 @@ async def give_up(
         session,
         row,
         user,
-        f"{name}没收到写操作的确认卡：{reason}，{count} 项都没有执行",
+        f"{name}没收到写操作的确认卡：{reason}{why}，{count} 项都没有执行",
         get_settings().public_base_url,
+        tell=not halted,
         always=True,
     )
-    root = await _root(session, row)
-    if (
-        row.status not in WORK_TASK_OPEN
-        or root.status not in WORK_TASK_OPEN
-        or progress.is_paused(row)
-        or progress.is_paused(root)
-    ):
+    if halted:
         return True
     note = (
         f"写操作的确认卡没有送到{name}：{reason}。这 {count} 个写操作没有执行，以后也不会执行，"

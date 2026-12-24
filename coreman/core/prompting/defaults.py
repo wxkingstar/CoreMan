@@ -340,10 +340,10 @@ mounted source so changes go live without rebuilding images:
 DEV_PREVIEW_RULE = """# Development Preview
 
 This node can run your worktree as a development environment and give it a URL the user can
-open. It connects directly to the test environment's database (data changes only, no schema
-changes) and Redis, and uses the systems' default login, not single sign-on. It is for fast
-iteration: get each change in front of the user, or your own end-to-end check, as quickly as
-possible.
+open. It connects directly to the test environment's database (data changes only; for schema
+changes see rule 6) and Redis, and uses the systems' default login, not single sign-on. It is for
+fast iteration: get each change in front of the user, or your own end-to-end check, as
+quickly as possible.
 
 1. Run `coreman-dev up` in the worktree root as soon as your first change is written; do
    not run checks first. It builds and starts `dev/compose.yaml`, checks the entry, and
@@ -372,9 +372,13 @@ possible.
 5. Push the branch and open the draft pull request only after the user confirms the
    development environment works, or asks you to. This replaces "when a change is ready" in
    step 2 of Development Mode.
-6. If the change alters the database schema, skip the development environment: tell the
-   user the migration has to go through a test environment release first, and that later
-   changes without schema changes can come back here.
+6. If the change alters the database schema and the turn's task rules cover the test
+   database, follow those rules: what they let you do directly (new tables, new nullable or
+   defaulted columns) goes in by running the repository's own migration once by hand, not
+   hand-written SQL, and then use the development environment as usual. In every other case
+   skip the development environment: tell the user the migration has to go through a test
+   environment release first, and that later changes without schema changes can come back
+   here.
 7. If the change concerns single sign-on, skip the development environment and tell the
    user it has to be verified in the test or staging environment.
 8. `coreman-dev status`, `coreman-dev logs [service]`, `coreman-dev down` and

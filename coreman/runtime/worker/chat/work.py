@@ -715,8 +715,12 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "建测试数据、改测试数据、重推、联调时的收发货这类操作、协调别的员工，"
             "以及把这件事的分支发到分支测试环境或开发预览、给已有的分支环境换成新提交——"
             f"不用再问{owner}，直接做，做完在结果里写明做了什么（发了哪个提交、访问地址）。"
-            + trial_env.db_rule(trial_env.ASK_LEAD if is_lead(row) else trial_env.ASK_UP)
-            + trial_env.CLEAN_RULE
+            # 牵头的规则里已经有这两条，不再重复一遍。
+            + (
+                "测试库怎么改、测试数据怎么清照「牵头一件事」的规则。"
+                if is_lead(row)
+                else trial_env.db_rule(trial_env.ASK_UP) + trial_env.CLEAN_RULE
+            )
             + f"下面这些仍然先写清要做什么、请{owner}确认，不要直接做："
             + (
                 "合并 PR；发测试环境以外的环境（预发、正式）（这两样只认合并卡、发布卡）；"
@@ -920,6 +924,7 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
         row.status, row.waiting_on, row.ask = "in_progress", None, None
     if row.claimed_at is None:
         row.claimed_at = row.updated_at
+        await aftercare.due_from_start(session, row)
     trigger = str(
         payload.get("work_trigger") or ("followup" if "work_task_id" not in payload else "")
     )
@@ -1738,7 +1743,7 @@ async def _send_the_card(
     note = (
         f"你上一轮写了「待确认：{service.clip(question, 200)}」：合并代码、发布到测试以外的环境，"
         "在回复里问、别人打字同意都不算，没有卡就没有人能点。这一轮就用 ask_human 把卡发出来"
-        "（合并带 pr_url、preview_url 和评审报告，小改动用 light；"
+        "（合并带 pr_url、preview_url 和评审报告，每个 PR 都写 touches_money，小改动用 light；"
         "发布带 release_repo、release_env），再 wait_for 结束。"
         "发不了的（例如没有分支测试环境）用 report_stuck 写明缺什么。"
     )

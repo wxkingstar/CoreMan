@@ -229,6 +229,9 @@ _TRY_AI = {"key": TRY_AI, "label": "交给 AI 试试"}
 # 整件事本来由 AI 员工牵头、转交给了人的（见 handover）。
 _RESUME_AI = {"key": TRY_AI, "label": "交给 AI 接着做"}
 _NOT_MINE = {"key": "decline", "label": "不该我做"}
+# 存进卡里的仍是早先的两个选项，显示什么由 `options_of` 定：退回旧版时它按存的核对，不认识的
+# 「已完成」会退回去让他重点，不会当成拒绝。
+_STORED = [{"key": ACCEPT, "label": "接受"}, _NOT_MINE]
 # 写了方案（见 approval）的事：点同意就由方案里的 AI 员工以他的身份去做。
 DELEGATE = "delegate"
 APPROVE = "approve"
@@ -245,7 +248,8 @@ APPROVE_OPTIONS = [
     _DECLINE,
 ]
 REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label": "退回"}]
-# 后面有安排给 AI 员工的事时（见 aftercare.offer）：「通过」会带着一起开工，另给这一项。
+# 后面有安排给 AI 员工的事时（见 aftercare.offer）：「通过」会带着一起开工，另给这一项。只记在
+# `follow` 里、不存进选项（见 `options_of`）：旧版不认识它，会当成退回。
 PASS_ONLY = {"key": "pass_only", "label": "通过，后续先不做"}
 # AI 员工交付的事请人验收，多久没人回就自动通过（见 review_pass）。
 AUTO_PASS_AFTER = timedelta(days=3)
@@ -389,7 +393,7 @@ def ask_accept(
             # 执行人和身份写在句尾，不能被截掉。
             LINE_MAX if proposed else SUMMARY_MAX,
         ),
-        options=DELEGATE_OPTIONS if proposed else [_DONE, _NOT_MINE],
+        options=DELEGATE_OPTIONS if proposed else _STORED,
         why="" if proposed else DONE_WHY,
     )
     ask.update(plan)
@@ -399,14 +403,30 @@ def ask_accept(
 # 没有上级 AI 员工在等的事，做完之后怎样；有的见 `_after_done`。
 DONE_WHY = "做完点「已完成」，这件事就交付了；结果说明可以不写"
 LEFT_WHY = "；下面还没结束的子任务会一并取消"
+LEFT_ON = "；下面还没结束的子任务继续做，验收通过时还没结束的才取消"
 
 
-async def _after_done(session: AsyncSession, row: WorkTask) -> str:
-    """卡上写明做完之后怎样：在等它的上级 AI 员工会接着做什么，要不要验收。"""
+def reviewer_of(row: WorkTask) -> uuid.UUID | None:
+    """谁来验收：没指定时是创建人，AI 员工建的是代表人。"""
+    return row.reviewer_user_id or row.requester_user_id or row.principal_user_id
+
+
+def others_review(row: WorkTask, user_id: uuid.UUID) -> bool:
+    """他点「已完成」之后要不要别人验收；自己验收自己做的不用再点一次「通过」。"""
+    return row.review_required and reviewer_of(row) not in (None, user_id)
+
+
+def left_why(row: WorkTask, user_id: uuid.UUID) -> str:
+    """下面还有没结束的，他点「已完成」之后它们怎样。"""
+    return LEFT_ON if others_review(row, user_id) else LEFT_WHY
+
+
+async def _after_done(session: AsyncSession, row: WorkTask, user_id: uuid.UUID) -> str:
+    """卡上写明他做完之后怎样：在等它的上级 AI 员工会接着做什么，要不要验收。"""
     if row.parent_id is None:
         return (
             "做完点「已完成」，这件事就交去验收；结果说明可以不写"
-            if row.review_required
+            if others_review(row, user_id)
             else DONE_WHY
         )
     # progress 引用本模块。
@@ -485,14 +505,15 @@ async def hand_card(
 async def _with_helper(
     session: AsyncSession, row: WorkTask, ask: dict[str, Any], resume_by: Bot | None = None
 ) -> dict[str, Any]:
-    found = resume_by or await helper_for(session, row, uuid.UUID(ask["to_user_id"]))
-    ask["why"] = await _after_done(session, row)
+    to = uuid.UUID(ask["to_user_id"])
+    found = resume_by or await helper_for(session, row, to)
+    ask["why"] = await _after_done(session, row, to)
     if await session.scalar(
         select(WorkTask.id)
         .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
         .limit(1)
     ):
-        ask["why"] += LEFT_WHY
+        ask["why"] += left_why(row, to)
     if found is not None:
         ask["helper"] = {"bot_id": str(found.id), "bot_name": found.name}
         if resume_by is not None:
@@ -531,7 +552,7 @@ async def ask_own(
         kind=ACCEPT,
         to_user_id=user_id,
         question=clip(f"你自己做「{row.title}」", SUMMARY_MAX),
-        options=[_DONE],
+        options=_STORED,
     )
     ask["own"] = True
     if plan.get("proposal"):
@@ -613,6 +634,9 @@ def options_of(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, str]]:
     if ask.get("kind") == "handle":
         # 早先的卡上写的是「处理好了」「做完了」。
         return [{**o, "label": "已完成"} if o["key"] == HANDLED else o for o in options]
+    if ask.get("kind") == "review" and ask.get("follow"):
+        passed, *rest = REVIEW_OPTIONS
+        return [{**passed, "label": "通过，后续一起开工"}, PASS_ONLY, *rest]
     if ask.get("kind") != ACCEPT:
         return options
     if ask.get("proposal"):
@@ -639,13 +663,33 @@ def why_of(ask: dict[str, Any]) -> str:
     why = str(ask.get("why") or "")
     if not why and ask.get("kind") == ACCEPT and not ask.get("proposal"):
         return DONE_WHY
+    if left := ask.get("left"):
+        shown = "、".join(left[:5]) + (f" 等 {len(left)} 件" if len(left) > 5 else "")
+        why += ("；" if why else "") + f"下面 {shown} 还没结束，通过时还没结束的会一并取消"
     return why.replace("「处理好了」", "「已完成」").replace("「做完了」", "「已完成」")
+
+
+def closing(row: WorkTask, ask: dict[str, Any]) -> list[str]:
+    """点了哪几个选项这件事就结束、下面没结束的一并取消：网页上先让他确认。"""
+    if ask.get("kind") == "review":
+        return ["pass", PASS_ONLY["key"]]
+    to = uuid.UUID(ask["to_user_id"]) if ask.get("to_user_id") else None
+    ends = ask.get("kind") == ACCEPT and to is not None and not others_review(row, to)
+    return [DONE] if ends else []
 
 
 def other_label(row: WorkTask, ask: dict[str, Any]) -> str:
     if ask.get("acceptance") is not None:
         return "有问题"
     return "有话要问" if ask.get("kind") == ACCEPT and not bot_subtask(row) else "其他"
+
+
+def takes_words(row: WorkTask, ask: dict[str, Any]) -> bool:
+    """要不要「其他 / 有话要问」这一项。派给他做的事就是他自己提的：没有人可问，不出。"""
+    if not ask.get("other"):
+        return False
+    mine = str(row.requester_user_id or row.principal_user_id) == ask.get("to_user_id")
+    return not (mine and ask.get("kind") == ACCEPT and not bot_subtask(row))
 
 
 async def owner_of(session: AsyncSession, row: WorkTask) -> User | None:
@@ -694,9 +738,14 @@ def ask_owner(row: WorkTask, owner: User, person: User, kind: str, text: str) ->
     }
 
 
+# 哪天自动通过。早先记在 `auto_pass_at` 里：旧版只看那个日期、到点就通过，换个名字，退回旧版时
+# 才不会绕过现在的各项检查。
+PASS_AT = "pass_at"
+
+
 def review_times() -> dict[str, Any]:
     """验收卡上记的：到什么时候没人验收就自动通过，前一天提醒过没有。"""
-    return {"auto_pass_at": (now() + AUTO_PASS_AFTER).isoformat(), "reminded": False}
+    return {PASS_AT: (now() + AUTO_PASS_AFTER).isoformat(), "reminded": False}
 
 
 def ask_review(row: WorkTask, to_user_id: uuid.UUID, result: str) -> dict[str, Any]:
@@ -732,7 +781,7 @@ def ask_to(row: WorkTask) -> uuid.UUID | None:
 
 def to_review(row: WorkTask, result: str) -> None:
     """交付后进入待验收：问验收人（没指定时问创建人，AI 员工建的问代表人）。"""
-    reviewer = row.reviewer_user_id or row.requester_user_id or row.principal_user_id
+    reviewer = reviewer_of(row)
     if reviewer is None:
         finish(row, result)
         return
@@ -945,11 +994,33 @@ async def create(
     return row
 
 
-async def _shipping_below(session: AsyncSession, row: WorkTask) -> bool:
-    """下面有没有平台正在合并、发布的（点过同意还没做完，见 ship）。"""
+async def _shipping_below(session: AsyncSession, row: WorkTask) -> list[str]:
+    """下面平台正在合并、发布的（点过同意还没做完，见 ship）。"""
     from coreman.core.work_tasks import cascade, progress
 
-    return any(progress.shipping(c) for c in await cascade.open_descendants(session, row))
+    below = await cascade.open_descendants(session, row)
+    return [c.code for c in below if progress.shipping(c)]
+
+
+async def _drops_shipping(
+    session: AsyncSession, row: WorkTask, user: User, ask: dict[str, Any], option: str
+) -> bool:
+    """这一下会结束整件事、连带取消平台正在做的合并或发布：第一次点只写明后果，再点一次才算。"""
+    ends = option in ("pass", PASS_ONLY["key"]) or (
+        option == DONE and not others_review(row, user.id)
+    )
+    if ask["kind"] not in (ACCEPT, "review") or not ends or ask.get("ship_warned"):
+        return False
+    if not (codes := await _shipping_below(session, row)):
+        return False
+    row.ask = {
+        **ask,
+        "id": uuid.uuid4().hex,
+        "ship_warned": True,
+        "noted": f"{'、'.join(codes)} 平台还在合并、发布，没有做完：现在结束这件事就不再跟了，"
+        "已经触发的发布也停不下来。确定不等就再点一次",
+    }
+    return True
 
 
 async def assign(
@@ -962,13 +1033,16 @@ async def assign(
     review_required: bool | None = None,
     via: str = "",
     resume_by: Bot | None = None,
+    managed: bool = False,
 ) -> WorkTask:
     """指派或转交（AI 员工牵头的转给人见 `handover`）。交给 AI 员工时等人叫它开工
     （叫开工的人成为代表人，见 `start_refusal`）；先记转交人为代表人。要验收时默认由创建人验收：
     创建人是提需求的人。`via` 见 `create`。
-    `resume_by`：整件事刚从这位 AI 员工手上交给人，卡上留着「交给 AI 接着做」。"""
+    `resume_by`：整件事刚从这位 AI 员工手上交给人，卡上留着「交给 AI 接着做」。
+    `managed`：调用方核对过他能管整件事，下面这件不用再看。"""
     by = f"{via}（{name_of(user)}）" if via else name_of(user)
-    _manage(row, user)
+    if not managed:
+        _manage(row, user)
     _open(row)
     if asks_him(row):
         # 当成一件事派出去，问题（可能是合并卡、发布卡）就没了。
@@ -1117,6 +1191,8 @@ async def answer(
         **({"merge": ask["merge"]} if ask.get("merge") else {}),
         **({"release": ask["release"]} if ask.get("release") else {}),
     }
+    if await _drops_shipping(session, row, user, ask, option):
+        return Answered()
     result = Answered()
     if option == ITEMS and ask.get("items"):
         items_text, items, changed = items_answer(ask, picks, notes)
@@ -1182,7 +1258,7 @@ async def answer(
             )
         return result
     if kind == ACCEPT and option == DONE:
-        _deliver(session, row, user, who, text, detail)
+        await _deliver(session, row, user, who, text, detail)
         return result
     if kind == ACCEPT and option == TRY_AI:
         result.try_note = await _try_ai(session, row, user, who, text, detail)
@@ -1423,6 +1499,8 @@ async def _try_ai(
             "kind": "human",
             "user_id": str(user.id),
             "human_text": clip(f"{who}想让 AI 先试，等{bot.name}安排", SUMMARY_MAX),
+            # 轮到 AI 员工安排，不算还在等他（见 needs_me）。
+            "trying": True,
         }
         return None
     row.assignee_user_id, row.assignee_bot_id = None, bot.id
@@ -1439,17 +1517,23 @@ async def comment(session: AsyncSession, row: WorkTask, user: User, text: str) -
     human_event(session, row, user, "comment", f"{name_of(user)}：{text}", {"text": text})
 
 
-def _deliver(
+async def _deliver(
     session: AsyncSession, row: WorkTask, user: User, who: str, text: str, detail: dict[str, Any]
 ) -> None:
-    """他点了「已完成」：要验收的进待验收，不要的直接完成。没写结果说明的写明没写，
+    """他点了「已完成」：要别人验收的进待验收，不要的直接完成。没写结果说明的写明没写，
     在等它的 AI 员工才知道要自己核对。"""
+    from coreman.core.work_tasks import cascade
+
     result = text or f"{who}点了「已完成」，没写结果说明"
-    if row.review_required:
-        to_review(row, result)
-    else:
-        finish(row, result)
     line = f"{who}已完成" + (f"：{text}" if text else "")
+    if others_review(row, user.id):
+        to_review(row, result)
+        if row.ask and (left := [c.code for c in await cascade.open_descendants(session, row)]):
+            row.ask = {**row.ask, "left": left}
+    else:
+        if row.review_required:
+            line += "（验收人就是他自己，不再另外验收）"
+        finish(row, result)
     human_event(session, row, user, "delivered", line, {**detail, "result": text})
 
 
@@ -1465,7 +1549,7 @@ async def complete(session: AsyncSession, row: WorkTask, user: User, result: str
         # 问他的问题、合并卡、发布卡都要在卡上答：点「已完成」绕不过去。
         raise WorkTaskError(409, "这是在问你的问题：在卡片或任务页上选一项回答，不能点「已完成」")
     result = _require(result, "结果", SUMMARY_MAX, required=False)
-    _deliver(session, row, user, name_of(user), result, {})
+    await _deliver(session, row, user, name_of(user), result, {})
 
 
 async def cancel(session: AsyncSession, row: WorkTask, user: User, reason: str) -> None:
@@ -1541,8 +1625,7 @@ async def update(
             if to is not None:
                 before = row.ask or {}
                 row.ask = ask_review(row, to, row.summary)
-                if before.get("follow"):
-                    row.ask |= {"options": before["options"], "follow": before["follow"]}
+                row.ask |= {k: before[k] for k in ("follow", "left") if before.get(k)}
         changes.append("验收人")
     if "review_required" in fields:
         row.review_required = bool(fields["review_required"])
@@ -1585,6 +1668,19 @@ def parent_open() -> Any:
     )
 
 
+def _ship_stuck() -> Any:
+    """点过同意的合并、发布又停下来等人的（见 ship_wait.waits）；平台正在做的不算。"""
+    waiting = WorkTask.waiting_on
+    return and_(
+        ~waiting.has_key("paused"),
+        or_(
+            waiting["state"].astext == "token",
+            waiting["memo"]["confirm_at"].astext.is_not(None),
+            waiting["memo"]["blocked"].astext.is_not(None),
+        ),
+    )
+
+
 def needs_me(user_id: uuid.UUID) -> Any:
     """「待我处理」：我手上的、问我的、在等我的，以及我派给 AI 员工还没被领取的。"""
     me = str(user_id)
@@ -1596,10 +1692,17 @@ def needs_me(user_id: uuid.UUID) -> Any:
                 WorkTask.status.in_(HELD),
                 # 我有话要问、在等提出人回复的，现在不用我处理。
                 func.coalesce(WorkTask.ask["kind"].astext, "") != "asked",
+                # 我点过了、停在等平台或等 AI 员工安排的，也不用我处理。
+                or_(WorkTask.status != "waiting", WorkTask.ask["id"].astext.is_not(None)),
             ),
             # 先定下、发给我看的（见 is_notice）已经完成，不用我处理。
             and_(WorkTask.status.in_(WORK_TASK_OPEN), WorkTask.ask["to_user_id"].astext == me),
-            and_(WorkTask.status == "waiting", WorkTask.waiting_on["user_id"].astext == me),
+            and_(
+                WorkTask.status == "waiting",
+                WorkTask.waiting_on["user_id"].astext == me,
+                ~WorkTask.waiting_on.has_key("trying"),
+                or_(WorkTask.waiting_on["kind"].astext != "ship", _ship_stuck()),
+            ),
             and_(
                 WorkTask.principal_user_id == user_id,
                 WorkTask.assignee_bot_id.is_not(None),

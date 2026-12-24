@@ -180,11 +180,11 @@ async def test_the_new_reviewer_gets_the_full_time_to_answer(db_session, monkeyp
     item = {"kind": "check", "to_id": str(bob.id), "to_name": "bob", "text": "看看配色"}
     aftercare.to_check(row, item, "配色已上线")
     soon = utcnow() + timedelta(minutes=2)
-    row.ask = {**row.ask, "auto_pass_at": soon.isoformat()}
+    row.ask = {**row.ask, service.PASS_AT: soon.isoformat()}
     await db_session.commit()
     await _hand_over(db_session, row, alice, carol)
     assert row.ask["to_user_id"] == str(carol.id)
-    left = datetime.fromisoformat(row.ask["auto_pass_at"]) - utcnow()
+    left = datetime.fromisoformat(row.ask[service.PASS_AT]) - utcnow()
     assert left > service.AUTO_PASS_AFTER - timedelta(minutes=5)
     assert row.ask["reminded"] is False  # 新的人也会提前一天收到提醒
 
@@ -340,7 +340,8 @@ async def test_what_keeps_going_reports_to_him_and_he_can_hand_it_back(db_sessio
     await db_session.refresh(question)
     assert question.status != "cancelled"
     # 继续的那些，他点「已完成」会跟着取消：卡上写明。
-    assert "下面还没结束的子任务会一并取消" in row.ask["why"]
+    # 整件事要 alice 验收：他点「已完成」只是交去验收，下面的接着做。
+    assert "子任务继续做，验收通过时还没结束的才取消" in row.ask["why"]
 
     await _answer(db_session, question, alice, question.ask["options"][0]["key"])
     told = [

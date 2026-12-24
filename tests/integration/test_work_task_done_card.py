@@ -160,6 +160,13 @@ async def test_try_ai_goes_back_to_the_dispatcher_who_split_the_work(db_session)
         db_session, await _use(db_session, parent, lead, turn, "create_task", again)
     )
     assert started.principal_user_id == bob.id
+    # 他自己点的「交给 AI 试试」：不算借他的身份，测试系统照样直接写。
+    made_event = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == started.id, WorkTaskEvent.kind == "created"
+        )
+    )
+    assert "lent" not in made_event.agent_detail
 
 
 async def test_without_an_employee_he_can_use_there_is_no_such_button(db_session):

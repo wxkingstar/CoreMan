@@ -398,6 +398,12 @@ _GO = re.compile(r"(?:\bPR\b|#\d+|版本|代码|改动).*[发合][了掉]?[吗�
 # 问的是怎么合、谁来发、什么时候上：不是在问要不要。
 _HOW = re.compile(r"怎么|如何|谁|哪|什么|何时|几点|多久|为什么|时间|顺序")
 _NOT_CODE = re.compile(_THINGS)
+# 要做什么写在上一句，这半句只问同不同意：「要发布到正式环境，可以吗？」。
+_ONLY_ASKING = re.compile(
+    r"\s*(?:你|您|请)?(?:可以|行|好|同意|确认|批准|没问题|可不可以|行不行|好不好|同不同意)(?:一下)?[吗么]?\s*"
+)
+# 选项只写一个「发」「合」：问题说的是代码、版本才算。
+_SHORT = re.compile(r"(?:先|暂时?|现在|直接|就)*[不别]?[发合][吧了]?")
 
 
 def _nods(text: str) -> bool:
@@ -418,10 +424,18 @@ def asks_ship(question: str, options: list[str]) -> bool:
             continue
         if _nods(option) and (not how or "同意" in option):
             return True
+        if not how and not trial and _SHORT.fullmatch(option.strip()):
+            if re.search(r"版本", question) or _CODE.search(question) or _BUILD.search(question):
+                return True
+    before = ""
     for part in re.findall(r"[^，。；,;!！?？\n]+[?？]?", question):
+        said, before = before, part
         if _HOW.search(part) or not _ASKING.search(part):
             continue
         asked = part.rstrip("?？ ")
+        if _ONLY_ASKING.fullmatch(asked) and not _HOW.search(said):
+            if ships_code(said) or _nods(said):
+                return True
         if asked != part.rstrip() and _nods(asked):
             return True
         # 「是否合并 PR」这样问的去掉「是否」再看：在问题里它问的就是做不做。

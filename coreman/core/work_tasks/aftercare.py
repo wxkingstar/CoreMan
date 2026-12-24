@@ -53,7 +53,9 @@ LABELS = {"check": "验收", "decide": "拍板", "todo": "待办", "ai": "AI 接
 ITEMS_MAX = 5
 TEXT_MAX = 80
 # 待办、AI 接着做、拍板没写截止时默认几天后到期（到期前一天、超期各提醒一次，见 due）。
+# AI 接着做的等人点了才开工：从开工那天算起，没开工的不催。
 DEFAULT_DUE = timedelta(days=3)
+DUE_DAYS = "due_days"
 EVENT_KIND = "aftercare"
 # 「全部开工」按钮的回调；点了之后记在经过里的那一条。
 START_EVENT = "work_task_follow"
@@ -262,14 +264,8 @@ async def offer(session: AsyncSession, row: WorkTask) -> None:
     if row.status != "review" or ask.get("kind") != "review":
         return
     if left := await unstarted(session, row):
-        passed, *rest = REVIEW_OPTIONS
         row.ask = {
             **ask,
-            "options": [
-                {**passed, "label": "通过，后续一起开工"},
-                dict(PASS_ONLY),
-                *(dict(x) for x in rest),
-            ],
             "follow": [
                 {"code": task.code, "to_name": item["to_name"], "text": item["text"]}
                 for task, item in left
@@ -281,15 +277,18 @@ async def offered(session: AsyncSession, row: WorkTask) -> list[WorkTask]:
     """交付结果卡上「全部开工」管的那几件：办完了、还没开工的。验收时选了「后续先不做」的不再问。"""
     if row.status != "done" or not (left := await unstarted(session, row)):
         return []
+    return [] if await _declined(session, row) else [task for task, _ in left]
+
+
+async def _declined(session: AsyncSession, row: WorkTask) -> bool:
+    """验收时选了「后续先不做」。"""
     passed = await session.scalar(
         select(WorkTaskEvent.agent_detail)
         .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == "review_pass")
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)
     )
-    if (passed or {}).get("chosen") == PASS_ONLY["key"]:
-        return []
-    return [task for task, _ in left]
+    return (passed or {}).get("chosen") == PASS_ONLY["key"]
 
 
 async def start_all(
@@ -463,13 +462,15 @@ async def _todo(
 
 
 async def _ai(session: AsyncSession, row: WorkTask, item: dict[str, Any], result: str) -> WorkTask:
-    """派给那位员工、等人叫它开工：进代表人的「待我处理」，到期提醒他。"""
+    """派给那位员工、等人叫它开工：进代表人的「待我处理」，写了截止的到期提醒他。"""
     brief = (
         f"{item['text']}\n\n{_background(row, result)}\n"
         "叫你开工不算同意合并、发布：要合并、发布的，照常走合并卡、发布卡。"
     )
     task = _new(row, item, brief=brief)
     task.assignee_bot_id, task.start_mode = uuid.UUID(item["to_id"]), "manual"
+    if not item.get("due_at"):
+        task.due_at = None
     session.add(task)
     await session.flush()
     task.root_id = task.id
@@ -480,9 +481,43 @@ async def _ai(session: AsyncSession, row: WorkTask, item: dict[str, Any], result
         actor_type="system",
         actor_id=None,
         human_text=f"{row.code} 交付时安排给{item['to_name']}，等叫开工",
-        detail={"brief": task.brief, "from": row.code},
+        detail={
+            "brief": task.brief,
+            "from": row.code,
+            **({} if item.get("due_at") else {DUE_DAYS: DEFAULT_DUE.days}),
+        },
     )
     return task
+
+
+async def _made_from(session: AsyncSession, row: WorkTask) -> dict[str, Any]:
+    created = await session.scalar(
+        select(WorkTaskEvent.agent_detail)
+        .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == "created")
+        .order_by(WorkTaskEvent.id)
+        .limit(1)
+    )
+    return created or {}
+
+
+async def due_from_start(session: AsyncSession, row: WorkTask) -> None:
+    """第一次开工：安排时没写截止的，从现在起算。"""
+    if row.due_at is None and (days := (await _made_from(session, row)).get(DUE_DAYS)):
+        row.due_at = now() + timedelta(days=days)
+
+
+async def not_yet(session: AsyncSession, row: WorkTask) -> str:
+    """安排给 AI、还没开工的这件要不要催他：原来那件还在等验收（点「通过」才一起开工）是 wait，
+    他选了「后续先不做」是 declined，其余是空串。"""
+    code = str((await _made_from(session, row)).get("from") or "")
+    source = await session.scalar(select(WorkTask).where(WorkTask.code == code)) if code else None
+    if source is None or row.code not in {
+        x["code"] for x in await routed(session, source) if x["kind"] == "ai"
+    }:
+        return ""
+    if source.status == "review":
+        return "wait"
+    return "declined" if source.status == "done" and await _declined(session, source) else ""
 
 
 async def _decide(

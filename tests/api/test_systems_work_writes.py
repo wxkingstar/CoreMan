@@ -599,3 +599,55 @@ async def test_an_expired_group_card_is_sent_again_by_the_same_dispatcher(
     assert "SKU-1" not in _text(card) and "<at id=ou_human_at_lead></at>" in _text(card)
     pressed = await press(db_session, lead, task, state.id, chat_type="group")
     assert await run_click(db_session, db_engine, pressed) == "systems_write_done"
+
+
+@pytest.mark.parametrize("change", ["cancelled", "paused"])
+async def test_a_stopped_task_sends_no_second_card(client, app, db_session, fake, change) -> None:
+    """私聊那张没送到、事情又已经取消或暂停：不换到任务群再发，免得有人点了照样写。"""
+    bot, _, user, task, root, row = await _work(db_session, app)
+    db_session.add(UserReached(bot_id=bot.id, user_id=user.id, platform_chat_id="oc_private"))
+    await db_session.commit()
+    await stage(client, app, task, user, draft("SKU-1"))
+    await release(app, task)
+    first = await _card(db_session)
+    if change == "cancelled":
+        root.status = row.status = "cancelled"
+    else:
+        root.waiting_on = {"kind": "paused", "human_text": "先停一停"}
+        row.status = "waiting"
+        row.waiting_on = {"kind": "human", "write_card": True, "human_text": "等 Reader 确认"}
+    await _fail(db_session, first)
+    assert await _sweep(app) == 1
+    assert (await _card(db_session)).id == first.id
+    state = await batch(db_session)
+    assert state.status == "cancelled" and state.state["undelivered"]
+    last = (await _said(db_session, row))[-1]
+    assert "没有再发" in last and "1 项都没有执行" in last
+    assert await resumed(db_session) == [] and await _sweep(app) == 0
+
+
+async def test_a_borrowed_identity_stays_marked_in_the_next_batch(
+    client, app, db_session, fake
+) -> None:
+    """按批交付、接着开下一批：他仍是靠一句补充当上的代表人，不能借新一批写业务系统。"""
+    from coreman.core.work_tasks import batches
+
+    bot, _, _, task, root, row = await _work(db_session, app)
+    other = await _person(db_session, "bob", "bob")
+    await _borrow(db_session, row, task, other)
+    # 补充的那件已经做完，留在上一批。
+    root.principal_user_id, row.status = other.id, "done"
+    following = await batches.open_next(db_session, root, "接着做第二批")
+    child = WorkTask(
+        title="接着补",
+        status="in_progress",
+        source="dispatch",
+        principal_user_id=other.id,
+        assignee_bot_id=bot.id,
+        parent_id=following.id,
+        root_id=following.id,
+        tracked=True,
+    )
+    db_session.add(child)
+    await db_session.flush()
+    assert await work_writes.refused(db_session, child, other.id, {"work_trigger": "subtask"})

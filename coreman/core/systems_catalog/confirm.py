@@ -103,6 +103,15 @@ WORK_HINT = (
     "卡这时还没发出，不要说「已发给他」，没送到时平台会告诉你原因。任务会停在等确认：这一轮不要"
     "提交结果，也不要说已经完成。"
 )
+# 整批都写测试系统的，能替他点的人（见 `work_writes.stands_in`）也说清楚。
+ONLY_HE = "只有他能点"
+SHARED = "他和这件事的需求负责人、技术负责人都能点（有任务群就发在任务群里），以他的身份执行"
+
+
+def work_hint(text: str, staged: dict[str, Any]) -> str:
+    return text.replace(ONLY_HE, SHARED) if staged.get("test_systems") else text
+
+
 # 定时执行的确认卡有效期：到下一次执行前，但不短于 `TTL`、不长于暂存内容的保留期 `KEEP`。
 SCHEDULED_TTL_MAX = timedelta(hours=24)
 UNAVAILABLE = (
@@ -298,17 +307,19 @@ async def unavailable(session: AsyncSession, task_id: int, user_id: uuid.UUID) -
 
 
 async def _unsent(session: AsyncSession, task_id: int) -> InteractionState | None:
-    """The writes this turn staged and has not sent yet (single writes or a batch)."""
-    state = await session.scalar(
-        select(InteractionState)
-        .where(
+    """The writes this turn staged and has not sent yet (single writes or a batch).
+
+    A turn may stage both: what waits for someone to confirm comes before a batch that runs by
+    itself, else the task would not say it is waiting for him."""
+    found = await session.scalars(
+        select(InteractionState).where(
             InteractionState.kind.in_((KIND, "systems_batch")),
             InteractionState.scope_key == str(task_id),
             InteractionState.status == "open",
         )
-        .limit(1)
     )
-    return None if state is None or state.state.get("sent") else state
+    unsent = [state for state in found if not state.state.get("sent")]
+    return min(unsent, key=lambda state: bool(state.state.get("direct")), default=None)
 
 
 async def awaiting_where(session: AsyncSession, task_id: int) -> str:
@@ -458,7 +469,7 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     if task is not None and task.kind == "cron_run":
         hint = SCHEDULED_HINT
     elif task is not None and (task.payload or {}).get("work_task_id"):
-        hint = WORK_HINT
+        hint = work_hint(WORK_HINT, sealed)
     else:
         hint = PENDING_HINT
     return {"status": "pending_confirmation", "pending": len(items), "hint": hint}
