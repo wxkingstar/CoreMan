@@ -183,14 +183,20 @@ async def test_merge_method_follows_what_the_repo_allows():
 
 
 async def test_new_code_after_the_approval_is_not_merged(monkeypatch: pytest.MonkeyPatch):
-    steps = Steps()
+    """核对新提交时 GitHub 断了：恢复后照样核对，不当成看过的。"""
+    steps, away = Steps(), [True]
     steps.github.pr["head"] = {"sha": "b" * 40}
 
     async def changed(*args: Any, **kwargs: Any) -> merge_review.Delta:
+        if away:
+            away.clear()
+            raise Unavailable("HTTP 502")
         return merge_review.Delta(False, "改了非测试文件", "https://github.com/o/r/compare/a...b")
 
     monkeypatch.setattr(merge_review, "delta", changed)
-    result = await steps.merge()
+    with pytest.raises(Unavailable):
+        await steps.merge()
+    result = await steps.merge(60)
     assert isinstance(result, Failed) and result.detail["needs_review"]
     assert steps.github.writes == []
 
