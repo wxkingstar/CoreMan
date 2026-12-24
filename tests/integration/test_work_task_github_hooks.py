@@ -1061,6 +1061,28 @@ async def test_github_news_waits_for_the_approval_after_resuming(
     await _no_more_turns(db_session, row)
 
 
+async def test_new_github_news_after_resuming_wakes_as_usual(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """继续了、还在等人批准时又来了新动静：和没暂停过的一样叫醒员工，攒的话一起交。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _handed_to_staff(db_session, row, lead, staff)
+    service.ask_approve(row, alice.id, "把测试库 12 条记录改成已完成")
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    await _news(db_session, row, "conflict")
+    await _click(db_session, lead, cipher, row, "alice", "resume")
+    assert await _tick(db_session) == 0 and await _turns(db_session, row) == []
+
+    await _news(db_session, row, "merged")
+    (woke,) = await _turns(db_session, row)
+    note = woke.payload["work_note"]
+    assert woke.payload["work_trigger"] == "github"
+    assert 0 < note.index("冲突了") < note.index("已经合并")
+    await _no_more_turns(db_session, row)
+
+
 async def test_a_pause_while_github_is_asked_is_kept(
     db_session, db_engine, monkeypatch: pytest.MonkeyPatch
 ):
