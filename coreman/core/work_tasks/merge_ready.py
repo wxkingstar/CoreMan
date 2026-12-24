@@ -229,6 +229,7 @@ def _register(
     pending: dict[str, Any] = {
         "id": uuid.uuid4().hex,
         "asker": row.id,
+        "bot": str(row.assignee_bot_id),
         "args": args,
         "prs": {state.key: state.url for state in states},
         "at": now.isoformat(),
@@ -364,7 +365,7 @@ async def _one(
     if root is None or before is None:
         return 0
     asker = await session.get(WorkTask, before["asker"], populate_existing=True)
-    over = _over(root, asker)
+    over = _over(root, asker, before)
     states: list[pr_state.State | None] = []
     unread = False
     seen = 0
@@ -391,7 +392,7 @@ async def _one(
     asker = root if before["asker"] == root.id else await one_by_one.lock(session, before["asker"])
     if asker is None and over is None:
         return 0
-    over = _over(root, asker)
+    over = _over(root, asker, before)
     if over is not None or asker is None:
         _void(root, asker, before, now, over or "")
         return 0
@@ -473,16 +474,18 @@ async def _latest(session: AsyncSession, pending: dict[str, Any]) -> int:
     return int(found or 0)
 
 
-def _over(root: WorkTask, asker: WorkTask | None) -> str | None:
+def _over(root: WorkTask, asker: WorkTask | None, pending: dict[str, Any]) -> str | None:
     """这份登记该作废的原因；还算数返回 None。"""
     if root.status not in WORK_TASK_OPEN:
         return ""
     if progress.is_paused(root) or (asker is not None and progress.is_paused(asker)):
         return "这件事暂停过"
+    if asker is not None and asker.assignee_bot_id is None:
+        return "提它的那件没有执行员工了"
+    if asker is not None and str(asker.assignee_bot_id) != pending["bot"]:
+        return "提它的那件换了员工"
     if asker is None or asker.status not in ("in_progress", "waiting"):
         return "提它的那件已经结束"
-    if asker.assignee_bot_id is None:
-        return "提它的那件没有执行员工了"
     return None
 
 

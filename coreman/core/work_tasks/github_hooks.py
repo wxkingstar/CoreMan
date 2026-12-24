@@ -464,13 +464,14 @@ def take_wakes(root: WorkTask) -> str:
 
 
 async def with_missed(session: AsyncSession, row: WorkTask, note: str) -> str:
-    """因为别的原因开了一轮：之前没能叫起来、不值得单独叫醒的，一直留着的话接在说明后面一起交。"""
+    """因为别的原因开了一轮：留着的话（没能叫起来的、不值得单独叫醒的、还没轮到叫的）接在说明后面
+    一起交，不再另叫一轮。只剩本该叫醒它、留到他答复后再交的（见 `keep_wakes`）时不动。"""
     from coreman.core.work_tasks import pr_news  # 它引用本模块
 
     if told := await pr_news.carried(session, row):
         note += f"\n\n{turns.MISSED_LEAD}（按先后，可能又变了，先看现在的状态）：\n\n{told}"
     wakes = (row.delivery or {}).get("github_wake") or []
-    if not any("tries" in wake or wake.get("quiet") for wake in wakes):
+    if all(w.get("kept") and "tries" not in w and not w.get("quiet") for w in wakes):
         return note
     await session.flush()
     await session.refresh(row, attribute_names=["delivery"], with_for_update=True)
@@ -1911,6 +1912,8 @@ def _wakeable(row: WorkTask, now: datetime) -> bool:
     if progress.is_paused(row) or (holds(row) and kept(row)):
         # 人暂停了，或继续后还在等人批准：话留着，和之后那一轮一起交。
         return False
+    if row.status == "review":
+        return False  # 交付了在等验收：现在不叫，退回重做时和那一轮一起交
     wakes = (row.delivery or {}).get("github_wake") or []
     if wakes and not _loud(wakes):
         return row.status not in WORK_TASK_OPEN  # 已经结束的：没有下一轮了，去掉

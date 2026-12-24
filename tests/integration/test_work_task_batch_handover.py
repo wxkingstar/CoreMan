@@ -143,10 +143,10 @@ async def test_a_pr_given_up_stays_behind(dev: Dev, told: bool):  # noqa: F811
         await dev.db.refresh(dev.row)
     await _live(dev, PR, API)
     old = await _by_batch(dev)
-    # 关掉的消息还没来得及告诉牵头的员工：跟着到这一批，由它转告。
-    data = dict(dev.row.delivery)
-    news = str(data.pop("github_wake", ""))
-    assert ("被关掉了" in news) is told and data == {"earlier": [old.id]}
+    # 关掉的消息还没来得及告诉牵头的员工：跟着到这一批，和它的第一轮一起交。
+    (turn,) = await _turns(dev.db, dev.row)
+    assert ("被关掉了" in turn.payload["work_note"]) is told
+    assert dev.row.delivery == {"earlier": [old.id]}
     assert "还没合并的 PR" not in dev.row.brief
 
 
