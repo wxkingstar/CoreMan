@@ -18,7 +18,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.api.deps import current_user, get_session
+from coreman.api.deps import current_user, get_session, on_page
 from coreman.api.errors import ApiError, not_found
 from coreman.api.routers.objects import serve
 from coreman.api.security import verify_csrf
@@ -591,7 +591,7 @@ async def answer_work_task(
             ask_id=body.ask_id,
             option=body.option,
             text=body.text,
-            channel="web",
+            channel="web" if on_page(request) else "api",
             picks=body.picks,
             notes=body.notes,
             assignee=body.assignee.value() if body.assignee else None,

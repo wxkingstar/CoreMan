@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
-from coreman.core.work_tasks import merge_review, ship_steps
+from coreman.core.work_tasks import merge_review, ship, ship_steps
 from coreman.core.work_tasks.github_person import Person, Refused, Unavailable, request
 from coreman.core.work_tasks.ship_steps import Done, Failed, Later
 from tests.fakes.github import HEAD, MERGED, GitHub
@@ -506,6 +506,31 @@ async def test_scope_says_what_would_be_taken_down():
     assert found["other_commits"] == ["n2"] and found["incomplete"] is False
     github.compared[f"{head}...{ONLINE}"]["total_commits"] = 300
     assert (await _going(github, tag=head))["incomplete"] is True
+
+
+async def test_scope_counts_what_would_be_taken_down_when_no_pr_is_found():
+    """要撤下的改动查不到 PR：写会撤下几个提交，不混进「另有没有 PR 的提交」。"""
+    github = GitHub()
+    _live(github)
+    head = "5" * 40
+    github.compared[f"{ONLINE}...{head}"] = {"status": "behind", "total_commits": 0, "commits": []}
+    github.compared[f"{head}...{ONLINE}"] = {
+        "status": "ahead",
+        "total_commits": 2,
+        "commits": [_commit("n1", "手改", "base"), _commit("n2", "再改", "n1")],
+    }
+    found = await _going(github, tag=head)
+    assert found["rolled_back_prs"] == [] and found["other_commits"] == []
+    plan = ship.plan_of(found)
+    assert plan["rolled_back_commits"] == 2 and ship.rolls_back(plan)
+    # 往前发的不算回滚。
+    github.compared[f"{ONLINE}...{head}"] = {
+        "status": "ahead",
+        "total_commits": 1,
+        "commits": [_commit("m1", "手改", "base")],
+    }
+    ahead = await _going(github, tag=head)
+    assert ahead["other_commits"] == ["m1"] and not ship.rolls_back(ship.plan_of(ahead))
 
 
 # ---- 令牌 ----
