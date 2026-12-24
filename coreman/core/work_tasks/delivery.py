@@ -6,8 +6,9 @@
 问合并：用验收卡（`ask_human` 带 acceptance）问需求负责人，或报这个问题的人，他点通过平台自动记
 （技术负责人答也算数）；没有东西可看的，员工写明理由自己定免验收。小改动走轻量通道（见
 `merge_review.light_diff`）时，技术负责人在 diff 卡上点同意同时算验收。
-验收管的是当时开着的每个 PR、各自的那个提交。之后只同步主干、解决冲突、改测试和文档的平台自动
-沿用（见 `carry_acceptance`），改了代码的才请人复验。
+验收按 PR 分开算：每张验收卡写明请他验哪几个 PR（`prs`），算在各自当时的那个提交上；没验完的
+只挡自己，验过的先合并、先上线。之后只同步主干、解决冲突、改测试和文档的平台自动沿用（见
+`carry_acceptance`），改了代码的才请人复验。
 开发类没到「已上线」，牵头的调度员不能交付。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md 二期。
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -77,20 +79,23 @@ async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | No
     return user if user is not None and user.status == "active" else None
 
 
-async def _asked_to_accept(session: AsyncSession, root: WorkTask, user_id: uuid.UUID) -> bool:
-    """用验收卡请他验收过。"""
-    found = await session.scalar(
-        select(WorkTaskEvent.id)
+async def _answered_cards(
+    session: AsyncSession, root: WorkTask, user_id: uuid.UUID
+) -> list[dict[str, str] | None]:
+    """他答过的验收卡各请他验了哪几个 PR，最近的在前；None 是那张卡没分是哪个 PR。"""
+    asked = await session.scalars(
+        select(WorkTaskEvent.agent_detail["acceptance"])
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
             WorkTask.root_id == root.id,
             WorkTask.assignee_user_id == user_id,
+            WorkTask.status == "done",
             WorkTaskEvent.kind == "asked",
             WorkTaskEvent.agent_detail.has_key("acceptance"),
         )
-        .limit(1)
+        .order_by(WorkTaskEvent.id.desc())
     )
-    return found is not None
+    return [card.get("heads") for card in asked]
 
 
 def _owner(root: WorkTask, role: str) -> str:
@@ -146,8 +151,9 @@ def _missing(root: WorkTask, pr_url: str, head: str) -> str:
     found = _covered(root, pr_url)
     if found is None:
         return (
-            "需求方验收时还没有记到这个 PR：再发一张验收卡，请需求负责人在分支环境验收这一部分"
-            "（写明多了什么、看哪几条），通过后再问合并；" + WAIVE
+            "需求方验收还没有记到这个 PR：用 ask_human 带 acceptance=true（prs 写它）发一张验收卡，"
+            "请报这个问题的人或需求负责人在分支环境验收这一部分（写明多了什么、看哪几条），"
+            "通过后再问合并；" + WAIVE
         )
     if _same_commit(found[1], head):
         return ""
@@ -232,8 +238,8 @@ def bound(seen: dict[str, str]) -> dict[str, Any]:
     return {"head": next(iter(heads.values())), "heads": heads} if heads else {}
 
 
-async def heads(session: AsyncSession, root: WorkTask) -> dict[str, str]:
-    """这件事现在开着的 PR 各自的提交：记过的，加上产出里交上来的；读不到的记空。"""
+async def _known(session: AsyncSession, root: WorkTask) -> dict[str, str]:
+    """这件事的 PR（记号 → 链接）：记过的，加上产出里交上来的。"""
     data = root.delivery or {}
     urls = [data.get("pr_url")]
     urls += [h.get("url") for h in data.get("history") or [] if h.get("stage") == "pr_open"]
@@ -241,7 +247,11 @@ async def heads(session: AsyncSession, root: WorkTask) -> dict[str, str]:
         select(WorkTask.artifacts).where(or_(WorkTask.id == root.id, WorkTask.root_id == root.id))
     ):
         urls += [item.get("url") for item in artifacts or []]
-    known = {key: str(url) for url in urls if (key := merge_review.pr_key(str(url or "")))}
+    return {key: str(url) for url in urls if (key := merge_review.pr_key(str(url or "")))}
+
+
+async def _heads(known: dict[str, str]) -> dict[str, str]:
+    """其中还开着的 PR 各自的提交；读不到的记空。"""
     found = await asyncio.gather(*(merge_review.read(url) for url in known.values()))
     return {
         key: pr.head if pr else ""
@@ -250,14 +260,51 @@ async def heads(session: AsyncSession, root: WorkTask) -> dict[str, str]:
     }
 
 
-def _seen(data: dict[str, Any], heads: dict[str, str]) -> dict[str, Any]:
+def _short(keys: Iterable[str]) -> str:
+    """几个 PR 的短名：web#12、web#15。"""
+    return "、".join(key.rpartition("/")[2] for key in keys)
+
+
+async def to_accept(
+    session: AsyncSession, root: WorkTask, urls: list[str]
+) -> dict[str, str] | None:
+    """请他验收的是哪几个 PR（`urls`）、各自现在的提交：没写的，只有一个开着时就是它。这件事一个
+    PR 都没记过返回 None，那时的验收不分是哪个 PR。写得不对的抛 ValueError，原因写给员工看。"""
+    known = await _known(session, root)
+    if strange := [url for url in urls if merge_review.pr_key(url) not in known]:
+        raise ValueError(
+            f"{'、'.join(strange)} 没记在这件事上：要填 GitHub 的 PR 链接，"
+            "还没记过的先用 record_stage 记 pr_open"
+        )
+    if not known:
+        return None
+    seen = await _heads(known)
+    if urls:
+        # 已经合并的只是请他看一眼，不用绑定。
+        return {key: seen[key] for url in urls if (key := merge_review.pr_key(url)) in seen}
+    if len(seen) > 1:
+        raise ValueError(
+            f"这件事开着 {len(seen)} 个 PR（{'、'.join(known[key] for key in seen)}），"
+            "写明验收的是哪几个：验收卡写在 prs 里（只放他要看的，别人报的另发一张），"
+            "记阶段写在 url 里（一次一个）。验收按 PR 分开算，没验完的只挡自己"
+        )
+    return seen
+
+
+def _seen(data: dict[str, Any], heads: dict[str, str] | None) -> dict[str, Any]:
     """写进验收记录：看的是哪些 PR 的哪个提交，`head` 是在跟的那个 PR 的。"""
+    if heads is None:
+        return {}
     head = heads.get(merge_review.pr_key(str(data.get("pr_url") or "")))
-    return {**({"heads": heads} if heads else {}), **({"head": head} if head else {})}
+    return {"heads": heads, **({"head": head} if head else {})}
 
 
-async def unanswered(session: AsyncSession, root: WorkTask, *, besides: int | None = None) -> str:
-    """还没答的验收卡（几个人各验一张时），写成「T-12-Q3（等张三）」；没有是空。"""
+async def unanswered(
+    session: AsyncSession, root: WorkTask, heads: Iterable[str] | None, *, besides: int = 0
+) -> str:
+    """还没答的验收卡里请人验了这几个 PR 的（记号，None 是全部），写成「T-12-Q3（等张三）」；没有
+    是空。没分是哪个 PR 的卡，哪个 PR 都要等它。"""
+    wanted = None if heads is None else set(heads)
     rows = await session.scalars(
         select(WorkTask)
         .where(
@@ -272,6 +319,11 @@ async def unanswered(session: AsyncSession, root: WorkTask, *, besides: int | No
             f"{row.code}（等{name_of(await session.get(User, row.assignee_user_id))}）"
             for row in rows
             if row.id != besides
+            and (
+                wanted is None
+                or (asked := (row.ask or {})["acceptance"].get("heads")) is None
+                or wanted & set(asked)
+            )
         ]
     )
 
@@ -284,7 +336,7 @@ async def accept(
     root = await root_of(session, question)
     # 平台自己合并、发布时也在改这一列：锁住重读再写。
     await session.refresh(root, attribute_names=["delivery"], with_for_update=True)
-    data, heads = root.delivery or {}, asked.get("heads") or {}
+    data, heads = root.delivery or {}, asked.get("heads")
     merged = {
         merge_review.pr_key(str(h.get("url") or ""))
         for h in data.get("history") or []
@@ -292,13 +344,16 @@ async def accept(
     }
     record_approval(session, root, "accepted", user, _seen(data, heads), how="在验收卡上点了通过")
     said = "平台已经记好需求方验收（accepted），不用再 record_stage"
-    if data.get("stage") in AFTER_MERGE and set(heads) <= merged:
+    if data.get("stage") in AFTER_MERGE and set(heads or {}) <= merged:
         # 合并之后才请他看的，或者他点晚了：阶段不往回改。
         root.delivery = {**(root.delivery or {}), "stage": data["stage"]}
         return said
-    if rest := await unanswered(session, root, besides=question.id):
+    if heads:
+        said += f"（验的是 {_short(heads)}）"
+    if rest := await unanswered(session, root, heads, besides=question.id):
         return f"{said}。他点的时候还有验收卡没答：{rest}，都通过了再问合并"
-    return f"{said}，接着问合并"
+    others = heads is not None and set(await _known(session, root)) - set(heads) - merged
+    return f"{said}，接着问合并" + ("：别的 PR 没验完的不用等" if others else "")
 
 
 def _url(value: Any) -> str:
@@ -306,6 +361,55 @@ def _url(value: Any) -> str:
     if url and not url.startswith(("https://", "http://")):
         raise WorkTaskError(422, "url 要以 https:// 开头")
     return url[:URL_MAX]
+
+
+async def _accepting(
+    session: AsyncSession, root: WorkTask, args: dict[str, Any], url: str, note: str
+) -> dict[str, Any]:
+    """员工手工记的验收：谁验的（或者免验收），算在哪几个 PR 现在的提交上。
+
+    哪几个：url 写的那个 PR；没写的，按他最近答的那张验收卡；都没有的，只有一个开着时就是它。"""
+    cards: list[dict[str, str] | None] = []
+    named = True
+    if not args.get("approver_id") and args.get("waived") is True:
+        # 合并之前的事员工能自己拍板：纯技术改动、需求负责人没有东西可看的，自己定免验收。
+        if not note:
+            raise WorkTaskError(422, "自己定免验收要在 note 写明理由（为什么没有东西可看）")
+        by: dict[str, Any] = {"waived": True}
+    else:
+        who = await approver(session, root, args.get("approver_id"))
+        if who is None:
+            raise WorkTaskError(
+                422,
+                "approver_id 要是在这件事里用 ask_human 问过验收、而且回答了的同事："
+                "先带分支环境链接和用例发验收卡（acceptance=true），他点通过平台自动记；"
+                "纯技术改动没有东西可看的，"
+                "可以不填 approver_id、带 waived=true 和 note 自己定免验收",
+            )
+        cards = await _answered_cards(session, root, who.id)
+        need, tech = _owner(root, "requirement"), _owner(root, "tech")
+        named = not need or str(who.id) in (need, tech)
+        if not named and not cards:
+            raise WorkTaskError(
+                422,
+                "验收要由需求负责人、技术负责人，或验收卡（ask_human 带 acceptance=true）"
+                "问过的人来点",
+            )
+        by = {"approver_id": str(who.id), "approver": name_of(who)}
+    urls = [url] if merge_review.pr_key(url) else []
+    if not urls and cards and cards[0]:
+        known = await _known(session, root)
+        urls = [known[key] for key in cards[0] if key in known]
+    try:
+        heads = await to_accept(session, root, urls)
+    except ValueError as exc:
+        raise WorkTaskError(422, str(exc)) from None
+    # 不是负责人的，只算验收卡请他验过的那几个。
+    if not named and (
+        unseen := [key for key in heads or {} if not any(c is None or key in c for c in cards)]
+    ):
+        raise WorkTaskError(422, f"没有用验收卡请他验过 {_short(unseen)}：先发一张给他")
+    return {**by, **_seen(root.delivery or {}, heads)}
 
 
 async def record(
@@ -331,38 +435,10 @@ async def record(
             # 换了一个 PR 跟：上一个关掉了不等于这个也关掉了。
             data.pop("pr_closed", None)
         data["pr_url"] = url
-    if stage == "accepted" and not args.get("approver_id") and args.get("waived") is True:
-        # 合并之前的事员工能自己拍板：纯技术改动、需求负责人没有东西可看的，自己定免验收。
-        if not note:
-            raise WorkTaskError(422, "自己定免验收要在 note 写明理由（为什么没有东西可看）")
-        entry["waived"] = True
-    elif stage == "accepted":
-        who = await approver(session, root, args.get("approver_id"))
-        if who is None:
-            raise WorkTaskError(
-                422,
-                "approver_id 要是在这件事里用 ask_human 问过验收、而且回答了的同事："
-                "先带分支环境链接和用例发验收卡（acceptance=true），他点通过平台自动记；"
-                "纯技术改动没有东西可看的，"
-                "可以不填 approver_id、带 waived=true 和 note 自己定免验收",
-            )
-        need, tech = _owner(root, "requirement"), _owner(root, "tech")
-        if (
-            need
-            and str(who.id) not in (need, tech)
-            and not await _asked_to_accept(session, root, who.id)
-        ):
-            raise WorkTaskError(
-                422,
-                "验收要由需求负责人、技术负责人，或验收卡（ask_human 带 acceptance=true）"
-                "问过的人来点",
-            )
-        entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
-        data["accepted_by"] = str(who.id)
     if stage == "accepted":
-        # 记下验收时每个 PR 的提交：之后哪个 PR 改了代码，哪个重新验收。
-        # 一个 PR 都没记过、读不到提交的不绑定。
-        entry.update(_seen(data, await heads(session, root)))
+        entry.update(await _accepting(session, root, args, url, note))
+        if entry.get("approver_id"):
+            data["accepted_by"] = entry["approver_id"]
     if stage == "merge_approved":
         pr = url or str(data.get("pr_url") or "")
         seen = (

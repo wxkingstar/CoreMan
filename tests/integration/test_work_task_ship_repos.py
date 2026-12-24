@@ -671,7 +671,7 @@ async def test_every_pr_needs_its_own_acceptance(db_session, monkeypatch: pytest
     await _accepted(case, {"o/r#7": HEAD})
     out = await _tool(case, BOTH)
     assert out["error"] == "invalid_arguments"
-    assert out["message"].startswith("web：需求方验收时还没有记到这个 PR")
+    assert out["message"].startswith("web：需求方验收还没有记到这个 PR")
 
     # 问的就是需求负责人：他点一次同意，几个 PR 同时算验收过。
     gates = await db_session.scalars(select(RepoGate))

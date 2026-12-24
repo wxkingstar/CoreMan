@@ -325,7 +325,8 @@ DESCRIPTIONS = {
         "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
         "（验收是需求负责人、技术负责人，或验收卡问过的人）。"
         "纯技术改动、需求负责人没有东西可看的，你可以自己定"
-        "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由；"
+        "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由。"
+        "验收按 PR 分开算：你自己记 accepted 时，开着几个 PR 的用 url 写明是哪个，一次记一个；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
     ),
     "ask_human": (
@@ -350,13 +351,14 @@ DESCRIPTIONS = {
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
         "牵头开发类任务请人验收用 acceptance=true：question 写验收什么，context 写要他看什么、"
         "每条配链接（卡上整段展开），选项由平台定（「验收通过」，不通过的他写哪里不对）；"
-        "to_user_id 不填时问需求负责人，谁报的问题就填谁。他点通过平台自动记 accepted，"
-        "写了问题的原话交回你。"
+        "to_user_id 不填时问需求负责人，谁报的问题就填谁；prs 写这张卡请他验的是哪几个 PR"
+        "（链接，先用 record_stage 记过 pr_open），只开着一个时可以不写。他点通过平台自动记"
+        " accepted，只算这几个 PR，没验完的不挡别的 PR 合并；写了问题的原话交回你。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
-        "开发类要先记过需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
+        "开发类的 PR 要先过了需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
         "同步主干、改测试）要评审员只评审新增的改动、重出报告再问。"
         "轻量通道：小改动问合并时填 pr_url 和 light=true（preview_url 可选，不要报告），"
@@ -615,6 +617,11 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "to_user_id": _STR,
             "must": {"type": "string", "enum": list(MUST)},
             "acceptance": {"type": "boolean"},
+            "prs": {
+                "type": "array",
+                "items": _STR,
+                "description": "验收卡请他验的是哪几个 PR（链接），只和 acceptance=true 一起用",
+            },
             "pr_url": _STR,
             "preview_url": _STR,
             "report_url": _STR,
@@ -1356,6 +1363,18 @@ def _check_acceptance(args: dict[str, Any], *, allowed: bool) -> None:
         )
 
 
+async def _to_accept(session: AsyncSession, row: WorkTask, raw: Any) -> dict[str, Any]:
+    """验收卡管哪几个 PR（见 `delivery.to_accept`）；这件事还没记过 PR 的是空的。"""
+    urls = raw or []
+    if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
+        raise Invalid("prs 要是 PR 链接的列表")
+    try:
+        heads = await delivery.to_accept(session, row, [url.strip() for url in urls])
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
+    return {} if heads is None else {"heads": heads}
+
+
 async def ask_human(
     session: AsyncSession,
     row: WorkTask,
@@ -1375,6 +1394,8 @@ async def ask_human(
     accepting = args.get("acceptance") is True
     if accepting:
         _check_acceptance(args, allowed=leading and row.goal_kind == "development")
+    elif args.get("prs"):
+        raise Invalid("prs 只和 acceptance=true 一起用；问合并写 pr_url，其余的写在 more 里")
     try:
         # 合并卡、发布卡：放哪些仓库；都已经合并、已经在线上的不发卡。
         card = await repo_card.read(session, top, args)
@@ -1460,8 +1481,8 @@ async def ask_human(
             raise Invalid(str(exc)) from None
     if not notice:
         await _check_room(session, row, person=True)
-    # 他看的就是现在这一版：点了通过，验收算在这些提交上。
-    seen = await delivery.heads(session, row) if accepting else {}
+    # 他看的就是这几个 PR 现在这一版：点了通过，验收算在这些提交上。
+    seen = await _to_accept(session, row, args.get("prs")) if accepting else {}
     changes = await repo_card.list_changes(session, card, person, me.id, issuance) if card else ""
     # 写进问题里的样子：{"merge": …} 或 {"release": …}。
     asking = {card.action: merge_review.together(card.cards)} if card else {}
@@ -1492,7 +1513,7 @@ async def ask_human(
         )
         child.ask.update(asking)
     elif accepting:
-        child.ask.update({"acceptance": {"heads": seen}, "options": [dict(ACCEPTED)]})
+        child.ask.update({"acceptance": seen, "options": [dict(ACCEPTED)]})
     elif items:
         # 一次问好几条：每条点选项、写备注，一起提交（网页和卡片上都是表单）。
         child.ask["items"] = items
@@ -1559,7 +1580,7 @@ async def ask_human(
             "context": context,
             **({"items": items} if items else {}),
             **({"must": must} if must else {}),
-            **({"acceptance": True} if accepting else {}),
+            **({"acceptance": seen} if accepting else {}),
             **({"notice": True} if notice else {}),
             **asking,
         },

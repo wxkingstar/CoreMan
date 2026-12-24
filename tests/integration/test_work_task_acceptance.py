@@ -30,6 +30,9 @@ from tests.integration.test_work_task_ship import _click, _resumed
 
 FIRST, NEXT = "a" * 40, "b" * 40
 KEY = merge_review.pr_key(PR)
+# 同一件事里的另一个 PR：另一个人报的问题。
+WEB = "https://github.com/o/web/pull/3"
+WEB_KEY = merge_review.pr_key(WEB)
 STEPS = "这次改了退货页，要你看三处：\n" + "\n".join(
     f"{n}. 打开 https://r-session-1.dev.example.com/return?step={n} ，应该看到第 {n} 步的说明和按钮"
     for n in range(1, 16)
@@ -41,7 +44,9 @@ class Dev:
     """一件开发类的事：调度员牵头，alice 提的需求，bob 是技术负责人，PR 已经开了。"""
 
     def __init__(self, db: Any, group: tuple[Any, ...], pull: dict[str, Any]) -> None:
+        # pull：PR 现在的样子；pulls：和它不一样的那几个（按 PR 记号）。
         self.db, self.pull = db, pull
+        self.pulls: dict[str, dict[str, Any]] = {}
         self.lead, _, self.alice, self.bob, self.staff, self.turn, _, self.row = group
 
     async def use(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -63,19 +68,30 @@ class Dev:
     async def click(self, question: WorkTask, person: Any, option: str = "accepted") -> None:
         await _click(self.db, question, person, option)
 
-    async def merge(self) -> dict[str, Any]:
-        """问合并。"""
+    async def merge(self, *urls: str) -> dict[str, Any]:
+        """问合并，几个 PR 的放一张卡。"""
+        first, *more = [
+            {"pr_url": url, "report_commit": self.at(url)["head"]} for url in urls or (PR,)
+        ]
         return await self.use(
             "ask_human",
             {
                 "question": "同意合并吗？",
                 "context": "看过再定",
                 "to_user_id": str(self.bob.id),
-                "pr_url": PR,
                 "preview_url": PREVIEW,
-                **{**REVIEW, "report_commit": self.pull["head"]},
+                **{**REVIEW, **first},
+                **({"more": more} if more else {}),
             },
         )
+
+    def at(self, url: str) -> dict[str, Any]:
+        return {**self.pull, **self.pulls.get(merge_review.pr_key(url), {})}
+
+    async def opened(self, url: str, **state: Any) -> None:
+        """又开了一个 PR。"""
+        self.pulls[merge_review.pr_key(url)] = state
+        assert (await self.use("record_stage", {"stage": "pr_open", "url": url}))["ok"]
 
     def accepted(self) -> list[dict[str, Any]]:
         history = (self.row.delivery or {}).get("history") or []
@@ -89,14 +105,18 @@ class Dev:
 
 @pytest.fixture
 async def dev(db_session, monkeypatch: pytest.MonkeyPatch) -> Dev:
-    pull = {"head": FIRST, "merged": False}
+    case = Dev(
+        db_session,
+        await _group(db_session, monkeypatch),
+        {"head": FIRST, "merged": False},
+    )
 
     async def read(url: str, *, http: Any = None) -> merge_review.PullRequest:
+        pull = case.at(url)
         state = "closed" if pull["merged"] else "open"
         return merge_review.PullRequest("t", pull["head"], state, pull["merged"], base="main")
 
     monkeypatch.setattr(merge_review, "read", read)
-    case = Dev(db_session, await _group(db_session, monkeypatch), pull)
     assert (await case.use("record_stage", {"stage": "pr_open", "url": PR}))["ok"]
     return case
 
@@ -214,7 +234,7 @@ async def test_what_is_wrong_goes_back_without_being_recorded(dev: Dev):
 
 
 async def test_merging_waits_for_everyone_who_was_asked(dev: Dev):
-    """几个人报的问题各发一张：一个人通过不算别人也通过。"""
+    """一个 PR 请了几个人验：一个人通过不算别人也通过。"""
     carol = await _person(dev.db, "carol")
     first, second = await dev.ask(), await dev.ask(to_user_id=str(carol.id))
     # 一张都没答时，说的是等哪几张，不是叫它再发一张。
@@ -229,6 +249,103 @@ async def test_merging_waits_for_everyone_who_was_asked(dev: Dev):
     # 不用他看了的取消掉，就不再等。
     assert (await dev.use("cancel_task", {"code": second.code, "reason": "同一处问题"}))["ok"]
     assert (await dev.merge()).get("code")
+
+
+async def test_each_pr_is_accepted_on_its_own(dev: Dev):
+    """几个人报的问题各开各的 PR、各验各的：谁的过了先合谁的，没验完的只挡自己。"""
+    carol = await _person(dev.db, "carol")
+    await dev.opened(WEB, head=NEXT)
+    # 开着几个时要写明请他验哪几个。
+    refused = await dev.use("ask_human", CARD)
+    assert refused["error"], refused
+    assert f"开着 2 个 PR（{WEB}、{PR}）" in refused["message"] and "prs" in refused["message"]
+    first = await dev.ask(prs=[PR])
+    second = await dev.ask(prs=[WEB], to_user_id=str(carol.id))
+    assert (first.ask["acceptance"], second.ask["acceptance"]) == (
+        {"heads": {KEY: FIRST}},
+        {"heads": {WEB_KEY: NEXT}},
+    )
+    await dev.click(first, dev.alice)
+    (entry,) = dev.accepted()
+    assert entry["heads"] == {KEY: FIRST}
+    # 交回时说清验的是哪个、接着做什么：不提别人那张没答的卡。
+    note = await dev.note()
+    assert "（验的是 r#7），接着问合并：别的 PR 没验完的不用等" in note
+    assert "还有验收卡没答" not in note
+    # 两个放一张卡问：只有没验完的那个被挡下，说明其余的可以先问。
+    refused = await dev.merge(PR, WEB)
+    assert refused["error"], refused
+    assert f"web：还有验收卡没答：{second.code}（等carol）" in refused["message"]
+    assert "其余的可以先问合并" in refused["message"]
+    assert (await dev.merge()).get("code")
+    refused = await dev.merge(WEB)
+    assert refused["error"] and "其余的可以先问合并" not in refused["message"]
+    await dev.click(second, carol)
+    assert (await dev.merge(PR, WEB)).get("code")
+
+
+async def test_one_card_can_cover_several_prs(dev: Dev):
+    """一个人要看的几个 PR 放一张卡，点一次都算；之后哪个改了代码只重验哪个。"""
+    await dev.opened(WEB, head=FIRST)
+    question = await dev.ask(prs=[PR, WEB])
+    await dev.click(question, dev.alice)
+    assert dev.accepted()[-1]["heads"] == {KEY: FIRST, WEB_KEY: FIRST}
+    assert "（验的是 r#7、web#3），接着问合并" in await dev.note()
+    dev.pulls[WEB_KEY] = {"head": NEXT}
+    refused = await dev.merge(PR, WEB)
+    assert refused["error"], refused
+    assert "web：需求方验收的是提交 aaaaaaa" in refused["message"]
+    assert "\nr：" not in refused["message"] and not refused["message"].startswith("r：")
+    assert (await dev.merge()).get("code")
+
+
+@pytest.mark.parametrize(
+    ("args", "why"),
+    [
+        ({"prs": ["https://github.com/o/r/issues/7"]}, "要填 GitHub 的 PR 链接"),
+        ({"prs": [PR, WEB]}, f"{WEB} 没记在这件事上"),
+        ({"prs": PR}, "prs 要是 PR 链接的列表"),
+        ({"prs": [PR], "acceptance": False}, "prs 只和 acceptance=true 一起用"),
+    ],
+)
+async def test_the_prs_have_to_be_of_this_task(dev: Dev, args: dict[str, Any], why: str):
+    refused = await dev.use("ask_human", {**CARD, **args})
+    assert refused["error"] and why in refused["message"], refused
+
+
+async def test_a_pass_noted_by_hand_counts_for_the_pr_he_was_asked_about(dev: Dev):
+    """他在群里说可以了、由调度员记的：算在请他验的那个 PR 上，不顺带算上别人报的。"""
+    carol = await _person(dev.db, "carol")
+    await dev.opened(WEB, head=NEXT)
+    question = await dev.ask(prs=[WEB], to_user_id=str(carol.id))
+    done = await dev.use("resolve_task", {"code": question.code, "result": "群里说可以了"})
+    assert done["ok"], done
+    stage = {"stage": "accepted", "approver_id": str(carol.id)}
+    # 没请他验过的不能算在他头上。
+    refused = await dev.use("record_stage", {**stage, "url": PR})
+    assert refused["error"] and "没有用验收卡请他验过 r#7" in refused["message"]
+    assert (await dev.use("record_stage", stage))["ok"]
+    assert dev.accepted()[-1]["heads"] == {WEB_KEY: NEXT}
+    # 需求负责人没用验收卡问过：开着几个时要写明是哪个。
+    await _ask_and_answer(dev.db, dev.row, dev.lead, dev.turn, dev.alice)
+    stage = {"stage": "accepted", "approver_id": str(dev.alice.id)}
+    refused = await dev.use("record_stage", stage)
+    assert refused["error"] and "记阶段写在 url 里" in refused["message"]
+    assert (await dev.use("record_stage", {**stage, "url": PR}))["ok"]
+    assert dev.accepted()[-1]["heads"] == {KEY: FIRST}
+
+
+async def test_waiving_is_for_one_pr(dev: Dev):
+    """没东西可看的免验收：只免写明的那个 PR，别的照样要验。"""
+    await dev.opened(WEB, head=NEXT)
+    stage = {"stage": "accepted", "waived": True, "note": "只改了日志"}
+    refused = await dev.use("record_stage", stage)
+    assert refused["error"] and "开着 2 个 PR" in refused["message"]
+    assert (await dev.use("record_stage", {**stage, "url": WEB}))["ok"]
+    assert (dev.accepted()[-1]["heads"], dev.accepted()[-1]["waived"]) == ({WEB_KEY: NEXT}, True)
+    assert (await dev.merge(WEB)).get("code")
+    refused = await dev.merge()
+    assert refused["error"] and "还没有记到这个 PR" in refused["message"]
 
 
 async def test_the_light_lane_does_not_wait_for_acceptance_cards(
@@ -262,16 +379,19 @@ async def test_a_late_click_does_not_move_a_released_task_back(dev: Dev):
         await dev.click(question, dev.alice)
     assert len(dev.accepted()) == 2 and delivery.released(dev.row)
     assert "接着问合并" not in await dev.note()
+    # 上线后看的这一眼不算验过之后才开的 PR。
+    await dev.opened(WEB, merged=False)
+    refused = await dev.merge(WEB)
+    assert refused["error"] and "还没有记到这个 PR" in refused["message"]
 
 
 async def test_another_open_pr_still_moves_the_stage(dev: Dev):
     """前一个仓库已经合并，又请他验收下一个仓库的：阶段照常走到验收。"""
-    other = "https://github.com/o/web/pull/3"
     history = [*dev.row.delivery["history"], {"stage": "merged", "url": PR}]
     dev.row.delivery = {**dev.row.delivery, "stage": "merged", "history": history}
     await dev.db.commit()
-    assert (await dev.use("record_stage", {"stage": "pr_open", "url": other}))["ok"]
-    question = await dev.ask()
+    await dev.opened(WEB)
+    question = await dev.ask(prs=[WEB])
     dev.row.delivery = {**dev.row.delivery, "stage": "merged"}
     await dev.db.commit()
     await dev.click(question, dev.alice)

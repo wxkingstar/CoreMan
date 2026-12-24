@@ -459,8 +459,11 @@ def test_release_with_more_changes_needs_a_new_look(before, after, same: bool):
 # ---- 验收 ----
 
 
-async def _accept(case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """需求负责人验收通过；这时开着的 PR 各在 `heads` 里的提交上，别的都关掉了。"""
+async def _accept(
+    case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyPatch, **which: Any
+) -> None:
+    """需求负责人验收通过（`which` 里的 url 写明是哪个 PR）；这时开着的 PR 各在 `heads` 里的提交
+    上，别的都关掉了。"""
 
     async def read(url: str, **_: Any) -> merge_review.PullRequest | None:
         head = heads.get(merge_review.pr_key(url))
@@ -468,7 +471,7 @@ async def _accept(case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyP
         return merge_review.PullRequest("t", head or HEAD, state, False, base="main")
 
     monkeypatch.setattr(merge_review, "read", read)
-    stage = {"stage": "accepted", "approver_id": str(case.alice.id)}
+    stage = {"stage": "accepted", "approver_id": str(case.alice.id), **which}
     case.row.delivery = {**case.row.delivery, "history": case.row.delivery["history"][:-1]}
     asked = await _use(
         case.db,
@@ -491,20 +494,26 @@ async def _accept(case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyP
     await case.db.commit()
 
 
-async def test_acceptance_covers_every_open_pr(db_session, monkeypatch: pytest.MonkeyPatch):
-    """一次验收管到当时开着的每个仓库的 PR；关掉的不算，之后才开的那个他没看过，要请他看。"""
+@pytest.mark.parametrize("opened", [WEB, CLOSED])
+async def test_acceptance_covers_only_the_pr_he_looked_at(
+    db_session, monkeypatch: pytest.MonkeyPatch, opened: str
+):
+    """一次验收只管他看的那个 PR：别的开着的、之后才开的，各自请人看。另一个已经关掉的，不用写明
+    是哪个。"""
     case = await _case(db_session, monkeypatch, [SAND])
     data = case.row.delivery
-    opened = [{"stage": "pr_open", "url": url} for url in (WEB, CLOSED)]
-    case.row.delivery = {**data, "history": [*opened, *data["history"]]}
-    await _accept(case, {"o/r#7": HEAD, "o/web#3": NEXT, "o/old#1": ""}, monkeypatch)
+    case.row.delivery = {
+        **data,
+        "history": [{"stage": "pr_open", "url": opened}, *data["history"]],
+    }
+    which = {"url": PR} if opened == WEB else {}
+    await _accept(case, {"o/r#7": HEAD, "o/web#3": NEXT}, monkeypatch, **which)
     entry = case.row.delivery["history"][-1]
-    assert entry["heads"] == {"o/r#7": HEAD, "o/web#3": NEXT} and entry["head"] == HEAD
+    assert entry["heads"] == {"o/r#7": HEAD} and entry["head"] == HEAD
     assert not delivery.needs_acceptance(case.row, PR, HEAD)
-    assert not delivery.needs_acceptance(case.row, WEB, NEXT)
-    late = "https://github.com/o/api/pull/9"
-    gap = delivery.acceptance_gap(case.row, case.bob.id, late, HEAD)
-    assert "还没有记到这个 PR" in gap
+    for other in (opened, "https://github.com/o/api/pull/9"):
+        gap = delivery.acceptance_gap(case.row, case.bob.id, other, HEAD)
+        assert "还没有记到这个 PR" in gap
 
 
 @pytest.mark.parametrize("kind", ["synced", "changed"])

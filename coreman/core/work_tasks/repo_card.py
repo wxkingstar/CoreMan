@@ -51,18 +51,16 @@ async def read(
     return None
 
 
-def refuse(names: list[str], reasons: list[str]) -> None:
-    """有不能问的（原因不为空）就抛 ValueError；几个仓库的写明是哪些，原因一样的写在一起。"""
+def refuse(names: list[str], reasons: list[str], rest: str = "") -> None:
+    """有不能问的（原因不为空）就抛 ValueError；几个仓库的写明是哪些，原因一样的写在一起。
+    `rest`：其余的能问时补一句怎么办。"""
     said: dict[str, list[str]] = {}
     for name, why in zip(names, reasons, strict=True):
         if why:
             said.setdefault(why, []).append(name)
     if said:
-        raise ValueError(
-            "\n".join(
-                f"{'、'.join(of)}：{why}" if len(names) > 1 else why for why, of in said.items()
-            )
-        )
+        lines = [f"{'、'.join(of)}：{why}" if len(names) > 1 else why for why, of in said.items()]
+        raise ValueError("\n".join([*lines, *([rest] if rest and not all(reasons) else [])]))
 
 
 def _parse[T](
@@ -181,17 +179,17 @@ async def _merge(
 async def check_acceptance(
     session: AsyncSession, top: WorkTask, card: RepoCard, person: User
 ) -> None:
-    """问合并前每个 PR 都要过了需求方验收；验收之后没有要人再看的变化的，先记到现在的提交上。
+    """问合并前卡上每个 PR 都要过了需求方验收；验收之后没有要人再看的变化的，先记到现在的提交上。
 
-    几个人各验一张的，都答了才问：一个人通过不算别人也通过。"""
-    rest = await delivery.unanswered(session, top)
+    一个 PR 请了几个人验的，都答了才问：一个人通过不算别人也通过。没请人验它的卡不管它。"""
     reasons = []
     for merge in card.cards:
         if merge.get("merged"):
             reasons.append("")
             continue
         head, light = str(merge.get("head") or ""), bool(merge.get("light"))
-        if rest and not light:
+        key = merge_review.pr_key(str(merge["pr_url"]))
+        if not light and (rest := await delivery.unanswered(session, top, [key])):
             reasons.append(
                 f"还有验收卡没答：{rest}。都通过了再问合并；不用他看了的，先用 cancel_task 取消那张"
             )
@@ -199,7 +197,7 @@ async def check_acceptance(
         changed = "" if light else await delivery.carry_acceptance(session, top, merge)
         gap = delivery.acceptance_gap(top, person.id, str(merge["pr_url"]), head, light)
         reasons.append(gap + (f"（{changed}）" if gap and changed else ""))
-    refuse(card.names, reasons)
+    refuse(card.names, reasons, "其余的可以先问合并：把上面这几个从卡上拿掉，不用等它们")
 
 
 # ---- 问发布 --------------------------------------------------------------------------------
