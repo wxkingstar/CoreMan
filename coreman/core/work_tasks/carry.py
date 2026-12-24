@@ -178,7 +178,7 @@ def _same_release(root: WorkTask, repo: str, given: Given, card: dict[str, Any])
         )
         if not same:
             return False
-    if "rolled_back" in (card.get("plan") or {}):
+    if ship.rolls_back(card.get("plan")):
         return False  # 现在发是回滚：每次都请他看过再定
     seen = _scope(old.get("plan"))
     if seen is None:

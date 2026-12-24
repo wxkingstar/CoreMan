@@ -60,7 +60,7 @@ const planHead = computed(() => {
   const p = plan.value
   if (!p) return ''
   if (p.rolled_back_count) return t('workTasks.releasePlanRollback', { n: p.rolled_back_count })
-  if (p.same || !p.count) return t('workTasks.releasePlanNone')
+  if (p.same || !p.count) return p.rolled_back_commits ? '' : t('workTasks.releasePlanNone')
   return t('workTasks.releasePlanPrs', { n: p.count })
 })
 // 仓库登记了发布步骤：点同意之后平台接着做什么；不是合进主干的写明不会上线。
@@ -266,7 +266,8 @@ async function submit(option: string): Promise<void> {
           class="muted"
         >{{ t('workTasks.releasePlanUnknown', { reason: plan.error || plan.unknown }) }}</span>
         <template v-else>
-          <strong>{{ planHead }}</strong>
+          <strong v-if="plan.rolled_back_commits">{{ t('workTasks.releasePlanGone', { n: plan.rolled_back_commits }) }}</strong>
+          <strong v-if="planHead">{{ planHead }}</strong>
           <span
             v-if="plan.online && plan.target"
             class="muted"

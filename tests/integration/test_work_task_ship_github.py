@@ -709,7 +709,7 @@ async def test_release_agreed_to_as_a_rollback_says_so(
     question = await case.ask({**RELEASE_SAND, "release_tag": TAG})
     release = {**question.ask["release"], "plan": ship.plan_of(found)}
     question.ask = {**question.ask, "release": release}
-    assert ("这是回滚" in str(cards.ask_elements(question, question.ask))) is rollback
+    assert ("会撤下" in str(cards.ask_elements(question, question.ask))) is rollback
     await _click(db_session, question, case.bob, "release_ok", "feishu")
     await case.tick()
     said = _agreed(case.gateway)[0]

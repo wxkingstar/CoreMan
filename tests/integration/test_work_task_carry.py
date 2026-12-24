@@ -513,7 +513,7 @@ def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
         (_plan(1), _plan(1, count=3), False),
         # 他同意之后线上又更新了，现在发会变成回滚。
         (_plan(1), _plan(rolled_back=[{"number": 2}], rolled_back_count=1), False),
-        (None, _plan(rolled_back=[], unknown="这是回滚"), False),
+        (None, _plan(rolled_back_commits=2), False),
     ],
 )
 def test_release_with_more_changes_needs_a_new_look(before, after, same: bool):

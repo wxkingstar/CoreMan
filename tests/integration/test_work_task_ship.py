@@ -773,8 +773,13 @@ def test_plan_shows_rollbacks_and_same_version():
     back = ship.plan_of({"rolled_back_prs": [{"number": 3, "title": "x", "url": ""}]})
     assert "**注意：这是回滚**，会撤下 1 个 PR" in cards.plan_text(back)
     assert "- #3 x" in cards.plan_text(back)
-    bare = ship.plan_of({"rolled_back_commits": 2})
-    assert "这是回滚，会撤下线上已有的 2 个提交（查不到对应的 PR）" in cards.plan_text(bare)
+    # 会撤下的提交查不到 PR：一样写明；同时还会带上新的，照样列出来。
+    bare = cards.plan_text(ship.plan_of({"rolled_back_commits": 2}))
+    assert "**注意：会撤下线上已有的 2 个提交**" in bare and "和线上一样" not in bare
+    both = cards.plan_text(
+        ship.plan_of({"rolled_back_commits": 2, "prs": [{"number": 4, "title": "y"}]})
+    )
+    assert "会撤下线上已有的 2 个提交" in both and "- #4 y" in both
     same = ship.plan_of({"same_as_online": True})
     assert "没有，要发的版本和线上一样" in cards.plan_text(same)
     unknown = ship.plan_of({"online_unknown": "还没有发布记录"})
