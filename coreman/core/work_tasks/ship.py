@@ -86,6 +86,11 @@ PERSONAL_TOKEN = "由研发本人用自己的 GitHub 个人 token"
 DENIED = re.compile(
     r"无权限|没有权限|没有.{0,20}授权|未授权|permission denied|forbidden|not authorized", re.I
 )
+# 发布服务也写成没有权限、其实只是这次没执行的：要本人确认的没确认或作废了、刚做过还不知道结果、
+# 次数到上限、写操作被暂停了。
+NOT_RUN = re.compile(r"确认|结果未知|上限|暂停")
+# 他本人在发布服务那边拒绝了；括号里是确认单和他写的原因。
+DECLINED = re.compile(r"拒绝了这次操作(?:（(.*)）)?")
 
 # 一次 tick 最多看这么多件；同一次认领里最多连着走这么多步。
 ROWS_MAX = 200
@@ -592,10 +597,32 @@ async def approve(
     await group_manage.sync_name(session, root)
 
 
+async def void(session: AsyncSession, given: WorkTaskEvent) -> bool:
+    """他这次点了同意（`given`），后来（包括沿用这次同意再做的时候）在发布服务那边拒绝了、或一直
+    没确认：这次同意不能再用。"""
+    again = select(WorkTaskEvent.work_task_id).where(
+        WorkTaskEvent.kind == "ship",
+        WorkTaskEvent.agent_detail["carried"].astext == str(given.id),
+    )
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            or_(
+                WorkTaskEvent.work_task_id == given.work_task_id,
+                WorkTaskEvent.work_task_id.in_(again),
+            ),
+            WorkTaskEvent.kind == "ship",
+            WorkTaskEvent.agent_detail.has_key("confirm"),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str]:
     """他在这件事的合并卡、发布卡上点过同意、还没做成的：派员工以他的身份去做时写进本轮，
-    不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算；
-    平台自己正在做的也不列，免得员工再做一遍。"""
+    不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算
+    （在发布服务那边拒绝了也是）；平台自己正在做的也不列，免得员工再做一遍。"""
     events = await session.scalars(
         select(WorkTaskEvent)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
@@ -619,7 +646,11 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
             if key in seen:
                 continue
             seen.add(key)
-            if not agreed or _did(root, action, card, event.created_at):
+            if (
+                not agreed
+                or _did(root, action, card, event.created_at)
+                or await void(session, event)
+            ):
                 continue
             if await busy(
                 session,
@@ -1204,6 +1235,11 @@ async def _release_step(job: _Job) -> Outcome:
     return _no_token(job) if card.get("workflow") else Failed("平台没配发布，没有发布")
 
 
+def _denied(why: str) -> bool:
+    """发布服务说他在它那里没有权限。"""
+    return DENIED.search(why) is not None and NOT_RUN.search(why) is None
+
+
 def _no_token(job: _Job, why: str = "") -> NeedToken | Failed:
     """他没有能用的 GitHub 令牌，MCP 系统也没替他做（原因是 `why`）：研发请他填一份；内部系统的
     放行人不请他填，写明怎么办交回。"""
@@ -1218,7 +1254,7 @@ def _no_token(job: _Job, why: str = "") -> NeedToken | Failed:
             "请平台管理员把仓库接进发布服务，或在「仓库放行」里加一位研发",
             {"tool": why},
         )
-    denied = {"tool": why, "denied": job.who} if DENIED.search(why) else {}
+    denied = {"tool": why, "denied": job.who} if _denied(why) else {}
     return Failed(f"没有{word}：{clip(why, 500)}", denied)
 
 
@@ -1307,15 +1343,22 @@ async def _call(job: _Job, action: str, values: dict[str, str]) -> mcp_client.To
 
 
 def _unconfirmed(job: _Job, result: mcp_client.ToolResult) -> Later | Failed | None:
-    """工具说还没执行（`executed` 是 false）、在等他本人到它那边确认：过一会儿用同样的参数再调，
-    他确认了才会执行。已经执行的返回 None。"""
+    """工具要他本人到它那边再确认一次。还没执行（`executed` 是 false）的过一会儿用同样的参数再调，
+    他确认了才会执行；他拒绝了、一直没确认的做不成，结果里带 `confirm`：要他重新点同意。
+    和确认无关的返回 None。"""
+    word = WORDS[job.action]
+    if not result.ok and (said := DECLINED.search(result.text)):
+        return Failed(
+            f"{job.who}在发布服务那边拒绝了，没有{word}"
+            + (f"：{clip(said[1], 200)}" if said[1] else ""),
+            {"tool": result.text, "confirm": "declined"},
+        )
     if not result.ok or result.data.get("executed") is not False:
         job.memo.pop("confirm_at", None)
         return None
-    word = WORDS[job.action]
     since = parse_time(job.memo.setdefault("confirm_at", job.at.isoformat())) or job.at
     if job.at - since >= CONFIRM_WAIT:
-        return Failed(f"{job.who}一直没到发布服务那边确认，没有{word}：等本人方便时重新问")
+        return Failed(f"{job.who}一直没到发布服务那边确认，没有{word}", {"confirm": "missed"})
     return Later(
         CONFIRM_POLL,
         f"等{job.who}确认：发布服务要本人在它那边再确认一次，确认后平台接着{word}",
@@ -1366,7 +1409,7 @@ async def _mcp_merge(job: _Job) -> Outcome:
     if waiting := _unconfirmed(job, result):
         return waiting
     if not result.ok:
-        if PERSONAL_TOKEN in result.text or DENIED.search(result.text):
+        if PERSONAL_TOKEN in result.text or _denied(result.text):
             return _no_token(job, result.text)
         # 刚好又有检查开始跑：等它跑完再合并。
         if isinstance(held := await _held(job), Later):
@@ -1413,7 +1456,7 @@ async def _mcp_release(job: _Job) -> Outcome:
     if not result.ok:
         personal = PERSONAL_TOKEN in result.text
         # 没登记发布步骤的仓库，请他填令牌也发不了。
-        if (personal or DENIED.search(result.text)) and (card.get("workflow") or not job.may_fill):
+        if (personal or _denied(result.text)) and (card.get("workflow") or not job.may_fill):
             return _no_token(job, result.text)
         return (
             _by_hand(job.who, result.text)
@@ -1811,17 +1854,24 @@ def dropped(row: WorkTask) -> str:
 def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[str, Any]) -> str:
     """没做成：处理好之后怎么接着推，写给调度员。"""
     fix, many = "处理好上面的原因，", _several(step)
+    # 他在发布服务那边拒绝了、没确认：这次的同意不再沿用（见 `void`）。
+    again = "这次要发卡请他重新点" if detail.get("confirm") else ""
     if who := detail.get("denied"):
         fix = (
             f"派做这个 PR 的员工以{who}的身份（on_behalf_of 填他）按上面的说明向发布服务申请权限，"
             "不要请他填 GitHub 令牌；批下来后"
         )
+    elif detail.get("confirm") == "declined":
+        fix = "处理好他拒绝的原因（没写清楚的先问他），"
+    elif detail.get("confirm") == "missed":
+        fix = "不用改什么，"
     elif many and _action(step["do"]) == "merge":
         fix = "派做没合成的 PR 的员工处理好（有冲突的同步主干、解决冲突，检查没过的修好），"
     if many and _action(step["do"]) == "merge":
         return (
-            f"{fix}再把这几个仓库照原样问一次（同样的 pr_url、more）：没改别的就沿用这次的同意，"
-            "不用他再点；已经合并的平台接着发布，不会重复合并"
+            f"{fix}再把这几个仓库照原样问一次（同样的 pr_url、more）："
+            + (again or "没改别的就沿用这次的同意，不用他再点")
+            + "；已经合并的平台接着发布，不会重复合并"
         )
     if step["do"] == "merge":
         if detail.get("conflict"):
@@ -1831,11 +1881,11 @@ def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[s
             )
         if detail.get("checks"):
             return "派做这个 PR 的员工看没过的检查、修好，过了重新问合并"
-        return f"{fix}重新问合并：没改代码就沿用这次的同意，不用他再点"
+        return f"{fix}重新问合并：" + (again or "没改代码就沿用这次的同意，不用他再点")
     merged = "PR 已经合并，不用再问合并。" if waiting.get("merged") else ""
     cards = [s["card"] for s in waiting["steps"] if s["do"] == "release"]
     ask = _release_card(cards, many)
-    return f"{merged}{fix}用{ask}重新问：同一个版本沿用这次的同意，不用他再点"
+    return f"{merged}{fix}用{ask}重新问：" + (again or "同一个版本沿用这次的同意，不用他再点")
 
 
 def _several(step: dict[str, Any]) -> bool:
