@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterable
 from datetime import datetime
@@ -66,6 +67,16 @@ WRITTEN_HEAD = "平台已经替他执行过这些，不要重做：\n"
 PATROL_HEAD = "这一轮是平台巡检："
 # 之前没能叫起它、跟着这一轮一起交的 GitHub 动静，开头是这句（见 `github_hooks.with_missed`）。
 MISSED_LEAD = "之前 GitHub 上有这些动静，没能及时交给你"
+# 之前存着的子任务结果、子任务上的话（见 `flow.with_stored`）；排着时又并进来的（见 `folding`）。
+CHILD_LEAD = "你忙着或停着的时候，子任务那边有这些，还没交给你"
+MORE_LEAD = "这一轮开始前又来了这些："
+# 子任务的结果在说明里从「### 编号」到这一句为止（见 `flow._child_result`）：说明太长时只省这一段里
+# 的，人说的话、别的事不动；那一轮被停掉时也从这里认出它带着哪几件。
+RESULT_END = "（以上是 {} 的结果）"
+_RESULT = re.compile(r"^### (T-\d+) .*?^（以上是 \1 的结果）$", re.S | re.M)
+_RESULT_MIN = 300
+# 跟着这一轮一起交的、别人在子任务上说的话（见 `results.say`），那一轮被停掉时还回去。
+SAID_KEY = "work_said"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
 _CARRIED = (
@@ -78,6 +89,7 @@ _CARRIED = (
     "work_speakers",
     "work_readonly",
     OTHERS_KEY,
+    SAID_KEY,
     "bot_key",
     "platform_user_id",
 )
@@ -110,6 +122,31 @@ def limited(turn: Task) -> bool:
 
 def join(*texts: str) -> str:
     return "\n\n".join(text for text in texts if text)
+
+
+def results_in(text: str) -> list[str]:
+    """说明里带着哪几件子任务的结果。"""
+    return list(dict.fromkeys(found[1] for found in _RESULT.finditer(text)))
+
+
+def fit(text: str, limit: int) -> str:
+    """说明太长：从最旧的子任务结果省起，留开头几行，全文用工具看得到。人说的话、别的事一句不省，
+    所以这些本身就超过上限时，返回的会比 `limit` 长。"""
+    over = len(text) - limit
+
+    def shorten(found: re.Match[str]) -> str:
+        nonlocal over
+        code, tail = found[1], "\n" + RESULT_END.format(found[1])
+        cut = f"\n……（太长，后面省略了，全文用 get_task 查 {code}）"
+        body = found[0].removesuffix(tail).removesuffix(cut)
+        kept = body[: max(_RESULT_MIN, len(body) - over - len(cut))]
+        if over <= 0 or len(kept) + len(cut) >= len(body):
+            return found[0]
+        short = kept + cut + tail
+        over -= len(found[0]) - len(short)
+        return short
+
+    return _RESULT.sub(shorten, text) if over > 0 else text
 
 
 async def _message(session: AsyncSession, turn: Task) -> InboundEvent | None:
@@ -199,14 +236,14 @@ async def original_note(session: AsyncSession, turn: Task, *, message: bool = Tr
 
 def with_original(head: str, original: str) -> str:
     """重来那一轮的说明：开头写为什么又来一轮，后面接原来要办的事。"""
-    return (head + (f"\n\n上一轮要办的事（原来的说明）：\n{original}" if original else ""))[
-        :NOTE_LIMIT
-    ]
+    return fit(
+        head + (f"\n\n上一轮要办的事（原来的说明）：\n{original}" if original else ""), NOTE_LIMIT
+    )
 
 
 def _beside(*texts: str) -> dict[str, Any]:
     others = join(*texts)
-    return {OTHERS_KEY: others[:NOTE_LIMIT]} if others else {}
+    return {OTHERS_KEY: fit(others, NOTE_LIMIT)} if others else {}
 
 
 def with_left_over(
@@ -222,16 +259,36 @@ def with_left_over(
         original = join(left, note if original is None else original)
         note = join(note, with_original(INTERRUPTED, left))
     if original is not None:
-        extra[ORIGINAL_KEY] = original[:NOTE_LIMIT]
+        extra[ORIGINAL_KEY] = fit(original, NOTE_LIMIT)
     return note, extra
 
 
 def _passed_on(row: WorkTask, original: str) -> str:
-    """要转达给别的一轮的：巡检的话不转达，跟着它一起交的 GitHub 动静只说这一次，留下。"""
+    """要转达给别的一轮的：巡检的话不转达，跟着它一起交的 GitHub 动静、子任务结果留下。"""
     if not original.startswith(f"{PATROL_HEAD}{row.code}"):
         return original
-    _, lead, news = original.partition(MISSED_LEAD)
-    return lead + news
+    found = [original.find(lead) for lead in (MISSED_LEAD, CHILD_LEAD, MORE_LEAD)]
+    return original[min((at for at in found if at >= 0), default=len(original)) :]
+
+
+def folded(row: WorkTask, later: Task, note: str, original: str | None) -> dict[str, Any]:
+    """`note` 并进排着的 `later`（见 `folding`）：返回要改的载荷键。那一轮又断了、带起它的消息
+    撤回了，并进来的都还在。`original`：`note` 里真正要办的事，不传就是它本身。"""
+    payload = later.payload or {}
+    out = _beside(str(payload.get(OTHERS_KEY) or ""), note)
+    if ORIGINAL_KEY in payload or original is not None or payload.get("work_trigger") in RESUMED:
+        own = payload.get(ORIGINAL_KEY)
+        if own is None and payload.get("work_trigger") not in RESUMED:
+            own = payload.get("work_note")
+        both = join(_passed_on(row, str(own or "")), note if original is None else original)
+        out[ORIGINAL_KEY] = fit(both, NOTE_LIMIT)
+    return out
+
+
+def said_with(*payloads: dict[str, Any]) -> dict[str, Any]:
+    """几轮并成一轮：各自带着的、别人在子任务上说的话合在一起。"""
+    said = [item for payload in payloads for item in payload.get(SAID_KEY) or []]
+    return {SAID_KEY: said} if said else {}
 
 
 # ---- 并进别的一轮，或照原样再排 ---------------------
@@ -305,8 +362,9 @@ async def merge(
             later.payload = {
                 **later.payload,
                 "work_note": with_original(INTERRUPTED, both),
-                ORIGINAL_KEY: both[:NOTE_LIMIT],
+                ORIGINAL_KEY: fit(both, NOTE_LIMIT),
                 **_beside(str(later.payload.get(OTHERS_KEY) or ""), original),
+                **said_with(later.payload, turn.payload or {}),
             }
         return True
     return False
@@ -354,7 +412,7 @@ async def again(
                 **payload,
                 "work_task_id": row.id,
                 "work_note": with_original(head, original),
-                ORIGINAL_KEY: original[:NOTE_LIMIT],
+                ORIGINAL_KEY: fit(original, NOTE_LIMIT),
                 **_beside(before, str(payload.get(OTHERS_KEY) or "")),
                 "serialize_session": True,
                 **(extra or {}),
@@ -406,7 +464,7 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
     else:
         note = await original_note(session, turn)
     if note:
-        item = {"at": now().isoformat(), "turn": turn.id, "note": KEPT_HEAD + note[:KEPT_LIMIT]}
+        item = {"at": now().isoformat(), "turn": turn.id, "note": KEPT_HEAD + fit(note, KEPT_LIMIT)}
         kept.append(item)
     row.delivery = {**data, "github_wake": kept}
 

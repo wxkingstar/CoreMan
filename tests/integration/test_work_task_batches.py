@@ -558,6 +558,7 @@ async def test_an_unclicked_feishu_card_is_asked_again(dev: Dev):  # noqa: F811
     )
     dev.db.add(grant)
     await dev.db.flush()
+    await _finish_runs(dev.db, child)
     feishu_access.park(child, grant, dev.bob)
     await _live(dev, PR)
     old = await _by_batch(dev)

@@ -16,7 +16,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.chat.background_runs import OWNER_KINDS
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
 from coreman.core.db.models import Task, WorkTask, WorkTaskEvent, WorkTaskRun
-from coreman.core.work_tasks import execute, flow, progress, service, turns, waits, wakeups
+from coreman.core.work_tasks import (
+    execute,
+    flow,
+    progress,
+    results,
+    service,
+    turns,
+    waits,
+    wakeups,
+)
 from coreman.core.work_tasks.feishu_access import WAITING_KIND
 from coreman.core.work_tasks.service import add_event
 
@@ -95,9 +104,12 @@ async def lost(
     if paused:
         await turns.keep(session, row, turn)
         return
+    if stopped:
+        results.put_back(row, turn)
     if not stopped and await spare(
         session, row, turn, error_code=error_code, body="", now=now, ran=run, base_url=base_url
     ):
+        await flow.hand_over(session, row, base_url=base_url)
         return
     kind = (row.waiting_on or {}).get("kind") if row.status == "waiting" else None
     # 续接的一轮还没开就断了：任务停在等他点卡、存凭证，可他已经办完了，要接着重来。
@@ -151,6 +163,9 @@ async def lost(
         actor_id=None,
         base_url=base_url,
     )
+    if not stopped:
+        # 它断着时存下的子任务结果，停下等人的也接得了。
+        await flow.hand_over(session, row, base_url=base_url)
 
 
 async def spare(

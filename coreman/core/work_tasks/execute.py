@@ -28,12 +28,21 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.wecom.messages import InboundMessage, Sender, TextPart
-from coreman.core.work_tasks import approval, cards, progress, service, turns, waits
+from coreman.core.work_tasks import (
+    approval,
+    cards,
+    folding,
+    progress,
+    results,
+    service,
+    turns,
+    waits,
+)
 from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now, usable_bot
 
 # chat：人在对话里叫它；web：人在任务页上点开工（新建、指派时选了现在开工也算）；cron：定时领取；
 # rerun：验收退回；comment：停下后人补了话；subtask：上级 AI 员工派的子任务；
-# resume：等的子任务都有结果了；handoff：别的员工整件转交过来；
+# resume：等的子任务有结果了；handoff：别的员工整件转交过来；
 # patrol：平台巡检发现停了（或到了检查的时候），叫牵头的调度员复盘，或调度员叫停了的子任务接着做。
 # ci：等的 CI 有结果了；github：PR 合并、冲突、发布结果这些 GitHub 事件（见 github_hooks）。
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
@@ -94,6 +103,7 @@ async def start(
     quiet: bool = False,
     as_user: User | None = None,
     wake: bool = False,
+    said: list[dict[str, Any]] | None = None,
 ) -> None:
     """排一轮执行员工的对话。`silent`：子任务这样没人在看的一轮，回复不发到任何会话。
 
@@ -105,7 +115,7 @@ async def start(
     过这个人能管这件事）：再排一轮，在等的照旧等，有结果照常交回；等不等由它这一轮决定。
 
     在等的 CI、约好的时间、人还没答的卡都不因为多排了这一轮作废：先收着，这一轮没有另作安排就
-    接着等（见 waits）。
+    接着等（见 waits）。会话里已经排着一轮没开始的，能并就并进去，不再多排（见 folding）。
 
     `as_user`：这一轮以他的身份做，不以代表人（问的人答复后交回、以答复人身份推进时用，
     见 flow.resume_parent）；代表人不变。
@@ -113,11 +123,13 @@ async def start(
     `original`：说明里除了平台写的开头，这一轮真正要办的事（见 `turns.ORIGINAL_KEY`）；不传
     表示说明本身就是。
 
+    `said`：说明里有谁在子任务上说的话（见 `turns.SAID_KEY`）。
+
     回复发到哪：不出声的一轮不发；调度员交来的任务回到原群；其余发到代表人和它的私聊。
     代表人还没和它私聊过时也不出声：结果记在任务上，要他验收、回答时平台照常发卡片给他，
     不用为了开工先去私聊一次。
     """
-    from coreman.core.work_tasks import github_hooks  # 它引用本模块
+    from coreman.core.work_tasks import flow, github_hooks  # 它们引用本模块
 
     if row.origin_ref:
         raise WorkTaskError(409, f"{row.code} 是自动记下的记录，不能领取")
@@ -177,6 +189,18 @@ async def start(
             silent=silent or quiet,
             spoken="user_id" in triggered_by,
         )
+    said = list(said or [])
+    if not quiet:
+        # 它忙着、停着时存下的子任务结果和话，和这一轮一起交；这一轮又断了也不能丢。
+        alone = trigger == "approved" or triggered_by.get("user_id") not in (None, str(actor.id))
+        news, by, more = await flow.with_stored(session, row, actor, words=not alone)
+        said += more
+        if news:
+            note = turns.join(note, news)
+            if given or trigger in turns.RESUMED:
+                original = turns.join(original or "", news)
+            both = [*(triggered_by.get("children") or []), *(by.get("children") or [])]
+            triggered_by = {**triggered_by, **by, **({"children": both} if both else {})}
     note, told = turns.with_left_over(note, left, original)
     chat_type = "single"
     unreached = False
@@ -193,49 +217,26 @@ async def start(
             chat_id = f"work:{row.code}"
         else:
             chat_id = reached.platform_chat_id
-    seq = int(
-        await session.scalar(
-            select(func.count()).select_from(WorkTaskRun).where(WorkTaskRun.work_task_id == row.id)
-        )
-        or 0
-    )
-    # 回合记录要等工作进程开始才有：上一轮还在排队时又叫一次（例如在等子任务时接连两条评论），
-    # 序号会重复，带上随机尾巴免得撞上收消息的唯一约束。
-    message_id = f"{WORK_SYNTHETIC_PREFIX}{row.id}:{seq + 1}:{trigger}:{uuid.uuid4().hex[:8]}"
-    text = f"开始处理任务 {row.code}：{row.title}" + (f"\n补充：{note}" if note else "")
-    message = InboundMessage(
-        platform="feishu",
-        bot_id=bot.id,
-        kind="message",
-        chat_type=chat_type,
-        chat_id=chat_id,
-        sender=Sender(platform_user_id=pid),
-        message_id=message_id,
-        mentions_bot=True,
-        parts=[TextPart(text=text)],
-        reply_context={"chat_id": chat_id, "chat_type": chat_type},
-    )
-    sealed_values = await sealed.seal_values(
+    # 会话里已经排着一轮没开始、又能并的，说明并进去；下面的状态、经过照常改。
+    folded = await folding.fold(
         session,
-        InboundEvent,
-        bot.id,
-        {"payload": message.model_dump(mode="json"), "reply_context": message.reply_context},
+        row,
+        actor=actor,
+        platform_user_id=pid,
+        trigger=trigger,
+        triggered_by=triggered_by,
+        note=note,
+        told=told,
+        said=said,
+        silent=silent,
+        quiet=quiet,
     )
-    event_id = await session.scalar(
-        insert(InboundEvent)
-        .values(
-            bot_id=bot.id,
-            platform="feishu",
-            platform_msg_id=message_id,
-            kind="message",
-            chat_type=chat_type,
-            chat_id=chat_id,
-            sender_platform_user_id=pid,
-            sender_open_id=None,
-            payload=sealed_values["payload"],
-            reply_context=sealed_values["reply_context"],
+    event_id = (
+        None
+        if folded
+        else await _opening(
+            session, row, bot, trigger, note, pid=pid, chat_type=chat_type, chat_id=chat_id
         )
-        .returning(InboundEvent.id)
     )
     if (
         not silent
@@ -250,6 +251,8 @@ async def start(
         trigger == "runtime" and "auto" in (row.waiting_on or {})
     ):
         row.ask = None  # 他自己开口了，或卡上说的缺的命令现在有了：不用再点
+    if trigger == "approval":
+        waits.checking(row)
     if service.holds(row):
         # 批准卡仍有效，点了才交回它做；这一轮只处理叫醒它的那件事。
         service.wait_on_ask(row)
@@ -266,7 +269,7 @@ async def start(
         "rerun": f"交回{bot.name}重做",
         "comment": f"{who}补充后交回{bot.name}接着做",
         "subtask": f"{bot.name}接手",
-        "resume": f"等的事都有结果了，{bot.name}接着做",
+        "resume": f"等的事有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
         "approved": f"{who}同意了，{bot.name}正在以{who}的身份做",
         "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下",
@@ -298,6 +301,8 @@ async def start(
             **({"reply": "task_page"} if unreached else {}),
         },
     )
+    if folded:
+        return
     if chat_type == "single" and not silent:
         await _announce(session, row, bot, chat_id, principal, pid, event_id, line)
     await tasks.enqueue(
@@ -313,6 +318,7 @@ async def start(
                 "work_task_id": row.id,
                 "work_note": note,
                 **told,
+                **turns.said_with({turns.SAID_KEY: said}),
                 "work_trigger": trigger,
                 "work_silent": silent,
                 **({QUIET_KEY: True} if quiet else {}),
@@ -323,6 +329,65 @@ async def start(
             },
         ),
     )
+
+
+async def _opening(
+    session: AsyncSession,
+    row: WorkTask,
+    bot: Bot,
+    trigger: str,
+    note: str,
+    *,
+    pid: str,
+    chat_type: str,
+    chat_id: str,
+) -> int | None:
+    """开工那一轮的合成入站事件。"""
+    seq = int(
+        await session.scalar(
+            select(func.count()).select_from(WorkTaskRun).where(WorkTaskRun.work_task_id == row.id)
+        )
+        or 0
+    )
+    # 回合记录要等工作进程开始才有：上一轮还在排队时又叫一次（例如在等子任务时接连两条评论），
+    # 序号会重复，带上随机尾巴免得撞上收消息的唯一约束。
+    message_id = f"{WORK_SYNTHETIC_PREFIX}{row.id}:{seq + 1}:{trigger}:{uuid.uuid4().hex[:8]}"
+    text = f"开始处理任务 {row.code}：{row.title}" + (f"\n补充：{note}" if note else "")
+    message = InboundMessage(
+        platform="feishu",
+        bot_id=bot.id,
+        kind="message",
+        chat_type=chat_type,
+        chat_id=chat_id,
+        sender=Sender(platform_user_id=pid),
+        message_id=message_id,
+        mentions_bot=True,
+        parts=[TextPart(text=text)],
+        reply_context={"chat_id": chat_id, "chat_type": chat_type},
+    )
+    sealed_values = await sealed.seal_values(
+        session,
+        InboundEvent,
+        bot.id,
+        {"payload": message.model_dump(mode="json"), "reply_context": message.reply_context},
+    )
+    event_id: int | None = await session.scalar(
+        insert(InboundEvent)
+        .values(
+            bot_id=bot.id,
+            platform="feishu",
+            platform_msg_id=message_id,
+            kind="message",
+            chat_type=chat_type,
+            chat_id=chat_id,
+            sender_platform_user_id=pid,
+            sender_open_id=None,
+            payload=sealed_values["payload"],
+            reply_context=sealed_values["reply_context"],
+        )
+        .returning(InboundEvent.id)
+    )
+    return event_id
 
 
 async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
@@ -366,7 +431,8 @@ async def waiting_note(session: AsyncSession, row: WorkTask, head: str) -> str:
     """在等子任务时被人叫醒：告诉它还在等哪几件、各在谁手里，等不等由它定。"""
     from coreman.core.work_tasks.flow import held_line, settled
 
-    codes = list((row.waiting_on or {}).get("codes") or [])
+    waiting = waits.current(row)
+    codes = list(waiting.get("codes") or [])
     children = list(
         await session.scalars(
             select(WorkTask)
@@ -393,7 +459,7 @@ async def waiting_note(session: AsyncSession, row: WorkTask, head: str) -> str:
                 )
                 who = name_of(person) if person else "没人接"
             lines.append(f"- {child.code}「{child.title}」：{who}，{child.status}")
-    wake_at = (row.waiting_on or {}).get("wake_at")
+    wake_at = waiting.get("wake_at")
     if wake_at:
         lines.append(f"你定过到 {wake_at} 叫醒你。")
     # wakeups 引用本模块。
@@ -733,9 +799,10 @@ async def _hand_back(
 
 
 async def tell_parent(session: AsyncSession, child: WorkTask, user: User, text: str) -> bool:
-    """代表人、验收人或接手的人在被等的子任务上补了话：交回在等它的上级任务的 AI 员工
-    （调度员），注明是哪件子任务、谁说了什么。子任务自己已经接着做了的不再交给上级。
-    返回交回了没有。
+    """代表人、验收人或接手的人在子任务上补了话：交回上级任务的 AI 员工（调度员），注明是哪件
+    子任务、谁说了什么，不管它在不在等这件。子任务自己已经接着做了的不再交给上级。
+    它此刻接不了的（正在跑、暂停、在等额度……）先存着，它下一轮带上（见 `results`）。
+    返回交回、存下了没有。
     """
     if child.parent_id is None or user.id not in {
         child.principal_user_id,
@@ -743,38 +810,45 @@ async def tell_parent(session: AsyncSession, child: WorkTask, user: User, text: 
         child.assignee_user_id,
     }:
         return False
-    parent = await session.get(WorkTask, child.parent_id)
-    if parent is None or parent.assignee_bot_id is None:
-        return False
-    if not service.waiting_for_children(parent) or child.code not in (
-        (parent.waiting_on or {}).get("codes") or []
+    parent = await session.get(WorkTask, child.parent_id, with_for_update=True)
+    if (
+        parent is None
+        or parent.assignee_bot_id is None
+        or parent.status in ("shadow", "done", "cancelled")
     ):
         return False
-    bot = await session.get(Bot, parent.assignee_bot_id)
-    if bot is None:
+    results.say(parent, child, user, text)
+    if await results.busy(session, parent, spoken=True):
+        return True
+    return await pass_words(session, parent, user.id)
+
+
+async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID) -> bool:
+    """把这个人在子任务上说的、存着的话交给上级的 AI 员工，排一轮；交不出去的仍存着。"""
+    user, bot = await session.get(User, user_id), await session.get(Bot, parent.assignee_bot_id)
+    if user is None or bot is None:
         return False
-    note = await waiting_note(
-        session,
-        parent,
-        f"{name_of(user)}在子任务 {child.code}「{child.title}」上补充：{text}",
-    )
+    note = await waiting_note(session, parent, results.words(parent, user_id))
     # 能管上级任务的人才换成以他的身份做；否则仍以上级的代表人身份，话照样带过去。
     before = parent.principal_user_id
     if service.can_manage(parent, user):
         service.drive(parent, user.id)
     try:
         async with session.begin_nested():
+            said = results.told(parent, user_id)
             await start(
                 session,
                 parent,
                 bot=bot,
                 trigger="child_comment",
-                triggered_by={"user_id": str(user.id), "name": name_of(user), "child": child.code},
+                triggered_by={"user_id": str(user.id), "name": name_of(user)},
                 note=note,
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
+                said=said,
             )
     except WorkTaskError as exc:
+        await session.refresh(parent)
         parent.principal_user_id = before
         add_event(
             session,
@@ -782,7 +856,7 @@ async def tell_parent(session: AsyncSession, child: WorkTask, user: User, text: 
             kind="resume_failed",
             actor_type="system",
             actor_id=None,
-            human_text=f"{child.code} 上有人补充，没能交回{bot.name}：{exc.message}",
+            human_text=f"{name_of(user)}在子任务上补充的，没能交回{bot.name}：{exc.message}",
             detail={"reason": exc.message, "note": note},
         )
         return False

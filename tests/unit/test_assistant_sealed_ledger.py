@@ -160,6 +160,8 @@ ENTITY_SELECTS = {
     # 任务会话的一轮断了：取它、取后面排着的和等着重来的，看并改载荷里的说明；交付前看断掉的
     # 一轮还排着没有（个人助理不接任务，载荷不封存）
     "coreman/core/work_tasks/turns.py": 4,
+    # 新来的说明并进任务会话里排着的一轮：读并改载荷里的说明（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/folding.py": 1,
     # 自动切换记录页的排队中切换：取还没结束的 relay_switch 作业读载荷里的 auto；只列普通
     # 员工（Bot.kind == standard），个人助理的载荷不在其中
     "coreman/api/routers/auto_switch.py": 1,
@@ -202,6 +204,7 @@ COLUMN_REFERENCES = {
     # 载荷里这个键是明文，个人助理的筛不到，照旧等到原定时间；work_redo 只有任务会话的一轮才有
     "coreman/core/bus/tasks.py": 5,
     "coreman/core/work_tasks/turns.py": 1,  # 明文键 work_original：只有任务会话的一轮才有
+    "coreman/core/work_tasks/folding.py": 1,  # 明文键 work_task_id：只有任务会话的一轮才有
     "coreman/core/chat/busy_choice.py": 1,  # 明文键 platform_user_id
     "coreman/core/chat/quiet_notice.py": 1,  # 明文键 platform_user_id
     # 后台阶段的观察任务、排队消息：明文键 run_id / background_hold；个人助理不进后台阶段

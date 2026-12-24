@@ -5,7 +5,10 @@
 并没有等到，先收在 `kept` 里：这一轮排着、跑着，或者停在暂停、额度这些地方时，平台不按它们叫醒；
 这一轮结束又没有另作安排，就原样摆回来（见 worker 的 `settle_turn`）。等到了一样就只去掉那一样。
 停下等人批准、填凭证、点写操作的确认卡时也收在 `kept` 里：他办完之前别的有了结果也不叫醒，
-那一轮说不清还在等他；他办完交回员工，再接着等。
+那一轮说不清还在等他；他办完交回员工，再接着等。等审批、等人授权也一样收着。
+
+在等审批（`kind` 是 approval）时被别的事叫起来一轮，登记的申请记在最外面的 `approval` 上：那一轮
+没有另作安排就摆回来（见 `back`）；审批有了结果、到点复查的那一轮才把它去掉。
 
 同时等几个 PR 的 CI 时，第一个仍写在 `ci`，其余写在 `ci_more`：发布期间还在跑的旧进程只认 `ci`。
 """
@@ -18,7 +21,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from coreman.core.db.models import WorkTask
-from coreman.core.work_tasks.service import KEPT, SUMMARY_MAX, ask_to, clip
+from coreman.core.work_tasks.service import KEPT, STUCK_TEXT_MAX, SUMMARY_MAX, ask_to, clip
 
 WAKE_ZONE = ZoneInfo("Asia/Shanghai")
 # 停下来等人时发的卡：批准、处理、指定处理人。验收、接不接的卡不算，另排一轮就作废。
@@ -30,6 +33,7 @@ PARTS = ("codes", "wake_on", "wake_at", "ci", "ci_more")
 # 断了还没重来的几轮（见 turns）：写在 `waiting_on` 最外面，不是在等的事，不跟着收进 `kept`，
 # 不然已经交出去的说明等摆回来时又会再交一遍。
 _TURNS = "turns"
+APPROVAL = "approval"
 
 
 def card(row: WorkTask) -> bool:
@@ -116,8 +120,31 @@ def current(row: WorkTask) -> dict[str, Any]:
 
 def keep(row: WorkTask, waiting: dict[str, Any]) -> dict[str, Any]:
     """改成 `waiting`（排队、暂停、等额度这些）时，带上还在等的。"""
-    kept = current(row)
+    kept, asked = current(row), (row.waiting_on or {}).get(APPROVAL)
+    if asked and waiting.get("kind") != APPROVAL:
+        waiting = {**waiting, APPROVAL: asked}
     return {**waiting, KEPT: kept} if kept else waiting
+
+
+def approval(row: WorkTask) -> dict[str, Any]:
+    """登记过、还没等到结果的那张审批；没有返回空。"""
+    return dict((row.waiting_on or {}).get(APPROVAL) or {})
+
+
+def checking(row: WorkTask) -> None:
+    """审批有了结果、到点复查：不再替它等，还没批它会重新登记；别的照旧。"""
+    if approval(row):
+        row.waiting_on = {k: v for k, v in (row.waiting_on or {}).items() if k != APPROVAL} or None
+
+
+def back(row: WorkTask, left: dict[str, Any]) -> dict[str, Any]:
+    """这一轮没有另作安排：接着等 `left`；之前在等审批的，仍以等审批为主。"""
+    asked = approval(row)
+    if not asked:
+        return left
+    said = clip(f"等审批：{asked.get('what') or ''}", STUCK_TEXT_MAX)
+    waiting = {"kind": APPROVAL, "human_text": said, APPROVAL: asked}
+    return {**waiting, KEPT: left} if left else waiting
 
 
 def queue(row: WorkTask, name: str) -> None:
