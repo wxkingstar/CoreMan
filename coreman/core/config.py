@@ -181,6 +181,7 @@ class Settings(BaseSettings):
     # 存的 GitHub 令牌（个人凭证 GITHUB_PERSONAL_TOKEN）；他没有时，经这个已登记的 MCP 系统
     # （token_delivery=mcp，令牌按点的人签发）调它的工具。参数模板是 JSON，占位符
     # {owner} {repo} {number} {head} {env} {tag}；整值是 {number} 时填成整数，填完是空串的键不传。
+    # 工具答复里 `executed` 是 false 表示还没执行、在等他本人确认：平台过一会儿用同样的参数再调。
     work_task_ship_system: str = Field(default="", alias="WORK_TASK_SHIP_SYSTEM")
     work_task_merge_tool: str = Field(default="", alias="WORK_TASK_MERGE_TOOL")
     work_task_merge_args: str = Field(

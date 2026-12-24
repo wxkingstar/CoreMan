@@ -86,6 +86,7 @@ class Failed:
 
 
 Result = Later | Done | Failed
+CONFLICT = Failed("PR 和主干有冲突，没有合并：先解决冲突", {"conflict": True})
 
 
 def parse_time(raw: Any) -> datetime | None:
@@ -241,7 +242,7 @@ async def merge(
             return Failed(f"没有合并：{moved}", {"needs_review": True})
     state = str(pr.get("mergeable_state") or "")
     if state == "dirty":
-        return Failed("PR 和主干有冲突，没有合并：先解决冲突", {"conflict": True})
+        return CONFLICT
     if pr.get("mergeable") is None or state in ("", "unknown"):
         if _waited(memo, "unknown_at", at) > UNKNOWN_WAIT:
             return Failed("GitHub 一直算不出这个 PR 能不能合并，没有合并：到 PR 页面上看一眼")
@@ -260,6 +261,31 @@ async def merge(
     return await _merge_now(gh, f"{repo}/pulls/{number}/merge", pr, head, memo, who, note)
 
 
+async def look(gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime) -> Result:
+    """经 MCP 系统合并的 PR，合并前先看一眼：有冲突的不合，检查没跑完的等它跑完。
+
+    只看谁来读都一样的：`mergeable_state` 按读的人算，平台的只读令牌看到「不让合并」，MCP 系统
+    不一定合不了。其余由它的工具自己核对。
+    """
+    match = merge_review.PR_URL.match(str(card.get("pr_url") or ""))
+    if match is None:
+        return Done()
+    owner, name, number = match.groups()
+    repo = f"/repos/{owner}/{name}"
+    pr = await gh.get(f"{repo}/pulls/{number}")
+    if pr.get("state") != "open":
+        return Done()
+    if pr.get("mergeable") is False:
+        return CONFLICT
+    head = str((pr.get("head") or {}).get("sha") or "")
+    if memo.get("head") != head:
+        memo["head"], memo["head_at"] = head, at.isoformat()
+    running = [c for c in await _checks(gh, repo, head) or [] if not c.done]
+    if running and _waited(memo, "head_at", at) < CHECKS_WAIT:
+        return Later(20, "等 PR 的检查跑完，过了就合并")
+    return Done()
+
+
 async def _update_branch(
     gh: Person, path: str, head: str, memo: dict[str, Any], at: datetime
 ) -> Result:
@@ -271,7 +297,7 @@ async def _update_branch(
         return Failed(f"主干一直有新提交，同步了 {UPDATES_MAX} 次还是落后，没有合并")
     status, data = await gh.call("PUT", f"{path}/update-branch", {"expected_head_sha": head})
     if status == 422 and "conflict" in str((data or {}).get("message") or "").lower():
-        return Failed("PR 和主干有冲突，没有合并：先解决冲突", {"conflict": True})
+        return CONFLICT
     memo["updates"] = int(memo.get("updates") or 0) + 1
     memo["update_from"], memo["update_at"] = head, at.isoformat()
     return Later(10, "正在把主干同步进 PR，检查跑过就合并")
