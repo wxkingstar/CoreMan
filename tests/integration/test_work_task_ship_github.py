@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+import base64
+import hmac
+import json
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -647,6 +650,130 @@ async def test_gateway_that_waits_for_his_own_confirmation(
     names = [c["name"] for c in case.gateway.calls]
     assert names == [CONFIG.merge_tool] * 2 + [CONFIG.release_tool] * 2
     assert case.gateway.calls[0] == case.gateway.calls[1]
+
+
+SHIP_KEY = "k" * 32
+
+
+def _agreed(gateway: Gateway) -> list[dict[str, Any] | None]:
+    """平台每次调用带去的「本人点过同意」：签名对不上这次的令牌就是错的；没带是 None。"""
+    out: list[dict[str, Any] | None] = []
+    for call, headers in zip(gateway.calls, gateway.headers, strict=True):
+        if not headers:
+            out.append(None)
+            continue
+        version, body, mac = headers["X-CoreMan-Approval"].split(".")
+        signed = f"cm-approval-v1:{body}:{call['token']}".encode()
+        assert version == "v1" and mac == hmac.digest(SHIP_KEY.encode(), signed, "sha256").hex()
+        out.append(json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))))
+    return out
+
+
+async def _gateway_case(db_session, monkeypatch: pytest.MonkeyPatch, key: str = SHIP_KEY) -> Case:
+    """放行人没有 GitHub 令牌，平台经发布服务合并、发布。"""
+    done = mcp_client.ToolResult(True, "done", {"executed": True})
+    case = await _case(db_session, monkeypatch, [SAND], token=None, reply=done, kind="internal")
+    _config(monkeypatch, replace(CONFIG, key=key))
+    return case
+
+
+async def test_one_click_is_all_the_gateway_needs(db_session, monkeypatch: pytest.MonkeyPatch):
+    """他点一次「合并并上线」：合并、发布两次调用都带着他点过的同意，写明具体同意了什么。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    at = int(datetime.fromisoformat(question.waiting_on["queued_at"]).timestamp())
+    await case.tick()
+    said = {"task": question.code, "at": at, "repo": "o/r"}
+    assert _agreed(case.gateway) == [
+        {**said, "action": "merge", "number": 7, "head": HEAD, "base": "main"},
+        {**said, "action": "release", "env": "sand", "tag": "", "rollback": False},
+    ]
+
+
+PLAN_PR = {"number": 3, "title": "t", "url": "u"}
+
+
+@pytest.mark.parametrize(
+    ("found", "rollback"),
+    [
+        ({"prs": [PLAN_PR]}, False),
+        ({"rolled_back_commits": 1, "rolled_back_prs": [PLAN_PR]}, True),
+        ({"rolled_back_commits": 2}, True),  # 直接推到主干的，没有对应的 PR
+    ],
+)
+async def test_release_agreed_to_as_a_rollback_says_so(
+    db_session, monkeypatch: pytest.MonkeyPatch, found: dict[str, Any], rollback: bool
+):
+    """卡上写明了是回滚、他还是点了同意，才算同意回滚。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    question = await case.ask({**RELEASE_SAND, "release_tag": TAG})
+    release = {**question.ask["release"], "plan": ship.plan_of(found)}
+    question.ask = {**question.ask, "release": release}
+    assert ("这是回滚" in str(cards.ask_elements(question, question.ask))) is rollback
+    await _click(db_session, question, case.bob, "release_ok", "feishu")
+    await case.tick()
+    said = _agreed(case.gateway)[0]
+    assert said is not None and (said["tag"], said["rollback"]) == (TAG, rollback)
+
+
+@pytest.mark.parametrize("channel", ["api", "github"])
+async def test_approval_not_given_on_the_card_is_confirmed_at_the_gateway(
+    db_session, monkeypatch: pytest.MonkeyPatch, channel: str
+):
+    """令牌可能在 Agent 手里、GitHub 上批准的没看过卡片：不带同意，照旧由他到发布服务那边确认。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    question = await case.ask(MERGE_CARD)
+    await _click(db_session, question, case.bob, "ship_ok", channel)
+    await case.tick()
+    assert _agreed(case.gateway) == [None, None]
+
+
+async def test_without_a_shared_key_nothing_changes(db_session, monkeypatch: pytest.MonkeyPatch):
+    case = await _gateway_case(db_session, monkeypatch, key="")
+    await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    assert _agreed(case.gateway) == [None, None]
+
+
+async def test_agreed_commit_is_the_one_being_merged(db_session, monkeypatch: pytest.MonkeyPatch):
+    """他点同意之后只同步了主干：还算他同意的，写明的是现在要合的那个提交。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    await case.approve(MERGE_CARD, "merge_ok")
+    later = merge_review.PullRequest("t", "c" * 40, "open", False, base="main", default="main")
+
+    async def read(url: str, *, http: Any = None) -> merge_review.PullRequest:
+        return later
+
+    async def synced(*args: Any, **kwargs: Any) -> merge_review.Delta:
+        return merge_review.Delta(True, "只同步了主干", "")
+
+    monkeypatch.setattr(merge_review, "read", read)
+    monkeypatch.setattr(merge_review, "delta", synced)
+    await case.tick()
+    said = _agreed(case.gateway)[0]
+    assert said is not None and said["head"] == later.head
+
+
+@pytest.mark.parametrize("unknown", ["pr", "card"])
+async def test_unsure_which_commit_he_agreed_to(
+    db_session, monkeypatch: pytest.MonkeyPatch, unknown: str
+):
+    """读不到 PR 现在是哪个提交，或者卡上没记是哪个提交：说不准他同意的是不是它，不带。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    question = await case.ask(MERGE_CARD)
+    if unknown == "card":
+        known = ("head", "report_commit")
+        merge = {k: v for k, v in question.ask["merge"].items() if k not in known}
+        question.ask = {**question.ask, "merge": merge}
+    await _click(db_session, question, case.bob, "merge_ok", "feishu")
+    if unknown == "pr":
+
+        async def unreadable(url: str, *, http: Any = None) -> None:
+            return None
+
+        monkeypatch.setattr(merge_review, "read", unreadable)
+    await case.tick()
+    assert _agreed(case.gateway) == [None]
 
 
 async def test_confirmation_that_never_comes_is_handed_back(

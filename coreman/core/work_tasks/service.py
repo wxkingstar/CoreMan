@@ -40,6 +40,8 @@ ANSWER_MAX = 2000
 MANAGER_ROLES = ("ai_committee", "platform_admin")
 # 人类执行人「待我处理」里算还在手上的状态。
 HELD = ("todo", "in_progress", "waiting")
+# 从哪里答的：管理台页面、飞书卡片、GitHub 上批准、命令行或令牌（api）。
+Channel = Literal["web", "feishu", "github", "api"]
 
 
 class WorkTaskError(Exception):
@@ -736,7 +738,7 @@ async def answer(
     ask_id: str,
     option: str,
     text: str = "",
-    channel: Literal["web", "feishu", "github"] = "web",
+    channel: Channel = "web",
     picks: dict[str, str] | None = None,
     notes: dict[str, str] | None = None,
     assignee: Assignee | None = None,
@@ -824,7 +826,8 @@ async def answer(
         )
         human_event(session, row, user, "answer", line, detail)
         if action is not None:
-            queued = ship.queue(row, user, action, ask, option)
+            agreed = {"code": row.code, "at": now().isoformat(), "channel": channel}
+            queued = ship.queue(row, user, action, ask, option, agreed)
             add_event(
                 session, row, kind="ship", actor_type="system", actor_id=None, human_text=queued
             )

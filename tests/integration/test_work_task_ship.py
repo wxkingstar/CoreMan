@@ -41,14 +41,16 @@ class Gateway:
     def __init__(self, result: mcp_client.ToolResult) -> None:
         self.result = result
         self.calls: list[dict[str, Any]] = []
+        self.headers: list[dict[str, str]] = []
         self.subjects: list[str] = []
 
     async def issue(self, session, issuance, system, operator, **kwargs):
         self.subjects.append(operator.user.login_name)
         return FakeToken()
 
-    async def call(self, url, token, name, arguments, *, http=None):
+    async def call(self, url, token, name, arguments, *, http=None, headers=None):
         self.calls.append({"url": url, "token": token, "name": name, "args": arguments})
+        self.headers.append(headers or {})
         return self.result
 
 
@@ -82,8 +84,8 @@ async def _setup(db_session, monkeypatch, result: mcp_client.ToolResult, *, merg
             )
         return merge_review.PullRequest("t", "a" * 40, "open", False, base="main")
 
-    async def call(url, token, name, arguments, *, http=None):
-        out = await gateway.call(url, token, name, arguments, http=http)
+    async def call(url, token, name, arguments, *, http=None, headers=None):
+        out = await gateway.call(url, token, name, arguments, http=http, headers=headers)
         did = out.ok and out.data.get("executed") is not False
         state["merged"] = merged_after and did and name == CONFIG.merge_tool
         return out
@@ -115,9 +117,11 @@ async def _ask(db_session, row, lead, turn, person, args: dict[str, Any]) -> Wor
     return await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
 
 
-async def _click(db_session, question: WorkTask, person, option: str) -> None:
+async def _click(db_session, question: WorkTask, person, option: str, channel: Any = "web") -> None:
     before_ask, before = question.ask, question.status
-    await service.answer(db_session, question, person, ask_id=question.ask["id"], option=option)
+    await service.answer(
+        db_session, question, person, ask_id=question.ask["id"], option=option, channel=channel
+    )
     from coreman.core.work_tasks import flow
 
     await flow.settle(
@@ -223,6 +227,22 @@ async def test_new_commits_needing_review_block_the_merge(
     await db_session.refresh(question)
     assert gateway.calls == []
     assert "没有合并" in question.summary and "新提交" in question.summary
+
+
+@pytest.mark.parametrize(
+    ("into", "base", "why"),
+    [
+        ("", "release/9", "PR 的目标分支改成了 release/9（确认时是 main）"),
+        ("release/9", "main", "PR 的目标分支改成了 main（确认时是 release/9）"),
+        ("release/9", "release/9", ""),
+    ],
+)
+async def test_pr_moved_to_another_branch_needs_a_new_approval(into: str, base: str, why: str):
+    """他同意的是合进那个分支：点完以后改了目标分支的，不能照着合。"""
+    pr = merge_review.PullRequest("t", "a" * 40, "open", False, base=base, default="main")
+    card = {"pr_url": PR, "head": "a" * 40, **({"into": into} if into else {})}
+    assert (await merge_review.check_head(card, pr=pr) or "").startswith(why)
+    assert bool(await merge_review.check_head(card, pr=pr)) is bool(why)
 
 
 async def test_only_the_asked_person_or_tech_owner_can_approve(
@@ -753,6 +773,8 @@ def test_plan_shows_rollbacks_and_same_version():
     back = ship.plan_of({"rolled_back_prs": [{"number": 3, "title": "x", "url": ""}]})
     assert "**注意：这是回滚**，会撤下 1 个 PR" in cards.plan_text(back)
     assert "- #3 x" in cards.plan_text(back)
+    bare = ship.plan_of({"rolled_back_commits": 2})
+    assert "这是回滚，会撤下线上已有的 2 个提交（查不到对应的 PR）" in cards.plan_text(bare)
     same = ship.plan_of({"same_as_online": True})
     assert "没有，要发的版本和线上一样" in cards.plan_text(same)
     unknown = ship.plan_of({"online_unknown": "还没有发布记录"})
