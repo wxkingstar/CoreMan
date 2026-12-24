@@ -795,8 +795,7 @@ class FinalizeStage(ChatStageBase):
         """调度回合收尾：校验调度员的决定并记录。试运行只记成 shadow 任务，群里什么也不发；
         开启时任务交给执行员工，群里回原消息一行（分派、补充给谁，问一句，或单人群里直接回一句）。出错不出声，
         只有运行时额度用完例外：开启时在群里说明一次（同一个群一小时内不重复），否则没人知道为什么没人接。"""
-        from coreman.core.chat import dispatch, group_observe
-        from coreman.core.db.models import GroupObserveDecision
+        from coreman.core.chat import group_observe
 
         intake = pre.intake
         live = group_observe.dispatch_live(
@@ -804,6 +803,29 @@ class FinalizeStage(ChatStageBase):
             mentioned=bool(ctx.task.payload.get("mentioned")),
             solo=bool(ctx.task.payload.get("solo")),
         )
+        # 叫停一件事和它那一轮收尾可能同时发生、互相等：整个事务重跑一遍，发消息都在它之后。
+        line, result, outcome = await outage.retry_deadlock(
+            lambda: self._record_dispatch(ctx, pre, verdict, out, live), what="dispatch"
+        )
+        sent = line or group_observe.NO_REPLY
+        done = await pre.writer.complete(sent)
+        if line:
+            await self._push_if_proactive(ctx, pre, replace(verdict, final_text=sent), done)
+            async with ctx.session_factory() as session:
+                await group_observe.mark_spoke(session, intake.bot.id, intake.chat_id)
+                await session.commit()
+        ctx.log.info(
+            "dispatch_turn_finished", outcome=outcome, codes=result.get("codes"), spoke=bool(line)
+        )
+
+    async def _record_dispatch(
+        self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome, live: bool
+    ) -> tuple[str | None, dict[str, Any], str]:
+        """核对并记下调度员的决定，返回回在群里的一行、记下的内容和结果。"""
+        from coreman.core.chat import dispatch
+        from coreman.core.db.models import GroupObserveDecision
+
+        intake = pre.intake
         line: str | None = None
         result: dict[str, Any] = {"raw": (verdict.final_text or "")[:8000]}
         outcome = "dispatch_failed"
@@ -874,16 +896,7 @@ class FinalizeStage(ChatStageBase):
                 row.outcome = outcome
                 row.dispatch = result
             await session.commit()
-        sent = line or group_observe.NO_REPLY
-        done = await pre.writer.complete(sent)
-        if line:
-            await self._push_if_proactive(ctx, pre, replace(verdict, final_text=sent), done)
-            async with ctx.session_factory() as session:
-                await group_observe.mark_spoke(session, intake.bot.id, intake.chat_id)
-                await session.commit()
-        ctx.log.info(
-            "dispatch_turn_finished", outcome=outcome, codes=result.get("codes"), spoke=bool(line)
-        )
+        return line, result, outcome
 
     async def _attach_files(
         self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome

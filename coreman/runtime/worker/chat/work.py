@@ -175,9 +175,22 @@ async def _close(
     before_ask, before_status, before_settled = row.ask, row.status, flow.settled(row)
     # 在等人批准、等子任务时有人补的话没交出去：卡仍有效、子任务照等，只记下来。
     kept = service.holds(row) or flow.waiting_for_children(row)
+    turn = await session.get(Task, chat_task_id)
+    if progress.is_paused(row):
+        # 刚被人暂停：仍停在「已暂停」，说明留到继续推进那一轮。
+        kept = True
+        if turn is not None:
+            await turns.keep(session, row, turn)
+    if not kept and turn is not None and await turns.merge(session, row, turn):
+        # 后面还排着他的一轮：说明并进去，以那一轮为准，不在这里先停下找人。
+        kept, text = True, f"{text}，说明并进后面排着的一轮"
     if not kept:
+        lost, before = turns.parked(row), row.waiting_on or {}
         service.stuck(row, f"没交出去：{text}", handler=None, candidates=[])
-        turns.remember(row, chat_task_id)
+        if lost and before.get("human_text") == (row.waiting_on or {}).get("human_text"):
+            # 前一轮刚因为同一个原因没交出去：同一张卡，不再问一遍。
+            row.waiting_on, row.ask = before, before_ask
+        turns.remember(row, *lost, chat_task_id)
     session.add(
         WorkTaskEvent(
             work_task_id=row.id,
@@ -1202,6 +1215,8 @@ async def settle_turn(
         base_url=base_url,
         error_code=error_code,
     )
+    if code and log_status == "success":
+        await tasks.release_redo(session, bot_id, work_session_key(code))
     turn = await session.get(Task, chat_task_id)
     if code and turn is not None and (turn.payload or {}).get(execute.QUIET_KEY):
         row = await session.scalar(select(WorkTask).where(WorkTask.code == code))

@@ -13,6 +13,7 @@ from datetime import datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.chat.background_runs import OWNER_KINDS
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
 from coreman.core.db.models import Task, WorkTask, WorkTaskEvent, WorkTaskRun
 from coreman.core.work_tasks import execute, flow, progress, service, turns, wakeups
@@ -37,8 +38,18 @@ async def lost(
     调用方已经把总线上那一行写成终态、还锁着它，在同一个事务里调；不是任务会话的一轮什么都
     不做，重复调也只认第一次。`reason`：停下等人时写给人看的一句。
     """
+    if turn.kind not in OWNER_KINDS:
+        return
     key = turn.session_key or ""
-    if turn.kind != "chat" or not key.startswith(PREFIX):
+    if not key.startswith(PREFIX):
+        # 答完选择卡续接的一轮挂在群的会话上，开轮时才认出是哪件任务。
+        key = (
+            await session.scalar(
+                select(WorkTaskRun.session_key).where(WorkTaskRun.chat_task_id == turn.id)
+            )
+            or ""
+        )
+    if not key.startswith(PREFIX):
         return
     row = await session.scalar(
         select(WorkTask)
@@ -58,6 +69,7 @@ async def lost(
     paused = progress.is_paused(row)
     stopped = turn.cancel_requested_at is not None
     dropped = closed or paused or stopped
+    fresh = run is None
     if run is None and not dropped:
         # 没开始就断了：也记一笔，重来时要看上一轮是以谁的身份、出不出声。
         payload = turn.payload or {}
@@ -67,7 +79,10 @@ async def lost(
             principal_user_id=row.principal_user_id or row.requester_user_id,
             chat_task_id=turn.id,
             session_key=key,
-            trigger=str(payload.get("work_trigger") or "dispatch"),
+            trigger=str(
+                payload.get("work_trigger")
+                or ("dispatch" if "work_task_id" in payload else "followup")
+            ),
             triggered_by=dict(payload.get("work_triggered_by") or {}),
         )
         session.add(run)
@@ -84,7 +99,15 @@ async def lost(
         session, row, turn, error_code=error_code, body="", now=now, ran=run, base_url=base_url
     ):
         return
-    if row.status != "in_progress" and (row.waiting_on or {}).get("kind") != "queue":
+    kind = (row.waiting_on or {}).get("kind") if row.status == "waiting" else None
+    # 续接的一轮还没开就断了：任务停在等他点卡、存凭证，可他已经办完了，要接着重来。
+    answered = (
+        fresh
+        and turns.continues(turn)
+        and kind in ("human", wakeups.RETRY)
+        and error_code in (*wakeups.RETRYABLE, RATE_LIMITED_CODE)
+    )
+    if row.status != "in_progress" and kind != "queue" and not answered:
         # 在等别的：照旧等。
         return
     if stopped and await turns.has_open(session, row, turn):
@@ -100,9 +123,9 @@ async def lost(
         chat_task_id=turn.id,
         now=now,
     ):
+        lost = turns.parked(row)
         service.stuck(row, reason, handler=None, candidates=[])
-        if not stopped:
-            turns.remember(row, turn.id)
+        turns.remember(row, *lost, *([] if stopped else [turn.id]))
         add_event(
             session,
             row,
@@ -153,7 +176,7 @@ async def spare(
         return held
     if held and await _arranged(session, row, ran):
         return True
-    if await turns.merge(session, row, turn, await turns.original_note(session, turn)):
+    if await turns.merge(session, row, turn, postponed=error_code == RATE_LIMITED_CODE):
         add_event(
             session,
             row,

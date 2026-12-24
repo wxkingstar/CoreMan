@@ -16,6 +16,9 @@ from coreman.core.chat.dispatch import DISCUSSION
 from coreman.core.db import outage
 from coreman.core.db.models import (
     Bot,
+    CloudPendingApproval,
+    CredentialRequest,
+    InboundEvent,
     OutboxItem,
     Task,
     User,
@@ -24,14 +27,26 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.db.session import make_engine, make_session_factory
+from coreman.core.feishu_docs import resume as feishu_resume
+from coreman.core.feishu_personal import browser_files
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import execute, flow, service, wakeups
+from coreman.core.work_tasks import (
+    execute,
+    flow,
+    github_hooks,
+    patrol,
+    recover,
+    service,
+    turns,
+    wakeups,
+)
 from coreman.runtime.scheduler import reaper
 from coreman.runtime.worker import work_task_control_cards
-from coreman.runtime.worker.chat import opening, work
+from coreman.runtime.worker.chat import opening, queued_batch, work
 from coreman.runtime.worker.chat.handler import ChatTaskHandler
 from coreman.runtime.worker.service import WorkerService
 from tests.fakes.fake_relay import FakeRelay
+from tests.integration.test_group_dispatch import _dispatch_turn, plan
 from tests.integration.test_work_task_control import _click
 from tests.integration.test_work_task_execution import _run
 from tests.integration.test_work_task_github_hooks import _latest_turn
@@ -103,6 +118,90 @@ async def _asked(db_session, row: WorkTask, user: User, text: str) -> Task:
     return await _latest_turn(db_session, row)
 
 
+async def _stop_in_group(db_session, row: WorkTask, user: User) -> str | None:
+    """他在群里叫调度员暂停。"""
+    _, line = await dispatch.record(
+        db_session,
+        plan=dispatch.Plan(action="stop", task_code=row.code, mode="pause", reason="x"),
+        dispatcher=await db_session.get(Bot, row.dispatcher_bot_id),
+        chat_id=row.chat_id,
+        event_id=None,
+        requester_id=user.id,
+        requester_name="",
+        staff=[],
+        decision_id=None,
+        chat_task_id=1,
+        live=True,
+    )
+    await db_session.commit()
+    return line
+
+
+async def _continue(db_session, origin: Task, kind: str, user: User, **payload) -> Task:
+    """他办完了，平台在原会话里续接一轮。"""
+    origin.status = "succeeded"
+    made = await tasks.enqueue(
+        db_session,
+        tasks.NewTask(
+            bot_id=origin.bot_id,
+            kind=kind,
+            user_id=user.id,
+            session_key=origin.session_key,
+            inbound_event_id=origin.inbound_event_id,
+            payload={"serialize_session": True, **payload},
+        ),
+    )
+    await db_session.commit()
+    return made
+
+
+async def _claimed(db_session) -> Task | None:
+    await instances.register(
+        db_session, instance_id="worker-test", service="worker", version="dev", capacity=8
+    )
+    turn = await tasks.claim(db_session, lane="normal", instance_id="worker-test")
+    await db_session.commit()
+    return turn
+
+
+async def _waits_for_quota(db_session, monkeypatch):
+    """牵头的在等子任务，有人补了一句，那一轮断在额度上，三天后才重来。"""
+    lead, cipher, alice, bob, row, child = await _lead_waits(db_session, monkeypatch)
+    await _asked(db_session, row, bob, SAID)
+    turn = await _begin(db_session, row, keep=True)
+    turn.status = "failed"
+    await _settle(db_session, row, lead, turn, "try again in 3 days", code="rate_limited")
+    (later,) = await _queued(db_session, row)
+    assert later.run_after > utcnow() + timedelta(days=2)
+    # 只看这件任务的队列。
+    others = select(Task).where(Task.session_key != f"work:{row.code}")
+    for other in await db_session.scalars(others):
+        other.status = "succeeded"
+    await db_session.commit()
+    return lead, cipher, alice, bob, row, child, later
+
+
+async def _group_message(db_session, row: WorkTask, bot: Bot, *parts: dict) -> InboundEvent:
+    """群里有人说了一句，调度员转给执行员工。"""
+    event = InboundEvent(
+        bot_id=bot.id,
+        platform="feishu",
+        platform_msg_id="om_said",
+        kind="message",
+        chat_type="group",
+        chat_id="oc_g",
+        sender_platform_user_id="ou_a",
+        payload={"parts": [{"type": "text", "text": SAID}, *parts]},
+        reply_context={"chat_id": "oc_g"},
+    )
+    db_session.add(event)
+    await db_session.flush()
+    note = "调度员：看一下这条"
+    await dispatch.hand_off(db_session, row, event_id=event.id, requester_pid="ou_a", note=note)
+    await db_session.commit()
+    return event
+
+
 async def _lead_waits(db_session, monkeypatch):
     """牵头的调度员派出一件子任务，正等着它的结果。"""
     lead, cipher, alice, bob, staff, turn, _, row = await _group(db_session, monkeypatch)
@@ -154,8 +253,6 @@ async def test_reaping_the_same_turn_twice_schedules_one_retry(db_session):
     turn = await _begin(db_session, row)
     await _reap(db_session, turn)
     # 收尸重复执行：总线上的行已是终态，直接再叫一次收尾也不会多记、多排。
-    from coreman.core.work_tasks import recover
-
     for _ in range(2):
         await recover.lost(
             db_session, turn, error_code="worker_lost", reason="断了", now=utcnow(), base_url=""
@@ -279,6 +376,239 @@ async def test_words_said_as_someone_else_are_not_mixed_into_his_turn(db_session
     assert new.payload["platform_user_id"] == "ou_b" and SAID not in new.payload["work_note"]
 
 
+async def test_words_added_before_a_retry_survive_the_next_loss(db_session):
+    """重来之前又补了一句：那一轮再断，前后两句都还在，各说一遍。"""
+    _, row, first, alice, _, _ = await _started(db_session)
+    first.payload = {**first.payload, "work_note": SAID}
+    await db_session.commit()
+    await _reap(db_session, await _begin(db_session, row))
+    await _asked(db_session, await _fresh(db_session, row), alice, "顺便改标题")
+    for _ in range(2):
+        now = await _reap(db_session, await _begin(db_session, row))
+        for event in await _events(db_session, row, wakeups.PARKED):
+            event.created_at = utcnow() - timedelta(hours=2)
+        await db_session.commit()
+        assert await wakeups.tick(db_session, now + timedelta(seconds=90)) == 1
+        await db_session.commit()
+        (queued,) = await _queued(db_session, row)
+        note = queued.payload["work_note"]
+        assert note.count(SAID) == note.count("顺便改标题") == note.count(HEAD) == 1
+        assert note.index(SAID) < note.index("顺便改标题")
+
+
+async def test_a_merged_note_survives_the_loss_of_the_turn_it_went_into(db_session, monkeypatch):
+    lead, _, _, bob, row, child = await _lead_waits(db_session, monkeypatch)
+    await _asked(db_session, row, bob, SAID)
+    turn = await _begin(db_session, row, keep=True)
+    await _asked(db_session, row, bob, "标题也改")
+    await _reap(db_session, turn)
+    await _reap(db_session, await _begin(db_session, row, keep=True))
+    (again,) = await _queued(db_session, row)
+    assert again.payload["work_note"].count(SAID) == 1 and "标题也改" in again.payload["work_note"]
+
+
+async def test_the_resumed_turn_keeps_what_was_paused_when_it_is_lost(db_session, monkeypatch):
+    lead, cipher, _, bob, row, child = await _lead_waits(db_session, monkeypatch)
+    await _asked(db_session, row, bob, SAID)
+    await _begin(db_session, row, keep=True)
+    assert await _click(db_session, lead, cipher, row, "alice", "pause") == "work_task_paused"
+    await _finish_runs(db_session, row)
+    assert await _click(db_session, lead, cipher, row, "alice", "resume") == "work_task_resumed"
+    now = await _reap(db_session, await _begin(db_session, row))
+    assert await wakeups.tick(db_session, now + timedelta(seconds=90)) == 1
+    (queued,) = await _queued(db_session, row)
+    assert SAID in queued.payload["work_note"]
+
+
+async def test_github_news_before_the_retry_carries_the_lost_note(db_session):
+    """断了、等着重来时 GitHub 有了动静：叫起来的那一轮带上断掉的说明。"""
+    _, row, first, _, _, _ = await _started(db_session)
+    first.payload = {**first.payload, "work_note": SAID, "work_silent": True}
+    await db_session.commit()
+    await _reap(db_session, await _begin(db_session, row))
+    row = await _fresh(db_session, row)
+    row.requester_bot_id = row.assignee_bot_id
+    assert await github_hooks._wake(db_session, row, "PR 已经合并", "github") is None
+    (queued,) = await _queued(db_session, row)
+    assert SAID in queued.payload["work_note"] and "已经合并" in queued.payload["work_note"]
+
+
+# ---- 群里的一条消息 ---------------------
+
+
+@pytest.mark.parametrize("held", [False, True])
+async def test_a_group_message_comes_back_with_its_words_and_files(db_session, monkeypatch, held):
+    """原话和附件都在那条消息上：重来的一轮还挂着它，重新取附件；说明里不重复原话。"""
+    if held:
+        bot, _, _, _, row, _ = await _lead_waits(db_session, monkeypatch)
+    else:
+        bot, row, first, _, _, _ = await _started(db_session)
+        first.status = "succeeded"
+    file = {"type": "file", "ref": {"file_key": "file_1"}, "filename": "a.xlsx"}
+    event = await _group_message(db_session, row, bot, file)
+    now = await _reap(db_session, await _begin(db_session, row, keep=held))
+    if not held:
+        assert await wakeups.tick(db_session, now + timedelta(seconds=90)) == 1
+        assert (await _fresh(db_session, row)).waiting_on["kind"] == "queue"
+    (again,) = await _queued(db_session, row)
+    assert again.inbound_event_id == event.id and again.payload["platform_user_id"] == "ou_a"
+    note = again.payload["work_note"]
+    assert note.startswith(HEAD) and "看一下这条" in note and SAID not in note
+
+
+@pytest.mark.parametrize("attached", [False, True])
+async def test_someone_speaks_after_a_group_message_was_lost(db_session, attached):
+    """没带附件的，原话并进新的一轮；带附件的照原样另排一轮，排在前面。"""
+    bot, row, first, alice, _, _ = await _started(db_session)
+    first.status = "succeeded"
+    parts = [{"type": "image", "ref": {"file_key": "img_1"}}] if attached else []
+    event = await _group_message(db_session, row, bot, *parts)
+    await _reap(db_session, await _begin(db_session, row))
+    await _asked(db_session, await _fresh(db_session, row), alice, "顺便改标题")
+    *before, new = await _queued(db_session, row)
+    assert "顺便改标题" in new.payload["work_note"]
+    assert (SAID in new.payload["work_note"]) is not attached
+    assert [turn.inbound_event_id for turn in before] == ([event.id] if attached else [])
+
+
+async def test_what_someone_said_to_the_employee_directly_is_repeated_as_him(db_session):
+    """群里直接找它说的一轮断了：重来仍以说话的人的身份做，不换成代表人。"""
+    bot, row, first, alice, bob, _ = await _started(db_session)
+    event = await _group_message(db_session, row, bot)
+    (_, turn) = await _queued(db_session, row)
+    first.status = "succeeded"
+    turn.user_id, turn.payload = bob.id, {"platform_user_id": "ou_b", "serialize_session": True}
+    now = await _reap(db_session, await _begin(db_session, row))
+    assert await wakeups.tick(db_session, now + timedelta(seconds=90)) == 1
+    (again,) = await _queued(db_session, row)
+    assert again.inbound_event_id == event.id and again.payload["work_task_id"] == row.id
+    assert again.payload["platform_user_id"] == "ou_b"
+    assert again.payload["work_triggered_by"]["act_as"] == str(bob.id)
+
+
+# ---- 人办完之后续接的一轮 ---------------------
+
+
+def test_every_result_of_a_confirmed_write_is_known():
+    """新加一种「点卡执行、结果写在载荷上」的续接，这里也要认得，不然断了就会重做。"""
+    keys = {*turns.RESULTS, feishu_resume.PAYLOAD_KEY, browser_files.RESULT}
+    known = {key for key in queued_batch._NOT_PLAIN if key.endswith(("_result", "_resume"))}
+    assert known == keys
+
+
+@pytest.mark.parametrize("key", [*turns.RESULTS, feishu_resume.PAYLOAD_KEY])
+@pytest.mark.parametrize("held", [False, True])
+async def test_what_was_already_written_is_told_again(db_session, monkeypatch, key, held):
+    """他点了确认卡，平台已经执行：续接那一轮断了，重来时要知道做过，不能再做一遍。"""
+    if held:
+        lead, _, _, bob, row, child = await _lead_waits(db_session, monkeypatch)
+        origin = await _asked(db_session, row, bob, "把价格改成 9")
+    else:
+        _, row, origin, _, _, _ = await _started(db_session)
+        origin.payload = {**origin.payload, "work_note": "把价格改成 9"}
+    payload = {**origin.payload, key: "第 1 项已执行成功"}
+    user = await db_session.get(User, origin.user_id)
+    await _continue(db_session, origin, "chat", user, **payload)
+    for _ in range(2):
+        now = await _reap(db_session, await _begin(db_session, row, keep=held))
+        if not held:
+            assert await wakeups.tick(db_session, now + timedelta(seconds=90)) == 1
+            await db_session.commit()
+        (again,) = await _queued(db_session, row)
+        note = again.payload["work_note"]
+        assert note.count("把价格改成 9") == 1
+        if key == feishu_resume.PAYLOAD_KEY:
+            assert note.count(turns.AUTHORIZED) == 1
+        else:
+            assert note.count("第 1 项已执行成功") == 1 and "不要重做" in note
+
+
+async def _credential_turn(db_session, origin: Task, user: User, *, save: bool = True) -> Task:
+    form = CredentialRequest(
+        bot_id=origin.bot_id,
+        user_id=user.id,
+        origin_kind="chat",
+        origin_task_id=origin.id,
+        origin_chat_id="oc_g",
+        origin_chat_type="group",
+        fields=[{"key": "DEMO_KEY"}],
+        save=save,
+        status="submitted",
+        expires_at=utcnow() + timedelta(minutes=30),
+    )
+    db_session.add(form)
+    await db_session.flush()
+    payload = {"credential_request_id": str(form.id), "platform_user_id": "ou_b"}
+    return await _continue(db_session, origin, "credential_resume", user, **payload)
+
+
+@pytest.mark.parametrize("save", [True, False])
+@pytest.mark.parametrize("opened", [True, False])
+async def test_a_lost_turn_after_a_credential_form_comes_back(db_session, opened, save):
+    _, row, first, _, bob, _ = await _started(db_session)
+    turn = await _credential_turn(db_session, first, bob, save=save)
+    # 还没开轮时任务停在等他填：他已经填过了，不能接着等。
+    row.status, row.waiting_on = "waiting", {"kind": "human", "human_text": "等填写凭证"}
+    await db_session.commit()
+    now = await _reap(db_session, await _begin(db_session, row) if opened else turn)
+    row = await _fresh(db_session, row)
+    assert (await _run_of(db_session, turn)).status == "failed"
+    assert row.waiting_on["kind"] == "retry" and row.waiting_on["turns"] == [turn.id]
+    assert await wakeups.tick(db_session, now + timedelta(seconds=90)) == 1
+    (again,) = await _queued(db_session, row)
+    note = again.payload["work_note"]
+    assert "DEMO_KEY" in note and ("已通过安全表单存好凭证" in note) is save
+    assert ("重新请他填" in note) is not save
+    # 还是以填表的人的身份做。
+    assert again.kind == "chat" and again.payload["platform_user_id"] == "ou_b"
+    assert again.payload["work_triggered_by"]["act_as"] == str(bob.id)
+
+
+async def test_a_lost_turn_after_an_approval_says_it_was_approved(db_session):
+    _, row, first, alice, _, _ = await _started(db_session)
+    db_session.add(
+        CloudPendingApproval(
+            external_id="cm-1-aa",
+            task_id=first.id,
+            bot_id=first.bot_id,
+            user_id=alice.id,
+            session_key=first.session_key,
+            product="slb",
+            action="AddEntry",
+            request_hash="h",
+            status="approved",
+            approval_id="apv-1",
+        )
+    )
+    turn = await _continue(
+        db_session, first, "approval_resume", alice, external_id="cm-1-aa", platform_user_id="ou_a"
+    )
+    now = await _reap(db_session, await _begin(db_session, row))
+    assert (await _run_of(db_session, turn)).ended_at is not None
+    assert await wakeups.tick(db_session, now + timedelta(seconds=90)) == 1
+    (again,) = await _queued(db_session, row)
+    assert "apv-1" in again.payload["work_note"] and "已批准" in again.payload["work_note"]
+
+
+async def test_a_lost_turn_after_a_choice_card_is_found_by_its_run(db_session):
+    """答完选择卡续接的一轮挂在群的会话上，靠运行记录认出是哪件任务。"""
+    _, row, first, alice, _, _ = await _started(db_session)
+    turn = await _continue(db_session, first, "choice_submit", alice, platform_user_id="ou_a")
+    now = await _reap(db_session, await _begin(db_session, row))
+    row = await _fresh(db_session, row)
+    assert row.waiting_on["kind"] == "retry" and row.waiting_on["turns"] == [turn.id]
+    assert await wakeups.tick(db_session, now + timedelta(seconds=90)) == 1
+
+
+async def test_pausing_keeps_what_the_form_turn_was_told(db_session, monkeypatch):
+    lead, cipher, alice, bob, row, child = await _lead_waits(db_session, monkeypatch)
+    origin = await _asked(db_session, row, bob, SAID)
+    await _credential_turn(db_session, origin, bob)
+    await _begin(db_session, row)
+    assert await _click(db_session, lead, cipher, row, "alice", "pause") == "work_task_paused"
+    assert "DEMO_KEY" in str((await _fresh(db_session, row)).delivery["github_wake"])
+
+
 # ---- 次数用完，转给人 ---------------------
 
 
@@ -396,6 +726,48 @@ async def test_a_top_level_task_that_cannot_be_handed_over_sends_a_card(db_sessi
     assert await db_session.scalar(select(OutboxItem.id).where(OutboxItem.dedupe_key == key))
 
 
+async def test_two_turns_that_cannot_be_handed_over_ask_once_and_keep_both(db_session):
+    _, row, first, alice, _, _ = await _started(db_session)
+    first.payload = {**first.payload, "work_note": SAID}
+    service.stuck(row, "缺地址", handler=None, candidates=[])
+    second = await _asked(db_session, row, alice, "顺便改标题")
+    for turn in (first, second):
+        row = await _fresh(db_session, row)
+        await work._close(db_session, row, "执行员工的运行时不可用", turn.id, BASE)
+        turn.status = "failed"
+        await db_session.commit()
+    asks = select(func.count()).select_from(OutboxItem)
+    asks = asks.where(OutboxItem.dedupe_key.like(f"work-task:{row.id}:ask:%"))
+    assert await db_session.scalar(asks) == 1
+    await _asked(db_session, await _fresh(db_session, row), alice, "好了，接着做")
+    (queued,) = await _queued(db_session, row)
+    note = queued.payload["work_note"]
+    assert SAID in note and "顺便改标题" in note and "好了，接着做" in note
+
+
+async def test_two_people_whose_turns_cannot_be_handed_over_are_asked_once(db_session):
+    """两轮是两个人的，不能并：同一个原因只发一张卡，恢复后各按各的身份重来。"""
+    _, row, first, alice, bob, _ = await _started(db_session)
+    first.payload = {**first.payload, "work_note": SAID}
+    row.principal_pinned = False
+    service.stuck(row, "缺地址", handler=None, candidates=[])
+    second = await _asked(db_session, row, bob, "顺便改标题")
+    seen = set()
+    for turn in (first, second):
+        row = await _fresh(db_session, row)
+        await work._close(db_session, row, "执行员工的运行时不可用", turn.id, BASE)
+        turn.status = "failed"
+        await db_session.commit()
+        seen.add((await _fresh(db_session, row)).ask["id"])
+    assert len(seen) == 1
+    row = await _fresh(db_session, row)
+    assert row.waiting_on["turns"] == [first.id, second.id]
+    await _asked(db_session, row, bob, "好了，接着做")
+    old, new = await _queued(db_session, row)
+    assert old.payload["platform_user_id"] == "ou_a" and SAID in old.payload["work_note"]
+    assert "顺便改标题" in new.payload["work_note"] and SAID not in new.payload["work_note"]
+
+
 # ---- 任务在等别的，断掉的是插进来的一轮 ---------------------
 
 
@@ -494,7 +866,156 @@ async def test_quota_loss_while_waiting_is_brought_forward_by_an_account_switch(
     assert await tasks.wake_quota_waiters(db_session, bot_id=lead.id) == 1
 
 
+async def test_a_turn_waiting_for_quota_does_not_hold_up_the_rest(db_session, monkeypatch):
+    """插进来的一轮要等几天额度：子任务的结果照样交回、先做，不跟着等。"""
+    _, _, _, _, row, child, later = await _waits_for_quota(db_session, monkeypatch)
+    assert not await patrol.running(db_session, row)
+    child = await _fresh(db_session, child)
+    child.status, child.waiting_on, child.summary = "done", None, "改好了"
+    await db_session.flush()
+    await flow.resume_parent(db_session, row.id, base_url="", child=child)
+    await db_session.commit()
+    result = await _latest_turn(db_session, row)
+    assert result.payload["work_trigger"] == "resume" and SAID not in result.payload["work_note"]
+    assert await patrol.running(db_session, row)
+    assert (await _claimed(db_session)).id == result.id
+    assert [turn.id for turn in await _queued(db_session, row)] == [later.id]
+
+
+async def test_a_postponed_turn_keeps_its_place_once_it_is_due(db_session, monkeypatch):
+    _, _, _, bob, row, _, later = await _waits_for_quota(db_session, monkeypatch)
+    later.run_after = utcnow()
+    await _asked(db_session, row, bob, "标题也改")
+    assert (await _claimed(db_session)).id == later.id
+    assert await _claimed(db_session) is None
+
+
+async def test_speaking_again_takes_over_the_postponed_words(db_session, monkeypatch):
+    """他又说了一句：之前那句不能放到几天后才办，并进这一轮。"""
+    _, _, _, bob, row, _, later = await _waits_for_quota(db_session, monkeypatch)
+    await _asked(db_session, row, bob, "额度补上了，接着做")
+    (queued,) = await _queued(db_session, row)
+    note = queued.payload["work_note"]
+    assert queued.id != later.id and SAID in note and "额度补上了" in note
+    await db_session.refresh(later)
+    assert later.status == "cancelled"
+
+
+async def test_a_turn_that_works_releases_the_postponed_one(db_session, monkeypatch):
+    """同一会话里别的一轮做成了，说明额度回来了：等着的不用等到原定时间。"""
+    lead, _, _, _, row, _, later = await _waits_for_quota(db_session, monkeypatch)
+    before = dict((await _fresh(db_session, row)).waiting_on)
+    await _settle(db_session, row, lead, later, "还没好", code="RelayError")
+    await db_session.refresh(later)
+    assert later.run_after > utcnow() + timedelta(days=2)
+    await _settle(db_session, row, lead, SimpleNamespace(id=0), "看过了", status="success")
+    await db_session.refresh(later)
+    assert later.run_after <= utcnow() and (await _fresh(db_session, row)).waiting_on == before
+
+
+async def test_more_turns_out_of_quota_wait_together(db_session, monkeypatch):
+    """额度没回来之前又断了一轮：并进等着的那一轮，不越排越多、不多算次数。"""
+    lead, _, _, bob, row, _, later = await _waits_for_quota(db_session, monkeypatch)
+    another = await tasks.enqueue(
+        db_session,
+        tasks.NewTask(
+            bot_id=lead.id,
+            kind="chat",
+            user_id=bob.id,
+            session_key=later.session_key,
+            inbound_event_id=later.inbound_event_id,
+            payload={**later.payload, "work_redo": False, "work_original": "标题也改"},
+        ),
+    )
+    another.status = "failed"
+    await _settle(db_session, row, lead, another, "try again in 3 days", code="rate_limited")
+    (queued,) = await _queued(db_session, row)
+    assert queued.id == later.id and SAID in queued.payload["work_note"]
+    note = queued.payload["work_note"]
+    assert note.index(SAID) < note.index("标题也改")
+    assert len(await _events(db_session, row, wakeups.PARKED)) == 1
+
+
+async def test_a_periodic_check_in_adds_nothing_to_the_waiting_turn(db_session, monkeypatch):
+    """额度没回来时巡检叫起来的一轮也断：定时复盘的话不往等着的那一轮里堆，过了截止这类要带上。"""
+    lead, _, _, bob, row, _, later = await _waits_for_quota(db_session, monkeypatch)
+    before = later.payload["work_note"]
+    for note in (
+        f"{turns.PATROL_HEAD}{row.code} 已经一小时没有新进展",
+        f"{patrol.OVERDUE_HEAD}，还没完成",
+    ):
+        await execute.start(
+            db_session,
+            row,
+            bot=lead,
+            trigger="patrol",
+            triggered_by={"patrol": True},
+            note=note,
+            silent=True,
+            wake=True,
+        )
+        row.waiting_on = {"kind": "task", "human_text": "等子任务"}
+        turn = await _latest_turn(db_session, row)
+        turn.status = "failed"
+        await _settle(db_session, row, lead, turn, "try again in 3 days", code="rate_limited")
+        (queued,) = await _queued(db_session, row)
+        assert queued.id == later.id
+        if row.code in note:
+            assert queued.payload["work_note"] == before
+    assert SAID in queued.payload["work_note"]
+    assert patrol.OVERDUE_HEAD in queued.payload["work_note"]
+
+
 # ---- 暂停、结束、改派 ---------------------
+
+
+@pytest.mark.parametrize("how", ["card", "group"])
+async def test_pausing_stops_a_postponed_turn_and_keeps_its_note(db_session, monkeypatch, how):
+    """等额度的一轮随暂停停掉：额度回来、别的轮做成都不再放它出来，说明留给继续那一轮。"""
+    lead, cipher, alice, _, row, _, later = await _waits_for_quota(db_session, monkeypatch)
+    if how == "card":
+        await _click(db_session, lead, cipher, row, "alice", "pause")
+    else:
+        assert "已暂停" in await _stop_in_group(db_session, row, alice)
+    paused = dict((await _fresh(db_session, row)).waiting_on)
+    assert paused["kind"] == "paused"
+    await db_session.refresh(later)
+    # 马上收走，不在队列里留到三天后。
+    assert later.cancel_requested_at is not None and later.run_after <= utcnow()
+    later.status = "cancelled"
+    await recover.lost(db_session, later, error_code=None, reason="停了", now=utcnow(), base_url="")
+    await db_session.commit()
+    now = datetime.now(UTC)
+    assert await wakeups.quota_restored(db_session, now, bot_id=lead.id) == 0
+    assert await wakeups.tick(db_session, now + timedelta(days=4)) == 0
+    assert (await _fresh(db_session, row)).waiting_on == paused
+    assert await _queued(db_session, row) == []
+    await _click(db_session, lead, cipher, row, "alice", "resume")
+    (queued,) = await _queued(db_session, row)
+    assert queued.payload["work_note"].count(SAID) == 1
+
+
+async def test_a_turn_that_cannot_be_handed_over_leaves_a_paused_task_alone(db_session):
+    _, row, turn, _, _, _ = await _started(db_session)
+    turn.payload = {**turn.payload, "work_note": SAID}
+    row.waiting_on = paused = {"kind": "paused", "human_text": "alice暂停了"}
+    await work._close(db_session, row, "执行员工的运行时不可用", turn.id, BASE)
+    await db_session.commit()
+    row = await _fresh(db_session, row)
+    assert row.waiting_on == paused and row.ask is None
+    assert SAID in str(row.delivery["github_wake"])
+
+
+async def test_someone_who_cannot_pause_changes_nothing(db_session, monkeypatch):
+    _, _, _, _, row, _, later = await _waits_for_quota(db_session, monkeypatch)
+    stranger = User(display_name="dave", login_name="dave")
+    db_session.add(stranger)
+    await db_session.flush()
+    assert "管理员能叫停" in await _stop_in_group(db_session, row, stranger)
+    row = await _fresh(db_session, row)
+    assert row.waiting_on["kind"] == "task" and not (row.delivery or {}).get("github_wake")
+    await db_session.refresh(later)
+    assert later.run_after > utcnow() + timedelta(days=2)
 
 
 async def test_a_turn_lost_after_a_pause_waits_for_the_resume(db_session, monkeypatch):
@@ -522,8 +1043,8 @@ async def test_pausing_while_waiting_for_a_retry_keeps_the_note(db_session, monk
     await _reap(db_session, await _begin(db_session, row))
     row = await _fresh(db_session, row)
     assert row.waiting_on["kind"] == "retry"
-    await dispatch.stop(db_session, row, requester_id=alice.id, mode="pause", reason="x")
-    await db_session.commit()
+    await _stop_in_group(db_session, row, alice)
+    assert (await _fresh(db_session, row)).waiting_on["kind"] == "paused"
     assert SAID in str((await _fresh(db_session, row)).delivery["github_wake"])
 
 
@@ -683,6 +1204,31 @@ async def test_a_turn_is_settled_again_after_losing_a_deadlock(db_engine, db_ses
     assert calls == 2 and done.status == "succeeded"
     assert (await _fresh(db_session, row)).status in ("done", "review")
     assert len(await _events(db_session, row, "started")) == 1
+
+
+async def test_a_group_pause_is_recorded_again_after_losing_a_deadlock(
+    db_engine, db_session, monkeypatch
+):
+    """群里叫停和那一轮收尾互相等、被数据库挑中退出：重跑一遍，不能没停下也没人知道。"""
+    import asyncpg
+
+    record, calls = dispatch.record, 0
+
+    async def flaky(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        done = await record(*args, **kwargs)
+        if calls == 1:
+            raise asyncpg.DeadlockDetectedError("deadlock detected")
+        return done
+
+    monkeypatch.setattr(dispatch, "record", flaky)
+    answer = plan(action="clarify", question="要停哪一件？")
+    _, _, stream, decision, _, _ = await _dispatch_turn(
+        db_engine, db_session, monkeypatch, answer, mode="on"
+    )
+    assert calls == 2 and decision.outcome != "dispatch_failed"
+    assert "要停哪一件" in stream.final_text
 
 
 async def test_a_deadlocked_transaction_is_rerun_up_to_three_times():

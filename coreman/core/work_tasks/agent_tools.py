@@ -2242,7 +2242,6 @@ async def restart_task(
     if bot is None:
         raise WorkTaskError(409, f"{child.code} 的 AI 员工不存在了，取消后换人")
     before = child.status
-    child.waiting_on = None
     said = f"牵头的{me.name}看到这件事停了，叫你接着做" + (f"：{note}" if note else "。")
     if held is not None:
         # 撤回不是批准：批准记录里没有这一笔，员工要做有后果的事仍要重新请人点头。

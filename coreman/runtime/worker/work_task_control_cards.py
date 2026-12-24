@@ -89,7 +89,7 @@ async def pause(session: AsyncSession, row: WorkTask, user: User, *, reason: str
     调用方已核对权限和状态。
     """
     assert row.assignee_bot_id is not None
-    await turns.keep_open(session, row)
+    await turns.keep_open(session, row, turns.parked(row))
     live = await session.scalars(
         select(Task.id).where(
             Task.bot_id == row.assignee_bot_id,

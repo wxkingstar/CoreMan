@@ -87,7 +87,8 @@ class Verdict:
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:
-    """这件事此刻有一轮在排队或在跑（执行回合都在任务会话 work:<编号> 里）。"""
+    """这件事此刻有一轮在排队或在跑（执行回合都在任务会话 work:<编号> 里）。排在以后才重来的
+    不算：等额度的可能要等几天，这期间照常巡检、照常叫醒。"""
     if row.assignee_bot_id is None:
         return False
     found = await session.scalar(
@@ -96,6 +97,7 @@ async def _running(session: AsyncSession, row: WorkTask) -> bool:
             Task.bot_id == row.assignee_bot_id,
             Task.session_key == work_session_key(row.code),
             Task.status.in_(tasks.OPEN),
+            tasks.not_postponed(),
         )
         .limit(1)
     )
@@ -414,7 +416,6 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
     code = row.code
     try:
         async with session.begin_nested():
-            row.waiting_on = None
             await execute.start(
                 session,
                 row,

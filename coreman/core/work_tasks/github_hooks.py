@@ -384,7 +384,6 @@ async def _wake(session: AsyncSession, row: WorkTask, note: str, trigger: str) -
         return "bot_unavailable"
     try:
         async with session.begin_nested():
-            row.waiting_on = None
             await execute.start(
                 session,
                 row,

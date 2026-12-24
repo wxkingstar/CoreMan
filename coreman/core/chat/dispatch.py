@@ -1115,6 +1115,9 @@ async def record(
         if target is not None:
             codes.append(target.code)
             if live:
+                from coreman.core.work_tasks import turns
+
+                lost, paused = turns.parked(target), is_paused(target)
                 line = await stop(
                     session,
                     target,
@@ -1123,6 +1126,9 @@ async def record(
                     reason=plan.reason,
                     base_url=base_url,
                 )
+                if is_paused(target) and not paused:
+                    # 停下的几轮没做完，说明留到继续推进那一轮。
+                    await turns.keep_open(session, target, lost)
     elif plan.action == "status" and live:
         line = await board.text(session, chat_id, base_url, recheck=True)
     elif plan.action == "clarify" and live:
@@ -1319,7 +1325,7 @@ async def stop(
     的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。
     """
     from coreman.core.chat import background_runs
-    from coreman.core.work_tasks import progress, turns
+    from coreman.core.work_tasks import progress
     from coreman.core.work_tasks.service import add_event
     from coreman.core.work_tasks.service import now as task_now
 
@@ -1332,8 +1338,6 @@ async def stop(
     if mode == "pause" and is_paused(row):
         return f"{link} 已经暂停了"
     rows = [row]
-    if mode == "pause":
-        await turns.keep_open(session, row)
     if mode == "cancel":
         rows += list(
             await session.scalars(
@@ -1428,12 +1432,15 @@ async def hand_off(
         return
     from coreman.core.work_tasks import turns
 
-    note += await turns.left_over(
+    left = await turns.left_over(
         session,
         row,
         platform_user_id=requester_pid,
-        limited_too=discussion is not None or readonly,
+        silent=silent,
+        plain=discussion is None and not readonly,
+        spoken=True,
     )
+    note, told = turns.with_left_over(note, left)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
     # 在等人批准时也一样：批准卡仍有效，点了才交回它做。
@@ -1456,6 +1463,7 @@ async def hand_off(
             payload={
                 "work_task_id": row.id,
                 "work_note": note,
+                **told,
                 "work_trigger": "dispatch",
                 "bot_key": bot.bot_key,
                 "platform_user_id": requester_pid,

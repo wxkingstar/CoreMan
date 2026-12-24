@@ -87,6 +87,7 @@ async def start(
     trigger: str,
     triggered_by: dict[str, Any],
     note: str = "",
+    original: str | None = None,
     silent: bool = False,
     quiet: bool = False,
     as_user: User | None = None,
@@ -103,6 +104,9 @@ async def start(
 
     `as_user`：这一轮以他的身份做，不以代表人（问的人答复后交回、以答复人身份推进时用，
     见 flow.resume_parent）；代表人不变。
+
+    `original`：说明里除了平台写的开头，这一轮真正要办的事（见 `turns.ORIGINAL_KEY`）；不传
+    表示说明本身就是。
 
     回复发到哪：不出声的一轮不发；调度员交来的任务回到原群；其余发到代表人和它的私聊。
     代表人还没和它私聊过时也不出声：结果记在任务上，要他验收、回答时平台照常发卡片给他，
@@ -144,9 +148,17 @@ async def start(
         # 派给调度员的事一律由它牵头：巡检、停了接着推、合并上线那一套只认牵头的事。
         # 之前存的 chat_id 是代表人的私聊，不是任务群，清掉。
         row.dispatcher_bot_id, row.platform, row.chat_id = bot.id, "feishu", None
+    left = ""
     if trigger not in turns.RESUMED:
         # 上一轮断了、还没重来就有人先叫了它（平台自己重来的，说明里已经带了）。
-        note += await turns.left_over(session, row, platform_user_id=pid)
+        left = await turns.left_over(
+            session,
+            row,
+            platform_user_id=pid,
+            silent=silent or quiet,
+            spoken="user_id" in triggered_by,
+        )
+    note, told = turns.with_left_over(note, left, original)
     chat_type = "single"
     unreached = False
     silent = silent or quiet
@@ -274,6 +286,7 @@ async def start(
             payload={
                 "work_task_id": row.id,
                 "work_note": note,
+                **told,
                 "work_trigger": trigger,
                 "work_silent": silent,
                 **({QUIET_KEY: True} if quiet else {}),

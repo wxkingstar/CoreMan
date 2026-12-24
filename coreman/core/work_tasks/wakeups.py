@@ -8,7 +8,7 @@
   隔 1、5、10、20 分钟各试一次。中间没有一轮有结果的，连着断 5 次也停下等人，不管隔了多久。
 - 平台这边断的（工作进程没了、处理器出错、数据库出错、会话一直占着）：同样一分钟后重来，见
   `recover`。
-- 重来的一轮说明里带上断掉那一轮原来的说明（`waiting_on.turn`，见 `turns`）：人补的话、子任务的
+- 重来的一轮说明里带上断掉那几轮原来的说明（`waiting_on.turns`，见 `turns`）：人补的话、子任务的
   结果只写在那一轮上，不带就没人再看到。
 - 员工所在的运行节点连不上（没有心跳）：停在「等额度」这一类（`reason == "offline"`），不算次数；
   节点恢复、或员工换到别的节点后自动接着做，满 6 小时还没有就停下等人。节点断开满 10 分钟，平台替
@@ -516,8 +516,8 @@ def _wait_node(
     error_code: str | None,
     now: datetime,
     chat_task_id: int | None = None,
-    turn: int | None = None,
 ) -> None:
+    lost = turns.parked(row)
     text = f"运行节点 {node.name} 暂时用不了，恢复或换到别的节点后自动接着做"
     row.status, row.ask, row.closed_at = "waiting", None, None
     row.waiting_on = {
@@ -528,8 +528,8 @@ def _wait_node(
         "human_text": text,
         "failure": failure[: service.STUCK_TEXT_MAX],
         "error_code": error_code,
-        "turn": turn,
     }
+    turns.remember(row, *lost, *([chat_task_id] if chat_task_id else []))
     add_event(
         session,
         row,
@@ -683,12 +683,12 @@ async def park_failed(
             error_code=error_code,
             now=now,
             chat_task_id=chat_task_id,
-            turn=chat_task_id,
         )
         return True
     plan = await _plan(session, row, bot_id=bot_id, error_code=error_code, body=body, now=now)
     if plan is None:
         return False
+    lost = turns.parked(row)
     row.status, row.ask, row.closed_at = "waiting", None, None
     row.waiting_on = {
         "kind": RETRY,
@@ -698,9 +698,9 @@ async def park_failed(
         # 放弃自动接着做时停下等人用的那句话。
         "failure": failure[: service.STUCK_TEXT_MAX],
         "error_code": error_code,
-        # 断掉的那一轮：到点重来时说明里带上它原来的说明。
-        "turn": chat_task_id,
     }
+    # 断掉的那一轮（之前断了还没重来的也留着）：到点重来时说明里带上它原来的说明。
+    turns.remember(row, *lost, chat_task_id)
     _note_parked(session, row, plan, error_code, chat_task_id)
     return True
 
@@ -715,7 +715,8 @@ async def redo(
     now: datetime,
 ) -> bool:
     """任务本身在等别的（子任务、CI、人）或后面还有别的一轮，断掉的是插进来的一轮：任务照旧等，
-    只把那一轮照原样再排一次。次数和 `park_failed` 一起算，用完返回 False。"""
+    只把那一轮照原样再排一次，没到时间之前不挡着这件事后面的（见 `tasks.REDO_KEY`）。次数和
+    `park_failed` 一起算，用完返回 False。"""
     node = await _node_down(session, turn.bot_id, error_code, now)
     plan: _Plan | None
     if node is None:
@@ -731,12 +732,12 @@ async def redo(
         plan = None
     if plan is None:
         return False
-    note = turns.with_original(
-        turns.INTERRUPTED + NOTE_CONTINUE, await turns.original_note(session, turn)
-    )
-    # 等额度的：员工换了账号、换了运行时，和别的在等额度的消息一起提前（见 `wake_quota_waiters`）。
-    extra = {tasks.QUOTA_WAIT_KEY: now.isoformat()} if plan.reason == "quota" else None
-    if await turns.again(session, row, turn, note=note, run_after=plan.at, extra=extra):
+    extra: dict[str, Any] = {tasks.REDO_KEY: True}
+    if plan.reason == "quota":
+        # 员工换了账号、换了运行时，和别的在等额度的消息一起提前（见 `wake_quota_waiters`）。
+        extra[tasks.QUOTA_WAIT_KEY] = now.isoformat()
+    head = turns.INTERRUPTED + NOTE_CONTINUE
+    if await turns.again(session, row, turn, head=head, run_after=plan.at, extra=extra):
         _note_parked(session, row, plan, error_code, turn.id, again=True)
     return True
 
@@ -909,6 +910,7 @@ async def _turn_open(session: AsyncSession, row: WorkTask) -> bool:
             Task.bot_id == row.assignee_bot_id,
             Task.session_key == work_session_key(row.code),
             Task.status.in_(tasks.OPEN),
+            tasks.not_postponed(),
         )
         .limit(1)
     )
@@ -974,6 +976,7 @@ async def _restart(
     *,
     trigger: str,
     note: str,
+    original: str | None = None,
     user: User | None = None,
     detail: dict[str, Any] | None = None,
     quiet: bool = False,
@@ -1006,6 +1009,7 @@ async def _restart(
                     **({"user_id": str(user.id), "name": name_of(user)} if user else {}),
                 },
                 note=note,
+                original=original,
                 silent=unheard,
                 quiet=quiet and not unheard,
                 as_user=as_user,
@@ -1034,27 +1038,38 @@ async def _interrupted_quietly(session: AsyncSession, row: WorkTask) -> bool:
 async def _retry(
     session: AsyncSession, row: WorkTask, *, trigger: str, head: str, detail: dict[str, Any]
 ) -> bool:
-    """断掉的那一轮重来：说明是 `head` 接上它原来的说明（人补的话、子任务的结果都在里面）。"""
-    turn = await session.get(Task, (row.waiting_on or {}).get("turn") or 0)
-    note = turns.with_original(head, await turns.original_note(session, turn))
-    if turn is None or not turns.limited(turn):
-        quiet = await _interrupted_quietly(session, row)
-        return await _restart(session, row, trigger=trigger, note=note, detail=detail, quiet=quiet)
-    # 讨论汇总、只读排查：不以谁的身份动手，只能照原样重排，不能当成代表人的一轮。
+    """断掉的几轮重来：说明是 `head` 接上它们原来的说明（人补的话、子任务的结果都在里面）。
+    能并的并成一轮；只能照原样重来的（见 `turns.replays`）各排一轮。"""
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None or not bot.enabled:
         return False
-    await turns.again(session, row, turn, note=note)
-    row.waiting_on = {"kind": "queue", "human_text": f"排队等{bot.name}开始"}
-    return True
+    groups = await turns.regroup(session, await turns.parked_turns(session, row))
+    original, replay = "", bool(groups) and await turns.replays(session, groups[-1][0])
+    if groups and not replay:
+        last, before = groups.pop()
+        original = turns.join(before, await turns.original_note(session, last))
+    for turn, before in groups:
+        await turns.again(session, row, turn, head=head, before=before)
+    if replay:
+        row.waiting_on = {"kind": "queue", "human_text": f"排队等{bot.name}开始"}
+        return True
+    return await _restart(
+        session,
+        row,
+        trigger=trigger,
+        note=turns.with_original(head, original),
+        original=original,
+        detail=detail,
+        quiet=await _interrupted_quietly(session, row),
+    )
 
 
 async def _give_up(session: AsyncSession, row: WorkTask, reason: str, base_url: str) -> None:
     """自动接着做没排上：转成停下等人，照常叫醒在等它的上级。"""
-    waiting = row.waiting_on or {}
+    waiting, lost = row.waiting_on or {}, turns.parked(row)
     before_ask, before_status, before_settled = row.ask, row.status, flow.settled(row)
     service.stuck(row, str(waiting.get("failure") or reason), handler=None, candidates=[])
-    turns.remember(row, waiting.get("turn"))
+    turns.remember(row, *lost)
     add_event(
         session,
         row,
@@ -1179,7 +1194,6 @@ async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
                 failure=str(waiting.get("failure") or ""),
                 error_code=waiting.get("error_code"),
                 now=now,
-                turn=waiting.get("turn"),
             )
             continue
         if waiting.get("reason") == "quota":
