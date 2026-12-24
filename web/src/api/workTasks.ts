@@ -18,6 +18,8 @@ export interface WorkTaskReleasePlan {
   count?: number
   rolled_back?: WorkTaskPlanPr[]
   rolled_back_count?: number
+  /** 会撤下的提交查不到对应的 PR 时：有几个。 */
+  rolled_back_commits?: number
   online?: string
   target?: string
   /** 拿不到线上版本、或没查成：原因。 */

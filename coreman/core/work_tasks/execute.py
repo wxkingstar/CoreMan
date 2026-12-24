@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any, Literal
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -472,7 +472,7 @@ async def answer(
     ask_id: str,
     option: str,
     text: str,
-    channel: Literal["web", "feishu", "github"],
+    channel: service.Channel,
     picks: dict[str, str] | None = None,
     notes: dict[str, str] | None = None,
     assignee: service.Assignee | None = None,

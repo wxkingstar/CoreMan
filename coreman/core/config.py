@@ -183,6 +183,9 @@ class Settings(BaseSettings):
     # {owner} {repo} {number} {head} {env} {tag}；整值是 {number} 时填成整数，填完是空串的键不传。
     # 工具答复里 `executed` 是 false 表示还没执行、在等他本人确认：平台过一会儿用同样的参数再调。
     work_task_ship_system: str = Field(default="", alias="WORK_TASK_SHIP_SYSTEM")
+    # 和那个系统共用的随机密钥（至少 32 个字符，scheduler 用）：本人在卡片上点过的同意签了名随
+    # 请求带去，它核对一致就不用再请本人确认一遍（见 work_tasks/ship_proof.py）。没配不带。
+    work_task_ship_key: SecretStr | None = Field(default=None, alias="WORK_TASK_SHIP_KEY")
     work_task_merge_tool: str = Field(default="", alias="WORK_TASK_MERGE_TOOL")
     work_task_merge_args: str = Field(
         default='{"repo": "{repo}", "number": "{number}"}', alias="WORK_TASK_MERGE_ARGS"
