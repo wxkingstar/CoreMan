@@ -26,6 +26,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import feishu_open
 from coreman.core.assistants import eligibility, keys, lifecycle, runtime, sealed
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.assistants.apps import app_credentials, is_assistant_app
@@ -184,7 +185,7 @@ def grant_card(url: str, message_range: str = "all") -> dict[str, Any]:
                     "tag": "button",
                     "type": "primary",
                     "text": {"tag": "plain_text", "content": "一键授权"},
-                    "behaviors": [{"type": "open_url", "default_url": url}],
+                    "behaviors": [{"type": "open_url", "default_url": feishu_open.webpage(url)}],
                 },
             ]
         },

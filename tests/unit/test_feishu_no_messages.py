@@ -9,6 +9,7 @@ import pytest
 
 from coreman.core.assistants import chat_guard, message_range, provisioning
 from coreman.core.assistants import tools as assistant_tools
+from coreman.core.feishu_open import webpage
 from coreman.core.feishu_personal import endpoints, permissions
 from coreman.core.feishu_personal import service as personal
 from coreman.core.feishu_personal.errors import PersonalError
@@ -109,6 +110,7 @@ def test_the_offer_lets_the_owner_choose(monkeypatch: pytest.MonkeyPatch) -> Non
     plain = str(provisioning.grant_card("https://example.com/v", "none"))
     assert "不申请任何消息权限" in plain and "读消息" not in plain
     assert "读消息" in str(provisioning.grant_card("https://example.com/v"))
+    assert webpage("https://example.com/v") in plain
     welcome = provisioning.welcome_text("none")
     assert "我不会看你的飞书消息" in welcome and "授权范围" in welcome
     assert "才开始看你的飞书消息" not in welcome

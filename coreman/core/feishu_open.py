@@ -77,6 +77,17 @@ def link(
     return f"{public_base_url.rstrip('/')}{PATH}?{urlencode(query)}"
 
 
+def webpage(url: str) -> str:
+    """让网页在飞书客户端里打开的 AppLink，用在普通消息卡片的按钮上。
+
+    按钮直接放网页地址时可能跳到系统浏览器，那里往往没登录飞书，授权前要先扫码。
+    `mode` 只管电脑端的打开方式；用 `window`，因为 `appCenter`（标签页）在 7.5 之前的客户端打不开。
+    """
+    return "https://applink.feishu.cn/client/web_url/open?" + urlencode(
+        {"mode": "window", "url": url}
+    )
+
+
 def applink(*, chat: str | None, app: str | None, position: str | None = None) -> str | None:
     """跳转目标；参数不合格式时返回 None。"""
     if chat and _CHAT.fullmatch(chat):
