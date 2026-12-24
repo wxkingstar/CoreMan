@@ -733,6 +733,12 @@ def register_clients(sub: Any) -> None:
         metavar="系统.operationId",
         help="允许静默执行（不发确认卡）的写操作，可重复",
     )
+    p.add_argument(
+        "--task-creator",
+        action="append",
+        metavar="成员",
+        help="work_tasks 接口组能以谁的名义建任务，可重复",
+    )
     p = leaf(ops, "set", "修改接口调用方（只改给出的字段）", clients_set)
     p.add_argument("app_key")
     p.add_argument("--name")
@@ -749,6 +755,13 @@ def register_clients(sub: Any) -> None:
         help="替换允许静默执行的写操作，可重复",
     )
     p.add_argument("--no-silent-write", action="store_true", help="清空允许静默执行的写操作")
+    p.add_argument(
+        "--task-creator",
+        action="append",
+        metavar="成员",
+        help="替换 work_tasks 能以谁的名义建任务，可重复",
+    )
+    p.add_argument("--no-task-creator", action="store_true", help="清空能以谁的名义建任务")
     p.add_argument("--enabled", type=on_off, metavar="on|off")
     leaf(
         ops,
@@ -814,6 +827,7 @@ async def clients_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("接口组", "scopes"),
                 ("可驱动 AI 员工", lambda r: len(r.get("bot_ids") or [])),
                 ("静默写操作", lambda r: "、".join(r.get("silent_writes") or []) or "-"),
+                ("任务创建人", lambda r: len(r.get("task_creator_ids") or [])),
                 ("服务账号承接", lambda r: r.get("group_routes") or 0),
                 ("最近调用", "last_used_at"),
             ],
@@ -832,6 +846,7 @@ async def clients_create(c: AdminClient, args: argparse.Namespace) -> int:
         "scopes": args.scope or [],
         "bot_ids": [(await c.bot(ref))["id"] for ref in args.bot or []],
         "silent_writes": args.silent_write or [],
+        "task_creator_ids": [(await c.user(ref))["id"] for ref in args.task_creator or []],
         "enabled": not args.disabled,
     }
     if args.secret_file is not None:
@@ -857,10 +872,14 @@ async def clients_set(c: AdminClient, args: argparse.Namespace) -> int:
         updates["silent_writes"] = args.silent_write
     if args.no_silent_write:
         updates["silent_writes"] = []
+    if args.task_creator:
+        updates["task_creator_ids"] = [(await c.user(ref))["id"] for ref in args.task_creator]
+    if args.no_task_creator:
+        updates["task_creator_ids"] = []
     if not updates:
         raise CliError("没有要修改的字段，见 --help")
     row = await find_client(c, args.app_key)
-    keep = ("name", "scopes", "bot_ids", "silent_writes", "enabled")
+    keep = ("name", "scopes", "bot_ids", "silent_writes", "task_creator_ids", "enabled")
     body = {key: row[key] for key in keep if key in row} | updates
     data = await c.request("PUT", f"{CLIENTS}/{args.app_key}", body=body, version=row["version"])
     if args.json:
