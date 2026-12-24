@@ -23,19 +23,6 @@ func setupCodexProvider(req *openai.ChatCompletionRequest) (func(), error) {
 	return cleanup, nil
 }
 
-// ensureCodexProvider lazily registers a route for direct builder callers
-// (unit tests, fork/retry helpers) that did not go through the HTTP handler.
-// The handler always registers first and owns cleanup.
-func ensureCodexProvider(req *openai.ChatCompletionRequest) {
-	if req == nil || req.ProviderConfig == nil {
-		return
-	}
-	if req.ProviderConfig.ProxyBaseURL != "" && req.ProviderConfig.ProxyNonce != "" {
-		return
-	}
-	_, _ = extproxy.RegisterRequest(req, openai.ProviderProtocolOpenAIResponses, openai.ProviderProtocolOpenAIChat)
-}
-
 func codexProviderArgs(cfg *openai.ProviderConfig) []string {
 	if cfg == nil {
 		return nil

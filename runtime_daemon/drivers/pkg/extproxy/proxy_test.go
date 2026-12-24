@@ -118,7 +118,7 @@ func TestOpenAIProtocolAuthReplacementAndPathJoin(t *testing.T) {
 		{"chat-base-v1", openai.ProviderProtocolOpenAIChat, "/v1/", "/chat/completions", "/v1/chat/completions"},
 		{"chat-duplicate-v1", openai.ProviderProtocolOpenAIChat, "/v1/", "/v1/chat/completions", "/v1/chat/completions"},
 		{"responses-base-v1", openai.ProviderProtocolOpenAIResponses, "/v1", "/responses", "/v1/responses"},
-		{"responses-base-no-v1", openai.ProviderProtocolOpenAIResponses, "", "/responses", "/v1/responses"},
+		{"responses-base-no-v1", openai.ProviderProtocolOpenAIResponses, "", "/responses", "/responses"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream, captured := startUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -383,11 +383,14 @@ func TestBuildTargetURLJoinsPathsAndV1(t *testing.T) {
 	}{
 		{"https://gw.example.com/anthropic", "/v1/messages", "beta=true", "/anthropic/v1/messages", "beta=true"},
 		{"https://gw.example.com/anthropic/", "/v1/messages", "", "/anthropic/v1/messages", ""},
-		{"https://gw.example.com/anthropic", "/messages", "", "/anthropic/v1/messages", ""},
+		{"https://gw.example.com/anthropic", "/messages", "", "/anthropic/messages", ""},
 		{"https://gw.example.com/v1/", "/v1/chat/completions", "", "/v1/chat/completions", ""},
 		{"https://gw.example.com/v1", "/chat/completions", "x=1", "/v1/chat/completions", "x=1"},
 		{"https://gw.example.com/api/v1/", "/responses", "", "/api/v1/responses", ""},
 		{"https://gw.example.com/api/v1", "/v1/messages", "", "/api/v1/messages", ""},
+		{"https://gw.example.com/api/paas/v4", "/chat/completions", "", "/api/paas/v4/chat/completions", ""},
+		{"https://gw.example.com/api/v3/", "/responses", "", "/api/v3/responses", ""},
+		{"https://gw.example.com/v1beta/openai", "/chat/completions", "", "/v1beta/openai/chat/completions", ""},
 		{"https://gw.example.com", "/", "", "/", ""},
 		{"https://gw.example.com/v1?api-version=1", "/chat/completions", "foo=bar", "/v1/chat/completions", "api-version=1&foo=bar"},
 	}
@@ -399,6 +402,53 @@ func TestBuildTargetURLJoinsPathsAndV1(t *testing.T) {
 		if got.Path != tc.wantPath || got.RawQuery != tc.wantQuery {
 			t.Fatalf("%s + %s => %s?%s, want %s?%s", tc.base, tc.suffix, got.Path, got.RawQuery, tc.wantPath, tc.wantQuery)
 		}
+	}
+}
+
+func TestUpstreamRedirectIsNotFollowed(t *testing.T) {
+	var redirectedHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("should-not-be-reached"))
+	}))
+	defer target.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer upstream.Close()
+
+	baseURL, nonce, cleanup, err := Register(openai.ProviderConfig{
+		Protocol:     openai.ProviderProtocolAnthropic,
+		BaseURL:      upstream.URL + "/v1",
+		APIKey:       "sk-real-secret",
+		ModelID:      "m",
+		ExtraHeaders: map[string]string{"X-Secret": "extra-secret"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{}"))
+	req.Header.Set("X-Api-Key", nonce)
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d, want 302 passed through", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Location"); got != target.URL+"/steal" {
+		t.Fatalf("Location = %q", got)
+	}
+	if redirectedHits.Load() != 0 {
+		t.Fatal("proxy followed the upstream redirect")
 	}
 }
 
@@ -464,27 +514,33 @@ func TestUpstreamTLSCustomCA(t *testing.T) {
 	if err := os.WriteFile(caFile, pemBytes, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SSL_CERT_FILE", caFile)
+	for _, envName := range []string{"SSL_CERT_FILE", "COREMAN_CA_FILE"} {
+		t.Run(envName, func(t *testing.T) {
+			t.Setenv("SSL_CERT_FILE", "")
+			t.Setenv("COREMAN_CA_FILE", "")
+			t.Setenv(envName, caFile)
 
-	baseURL, nonce, cleanup, err := Register(openai.ProviderConfig{
-		Protocol: openai.ProviderProtocolOpenAIChat,
-		BaseURL:  upstream.URL + "/v1",
-		APIKey:   "sk-real",
-		ModelID:  "m",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cleanup()
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader("{}"))
-	req.Header.Set("Authorization", "Bearer "+nonce)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK || string(body) != "tls-ok" {
-		t.Fatalf("TLS upstream failed: status=%d body=%q", resp.StatusCode, body)
+			baseURL, nonce, cleanup, err := Register(openai.ProviderConfig{
+				Protocol: openai.ProviderProtocolOpenAIChat,
+				BaseURL:  upstream.URL + "/v1",
+				APIKey:   "sk-real",
+				ModelID:  "m",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader("{}"))
+			req.Header.Set("Authorization", "Bearer "+nonce)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusOK || string(body) != "tls-ok" {
+				t.Fatalf("TLS upstream failed: status=%d body=%q", resp.StatusCode, body)
+			}
+		})
 	}
 }

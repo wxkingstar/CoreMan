@@ -27,19 +27,19 @@ func setupClaudeProvider(req *openai.ChatCompletionRequest) (func(), error) {
 }
 
 // claudeProviderEnv returns a copy of the turn's env with the loopback proxy
-// URL and placeholder tokens. The real key stays in the driver's extproxy
-// route; cleanEnv strips the node's subscription OAuth token for this turn.
+// URL and placeholder auth token. The real key stays in the driver's extproxy
+// route; cleanEnv strips the node's subscription OAuth token for this turn and
+// avoids injecting ANTHROPIC_API_KEY alongside ANTHROPIC_AUTH_TOKEN.
 func claudeProviderEnv(env map[string]string, cfg *openai.ProviderConfig) map[string]string {
 	if cfg == nil {
 		return env
 	}
-	out := make(map[string]string, len(env)+3)
+	out := make(map[string]string, len(env)+2)
 	for k, v := range env {
 		out[k] = v
 	}
 	out["ANTHROPIC_BASE_URL"] = cfg.ProxyBaseURL
 	out["ANTHROPIC_AUTH_TOKEN"] = cfg.ProxyNonce
-	out["ANTHROPIC_API_KEY"] = cfg.ProxyNonce
 	return out
 }
 
@@ -47,7 +47,7 @@ func hasClaudeProviderEnv(extra map[string]string) bool {
 	if extra == nil {
 		return false
 	}
-	return extra["ANTHROPIC_BASE_URL"] != "" || extra["ANTHROPIC_AUTH_TOKEN"] != "" || extra["ANTHROPIC_API_KEY"] != ""
+	return extra["ANTHROPIC_BASE_URL"] != "" || extra["ANTHROPIC_AUTH_TOKEN"] != ""
 }
 
 // cleanupBox lets the turn handler defer cleanup while ownership moves to a

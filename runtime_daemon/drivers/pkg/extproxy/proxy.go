@@ -278,9 +278,9 @@ func authorized(r *http.Request, nonce string) bool {
 }
 
 // buildTargetURL joins cfg.BaseURL with the path suffix the CLI requested.
-// Trailing slashes on BaseURL and /v1 on either side are normalized so both
-// "https://gw/anthropic" + "/v1/messages" and "https://gw/v1" + "/messages"
-// reach ".../v1/messages" without doubling the version segment.
+// Trailing slashes on BaseURL are trimmed and a duplicated /v1 segment is
+// collapsed when both sides carry one. Non-/v1 upstream paths (for example
+// /api/paas/v4 or /api/v3) are passed through untouched.
 func buildTargetURL(rawBase, suffix, rawQuery string) (*url.URL, error) {
 	base, err := url.Parse(strings.TrimSpace(rawBase))
 	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
@@ -296,11 +296,8 @@ func buildTargetURL(rawBase, suffix, rawQuery string) (*url.URL, error) {
 	}
 	baseHasV1 := basePath == "/v1" || strings.HasSuffix(basePath, "/v1")
 	suffixHasV1 := s == "/v1" || strings.HasPrefix(s, "/v1/")
-	switch {
-	case baseHasV1 && suffixHasV1:
+	if baseHasV1 && suffixHasV1 {
 		s = strings.TrimPrefix(s, "/v1")
-	case !baseHasV1 && !suffixHasV1 && s != "":
-		s = "/v1" + s
 	}
 	targetPath := basePath + s
 	if targetPath == "" {
@@ -462,7 +459,14 @@ func newHTTPClient() *http.Client {
 	if roots := rootCertPool(); roots != nil {
 		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	}
-	return &http.Client{Transport: transport}
+	return &http.Client{
+		Transport: transport,
+		// Never follow upstream redirects: a cross-origin 30x would replay
+		// the injected real API key / extra headers to another host.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func rootCertPool() *x509.CertPool {

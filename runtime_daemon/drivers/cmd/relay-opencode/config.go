@@ -90,9 +90,6 @@ func permissionPolicy(mode string, addDirs []string) any {
 // buildTurnConfig assembles the OPENCODE_CONFIG_CONTENT layer and the literal
 // env values project MCP servers need.
 func buildTurnConfig(req *openai.ChatCompletionRequest, systemFile string) (string, map[string]string) {
-	if req.ProviderConfig != nil {
-		ensureOpencodeProvider(req)
-	}
 	cfg := turnConfig{
 		Permission: permissionPolicy(req.PermissionMode, req.AddDirs),
 		MCP:        map[string]mcpServer{},

@@ -69,11 +69,28 @@ func TestCodexProviderRejectsAnthropic(t *testing.T) {
 	}
 }
 
+func TestCodexBuilderDoesNotRegisterProxyImplicitly(t *testing.T) {
+	req := &openai.ChatCompletionRequest{ProviderConfig: &openai.ProviderConfig{
+		Protocol: openai.ProviderProtocolOpenAIResponses,
+		BaseURL:  "https://gateway.example.com/v1",
+		APIKey:   "sk-real",
+		ModelID:  "gpt-5.4",
+	}}
+	_ = buildCodexInput(req, "gpt-5.4", "", "")
+	if req.ProviderConfig.ProxyBaseURL != "" || req.ProviderConfig.ProxyNonce != "" {
+		t.Fatal("builders must not register a proxy route without handler-owned cleanup")
+	}
+}
+
 func TestCodexCleanEnvStripsProviderPlaceholderToken(t *testing.T) {
 	t.Setenv("COREMAN_EXT_API_KEY", "stale-driver-env")
-	env := strings.Join(cleanEnv(map[string]string{"COREMAN_EXT_API_KEY": "request-supplied", "COREMAN_USER_LOGIN": "alice"}), "\n")
+	t.Setenv("COREMAN_CA_FILE", "/data/trust.pem")
+	env := strings.Join(cleanEnv(map[string]string{"COREMAN_EXT_API_KEY": "request-supplied", "COREMAN_CA_FILE": "/request/ca.pem", "COREMAN_USER_LOGIN": "alice"}), "\n")
 	if strings.Contains(env, "COREMAN_EXT_API_KEY") {
 		t.Fatalf("placeholder token must only come from input.Env: %s", env)
+	}
+	if strings.Contains(env, "COREMAN_CA_FILE") {
+		t.Fatalf("node CA file must not reach the CLI: %s", env)
 	}
 	if !strings.Contains(env, "COREMAN_USER_LOGIN=alice") {
 		t.Fatalf("ordinary env lost: %s", env)
