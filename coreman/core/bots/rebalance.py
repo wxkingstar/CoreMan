@@ -78,6 +78,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import get_logger
 from coreman.core.relay import accounts
 from coreman.core.relay.capacity import UNMETERED, of_account
+from coreman.core.relay.custom_providers import is_ext_model, load_bindings, load_bindings_for_relay
 from coreman.core.relay.labels import load_nodes
 from coreman.core.relay.models import effective_models, load_catalog, relay_default_model
 from coreman.core.work_tasks.runtime_switch import _restore_model
@@ -670,6 +671,7 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
         pool.hours_before = list(pool.hours)
     out = Plan(names=names, computed_at=now)
     catalog = await load_catalog(session)
+    bindings_by_relay = await load_bindings(session, {r.id for r in relays})
     movable: list[Bot] = []
     for bot in bots:
         if is_assistant(bot):
@@ -749,12 +751,20 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
             tier=seat.at.tier if seat.at else None,
         )
         if result.changed:
+            target_bindings = bindings_by_relay.get(result.to_relay.id, [])
+            target_node = nodes.get(result.to_relay.runtime_node_id)
             restored = await _restore_model(session, seat.bot, result.to_relay, catalog)
-            models = effective_models(result.to_relay, catalog)
+            models = effective_models(result.to_relay, catalog, target_bindings, node=target_node)
             result.model_to = restored or (
                 seat.bot.model
                 if seat.bot.model in models
-                else relay_default_model(result.to_relay, catalog)
+                else relay_default_model(
+                    result.to_relay,
+                    catalog,
+                    target_bindings,
+                    node=target_node,
+                    include_external=is_ext_model(seat.bot.model),
+                )
             )
         out.rows.append(result)
     for row_ in out.rows:
@@ -1256,7 +1266,15 @@ async def _queue_one(
             model = move.model
             if model is not None and target is not None:
                 catalog = await load_catalog(session)
-                if model not in effective_models(target, catalog):
+                target_bindings = await load_bindings_for_relay(session, target.id)
+                target_node = (
+                    await session.get(RuntimeNode, target.runtime_node_id)
+                    if target.runtime_node_id
+                    else None
+                )
+                if model not in effective_models(
+                    target, catalog, target_bindings, node=target_node
+                ):
                     model = None
             await validate_switch(
                 session, bot=bot, target=target, model=model, actor=actor, member_ids=member_ids

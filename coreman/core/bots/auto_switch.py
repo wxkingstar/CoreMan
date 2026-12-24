@@ -35,6 +35,7 @@ from coreman.core.chat.rate_limit import _UNHEALTHY, allowed_providers
 from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, RuntimeNode, User
 from coreman.core.relay import accounts, node_links
 from coreman.core.relay.capacity import of_account
+from coreman.core.relay.custom_providers import is_ext_model, load_bindings
 from coreman.core.relay.labels import load_nodes
 from coreman.core.relay.models import effective_models, load_catalog, relay_default_model
 from coreman.core.runtime_nodes import state_mirror
@@ -313,6 +314,8 @@ async def plan_switch(
     shared = await node_links.shared_with(session, current.runtime_node_id)
     left = await stale_copies.uncopied(session, bot) if copying else []
     catalog = await load_catalog(session)
+    relay_bindings = await load_bindings(session, {relay.id for relay in relays})
+    bot_uses_external = is_ext_model(bot.model)
     bound: dict[uuid.UUID, int] = {
         relay_id: count
         for relay_id, count in await session.execute(
@@ -327,10 +330,11 @@ async def plan_switch(
     mirroring: bool | None = None
     for relay in relays:
         node = nodes.get(relay.runtime_node_id)
+        bindings = relay_bindings.get(relay.id, [])
         if (
             node is None
             or not usable(node)
-            or backend_unavailable_reason(relay, node) is not None
+            or backend_unavailable_reason(relay, node, bindings) is not None
             or relay.health_status in _UNHEALTHY
         ):
             continue
@@ -347,16 +351,21 @@ async def plan_switch(
             )
         if not permitted:
             continue
-        if setting == "same_model":
-            if relay.model_provider not in family or bot.model not in effective_models(
-                relay, catalog
-            ):
+        models = effective_models(relay, catalog, bindings, node=node)
+        if bot_uses_external:
+            # 外部模型只在目标实例也放行同一个外部模型时才算候选；不退回订阅默认模型。
+            if bot.model not in models:
                 continue
-        elif (
-            bot.model not in effective_models(relay, catalog)
-            and relay_default_model(relay, catalog) is None
-        ):
-            continue
+        elif setting == "same_model":
+            if relay.model_provider not in family or bot.model not in models:
+                continue
+        else:
+            # 订阅模型限流自动切换不得切到外部付费实例：只认订阅默认模型，不拿 ext/ 兜底。
+            sub_default = relay_default_model(
+                relay, catalog, bindings, node=node, include_external=False
+            )
+            if bot.model not in models and sub_default is None:
+                continue
         ref = accounts.seat_ref(node, relay.model_provider, None)
         room = of_account(
             rows.get((relay.model_provider, ref.account)), relay.model_provider, now, relay=relay
