@@ -491,13 +491,17 @@ def plan_text(plan: dict[str, Any]) -> str:
     if plan.get("online") and plan.get("target"):
         span = f"（线上 `{plan['online']}` → `{plan['target']}`）"
     lines: list[str] = []
+    gone = plan.get("rolled_back_commits")
+    if gone:
+        lines.append(f"**注意：会撤下线上已有的 {gone} 个提交**{span}，查不到对应的 PR")
     if plan.get("rolled_back_count"):
         lines.append(f"**注意：这是回滚**{span}，会撤下 {plan['rolled_back_count']} 个 PR：")
         lines += _pr_lines(plan.get("rolled_back") or [], int(plan["rolled_back_count"]))
     elif plan.get("same") or not plan.get("count"):
-        lines.append(f"**一起上线的 PR**：没有，要发的版本和线上一样{span}")
+        if not gone:
+            lines.append(f"**一起上线的 PR**：没有，要发的版本和线上一样{span}")
     else:
-        lines.append(f"**这次会一起上线 {plan['count']} 个 PR**{span}：")
+        lines.append(f"**这次会一起上线 {plan['count']} 个 PR**{'' if gone else span}：")
         lines += _pr_lines(plan.get("prs") or [], int(plan["count"]))
     if plan.get("unrecorded"):
         lines.append("<font color='grey'>线上之后还有没留发布记录的运行，实际线上可能更新</font>")

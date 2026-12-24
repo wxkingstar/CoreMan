@@ -352,9 +352,8 @@ def plan_of(data: dict[str, Any]) -> dict[str, Any]:
         plan["rolled_back"] = back[:PLAN_PRS_MAX]
         plan["rolled_back_count"] = len(back)
     elif gone := data.get("rolled_back_commits"):
-        # 会撤下的提交没有对应的 PR：列不出来，也要写明是回滚。
-        plan["rolled_back"] = []
-        plan["unknown"] = f"这是回滚，会撤下线上已有的 {gone} 个提交（查不到对应的 PR）"
+        # 会撤下的提交查不到对应的 PR：列不出来，也要写明。
+        plan["rolled_back_commits"] = gone
     if online := _version(data.get("online")):
         plan["online"] = online
     if target := _version(data.get("target")):
@@ -366,6 +365,11 @@ def plan_of(data: dict[str, Any]) -> dict[str, Any]:
     if data.get("unrecorded_runs"):
         plan["unrecorded"] = True
     return plan
+
+
+def rolls_back(plan: dict[str, Any] | None) -> bool:
+    """卡上写明了会撤下线上已有的改动。"""
+    return bool(plan and (plan.get("rolled_back") or plan.get("rolled_back_commits")))
 
 
 async def release_plan(
@@ -1321,7 +1325,7 @@ async def _mcp_release(job: _Job) -> Outcome:
         "repo": f"{values['owner']}/{values['repo']}",
         "env": env,
         "tag": values["tag"],
-        "rollback": "rolled_back" in (card.get("plan") or {}),
+        "rollback": rolls_back(card.get("plan")),
     }
     result = await _call(job, "release", values, said)
     if isinstance(result, str):

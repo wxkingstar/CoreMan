@@ -1357,10 +1357,12 @@ def _plan_note(plan: dict[str, Any]) -> str:
     if plan.get("error"):
         return f"平台没查到这次一起上线的 PR（{plan['error']}），卡上写了列不出来"
     if plan.get("unknown"):
-        return f"列不出这次一起上线的 PR（{plan['unknown']}），卡上写了原因"
+        return f"拿不到线上当前版本（{plan['unknown']}），卡上写了列不出来"
     note = f"卡上已列出这次一起上线的 {plan.get('count', 0)} 个 PR"
     if plan.get("rolled_back_count"):
         note += f"；要发的比线上旧，会撤下 {plan['rolled_back_count']} 个 PR，卡上已标明是回滚"
+    if gone := plan.get("rolled_back_commits"):
+        note += f"；会撤下线上已有的 {gone} 个提交（查不到对应的 PR），卡上已标明"
     return note
 
 
