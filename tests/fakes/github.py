@@ -69,8 +69,9 @@ class GitHub:
         return other
 
     def open_pr(self, number: int, commit: str, **state: Any) -> dict[str, Any]:
-        """这个仓库里再开一个 PR，合并后的提交是 `commit`。"""
-        self.more[number] = {**self.pr, "head": {"sha": HEAD}, "commit": commit, **state}
+        """这个仓库里再开一个 PR，合并后的提交是 `commit`；`pulls/7` 合并了也不影响它开着。"""
+        opened = {"state": "open", "merged": False, "head": {"sha": HEAD}, "commit": commit}
+        self.more[number] = {**self.pr, **opened, **state}
         return self.more[number]
 
     def pull(self, url: str) -> dict[str, Any]:
