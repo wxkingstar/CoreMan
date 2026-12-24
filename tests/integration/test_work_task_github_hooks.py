@@ -9,9 +9,28 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
-from coreman.core.db.models import GithubWebhookEvent, Task, WorkTask, WorkTaskEvent
+from coreman.core.db.models import (
+    GithubWebhookEvent,
+    InboundEvent,
+    Task,
+    WorkTask,
+    WorkTaskEvent,
+    WorkTaskMessage,
+)
+from coreman.core.db.session import make_session_factory
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import agent_tools, delivery, github_hooks, merge_review
+from coreman.core.work_tasks import (
+    agent_tools,
+    delivery,
+    execute,
+    github_hooks,
+    merge_review,
+    progress,
+    service,
+    sources,
+)
+from tests.integration.test_work_task_control import _click
+from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_patrol import _finish_runs, _use
 
@@ -776,3 +795,320 @@ async def test_turn_end_keeps_the_ci_wait(db_session, monkeypatch: pytest.Monkey
     )
     assert line == "⏳ 进行中 · 在等 CI 结果，跑完我接着做"
     assert row.status == "waiting" and row.waiting_on["kind"] == "ci"
+
+
+# ---- 人暂停了 ------------------------------------------------------------------------------------
+
+
+async def _news(db_session, row: WorkTask, kind: str) -> None:
+    """GitHub 来一条动静，调度器处理完这一轮。"""
+    if kind == "conflict":
+        await _main_moves(db_session, row, _conflicting(HEAD))
+        return
+    if kind == "released":
+        run = _run(41, "ship", "completed", "failure", MERGE_SHA)
+        run["workflow_run"]["pull_requests"] = []
+        await _event(db_session, "workflow_run", run)
+    else:
+        pr = {
+            "number": 7,
+            "merged": kind == "merged",
+            "state": "closed",
+            "html_url": PR,
+            "merge_commit_sha": MERGE_SHA,
+        }
+        await _event(db_session, "pull_request", {"action": "closed", "pull_request": pr})
+    await _tick(db_session)
+
+
+async def _tick(db_session) -> int:
+    cfg = github_hooks.Config(deploy={"*": {"prod": "ship"}})
+    count = await github_hooks.tick(db_session, utcnow(), cfg)
+    await db_session.commit()
+    return count
+
+
+async def _turns(db_session, row: WorkTask) -> list[Task]:
+    """这件事还在排队的回合。"""
+    return list(
+        await db_session.scalars(
+            select(Task)
+            .where(Task.session_key == f"work:{row.code}", Task.status == "queued")
+            .order_by(Task.id)
+        )
+    )
+
+
+async def _no_more_turns(db_session, row: WorkTask) -> None:
+    """继续的那一轮做完了：不再为暂停期间的动静另叫一轮。"""
+    assert "github_wake" not in row.delivery
+    await _finish_runs(db_session, row)
+    assert await _tick(db_session) == 0 and await _turns(db_session, row) == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "recorded", "told"),
+    [
+        ("merged", "已合并", "已经合并"),
+        ("closed", "被关掉了", "被关掉了"),
+        ("conflict", "冲突了", "冲突了"),
+        ("released", "prod 环境发布没成功", "prod 环境发布没成功"),
+    ],
+)
+async def test_github_news_during_a_pause_waits_for_resume(
+    db_session, monkeypatch: pytest.MonkeyPatch, kind: str, recorded: str, told: str
+):
+    """人暂停了：GitHub 的动静照记，不叫醒牵头的员工；点了继续，和那一轮一起交给它。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    if kind == "released":
+        row.delivery = {**row.delivery, "stage": "merged", "merge_sha": MERGE_SHA}
+    assert await _click(db_session, lead, cipher, row, "alice", "pause") == "work_task_paused"
+    await _finish_runs(db_session, row)
+    paused = dict(row.waiting_on)
+
+    await _news(db_session, row, kind)
+    assert await _tick(db_session) == 0
+    await db_session.refresh(row)
+    assert (row.status, row.waiting_on) == ("waiting", paused)
+    assert await _turns(db_session, row) == []
+    events = select(WorkTaskEvent.human_text).where(WorkTaskEvent.work_task_id == row.id)
+    assert recorded in await db_session.scalar(events.order_by(WorkTaskEvent.id.desc()).limit(1))
+
+    assert await _click(db_session, lead, cipher, row, "alice", "resume") == "work_task_resumed"
+    (woke,) = await _turns(db_session, row)
+    assert woke.payload["work_trigger"] == "patrol"
+    assert "继续推进" in woke.payload["work_note"] and told in woke.payload["work_note"]
+    await _no_more_turns(db_session, row)
+
+
+async def test_resuming_without_github_news_says_nothing_about_it(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    assert await _click(db_session, lead, cipher, row, "alice", "resume") == "work_task_resumed"
+    (woke,) = await _turns(db_session, row)
+    assert "GitHub" not in woke.payload["work_note"]
+
+
+async def test_github_news_is_kept_when_resuming_fails(db_session, monkeypatch: pytest.MonkeyPatch):
+    """没能继续（代表人停用了）：还是暂停着，攒的话也还在，下次继续再交。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    await _news(db_session, row, "conflict")
+    # 从早到晚都要在：冲突之后又合并了，它要知道冲突不用解决了。
+    await _news(db_session, row, "merged")
+    assert row.principal_user_id == bob.id
+    bob.status = "disabled"
+    resume = (db_session, lead, cipher, row, "alice", "resume")
+    assert await _click(*resume) == "work_task_resume_failed"
+    await db_session.refresh(row)
+    assert progress.is_paused(row) and await _turns(db_session, row) == []
+    assert await _tick(db_session) == 0 and await _turns(db_session, row) == []
+
+    bob.status = "active"
+    assert await _click(*resume) == "work_task_resumed"
+    (woke,) = await _turns(db_session, row)
+    note = woke.payload["work_note"]
+    assert 0 < note.index("冲突了") < note.index("已经合并")
+    await _no_more_turns(db_session, row)
+
+
+async def test_a_long_pause_drops_no_github_news(db_session, monkeypatch: pytest.MonkeyPatch):
+    """冲突只说一次：暂停得再久、后面的动静再多，继续时也还在。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    await _news(db_session, row, "conflict")
+    reopened = {"number": 7, "state": "open", "html_url": PR, "head": {"sha": HEAD}}
+    for _ in range(github_hooks.WAKES_MAX):
+        await _news(db_session, row, "closed")
+        await _event(db_session, "pull_request", {"action": "reopened", "pull_request": reopened})
+        await _tick(db_session)
+
+    await _click(db_session, lead, cipher, row, "alice", "resume")
+    (woke,) = await _turns(db_session, row)
+    note = woke.payload["work_note"]
+    assert "冲突了" in note and note.count("被关掉了") == github_hooks.WAKES_MAX
+
+
+async def _message(db_session, row: WorkTask, bot, ago: timedelta) -> InboundEvent:
+    """发起人在群里说的一条话。"""
+    event = InboundEvent(
+        bot_id=bot.id,
+        platform="feishu",
+        platform_msg_id=f"om_{next(_seq)}",
+        kind="message",
+        chat_type="group",
+        chat_id=row.chat_id,
+        sender_platform_user_id="ou_alice",
+        payload={"parts": [{"type": "text", "text": "导出加一列"}]},
+        reply_context={"chat_id": row.chat_id},
+        received_at=utcnow() - ago,
+    )
+    db_session.add(event)
+    await db_session.flush()
+    return event
+
+
+@pytest.mark.parametrize("resent", [True, False])
+async def test_github_news_waits_while_paused_by_a_recalled_message(
+    db_session, monkeypatch: pytest.MonkeyPatch, resent: bool
+):
+    """依据的消息撤回了而暂停的：重发了、或发起人点了「继续」，也和那一轮一起交。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _finish_runs(db_session, row)
+    gone = await _message(db_session, row, lead, timedelta(minutes=20))
+    mark = WorkTaskMessage(
+        work_task_id=row.id,
+        bot_id=lead.id,
+        event_id=gone.id,
+        chat_id=row.chat_id,
+        message_id=gone.platform_msg_id,
+        sender_pid="ou_alice",
+        content="导出加两列",
+        alive_at=utcnow() - timedelta(minutes=10),
+    )
+    db_session.add(mark)
+    await sources.recalled(db_session, row, mark, utcnow() - timedelta(minutes=9), BASE)
+    paused = dict(row.waiting_on)
+    assert paused["by"] == sources.RECALL_KIND
+    await _news(db_session, row, "conflict")
+    await db_session.refresh(row)
+    assert (row.status, row.waiting_on) == ("waiting", paused)
+    assert await _turns(db_session, row) == []
+
+    if resent:
+        await _message(db_session, row, lead, timedelta(minutes=8))
+        await sources.review(db_session, row, mark, BASE)
+    else:
+        mark.state = "asked"
+        keep = await _click(db_session, lead, cipher, row, "alice", sources.CHOICE_KEEP)
+        assert keep == "work_task_resumed"
+    (woke,) = await _turns(db_session, row)
+    note = woke.payload["work_note"]
+    assert ("重发了" if resent else "继续做") in note and "冲突了" in note
+    await _no_more_turns(db_session, row)
+
+
+async def _handed_to_staff(db_session, row: WorkTask, lead, staff) -> None:
+    """调度员把整件事转交给了一位员工，由它在群里直接办。"""
+    row.assignee_bot_id = staff[0].id
+    row.origin_event_id = (await _message(db_session, row, lead, timedelta(hours=1))).id
+    await db_session.commit()
+
+
+async def test_github_news_reaches_an_employee_working_directly(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _handed_to_staff(db_session, row, lead, staff)
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    await _news(db_session, row, "conflict")
+    assert progress.is_paused(row)
+    assert await _click(db_session, lead, cipher, row, "alice", "resume") == "work_task_resumed"
+    (woke,) = await _turns(db_session, row)
+    assert woke.bot_id == staff[0].id and woke.payload["work_trigger"] == "dispatch"
+    assert "继续推进" in woke.payload["work_note"] and "冲突了" in woke.payload["work_note"]
+    await _no_more_turns(db_session, row)
+
+
+@pytest.mark.parametrize("option", [service.APPROVE, service.SELF])
+async def test_github_news_waits_for_the_approval_after_resuming(
+    db_session, monkeypatch: pytest.MonkeyPatch, option: str
+):
+    """暂停前在等人批准：继续后那张卡照旧有效，不为攒的话叫醒员工；他答复后和那一轮一起交。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _handed_to_staff(db_session, row, lead, staff)
+    service.ask_approve(row, alice.id, "把测试库 12 条记录改成已完成")
+    ask = dict(row.ask)
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    await _news(db_session, row, "conflict")
+    assert progress.is_paused(row) and row.ask == ask
+    assert await _click(db_session, lead, cipher, row, "alice", "resume") == "work_task_resumed"
+
+    async def answer(option: str) -> None:
+        assert await _tick(db_session) == 0
+        await db_session.refresh(row)
+        assert service.holds(row) and row.waiting_on["user_id"] == str(alice.id)
+        assert await _turns(db_session, row) == []
+        await execute.answer(
+            db_session, row, alice, ask_id=row.ask["id"], option=option, text="", channel="web"
+        )
+        await db_session.commit()
+
+    assert row.ask == ask
+    # 答复了但交不出去（员工停用了）：问题放回去，攒的话也还在。
+    staff[0].enabled = False
+    await answer(service.APPROVE)
+    staff[0].enabled = True
+    await answer(option)
+    if option == service.SELF:
+        await answer(service.HANDLED)
+    (woke,) = await _turns(db_session, row)
+    note = woke.payload["work_note"]
+    assert note.startswith("alice") and "冲突了" in note
+    await _no_more_turns(db_session, row)
+
+
+async def test_new_github_news_after_resuming_wakes_as_usual(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """继续了、还在等人批准时又来了新动静：和没暂停过的一样叫醒员工，攒的话一起交。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _handed_to_staff(db_session, row, lead, staff)
+    service.ask_approve(row, alice.id, "把测试库 12 条记录改成已完成")
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    await _news(db_session, row, "conflict")
+    await _click(db_session, lead, cipher, row, "alice", "resume")
+    assert await _tick(db_session) == 0 and await _turns(db_session, row) == []
+
+    await _news(db_session, row, "merged")
+    (woke,) = await _turns(db_session, row)
+    note = woke.payload["work_note"]
+    assert woke.payload["work_trigger"] == "github"
+    assert 0 < note.index("冲突了") < note.index("已经合并")
+    await _no_more_turns(db_session, row)
+
+
+async def test_a_pause_while_github_is_asked_is_kept(
+    db_session, db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """等 GitHub 回话时人点了暂停：不能拿之前读到的状态把它盖掉。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _finish_runs(db_session, row)
+    # 上一轮 GitHub 还没算出能不能合并，这一轮接着查。
+    check = {"since": utcnow().isoformat(), "base": MERGE_SHA}
+    row.delivery = {**row.delivery, "mergeable_check": check}
+    await db_session.commit()
+    row_id = row.id
+    paused = {"kind": "paused", "human_text": "alice暂停了"}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        async with make_session_factory(db_engine)() as other:
+            mine = await other.get(WorkTask, row_id, with_for_update=True)
+            mine.status, mine.waiting_on = "waiting", paused
+            await other.commit()
+        return httpx.Response(200, json={"state": "open", **_conflicting(HEAD)})
+
+    cfg = github_hooks.Config(token="t0ken")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 1
+    await db_session.commit()
+    await db_session.refresh(row)
+    assert (row.status, row.waiting_on) == ("waiting", paused)
+    assert await _turns(db_session, row) == []
+    assert "冲突了" in row.delivery["github_wake"][0]["note"]
