@@ -238,6 +238,8 @@ async def _releases(
         raise ValueError("同一个仓库在一张发布卡上只能放一次")
     gates = await _gates(session, [str(ask["repo_url"]) for ask in asks])
     opened = await live_check.still_open(session, top)
+    # 写明了版本的看那里跑着的是不是它；要在平台给没写的填上版本之前看。
+    checks = [live_check.pinned if ask.get("tag") else live_check.online for ask in asks]
     reasons = []
     for ask, found in zip(asks, gates, strict=True):
         try:
@@ -249,15 +251,24 @@ async def _releases(
         doing = await ship.busy(session, top, repo_url=str(ask["repo_url"]), env=str(ask["env"]))
         reasons.append(_doing(doing))
     refuse(names, reasons)
-    hits = await asyncio.gather(*(live_check.online(top, ask) for ask in asks))
-    seen = [(ask, hit) for ask, hit in zip(asks, hits, strict=True) if hit is not None]
-    lines: list[str] = []
+    hits = await asyncio.gather(*(check(top, ask) for check, ask in zip(checks, asks, strict=True)))
+    seen = [
+        (ask, hit)
+        for ask, hit in zip(asks, hits, strict=True)
+        if isinstance(hit, live_check.Online)
+    ]
+    noted: list[str] = []
     live = False
     if top is not None and seen:
-        lines, live = await live_check.note_online(session, top, seen, opened)
-    if len(asks) > 1:
-        lines = [f"{ask['repo']}：{line}" for (ask, _), line in zip(seen, lines, strict=True)]
-    if len(seen) == len(asks):
+        noted, live = await live_check.note_online(session, top, seen, opened)
+    told = iter(noted)
+    lines = [
+        (f"{ask['repo']}：" if len(asks) > 1 else "")
+        + (hit if isinstance(hit, str) else next(told))
+        for ask, hit in zip(asks, hits, strict=True)
+        if hit is not None
+    ]
+    if len(lines) == len(asks):
         return {"skipped": "released" if live else "deployed", "next": "\n".join(lines)}
     on_card = [(ask, found) for ask, found, hit in zip(asks, gates, hits, strict=True) if not hit]
     return RepoCard("release", [ask for ask, _ in on_card], [found for _, found in on_card], lines)

@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.db.models import RepoGate, WorkTask
 from coreman.core.work_tasks import delivery, gate, github_hooks, merge_review, ship
 from coreman.core.work_tasks.service import now
+from coreman.core.work_tasks.ship_steps import Record
 
 # 最近这么多次成功的 workflow 里找要发的环境最近一次发布。
 RUNS_MAX = 50
@@ -31,6 +32,8 @@ class Online:
     sha: str
     # 平台没记过、现读到的那次合并的时间。
     at: str = ""
+    # 版本号；从运行记录看到的只有提交。
+    tag: str = ""
 
 
 def _tracked(root: WorkTask | None) -> bool:
@@ -102,10 +105,48 @@ async def online(root: WorkTask | None, release: dict[str, Any]) -> Online | Non
         return None
     # 平台记过这个环境的成功发布，且包含这次合并；旧记录没写包含哪次合并的不认，再查一次。
     if entry := delivery.deployed(root, repo, env, sha):
-        version = str(entry.get("sha") or "")[:12]
-        return Online(str(entry.get("url") or ""), version, pr_url, sha, at)
+        version, tag = str(entry.get("sha") or "")[:12], str(entry.get("tag") or "")
+        return Online(str(entry.get("url") or ""), version, pr_url, sha, at, tag)
     found = await _latest(repo, env, sha)
     return Online(*found, pr_url, sha, at) if found is not None else None
+
+
+async def pinned(root: WorkTask | None, release: dict[str, Any]) -> Online | str | None:
+    """同 `online`，发布卡上写明了要发哪个版本的用：那里现在跑着的就是它才不用发，别的版本照常问。
+
+    那里已经包含这次合并、写的却是别的版本（出了问题要退回旧的）：在卡上记 `replaces`，点了同意就
+    把那里换成写明的版本。它的值是要换掉的那个版本，只认平台在 GitHub 上看到的，看不到的是空（见
+    `ship_steps.swapped`）。跑着的就是写明的版本、却没核对到包含这次合并的（多半已经退回去了），
+    返回不用发的原因。
+    """
+    if root is None or not _tracked(root):
+        return None
+    repo, env = gate.normalize(str(release["repo_url"])), str(release["env"])
+    hit, (seen, covered) = await online(root, release), await ship.running(release)
+    if hit is None and seen is not None and covered:
+        # 有人自己在 GitHub 上发的，平台没记过。
+        pr_url, sha = delivery.last_merged(root, repo), str(release["merge_sha"])
+        hit = Online(seen.url, seen.sha[:12], pr_url, sha, tag=seen.tag)
+    if seen is not None:
+        there = seen
+    elif hit is not None:
+        there = Record(hit.version, hit.tag)
+    elif (noted := delivery.latest(root, repo, env)) and noted.get("sha"):
+        there = Record(noted["sha"], str(noted.get("tag") or ""))
+    else:
+        return None  # 不知道那里跑着哪个版本：照常问
+    if not there.matches(str(release["tag"])):
+        if hit is not None:
+            release["replaces"] = there.version if seen is not None else ""
+            # 平台没记过的合并，发完也要核对包不包含它。
+            release["merge_sha"] = hit.sha
+        return None
+    if hit is not None and (seen is None or covered or seen.matches(hit.version)):
+        return hit
+    return (
+        f"{env} 环境现在跑着的就是 {release['tag']}，不用再发。平台没核对到它包含这次的改动："
+        "要把这次的改动发上去，不填 release_tag 再问"
+    )
 
 
 async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:

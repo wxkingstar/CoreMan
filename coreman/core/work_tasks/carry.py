@@ -228,7 +228,7 @@ def _same_release(root: WorkTask, repo: str, given: Given, card: dict[str, Any])
         )
         if not same:
             return False
-    if ship.rolls_back(card.get("plan")):
+    if ship.rolls_back(card.get("plan")) or "replaces" in card:
         return False  # 现在发是回滚：每次都请他看过再定
     if given.pr_urls:
         return True
