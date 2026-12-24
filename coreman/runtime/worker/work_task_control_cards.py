@@ -71,7 +71,7 @@ async def _after_recall(
         + (f"「{mark.content}」" if mark is not None and mark.content else "")
         + "，但确认这件事继续做：按已有的要求接着推进，撤回的那条内容不再作数。"
     )
-    await sources.hand_back(session, row, event_id, note + github_hooks.take_wakes(row))
+    await sources.hand_back(session, row, event_id, note, kept=github_hooks.take_wakes(row))
     return "work_task_resumed"
 
 
@@ -184,8 +184,8 @@ async def handle(
         if row.assignee_bot_id != row.dispatcher_bot_id and row.origin_event_id is not None:
             # 交给员工直接办的事：交回它接着做，回复照常挂在群里原来那条消息下面。
             note = f"{name_of(user)}在进展卡上点了「继续推进」：接着把这件事做完。"
-            note += github_hooks.take_wakes(row)
-            await sources.hand_back(session, row, row.origin_event_id, note)
+            kept = github_hooks.take_wakes(row)
+            await sources.hand_back(session, row, row.origin_event_id, note, kept=kept)
             await progress.refresh(session, row, base_url=ctx.public_base_url)
             return "work_task_resumed"
         before = row.delivery

@@ -30,6 +30,8 @@ from coreman.core.work_tasks.service import (
     name_of,
 )
 
+# 牵头的 `delivery` 里的一项：停着时有了结果的子任务编号（见 `unseen`）。
+UNSEEN = "unseen_children"
 DETAIL_LIMIT = 6000
 NOTE_LIMIT = 20000
 # 没在等的结果交回牵头的调度员时，前后各说一句：怎么来的、接下来怎么办。
@@ -52,6 +54,23 @@ def settled(row: WorkTask) -> bool:
 
 def waiting_for_children(row: WorkTask) -> bool:
     return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"
+
+
+def unseen(row: WorkTask) -> list[str]:
+    """牵头的停在等平台重来、已暂停这些地方时有了结果、还没交回它的子任务：它下一轮结束时交
+    （见 worker 的 `_lead_continues`）。记在 `delivery` 上：暂停期间不动 `waiting_on`。"""
+    waiting = waits.current(row).get("codes") or []
+    return [code for code in (row.delivery or {}).get(UNSEEN) or [] if code in waiting]
+
+
+def _handed(row: WorkTask, codes: list[str]) -> None:
+    """这几件的结果交回了：不再等，其余的子任务、CI、约好的时间照旧等（见 waits）。"""
+    waits.drop(row, codes=codes)
+    data = dict(row.delivery or {})
+    if left := [code for code in data.pop(UNSEEN, None) or [] if code not in codes]:
+        data[UNSEEN] = left
+    if data != (row.delivery or {}):
+        row.delivery = data
 
 
 def awaits_children(row: WorkTask) -> bool:
@@ -224,6 +243,14 @@ async def resume_parent(
         await _hand_back_unwaited(session, parent, child)
         return
     if not awaits_children(parent):
+        if (
+            child is not None
+            and child.code in (waits.current(parent).get("codes") or [])
+            and is_lead(parent)
+        ):
+            data = dict(parent.delivery or {})
+            seen = [code for code in data.get(UNSEEN) or [] if code != child.code]
+            parent.delivery = {**data, UNSEEN: [*seen, child.code]}
         return
     children = list(
         await session.scalars(
@@ -248,8 +275,7 @@ async def resume_parent(
     ]
     if held:
         note += "\n\n" + await _held_note(session, held)
-    # 只摘掉交回的这几件：其余的子任务、CI、约好的时间照旧等（见 waits）。
-    waits.drop(parent, codes=[c.code for c in children])
+    _handed(parent, [c.code for c in children])
     as_user = await _answerer(session, parent, children)
     try:
         async with session.begin_nested():
@@ -346,7 +372,7 @@ async def _hand_back_unwaited(
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
             )
-            waits.drop(parent, codes=[child.code])
+            _handed(parent, [child.code])
     except WorkTaskError as exc:
         add_event(
             session,

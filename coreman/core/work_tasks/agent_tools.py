@@ -2020,6 +2020,8 @@ async def wait_for(
             }
         # 没有新的要等，但原来在等的 CI、约好的时间、没答的卡还没等到：接着等它们。
         row.status, row.waiting_on = "waiting", left
+        # 记下它安排过了：之后这一轮断了，不用重来（见 recover）。
+        add_event(session, row, kind="waiting", actor_type="bot", actor_id=str(me.id))
         said = f"{'、'.join(done)} 已经有结果了，先看结果；" if done else ""
         return {"ok": True, "next": f"{said}结束这一轮后平台照旧替你等着：{left['human_text']}"}
     row.status = "waiting"
@@ -2055,9 +2057,11 @@ async def wait_for(
 
 def _not_handed_back(row: WorkTask, pending: list[WorkTask]) -> list[str]:
     """在等的子任务里，这一轮跑着时有了结果、还没交回它的：留在等的里面，这一轮结束平台就交回
-    （见 flow.resume_parent）。牵头的不算：有结果时平台当场另排了一轮，它也会自己取消子任务。"""
+    （见 flow.resume_parent）。牵头的平时有结果当场就另排了一轮，只算它停着时来的那几件。"""
+    from coreman.core.work_tasks import flow
+
     if is_lead(row) and row.parent_id is None:
-        return []
+        return flow.unseen(row)
     still = {c.code for c in pending}
     return [c for c in waits.current(row).get("codes") or [] if c not in still]
 

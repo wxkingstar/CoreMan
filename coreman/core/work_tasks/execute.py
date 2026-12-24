@@ -160,6 +160,7 @@ async def start(
         # 派给调度员的事一律由它牵头：巡检、停了接着推、合并上线那一套只认牵头的事。
         # 之前存的 chat_id 是代表人的私聊，不是任务群，清掉。
         row.dispatcher_bot_id, row.platform, row.chat_id = bot.id, "feishu", None
+    given = original is not None
     if trigger != "github":
         # GitHub 的动静之前没能叫起它、一直留着的，和这一轮一起交；这一轮又断了也不能丢。
         missed = await github_hooks.with_missed(session, row, "")
@@ -167,7 +168,7 @@ async def start(
         if missed and trigger in turns.RESUMED:
             original = turns.join(original or "", missed.strip())
     left = ""
-    if original is None:
+    if not given:
         # 上一轮断了、还没重来就有人先叫了它（平台自己重来的，说明里已经带了）。
         left = await turns.left_over(
             session,

@@ -1411,6 +1411,7 @@ async def hand_off(
     act_as: tuple[str, str] | None = None,
     silent: bool = False,
     readonly: bool = False,
+    kept: str = "",
 ) -> None:
     """把任务交给执行员工：排一轮它的对话，回复挂在 `event_id` 那条群消息上。
 
@@ -1421,6 +1422,8 @@ async def hand_off(
 
     `readonly`：和 `act_as` 一起用：讨论汇总里有人报的问题只读排查，不出确认卡，以报告人的
     身份交回（见 `agent_tools.propose_plan`）。
+
+    `kept`：接在说明后面一起交的、暂停期间攒着的话（见 `github_hooks.take_wakes`）。
 
     `dedupe`：同一条消息要再交一次时（例如它被改过）加的区分，不然会被当成重复的同一轮。
 
@@ -1437,7 +1440,7 @@ async def hand_off(
     plain = discussion is None and not readonly
     if plain:
         # 汇总讨论、只读排查的那种不接着推进这件事，不带。
-        note = await github_hooks.with_missed(session, row, note)
+        kept = await github_hooks.with_missed(session, row, kept)
     left = await turns.left_over(
         session,
         row,
@@ -1446,7 +1449,7 @@ async def hand_off(
         plain=plain,
         spoken=True,
     )
-    note, told = turns.with_left_over(note, left)
+    note, told = turns.with_left_over(note + kept, left, others=kept)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
     # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等人处理的，这一轮没有另作

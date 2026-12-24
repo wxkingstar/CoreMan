@@ -246,6 +246,8 @@ async def resolve(
         or event is None
         or row.assignee_bot_id != bot.id
         or row.status in ("shadow", "cancelled")
+        # 断了排在以后重来的一轮，还没轮到任务就交付了：不再做，免得把它重新打开。
+        or (row.status in ("review", "done") and tasks.REDO_KEY in ctx.task.payload)
     ):
         await tasks.finish(session, ctx.task.id, status="cancelled", error_code="work_inactive")
         return None
@@ -828,6 +830,8 @@ async def _still_waiting(
             f"平台还替你等着：{waits.text(left)}。没有等到，这一轮不重新安排也照旧等，"
             "到了交回你；活已经做完、不用再等的照常交付。"
         )
+    if unseen := flow.unseen(row):
+        lines.append(f"其中 {'、'.join(unseen)} 已经有结果，平台随后把结果交回你，不用重派。")
     return "\n".join(lines)
 
 
@@ -1128,10 +1132,13 @@ async def _lead_continues(
     row.updated_at, row.closed_at = now, None
     left = waits.current(row)
     waiting: dict[str, Any] = {}
-    if open_codes:
-        waiting = {"kind": "task", "codes": open_codes}
+    # 它停着时有了结果、还没交回它的：留在等的里面，下面马上交。
+    unseen = flow.unseen(row)
+    codes = [*unseen, *(code for code in open_codes if code not in unseen)]
+    if codes:
+        waiting = {"kind": "task", "codes": codes}
         # 等的还是原来那几件，就照它原来定的：都有结果再叫，还是有一件就叫。
-        same = set(open_codes) <= set(left.get("codes") or [])
+        same = set(codes) <= set(left.get("codes") or [])
         if wake_on := left.get("wake_on") if same else "any":
             waiting["wake_on"] = wake_on
     if left.get("kind") == "human" or left.get("ci") or left.get("wake_at"):
@@ -1141,6 +1148,8 @@ async def _lead_continues(
     if run is not None:
         run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
     await session.flush()
+    if unseen:
+        await flow.resume_parent(session, row.id, base_url=base_url)
     if row.status == "in_progress" and run is not None and run.trigger != patrol.KIND:
         await patrol.nudge(session, row)
     await flow.settle(
@@ -1433,7 +1442,8 @@ async def _settle_turn(
         if run is not None:
             run.status = "failed" if broken is not None else "waiting"
             run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now
-        if flow.waiting_for_children(row) and not (is_lead(row) and row.parent_id is None):
+        lead = is_lead(row) and row.parent_id is None
+        if flow.waiting_for_children(row) and (not lead or flow.unseen(row)):
             # 它说接着等时，等的子任务已经有了结果、还没交回它：这就交回（见 wait_for）。
             await session.flush()
             await flow.resume_parent(session, row.id, base_url=base_url)
@@ -1628,6 +1638,22 @@ async def _settle_turn(
     text = first[:SUMMARY_LIMIT] or (error_message or log_status)[:SUMMARY_LIMIT]
     result = re.sub(rf"^{re.escape(row.code)}\s*完成[:：]\s*", "", text)
     row.updated_at = now
+    if outcome == "done" and not batch and await turns.behind(session, row, chat_task_id):
+        # 断掉的那一轮还等着重来（这一轮可能只答了一句话）：以那一轮的结果为准。
+        me = await session.get(Bot, bot_id)
+        waits.queue(row, me.name if me else "AI 员工")
+        if submitted is not None:
+            service.add_event(
+                session,
+                row,
+                kind="comment",
+                actor_type="system",
+                actor_id=None,
+                human_text="这次先不算交付：之前断掉的一轮还没重来，做完再交付",
+            )
+        if run is not None:
+            run.status, run.outcome, run.ended_at = "waiting", text, now
+        return await state_line(session, row)
     if outcome == "done" and (prs := _delivered_prs(row, submitted, body)):
         origin = row if row.dispatcher_bot_id else await aftercare.led_origin(session, row)
         if origin is None:

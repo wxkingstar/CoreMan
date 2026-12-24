@@ -25,12 +25,14 @@ from coreman.core.cloud_proxy import confirm as cloud_confirm
 from coreman.core.cloud_proxy.resume import RESUME_KIND as APPROVAL_KIND
 from coreman.core.cloud_proxy.resume import resume_text
 from coreman.core.db.models import (
+    Bot,
     CloudPendingApproval,
     CredentialRequest,
     InboundEvent,
     Task,
     User,
     WorkTask,
+    WorkTaskMessage,
 )
 from coreman.core.feishu_docs import resume as feishu_resume
 from coreman.core.personal_credentials.cards import delivered_resume_text
@@ -48,6 +50,9 @@ RESUMED = ("quota", "retry", "runtime")
 # 这一轮要办的事，不含平台写的开头：说明不只是要办的事时另记一份，又断了从这里取，不会一层套
 # 一层，也不会漏掉重来之前后补的话。没有这个键的，说明本身就是要办的事。
 ORIGINAL_KEY = "work_original"
+# 说明里不是这一轮自己的那部分：并进来的、之前断掉的几轮要办的事，跟着一起交的 GitHub 动静。
+# 这一轮依据的消息撤回时只留这些（见 `keep`）。
+OTHERS_KEY = "work_others"
 # 本人点了确认卡之后平台替他执行的结果，只写在续接那一轮的载荷上（各键在各自的模块里定义）。
 RESULTS = {
     systems_confirm.RESULT_KEY: "业务系统写操作",
@@ -72,6 +77,7 @@ _CARRIED = (
     "work_mode",
     "work_speakers",
     "work_readonly",
+    OTHERS_KEY,
     "bot_key",
     "platform_user_id",
 )
@@ -198,15 +204,34 @@ def with_original(head: str, original: str) -> str:
     ]
 
 
-def with_left_over(note: str, left: str, original: str | None = None) -> tuple[str, dict[str, Any]]:
+def _beside(*texts: str) -> dict[str, Any]:
+    others = join(*texts)
+    return {OTHERS_KEY: others[:NOTE_LIMIT]} if others else {}
+
+
+def with_left_over(
+    note: str, left: str, original: str | None = None, others: str = ""
+) -> tuple[str, dict[str, Any]]:
     """新排一轮的说明（`note`）后面接上之前断掉的（`left`），返回说明和要写进载荷的键。
 
     `original`：说明里除了平台写的开头，真正要办的事；不传表示说明本身就是。
+    `others`：说明里已经带着的、不是这一轮自己的那部分（见 `OTHERS_KEY`）。
     """
+    extra = _beside(others.strip(), left)
     if left:
         original = join(left, note if original is None else original)
         note = join(note, with_original(INTERRUPTED, left))
-    return note, {} if original is None else {ORIGINAL_KEY: original[:NOTE_LIMIT]}
+    if original is not None:
+        extra[ORIGINAL_KEY] = original[:NOTE_LIMIT]
+    return note, extra
+
+
+def _passed_on(row: WorkTask, original: str) -> str:
+    """要转达给别的一轮的：巡检的话不转达，跟着它一起交的 GitHub 动静只说这一次，留下。"""
+    if not original.startswith(f"{PATROL_HEAD}{row.code}"):
+        return original
+    _, lead, news = original.partition(MISSED_LEAD)
+    return lead + news
 
 
 # ---- 并进别的一轮，或照原样再排 ---------------------
@@ -273,18 +298,15 @@ async def merge(
     for later in waiting:
         if not _handed(later) or not await _folds_into(session, turn, later):
             continue
-        original = await original_note(session, turn)
-        if original.startswith(f"{PATROL_HEAD}{row.code}"):
-            # 跟着这一轮一起交的 GitHub 动静只说这一次，留下。
-            _, lead, news = original.partition(MISSED_LEAD)
-            original = lead + news
+        original = _passed_on(row, await original_note(session, turn))
         if original:
-            own = await _own(session, later)
+            own = _passed_on(row, await _own(session, later))
             both = join(original, own) if later.id > turn.id else join(own, original)
             later.payload = {
                 **later.payload,
                 "work_note": with_original(INTERRUPTED, both),
                 ORIGINAL_KEY: both[:NOTE_LIMIT],
+                **_beside(str(later.payload.get(OTHERS_KEY) or ""), original),
             }
         return True
     return False
@@ -333,6 +355,7 @@ async def again(
                 "work_task_id": row.id,
                 "work_note": with_original(head, original),
                 ORIGINAL_KEY: original[:NOTE_LIMIT],
+                **_beside(before, str(payload.get(OTHERS_KEY) or "")),
                 "serialize_session": True,
                 **(extra or {}),
             },
@@ -364,15 +387,43 @@ async def replays(session: AsyncSession, turn: Task) -> bool:
 
 async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
     """暂停了：这一轮的说明留着，和暂停期间攒的话一起交给继续推进那一轮
-    （见 `github_hooks.take_wakes`）。调用方已锁住任务这一行。"""
+    （见 `github_hooks.take_wakes`）。调用方已锁住任务这一行。
+
+    依据的消息撤回了的那一轮，它自己要办的不留，只留跟着它一起交的别人的话、别的动静；之前留过
+    的也按这个改（先暂停、后撤回）。
+    """
     data = dict(row.delivery or {})
     kept = list(data.get("github_wake") or [])
-    note = await original_note(session, turn) if from_platform(turn) else ""
-    if not note or any(item.get("turn") == turn.id for item in kept):
+    if not from_platform(turn):
         return
-    item = {"at": now().isoformat(), "turn": turn.id, "note": KEPT_HEAD + note[:KEPT_LIMIT]}
-    data["github_wake"] = [*kept, item]
-    row.delivery = data
+    withdrawn = await _withdrawn(session, row, turn)
+    if any(item.get("turn") == turn.id for item in kept):
+        if not withdrawn:
+            return
+        kept = [item for item in kept if item.get("turn") != turn.id]
+    if withdrawn:
+        note = str((turn.payload or {}).get(OTHERS_KEY) or "")
+    else:
+        note = await original_note(session, turn)
+    if note:
+        item = {"at": now().isoformat(), "turn": turn.id, "note": KEPT_HEAD + note[:KEPT_LIMIT]}
+        kept.append(item)
+    row.delivery = {**data, "github_wake": kept}
+
+
+async def _withdrawn(session: AsyncSession, row: WorkTask, turn: Task) -> bool:
+    """带起这一轮的那条消息已经撤回（见 `sources`）。"""
+    event = await _message(session, turn)
+    if event is None:
+        return False
+    found = await session.scalar(
+        select(WorkTaskMessage.id).where(
+            WorkTaskMessage.work_task_id == row.id,
+            WorkTaskMessage.message_id == event.platform_msg_id,
+            WorkTaskMessage.state != "alive",
+        )
+    )
+    return found is not None
 
 
 async def keep_open(session: AsyncSession, row: WorkTask, lost: list[int]) -> None:
@@ -414,6 +465,32 @@ async def has_open(session: AsyncSession, row: WorkTask, turn: Task) -> bool:
         .limit(1)
     )
     return found is not None
+
+
+async def behind(session: AsyncSession, row: WorkTask, turn_id: int) -> bool:
+    """断掉的一轮还排着没重来（排在以后的，或带着它的说明刚排上的）：那一轮做完才算有结果，
+    不能先把任务记成交付。只剩巡检一句话的不算，顺手收掉：任务交付了就不用再看。"""
+    found = await session.scalars(
+        select(Task)
+        .where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.kind == "chat",
+            Task.status.in_(tasks.OPEN),
+            Task.id != turn_id,
+            Task.cancel_requested_at.is_(None),
+            Task.payload.has_key(ORIGINAL_KEY),
+        )
+        .order_by(Task.id)
+        .execution_options(populate_existing=True)
+    )
+    left = False
+    for turn in found:
+        if tasks.postponed(turn) and not _passed_on(row, await original_note(session, turn)):
+            await tasks.finish(session, turn.id, status="cancelled", error_code="work_inactive")
+        else:
+            left = True
+    return left
 
 
 def parked(row: WorkTask) -> list[int]:
@@ -468,6 +545,13 @@ async def left_over(
 
 
 async def _postponed(session: AsyncSession, row: WorkTask) -> list[Task]:
+    # 换账号、换运行时先锁员工、再提前他等额度的几轮（见 `tasks.wake_quota_waiters`）；这里之后
+    # 还要排新的一轮，外键会锁员工：先锁上，和那边同一个顺序，同时发生时不会互相等。
+    await session.execute(
+        select(Bot.id)
+        .where(Bot.id == row.assignee_bot_id)
+        .with_for_update(read=True, key_share=True)
+    )
     found = await session.scalars(
         select(Task)
         .where(

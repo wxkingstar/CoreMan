@@ -228,7 +228,7 @@ async def recalled(
     session: AsyncSession, root: WorkTask, row: WorkTaskMessage, now: datetime, base_url: str
 ) -> None:
     """依据的消息被撤回：先暂停这件事，删掉那条消息带来的附件，等 `RESEND_WAIT` 再复盘。"""
-    from coreman.core.work_tasks import progress
+    from coreman.core.work_tasks import progress, turns
 
     row.state, row.recalled_at = "recalled", now
     attached = list(
@@ -247,6 +247,11 @@ async def recalled(
     if not _root_open(root):
         return
     who = await _sender_name(session, row)
+    # 停下的几轮留到继续之后，只去掉撤回的这一条自己的话（见 `turns.keep`）；已经暂停着的，之前
+    # 留过的也去掉。
+    noted = (root.delivery or {}).get("github_wake") or []
+    lost = [*turns.parked(root), *(item["turn"] for item in noted if item.get("turn"))]
+    await turns.keep_open(session, root, lost)
     if not progress.is_paused(root):
         await _cancel_turns(session, root, "依据的消息被撤回")
         root.ask = None
@@ -302,8 +307,10 @@ async def _resends(session: AsyncSession, row: WorkTaskMessage) -> list[InboundE
     return list(seen.values())
 
 
-async def hand_back(session: AsyncSession, root: WorkTask, event_id: int, note: str) -> bool:
-    """作为补充交回执行员工（回复挂在 `event_id` 那条消息上）。"""
+async def hand_back(
+    session: AsyncSession, root: WorkTask, event_id: int, note: str, *, kept: str = ""
+) -> bool:
+    """作为补充交回执行员工（回复挂在 `event_id` 那条消息上）。`kept` 见 `hand_off`。"""
     from coreman.core.chat.dispatch import hand_off
     from coreman.core.db.models import UserIdentity
 
@@ -321,7 +328,13 @@ async def hand_back(session: AsyncSession, root: WorkTask, event_id: int, note: 
             or ""
         )
     await hand_off(
-        session, root, event_id=event_id, requester_pid=pid, note=note, dedupe=uuid.uuid4().hex
+        session,
+        root,
+        event_id=event_id,
+        requester_pid=pid,
+        note=note,
+        dedupe=uuid.uuid4().hex,
+        kept=kept,
     )
     return True
 
@@ -361,7 +374,7 @@ async def review(
         )
         # 这件事是没锁着读出来的：取攒着的话之前锁住重读。
         await session.refresh(root, attribute_names=["delivery"], with_for_update=True)
-        await hand_back(session, root, found[-1].id, note + github_hooks.take_wakes(root))
+        await hand_back(session, root, found[-1].id, note, kept=github_hooks.take_wakes(root))
         await progress.refresh(session, root, base_url=base_url)
         return
     row.state = "asked"

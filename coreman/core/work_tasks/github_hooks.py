@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
+from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
@@ -60,6 +61,7 @@ from coreman.core.work_tasks import (
     patrol,
     pr_watch,
     progress,
+    service,
     ship,
     ship_steps,
     turns,
@@ -1011,11 +1013,19 @@ async def _ci_waits(
         line = clip("；".join(told[1] for _, told in done), 120)
         if reason is not None:
             # 交不回去：这几个不再等，话留着过一会儿再交；其余的照旧等。
-            if row.waiting_on is None:
-                row.status = "in_progress"
+            why = "没有执行员工" if reason == "not_active" else reason
+            if row.waiting_on is None and is_lead(row) and row.parent_id is None:
+                row.status = "in_progress"  # 牵头的停在进行中，巡检会接着叫它
+            elif row.waiting_on is None:
+                # 停下等人：谁补一句话、点开工都能叫起它；标成进行中就没有入口了。
+                owner = service.stuck_owner(row)
+                row.waiting_on = {
+                    "kind": "human",
+                    "user_id": str(owner) if owner else None,
+                    "human_text": clip(f"CI 有结果了，没能交回：{why}", service.STUCK_TEXT_MAX),
+                }
             for _, told in done:
                 _queue(row, now, told[0])
-            why = "没有执行员工" if reason == "not_active" else reason
             await _missed(session, row, now, why, cfg, line)
             return 0
         add_event(
