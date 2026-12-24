@@ -42,7 +42,7 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 
 # chat：人在对话里叫它；web：人在任务页上点开工（新建、指派时选了现在开工也算）；cron：定时领取；
 # rerun：验收退回；comment：停下后人补了话；subtask：上级 AI 员工派的子任务；
-# resume：等的子任务都有结果了；handoff：别的员工整件转交过来；
+# resume：等的子任务有结果了；handoff：别的员工整件转交过来；
 # patrol：平台巡检发现停了（或到了检查的时候），叫牵头的调度员复盘，或调度员叫停了的子任务接着做。
 # ci：等的 CI 有结果了；github：PR 合并、冲突、发布结果这些 GitHub 事件（见 github_hooks）。
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
@@ -103,6 +103,7 @@ async def start(
     quiet: bool = False,
     as_user: User | None = None,
     wake: bool = False,
+    said: list[dict[str, Any]] | None = None,
 ) -> None:
     """排一轮执行员工的对话。`silent`：子任务这样没人在看的一轮，回复不发到任何会话。
 
@@ -121,6 +122,8 @@ async def start(
 
     `original`：说明里除了平台写的开头，这一轮真正要办的事（见 `turns.ORIGINAL_KEY`）；不传
     表示说明本身就是。
+
+    `said`：说明里有谁在子任务上说的话（见 `turns.SAID_KEY`）。
 
     回复发到哪：不出声的一轮不发；调度员交来的任务回到原群；其余发到代表人和它的私聊。
     代表人还没和它私聊过时也不出声：结果记在任务上，要他验收、回答时平台照常发卡片给他，
@@ -186,10 +189,12 @@ async def start(
             silent=silent or quiet,
             spoken="user_id" in triggered_by,
         )
+    said = list(said or [])
     if not quiet:
         # 它忙着、停着时存下的子任务结果和话，和这一轮一起交；这一轮又断了也不能丢。
         alone = trigger == "approved" or triggered_by.get("user_id") not in (None, str(actor.id))
-        news, by = await flow.with_stored(session, row, None if alone else actor)
+        news, by, more = await flow.with_stored(session, row, actor, words=not alone)
+        said += more
         if news:
             note = turns.join(note, news)
             if given or trigger in turns.RESUMED:
@@ -222,6 +227,7 @@ async def start(
         triggered_by=triggered_by,
         note=note,
         told=told,
+        said=said,
         silent=silent,
         quiet=quiet,
     )
@@ -263,7 +269,7 @@ async def start(
         "rerun": f"交回{bot.name}重做",
         "comment": f"{who}补充后交回{bot.name}接着做",
         "subtask": f"{bot.name}接手",
-        "resume": f"等的事都有结果了，{bot.name}接着做",
+        "resume": f"等的事有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
         "approved": f"{who}同意了，{bot.name}正在以{who}的身份做",
         "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下",
@@ -312,6 +318,7 @@ async def start(
                 "work_task_id": row.id,
                 "work_note": note,
                 **told,
+                **turns.said_with({turns.SAID_KEY: said}),
                 "work_trigger": trigger,
                 "work_silent": silent,
                 **({QUIET_KEY: True} if quiet else {}),
@@ -811,7 +818,7 @@ async def tell_parent(session: AsyncSession, child: WorkTask, user: User, text: 
     ):
         return False
     results.say(parent, child, user, text)
-    if await results.busy(session, parent):
+    if await results.busy(session, parent, spoken=True):
         return True
     return await pass_words(session, parent, user.id)
 
@@ -828,7 +835,7 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
         service.drive(parent, user.id)
     try:
         async with session.begin_nested():
-            results.told(parent, user_id)
+            said = results.told(parent, user_id)
             await start(
                 session,
                 parent,
@@ -838,6 +845,7 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
                 note=note,
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
+                said=said,
             )
     except WorkTaskError as exc:
         await session.refresh(parent)

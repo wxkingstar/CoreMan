@@ -16,7 +16,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.chat.background_runs import OWNER_KINDS
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
 from coreman.core.db.models import Task, WorkTask, WorkTaskEvent, WorkTaskRun
-from coreman.core.work_tasks import execute, flow, progress, service, turns, waits, wakeups
+from coreman.core.work_tasks import (
+    execute,
+    flow,
+    progress,
+    results,
+    service,
+    turns,
+    waits,
+    wakeups,
+)
 from coreman.core.work_tasks.feishu_access import WAITING_KIND
 from coreman.core.work_tasks.service import add_event
 
@@ -95,6 +104,8 @@ async def lost(
     if paused:
         await turns.keep(session, row, turn)
         return
+    if stopped:
+        results.put_back(row, turn)
     if not stopped and await spare(
         session, row, turn, error_code=error_code, body="", now=now, ran=run, base_url=base_url
     ):

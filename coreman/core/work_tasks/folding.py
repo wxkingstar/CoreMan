@@ -26,16 +26,19 @@ _QUIET = "work_quiet"
 
 
 def render(parts: list[dict[str, Any]]) -> str:
-    """几段拼成说明；超过上限时从最旧的平台消息省起，人说的话一句不省。"""
+    """几段拼成说明；超过上限时先把子任务的结果改短（见 `turns.fit`），再从最旧的平台消息省起，
+    人说的话一句不省，有哪几件子任务的结果也不省。"""
     kept, omitted = list(parts), 0
 
     def text() -> str:
         head = [OMITTED.format(omitted)] if omitted else []
-        return "\n\n".join([*head, *(str(p["text"]) for p in kept)])
+        return turns.fit("\n\n".join([*head, *(str(p["text"]) for p in kept)]), turns.NOTE_LIMIT)
 
     while len(text()) > turns.NOTE_LIMIT:
         # 最新的一段不省：叫它起来的就是这件事。
-        oldest = next((p for p in kept[:-1] if not p["said"]), None)
+        oldest = next(
+            (p for p in kept[:-1] if not p["said"] and not turns.results_in(str(p["text"]))), None
+        )
         if oldest is None:
             break
         kept.remove(oldest)
@@ -71,11 +74,13 @@ async def fold(
     triggered_by: dict[str, Any],
     note: str,
     told: dict[str, Any],
+    said: list[dict[str, Any]],
     silent: bool,
     quiet: bool,
     priority: int = 0,
 ) -> bool:
-    """把新来的一轮并进排着的，返回并进去没有。`told`：`turns.with_left_over` 给的载荷键。"""
+    """把新来的一轮并进排着的，返回并进去没有。`told`：`turns.with_left_over` 给的载荷键；`said`：
+    里面有谁在子任务上说的话（见 `turns.SAID_KEY`）。"""
     speaker = str(triggered_by.get("user_id") or "") or None
     if trigger in _ALONE or quiet or not note:
         return False
@@ -131,6 +136,7 @@ async def fold(
             PARTS_KEY: parts,
             "work_triggered_by": by,
             **turns.folded(row, turn, text, told.get(turns.ORIGINAL_KEY)),
+            **turns.said_with(payload, {turns.SAID_KEY: said}),
         }
         turn.priority = max(turn.priority, priority)
         turn.run_after = min(turn.run_after, now())

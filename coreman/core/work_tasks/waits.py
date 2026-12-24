@@ -121,7 +121,7 @@ def current(row: WorkTask) -> dict[str, Any]:
 def keep(row: WorkTask, waiting: dict[str, Any]) -> dict[str, Any]:
     """改成 `waiting`（排队、暂停、等额度这些）时，带上还在等的。"""
     kept, asked = current(row), (row.waiting_on or {}).get(APPROVAL)
-    if asked and waiting.get("kind") not in (APPROVAL, "feishu_grant"):
+    if asked and waiting.get("kind") != APPROVAL:
         waiting = {**waiting, APPROVAL: asked}
     return {**waiting, KEPT: kept} if kept else waiting
 
