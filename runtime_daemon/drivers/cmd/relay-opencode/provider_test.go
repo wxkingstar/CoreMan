@@ -14,7 +14,7 @@ func TestOpencodeProviderInput(t *testing.T) {
 		npm      string
 	}{
 		{openai.ProviderProtocolAnthropic, "@ai-sdk/anthropic"},
-		{openai.ProviderProtocolOpenAIResponses, "@ai-sdk/openai-compatible"},
+		{openai.ProviderProtocolOpenAIResponses, "@ai-sdk/openai"},
 		{openai.ProviderProtocolOpenAIChat, "@ai-sdk/openai-compatible"},
 	} {
 		t.Run(tc.protocol, func(t *testing.T) {
@@ -103,14 +103,31 @@ func TestOpencodeProviderRejectsUnknownProtocol(t *testing.T) {
 	}
 }
 
+func TestOpencodeBuilderDoesNotRegisterProxyImplicitly(t *testing.T) {
+	req := &openai.ChatCompletionRequest{ProviderConfig: &openai.ProviderConfig{
+		Protocol: openai.ProviderProtocolOpenAIChat,
+		BaseURL:  "https://gateway.example.com/v1",
+		APIKey:   "sk-real",
+		ModelID:  "gpt-5.4",
+	}}
+	_ = buildInput(req, "opencode/ext/gw/gpt-5.4", "", "", "")
+	if req.ProviderConfig.ProxyBaseURL != "" || req.ProviderConfig.ProxyNonce != "" {
+		t.Fatal("builders must not register a proxy route without handler-owned cleanup")
+	}
+}
+
 func TestOpencodeCleanEnvKeepsDBAndStripsProviderToken(t *testing.T) {
 	useGeneration(t, 2)
 	t.Setenv("OPENCODE_DB", "/data/opencode/opencode.db")
 	t.Setenv(seatHomeEnv, "")
 	t.Setenv("COREMAN_EXT_API_KEY", "stale-driver-env")
-	env := strings.Join(cleanEnv(map[string]string{"COREMAN_EXT_API_KEY": "request-supplied", "COREMAN_USER_LOGIN": "alice"}), "\n")
+	t.Setenv("COREMAN_CA_FILE", "/data/trust.pem")
+	env := strings.Join(cleanEnv(map[string]string{"COREMAN_EXT_API_KEY": "request-supplied", "COREMAN_CA_FILE": "/request/ca.pem", "COREMAN_USER_LOGIN": "alice"}), "\n")
 	if strings.Contains(env, "COREMAN_EXT_API_KEY") {
 		t.Fatalf("placeholder token must only come from input.Env: %s", env)
+	}
+	if strings.Contains(env, "COREMAN_CA_FILE") {
+		t.Fatalf("node CA file must not reach the CLI: %s", env)
 	}
 	if !strings.Contains(env, "OPENCODE_DB=/data/opencode/opencode.db") {
 		t.Fatalf("OPENCODE_DB must be preserved: %s", env)

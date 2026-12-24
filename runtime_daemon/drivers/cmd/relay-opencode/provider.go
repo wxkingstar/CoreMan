@@ -26,22 +26,6 @@ func setupOpencodeProvider(req *openai.ChatCompletionRequest) (func(), error) {
 	return cleanup, nil
 }
 
-// ensureOpencodeProvider lazily registers a route for direct builder callers
-// (unit tests, fork/retry helpers) that did not go through the HTTP handler.
-func ensureOpencodeProvider(req *openai.ChatCompletionRequest) {
-	if req == nil || req.ProviderConfig == nil {
-		return
-	}
-	if req.ProviderConfig.ProxyBaseURL != "" && req.ProviderConfig.ProxyNonce != "" {
-		return
-	}
-	_, _ = extproxy.RegisterRequest(req,
-		openai.ProviderProtocolAnthropic,
-		openai.ProviderProtocolOpenAIResponses,
-		openai.ProviderProtocolOpenAIChat,
-	)
-}
-
 // opencodeProviderConfig builds the turnConfig provider section. The API key
 // is an env reference so the real credential never appears in the JSON.
 func opencodeProviderConfig(cfg *openai.ProviderConfig) map[string]any {
@@ -49,8 +33,11 @@ func opencodeProviderConfig(cfg *openai.ProviderConfig) map[string]any {
 		return nil
 	}
 	npm := "@ai-sdk/openai-compatible"
-	if cfg.Protocol == openai.ProviderProtocolAnthropic {
+	switch cfg.Protocol {
+	case openai.ProviderProtocolAnthropic:
 		npm = "@ai-sdk/anthropic"
+	case openai.ProviderProtocolOpenAIResponses:
+		npm = "@ai-sdk/openai"
 	}
 	models := map[string]any{}
 	if cfg.ModelID != "" {

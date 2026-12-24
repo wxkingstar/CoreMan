@@ -44,6 +44,8 @@ func TestClaudeProviderEnvStripsOAuthAndInheritedAnthropic(t *testing.T) {
 	t.Setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "inherited-auth-token")
 	t.Setenv("ANTHROPIC_API_KEY", "inherited-api-key")
+	t.Setenv("ANTHROPIC_MODEL", "inherited-model")
+	t.Setenv("COREMAN_CA_FILE", "/data/trust.pem")
 
 	cfg := &openai.ProviderConfig{
 		Protocol:     openai.ProviderProtocolAnthropic,
@@ -51,7 +53,11 @@ func TestClaudeProviderEnvStripsOAuthAndInheritedAnthropic(t *testing.T) {
 		ProxyBaseURL: "http://127.0.0.1:4321/p/abc",
 		ProxyNonce:   "placeholder-nonce",
 	}
-	envVars := claudeProviderEnv(map[string]string{"COREMAN_USER_LOGIN": "alice"}, cfg)
+	envVars := claudeProviderEnv(map[string]string{
+		"COREMAN_USER_LOGIN": "alice",
+		"ANTHROPIC_API_KEY":  "request-api-key",
+		"ANTHROPIC_MODEL":    "request-model",
+	}, cfg)
 	env := cleanEnv(envVars)
 	joined := strings.Join(env, "\n")
 
@@ -64,16 +70,24 @@ func TestClaudeProviderEnvStripsOAuthAndInheritedAnthropic(t *testing.T) {
 	if got, _ := envValue(env, "ANTHROPIC_AUTH_TOKEN"); got != "placeholder-nonce" {
 		t.Fatalf("ANTHROPIC_AUTH_TOKEN = %q", got)
 	}
-	if got, _ := envValue(env, "ANTHROPIC_API_KEY"); got != "placeholder-nonce" {
-		t.Fatalf("ANTHROPIC_API_KEY = %q", got)
+	if got, ok := envValue(env, "ANTHROPIC_API_KEY"); ok {
+		t.Fatalf("provider turn must not set ANTHROPIC_API_KEY alongside ANTHROPIC_AUTH_TOKEN, got %q", got)
 	}
 	if got, _ := envValue(env, "COREMAN_USER_LOGIN"); got != "alice" {
 		t.Fatalf("ordinary env lost: %q", got)
 	}
-	for _, secret := range []string{"oauth-subscription-secret", "inherited-auth-token", "inherited-api-key", "api.anthropic.com"} {
+	for _, secret := range []string{"oauth-subscription-secret", "inherited-auth-token", "inherited-api-key", "inherited-model", "request-api-key", "request-model", "api.anthropic.com", "COREMAN_CA_FILE", "trust.pem"} {
 		if strings.Contains(joined, secret) {
 			t.Fatalf("provider turn leaked %q: %s", secret, joined)
 		}
+	}
+}
+
+func TestClaudeCleanEnvAlwaysStripsNodeCAFile(t *testing.T) {
+	t.Setenv("COREMAN_CA_FILE", "/data/trust.pem")
+	env := cleanEnv(map[string]string{"ANTHROPIC_API_KEY": "should-not-leak"})
+	if strings.Contains(strings.Join(env, "\n"), "COREMAN_CA_FILE") {
+		t.Fatal("COREMAN_CA_FILE must not reach the CLI or its children")
 	}
 }
 
