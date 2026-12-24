@@ -1334,7 +1334,11 @@ async def stop(
         if (row.waiting_on or {}).get("by"):
             # 平台因为消息撤回停下的，重发了会自动接着做：人说了暂停就等人点继续。
             row.waiting_on = {"kind": "paused", "human_text": f"{who}暂停了"}
-        return f"{link} 已经暂停了，要接着做请点进展卡上的「继续推进」"
+            await progress.refresh(session, row, base_url=base_url)
+        return f"{link} 已经暂停了，要接着做请在进展卡或任务页上点「继续推进」"
+    if mode == "pause" and row.assignee_bot_id is None:
+        # 停了也没有「继续推进」可点：那个按钮是叫 AI 员工接着做的。
+        return f"{link} 现在在人手上，没有 AI 员工在做，不用暂停；不做了可以说终止"
     rows = [row]
     if mode == "cancel":
         rows += list(
@@ -1366,6 +1370,8 @@ async def stop(
             session, each.assignee_bot_id, work_session_key(each.code), "user"
         )
     if mode == "pause":
+        # 和卡片上点「暂停」不一样：这里会把等他批准、验收的卡作废，要说出来。
+        void = "没答的那张卡作废了，继续后还要问的会重新发" if row.ask else ""
         row.status, row.ask = "waiting", None
         row.waiting_on = {"kind": "paused", "human_text": f"{who}暂停了"}
         add_event(
@@ -1374,12 +1380,13 @@ async def stop(
             kind="comment",
             actor_type="human",
             actor_id=str(user.id),
-            human_text=f"{who}在群里叫调度员暂停了这件事",
+            human_text=f"{who}在群里叫调度员暂停了这件事" + (f"；{void}" if void else ""),
             detail={"paused": True, "reason": reason},
         )
         line = (
             f"{link} 已暂停：{await progress.pause_note(session, row)}。"
-            "不会再催确认，要接着做请点进展卡上的「继续推进」"
+            + (f"{void}。" if void else "")
+            + "不会再催确认，要接着做请在进展卡或任务页上点「继续推进」"
         )
     else:
         at = task_now()

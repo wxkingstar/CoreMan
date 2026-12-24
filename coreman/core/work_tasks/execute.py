@@ -113,8 +113,8 @@ async def start(
     if row.assignee_bot_id != bot.id:
         raise WorkTaskError(403, f"{row.code} 不是派给「{bot.name}」的任务")
     if progress.is_paused(row):
-        # 明确要求继续的（进展卡上点「继续推进」）先清掉暂停再来：到这里还暂停着的都不算。
-        raise WorkTaskError(409, f"{row.code} 暂停着：要接着做，先在进展卡上点「继续推进」")
+        # 明确要求继续的（见 control.resume）先清掉暂停再来：到这里还暂停着的都不算。
+        raise WorkTaskError(409, f"{row.code} 暂停着：要接着做，先在进展卡或任务页上点「继续推进」")
     if trigger in _RESTART:
         if row.status in ("shadow", "done", "cancelled"):
             raise WorkTaskError(409, f"{row.code} 已结束")
@@ -290,11 +290,22 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
     """人在任务页上叫 AI 员工开工或接着做：和在对话里叫它一样，以叫的人的身份做。
 
     它在等子任务时，能管这件事的人也能叫它看一下：交回它，等不等由它决定。
+    人暂停了的，能管这件事的人在这里点就是明确要继续，和进展卡上的「继续推进」一样。
     开不了工时抛 `WorkTaskError`（例如他没私聊过这位员工、结果没处回报），任务原样不动。
     """
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None:
         raise WorkTaskError(409, f"{row.code} 没有派给 AI 员工")
+    if progress.is_paused(row):
+        # control 引用本模块。
+        from coreman.core.work_tasks import control
+
+        if not service.can_manage(row, user):
+            raise WorkTaskError(
+                403, f"{row.code} 暂停着，只有发起人、代表人、验收人或管理员能让它继续"
+            )
+        await control.resume(session, row, user, bot, where="任务页")
+        return
     refusal = service.start_refusal(row, user, bot)
     if refusal is not None:
         raise WorkTaskError(403, refusal)

@@ -45,7 +45,7 @@ const stateText = computed(() => t(`workTasks.overview.states.${view.value.state
  */
 const showNow = computed(() => {
   const d = props.detail
-  if (d.status === 'shadow') return true
+  if (d.status === 'shadow' || d.can_resume) return true
   if (closed.value || view.value.asks.length) return false
   return !(d.agent.waiting_on?.kind === 'task' && view.value.doing.length)
 })
@@ -233,6 +233,19 @@ async function copyDrive(): Promise<void> {
           @click="emit('start')"
         >
           {{ t('workTasks.wake') }}
+        </el-button>
+      </span>
+      <span
+        v-else-if="detail.can_resume"
+        class="drive-actions"
+      >
+        <el-button
+          type="primary"
+          size="small"
+          data-test="resume-paused"
+          @click="emit('start')"
+        >
+          {{ t('workTasks.resumePaused') }}
         </el-button>
       </span>
     </div>

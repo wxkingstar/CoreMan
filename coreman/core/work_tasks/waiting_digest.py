@@ -183,7 +183,7 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
         url = f"{base_url.rstrip('/')}/work-tasks"
         notes.append(f"还有 {len(items) - ITEMS_MAX} 件，[在任务页查看全部]({url})")
     if parks:
-        notes.append("「先放着」会暂停整件事、不再提醒；要接着做，在群里的进展卡上点「继续推进」")
+        notes.append("「先放着」会暂停整件事、不再提醒；要接着做，在进展卡或任务页上点「继续推进」")
     if not items:
         notes.append("现在没有在等你处理的事了")
     elements += [

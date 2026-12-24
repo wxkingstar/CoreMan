@@ -705,7 +705,9 @@ async def assign(
     if (row.waiting_on or {}).get("kind") == "paused" and await _shipping_below(session, row):
         # 改派会清掉暂停，点过同意、停在半路的合并和发布就自己接着做了。
         raise WorkTaskError(
-            409, f"{row.code} 暂停着，下面还有点过同意没做完的合并、发布：先点「继续推进」或取消"
+            409,
+            f"{row.code} 暂停着，下面还有点过同意没做完的合并、发布："
+            "先在进展卡或任务页上点「继续推进」，或取消",
         )
     before = await assignee_name(session, row)
     if target.kind == "bot":
@@ -859,7 +861,7 @@ async def answer(
         row.ask = {
             **ask,
             "id": uuid.uuid4().hex,
-            "noted": "刚才任务在暂停，回答没有生效：先在进展卡上点「继续推进」，再回答",
+            "noted": "刚才任务在暂停，回答没有生效：先在进展卡或任务页上点「继续推进」，再回答",
         }
         return result
     if kind == "question":
@@ -1326,6 +1328,9 @@ def current_line(row: WorkTask, names: dict[str, str]) -> str:
         return f"已完成：{row.summary}" if row.summary else "已完成"
     if row.status == "cancelled":
         return "已取消"
+    if row.status == "waiting" and (row.waiting_on or {}).get("kind") == "paused":
+        # 暂停前没答的卡还在，但这时回答不生效：先写暂停。
+        return f"{(row.waiting_on or {}).get('human_text')}，要接着做点「继续推进」"
     if row.ask:
         to = names.get(row.ask.get("to_user_id") or "", "")
         if row.ask.get("kind") == "approve":

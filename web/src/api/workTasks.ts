@@ -120,6 +120,8 @@ export interface WorkTask {
   ask: WorkTaskAsk | null; can_manage: boolean; related_codes: string[]
   /** 在等子任务：能管这件事的人可以叫 AI 员工看一下。 */
   can_wake?: boolean
+  /** 人暂停了：能管这件事的人可以点「继续推进」。 */
+  can_resume?: boolean
   /** 产出物（给人看）。 */
   artifacts: { title: string; url: string }[]
   created_at: string; updated_at: string; closed_at: string | null

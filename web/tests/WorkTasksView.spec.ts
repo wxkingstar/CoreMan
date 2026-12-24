@@ -275,6 +275,26 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('offers to resume a paused task even while an unanswered card is open', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    const paused = { ...full, status: 'waiting', needs_drive: false, can_resume: true, now: '李雷暂停了', overview: { ...full.overview, state: 'need_human', asks: [{ ...asked.ask, code: 'T-8', title: '订团建场地' }] } }
+    vi.mocked(workTasks.get).mockResolvedValueOnce(paused as never)
+    vi.mocked(workTasks.start).mockResolvedValueOnce({ ...paused, can_resume: false } as never)
+    vi.mocked(workTasks.start).mockClear()
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('[data-test="work-task-now"]').text()).toContain('李雷暂停了')
+    const button = wrapper.find('[data-test="resume-paused"]')
+    expect(button.text()).toBe(i18n.global.t('workTasks.resumePaused'))
+    await button.trigger('click')
+    await flushPromises()
+    expect(workTasks.start).toHaveBeenCalledWith('T-7')
+    expect(wrapper.find('[data-test="resume-paused"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('groups steps by phase, folds older finished steps and flags a step that is not moving', async () => {
     const full = await vi.mocked(workTasks.get)('T-7')
     const step = (code: string, title: string, phase: string, extra: Record<string, unknown> = {}) => ({

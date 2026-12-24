@@ -15,7 +15,6 @@ from coreman.core.chat import dispatch
 from coreman.core.db.models import (
     BackgroundRun,
     Bot,
-    GithubWebhookEvent,
     InboundEvent,
     Task,
     WorkTask,
@@ -28,18 +27,20 @@ from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     due,
     execute,
-    github_hooks,
+    flow,
     patrol,
     progress,
     service,
+    ship,
     sources,
+    view,
     wakeups,
 )
 from coreman.runtime.worker.chat import work
-from tests.fakes.github import MERGED, RUN_URL
+from tests.fakes.github import RUN_URL
 from tests.integration.test_work_task_control import _click
 from tests.integration.test_work_task_github_hooks import _handed_to_staff, _message, _turns
-from tests.integration.test_work_task_group_create import BASE
+from tests.integration.test_work_task_group_create import BASE, _person
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_patrol import _finish_runs, _use
 from tests.integration.test_work_task_ship import MERGE_CARD
@@ -385,9 +386,75 @@ async def test_nothing_starts_a_paused_task(db_session, monkeypatch: pytest.Monk
     for trigger in ("patrol", "resume", "retry", "quota", "runtime", "approval", "github"):
         with pytest.raises(service.WorkTaskError, match="继续推进"):
             await execute.start(db_session, row, bot=lead, trigger=trigger, triggered_by={})
-    with pytest.raises(service.WorkTaskError, match="继续推进"):
-        await execute.drive_start(db_session, row, alice)
     assert progress.is_paused(row) and await _turns(db_session, row) == []
+
+
+async def test_continuing_from_the_task_page(db_session, monkeypatch: pytest.MonkeyPatch):
+    """没有进展卡的事也要有地方点继续：任务页上能管这件事的人点了，和进展卡上点一样。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    news = {"at": utcnow().isoformat(), "note": "PR 和主干冲突了"}
+    row.delivery = {**(row.delivery or {}), "github_wake": [news]}
+    await db_session.commit()
+    principal = row.principal_user_id
+    carol = await _person(db_session, "carol")
+    shown = view.task_out(row, {}, alice)
+    assert shown["can_resume"] is True and shown["now"] == "alice暂停了，要接着做点「继续推进」"
+    assert view.task_out(row, {}, carol)["can_resume"] is False
+    with pytest.raises(service.WorkTaskError, match="管理员"):
+        await execute.drive_start(db_session, row, carol)
+    assert progress.is_paused(row) and await _turns(db_session, row) == []
+
+    await execute.drive_start(db_session, row, alice)
+    await db_session.commit()
+    (woke,) = await _turns(db_session, row)
+    assert not progress.is_paused(row) and row.principal_user_id == principal
+    assert "PR 和主干冲突了" in woke.payload["work_note"] and "github_wake" not in row.delivery
+    assert view.task_out(row, {}, alice)["can_resume"] is False
+
+
+async def test_continuing_from_the_task_page_that_cannot_start(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """代表人停用了排不上：说清原因，仍旧暂停，攒着的话不丢。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _click(db_session, lead, cipher, row, "alice", "pause")
+    await _finish_runs(db_session, row)
+    row.delivery = {**(row.delivery or {}), "github_wake": [{"at": "", "note": "冲突了"}]}
+    row.principal_user_id = None
+    await db_session.commit()
+    before = (dict(row.waiting_on), dict(row.delivery))
+    with pytest.raises(service.WorkTaskError, match="没有代表人"):
+        await execute.drive_start(db_session, row, alice)
+    assert (row.waiting_on, row.delivery) == before and progress.is_paused(row)
+    # 进展卡上点也一样，原因留在任务上，不只说再点一次。
+    out = await _click(db_session, lead, cipher, row, "alice", "resume")
+    assert out == "work_task_resume_failed"
+    assert progress.is_paused(row) and "没有代表人" in row.waiting_on["human_text"]
+    assert row.delivery == before[1]
+
+
+async def test_a_child_result_does_not_undo_a_pause_made_meanwhile(
+    db_session, db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """子任务交回结果时，牵头那件是没锁着先读出来的：人刚点了暂停的，以暂停为准。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    child = await _give_work(db_session, row, lead, turn, staff[0])
+    child.status, child.summary = "done", "改好了"
+    row.status = "waiting"
+    row.waiting_on = {"kind": "task", "codes": [child.code], "human_text": "等子任务"}
+    await db_session.commit()
+    await _finish_runs(db_session, row)
+    await db_session.refresh(row)
+    async with make_session_factory(db_engine)() as other:
+        mine = await other.get(WorkTask, row.id, with_for_update=True)
+        mine.waiting_on = PAUSED
+        await other.commit()
+    await flow.resume_parent(db_session, row.id, base_url=BASE, child=child)
+    await db_session.commit()
+    await db_session.refresh(row)
+    assert row.waiting_on == PAUSED and await _turns(db_session, row) == []
 
 
 async def _recalled(db_session, row: WorkTask, lead, state: str) -> WorkTaskMessage:
@@ -577,6 +644,95 @@ async def test_pausing_says_what_really_stops(
     assert "不再派新活" not in card
 
 
+async def _pause_line(case: Case, by: str) -> str:
+    """暂停之后告诉人的那句：群里的回话，或进展卡上写的。"""
+    if by == "words":
+        return await _stop(case.db, case.row, case.alice, "pause")
+    out = await _click(case.db, case.lead, CIPHER, case.row, "alice", "pause")
+    assert out == "work_task_paused"
+    return json.dumps((await progress.render(case.db, case.row, BASE)).card, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("by", ["words", "card"])
+async def test_pausing_says_the_release_is_already_running(
+    db_session, monkeypatch: pytest.MonkeyPatch, by: str
+):
+    """发布已经触发了才暂停：不能只说不发布，写明这一次停不下来。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    await case.approve(MERGE_CARD, "ship_ok")
+    case.github.pushes = [_push()]
+    await case.tick()
+    assert case.github.sent("/dispatches")
+    line = await _pause_line(case, by)
+    assert f"发到 sand 的发布已经触发，停不下来，会自己跑完（{RUN_URL}/42）" in line
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_pausing_in_the_middle_of_a_merge_says_it_may_not_stop(
+    db_session, monkeypatch: pytest.MonkeyPatch, late: bool
+):
+    """平台这会儿正在调合并：说清可能停不下来。认领早就过期的（进程没了）不算正在做。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    at = utcnow() - (ship.STALE * 2 if late else timedelta(seconds=3))
+    question.waiting_on = {**question.waiting_on, "claimed_at": at.isoformat()}
+    await db_session.commit()
+    line = await _pause_line(case, "words")
+    assert "不合并、不发布" in line
+    assert ("平台正在合并，这一步可能停不下来" in line) is not late
+
+
+async def test_pausing_before_anything_ran_promises_no_merge(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    case = await _case(db_session, monkeypatch, [SAND])
+    await case.approve(MERGE_CARD, "ship_ok")
+    line = await _pause_line(case, "words")
+    assert "不再派新活、不合并、不发布。" in line and "停不下来" not in line
+
+
+async def test_pausing_by_words_says_the_open_card_is_void(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """在群里说暂停会作废没答的批准卡（卡片上点「暂停」不会）：回话和经过里都写明。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    row.status, row.waiting_on = "waiting", {"kind": "human", "human_text": "等确认：删旧表"}
+    row.ask = {
+        "id": "a1",
+        "kind": "approve",
+        "to_user_id": str(alice.id),
+        "action": "删旧表",
+        "options": service.APPROVE_OPTIONS,
+    }
+    await db_session.commit()
+    line = await _stop(db_session, row, alice, "pause")
+    assert row.ask is None and "没答的那张卡作废了，继续后还要问的会重新发" in line
+    said = await db_session.scalar(
+        select(WorkTaskEvent.human_text)
+        .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.human_text.contains("暂停"))
+        .order_by(WorkTaskEvent.id.desc())
+        .limit(1)
+    )
+    assert "没答的那张卡作废了" in said
+
+
+async def test_pausing_by_words_without_a_card_says_nothing_about_one(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    assert "作废" not in await _stop(db_session, row, alice, "pause")
+
+
+async def test_work_in_a_persons_hands_is_not_paused(db_session, monkeypatch: pytest.MonkeyPatch):
+    """事情在人手上：没有员工可停，停了也没有「继续推进」可点，照实说。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await service.assign(db_session, row, alice, service.Assignee("human", bob.id))
+    await db_session.commit()
+    line = await _stop(db_session, row, alice, "pause")
+    assert "在人手上" in line and "已暂停" not in line
+    assert not progress.is_paused(row)
+
+
 async def test_terminating_says_what_already_shipped(db_session, monkeypatch: pytest.MonkeyPatch):
     case = await _case(db_session, monkeypatch, [SAND])
     question = await case.approve(MERGE_CARD, "ship_ok")
@@ -601,42 +757,10 @@ async def test_terminating_before_anything_shipped(db_session, monkeypatch: pyte
 # ---- F 整条链路 -------------------------------------------------------------------------------
 
 
-async def _github_news(case: Case) -> None:
-    """合并前是 PR 和主干冲突了，合并后是别的环境发布没成功：都会叫醒牵头的员工。"""
-    if case.github.pr["merged"]:
-        run = {
-            "id": 77,
-            "name": "ship",
-            "status": "completed",
-            "conclusion": "failure",
-            "head_sha": MERGED,
-            "html_url": f"{RUN_URL}/77",
-            "run_attempt": 1,
-        }
-        payload: dict[str, Any] = {"action": "completed", "workflow_run": run}
-        event = "workflow_run"
-    else:
-        case.github.pr.update(mergeable=False, mergeable_state="dirty")
-        event, payload = "push", {"ref": "refs/heads/main", "after": "d" * 40}
-    payload["repository"] = {"full_name": "O/R", "default_branch": "main"}
-    trimmed = github_hooks.trim(event, payload)
-    assert trimmed is not None
-    case.db.add(GithubWebhookEvent(delivery_id=f"d-{event}", **trimmed))
-    await case.db.flush()
-    cfg = github_hooks.Config(token="tok-bob", deploy={"*": {"prod": "ship"}}, base_url=BASE)
-    async with case.github.client as http:
-        await github_hooks.tick(case.db, case.at, cfg, http)
-    await case.db.commit()
-    case.github.pr.update(mergeable=True, mergeable_state="clean")
-    assert "github_wake" in case.row.delivery
-
-
 async def _bump(case: Case, how: str) -> None:
     """暂停着的时候来一件以前会把暂停清掉的事。"""
     db, row = case.db, case.row
-    if how == "github":
-        await _github_news(case)
-    elif how == "overdue":
+    if how == "overdue":
         row.due_at = utcnow() - timedelta(minutes=1)
         await db.commit()
         assert await patrol.tick(db, utcnow()) == 0
@@ -650,7 +774,7 @@ async def _bump(case: Case, how: str) -> None:
 async def test_an_approved_release_waits_out_the_pause(
     db_session, monkeypatch: pytest.MonkeyPatch, stop: str
 ):
-    """点了「同意，合并并上线」→ 暂停 → GitHub 动静、过截止、@ 员工各来一次：平台一步不动；
+    """点了「同意，合并并上线」→ 暂停 → 过截止、@ 员工各来一次：平台一步不动；
     点继续后从原处接着做，合并、发布各只发生一次。"""
     case = await _case(db_session, monkeypatch, [SAND])
     db, row, github = db_session, case.row, case.github
@@ -661,7 +785,7 @@ async def test_an_approved_release_waits_out_the_pause(
         await _stop(db, row, case.alice, "pause")
     await _finish_runs(db, row)
     github.pushes = [_push()]
-    for how in ("github", "overdue", "mention"):
+    for how in ("overdue", "mention"):
         await _bump(case, how)
         for _ in range(3):
             await case.tick(20)
@@ -681,7 +805,7 @@ async def test_an_approved_release_waits_out_the_pause(
 async def test_a_pause_between_merge_and_release_holds_the_release(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    """已经合并、在等构建时暂停：同样三件事都不让它发布，继续后只发一次，不再合并。"""
+    """已经合并、在等构建时暂停：同样两件事都不让它发布，继续后只发一次，不再合并。"""
     case = await _case(db_session, monkeypatch, [SAND, PROD])
     db, row, github = db_session, case.row, case.github
     question = await case.approve(MERGE_CARD, "ship_ok")
@@ -691,7 +815,7 @@ async def test_a_pause_between_merge_and_release_holds_the_release(
     assert await _click(db, case.lead, CIPHER, row, "alice", "pause") == "work_task_paused"
     await _finish_runs(db, row)
     github.pushes = [_push()]
-    for how in ("github", "overdue", "mention"):
+    for how in ("overdue", "mention"):
         await _bump(case, how)
         await case.tick(20)
         await case.tick(20)

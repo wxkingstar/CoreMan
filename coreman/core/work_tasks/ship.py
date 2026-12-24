@@ -1089,6 +1089,10 @@ async def _load(
         fresh=fresh,
     )
     if progress.is_paused(root):
+        if "mcp" in fresh:
+            # 刚记下要触发、还没去调就暂停了：没有触发过，继续后不能当成断在半路。
+            fresh.discard("mcp")
+            waiting["memo"].pop("mcp")
         return job, _paused(waiting)
     if "paused" in waiting:
         waiting["human_text"] = waiting.pop("paused")
@@ -1111,7 +1115,7 @@ def _paused(waiting: dict[str, Any]) -> Later:
         PAUSED_POLL,
         "任务暂停了，平台先不往下做"
         + (f"（已经触发的发布会自己跑完：{sent}）" if sent else "")
-        + "；在进展卡上点「继续推进」后接着做",
+        + "；在进展卡或任务页上点「继续推进」后接着做",
     )
 
 
@@ -1986,6 +1990,21 @@ async def left(session: AsyncSession, root: WorkTask, live: set[str]) -> list[st
         if not last or delivery.deployed(root, name, last, delivery.merge_sha(root, name)) is None:
             unfinished.append(name)
     return unfinished
+
+
+def unstoppable(raw: dict[str, Any], at: datetime) -> str:
+    """暂停时这件合并、发布里停不下来的那一步，没有返回空。`raw` 是那件的 waiting_on。"""
+    waiting = _state(raw)
+    step, memo = waiting["steps"][0], waiting["memo"]
+    if step["do"] == "release" and (memo.get("run") or memo.get("tried")):
+        url = memo.get("run_url")
+        return f"{_of(step)}发到 {step['card'].get('env')} 的发布已经触发，停不下来，会自己跑完" + (
+            f"（{url}）" if url else ""
+        )
+    claimed = parse_time(waiting.get("claimed_at"))
+    if step["do"] in ("merge", "release") and claimed is not None and at - claimed < STALE:
+        return f"{_of(step)}平台正在{WORDS[_action(step['do'])]}，这一步可能停不下来"
+    return ""
 
 
 def dropped(row: WorkTask) -> str:

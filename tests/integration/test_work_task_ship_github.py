@@ -22,6 +22,7 @@ from coreman.core.db.models import (
     GithubWebhookEvent,
     OutboxItem,
     RepoGate,
+    Task,
     User,
     WorkTask,
 )
@@ -36,6 +37,7 @@ from coreman.core.work_tasks import (
     github_hooks,
     github_person,
     merge_review,
+    patrol,
     pr_watch,
     progress,
     ship,
@@ -43,6 +45,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.core.work_tasks.service import WorkTaskError
 from coreman.runtime.scheduler import service
+from coreman.runtime.worker.chat import work
 from tests.fakes.github import HEAD, MERGED, RUN_URL, TAG, GitHub
 from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_group_create import BASE
@@ -1115,6 +1118,71 @@ async def test_github_news_does_not_let_a_paused_merge_through(
     await case.db.commit()
     await case.tick()
     assert case.github.writes == [] and "任务暂停了" in question.waiting_on["human_text"]
+
+
+@pytest.mark.parametrize("bump", ["overdue", "mention"])
+async def test_overdue_or_a_mention_does_not_let_a_paused_merge_through(
+    db_session, monkeypatch: pytest.MonkeyPatch, bump: str
+):
+    """点了同意、接着暂停：过了截止、有人 @ 牵头的员工，也还是暂停，平台不合并、不触发发布。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await _pause(case, True)
+    if bump == "overdue":
+        case.row.due_at = case.at - timedelta(minutes=1)
+        await case.db.commit()
+        await patrol.tick(case.db, case.at)
+        await case.db.commit()
+    else:
+        turn = Task(
+            bot_id=case.lead.id,
+            kind="chat",
+            session_key=f"work:{case.row.code}",
+            status="running",
+            payload={},
+        )
+        case.db.add(turn)
+        await case.db.flush()
+        intake = SimpleNamespace(
+            session_key=turn.session_key,
+            bot=case.lead,
+            inbound=SimpleNamespace(id=0),
+            text="进展如何",
+            speaker=SimpleNamespace(user_id=case.alice.id, display_name="alice"),
+        )
+        ctx = SimpleNamespace(task=turn, public_base_url=BASE)
+        await work.mark_started(case.db, ctx, intake)
+        await case.db.commit()
+    await case.tick()
+    assert case.github.writes == [] and "任务暂停了" in question.waiting_on["human_text"]
+
+
+async def test_pausing_just_before_the_gateway_releases_does_not_lose_the_release(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """经发布服务发布，刚记下「要触发」、还没真的去调时暂停了：没有触发过，继续后照常发一次。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    question = await case.approve(RELEASE_SAND, "release_ok")
+    save = ship._save
+
+    async def pausing(session: Any, row: WorkTask, job: Any, *args: Any, **kwargs: Any) -> bool:
+        again = await save(session, row, job, *args, **kwargs)
+        if job.memo.get("mcp") and not case.gateway.calls:
+            case.row.status = "waiting"
+            case.row.waiting_on = {"kind": "paused", "human_text": "alice暂停了"}
+        return again
+
+    monkeypatch.setattr(ship, "_save", pausing)
+    await case.tick()
+    assert progress.is_paused(case.row) and case.gateway.calls == []
+    assert "任务暂停了" in question.waiting_on["human_text"]
+    assert "已经触发" not in ship.dropped(question)
+
+    monkeypatch.setattr(ship, "_save", save)
+    await _pause(case, False)
+    await case.tick(20)
+    assert [c["name"] for c in case.gateway.calls] == [CONFIG.release_tool]
+    assert "结果不明" not in question.summary
 
 
 async def test_second_card_for_the_same_release_is_not_done_twice(

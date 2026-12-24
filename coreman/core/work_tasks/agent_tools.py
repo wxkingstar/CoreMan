@@ -2809,7 +2809,7 @@ async def invoke(
             "error": "refused",
             "stop": True,
             "message": "任务暂停着，这一轮只回答，不往下推：要接着做，"
-            "请他在进展卡上点「继续推进」，点了平台会再排一轮给你",
+            "请他在进展卡或任务页上点「继续推进」，点了平台会再排一轮给你",
         }
     try:
         async with session.begin_nested():

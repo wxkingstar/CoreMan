@@ -199,7 +199,13 @@ async def _answerer(
 async def resume_parent(
     session: AsyncSession, parent_id: int, *, base_url: str, child: WorkTask | None = None
 ) -> None:
-    parent = await session.get(WorkTask, parent_id, with_for_update=True)
+    # 调用方可能没锁着读过它：锁住重读，人刚点了暂停、取消的以他为准。
+    parent = await session.scalar(
+        select(WorkTask)
+        .where(WorkTask.id == parent_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if parent is None or parent.assignee_bot_id is None:
         return
     codes = list((parent.waiting_on or {}).get("codes") or [])

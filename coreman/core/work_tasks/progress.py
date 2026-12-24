@@ -83,7 +83,11 @@ def is_paused(row: WorkTask) -> bool:
 
 
 async def pause_note(session: AsyncSession, root: WorkTask) -> str:
-    """暂停之后什么停了、什么没停：只停牵头的那一轮，员工手上正在做的那一轮会做完。"""
+    """暂停之后什么停了、什么没停：只停牵头的那一轮，员工手上正在做的那一轮会做完；平台已经触发的
+    发布、正在做的那一步也停不下来。"""
+    # ship 引用本模块。
+    from coreman.core.work_tasks import ship
+
     keys = list(
         await session.scalars(
             select(func.concat("work:", WorkTask.code)).where(
@@ -100,9 +104,20 @@ async def pause_note(session: AsyncSession, root: WorkTask) -> str:
         BackgroundRun.session_key.in_(keys), BackgroundRun.state == "running"
     )
     doing = len(set(await session.scalars(turns.union(behind)))) if keys else 0
-    return "不再派新活、不合并、不发布" + (
-        f"；正在做的 {doing} 件会把手上这一轮做完，做完不往下推" if doing else ""
+    shipping = await session.scalars(
+        select(WorkTask.waiting_on)
+        .where(
+            WorkTask.root_id == root.id,
+            WorkTask.status == "waiting",
+            WorkTask.waiting_on["kind"].astext == "ship",
+        )
+        .order_by(WorkTask.id)
     )
+    parts = ["不再派新活、不合并、不发布"]
+    if doing:
+        parts.append(f"正在做的 {doing} 件会把手上这一轮做完，做完不往下推")
+    parts += [line for raw in shipping if (line := ship.unstoppable(raw, datetime.now(UTC)))]
+    return "；".join(parts)
 
 
 def _key(root: WorkTask) -> str:

@@ -736,7 +736,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
         if held and not is_lead(row):
             reply += (
                 f"整件事 {root.code} 暂停着：点过同意的合并、发布现在也不要做，"
-                "等有人在进展卡上点「继续推进」。"
+                "等有人在进展卡或任务页上点「继续推进」。"
             )
     else:
         reply += (
@@ -754,7 +754,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             f"{row.code} 还暂停着（{(row.waiting_on or {}).get('human_text')}）："
             "这一轮只回答他的话，不接着做、不派活、不问人、不合并、不发布，也不用交付或 wait_for。"
             "他说的话平台已经记在经过里，继续的那一轮看得到；"
-            "他要接着做，请他在进展卡上点「继续推进」，在对话里说不算。"
+            "他要接着做，请他在进展卡或任务页上点「继续推进」，在对话里说不算。"
         )
     return "\n".join(lines)
 
@@ -932,7 +932,7 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
     在等结果。不跟进的事（当场答完，群里没有编号）不加，照旧。
     """
     if progress.is_paused(row):
-        return "⏸ 这件事还暂停着，要接着做请点进展卡上的「继续推进」"
+        return "⏸ 这件事还暂停着，要接着做请在进展卡或任务页上点「继续推进」"
     if not row.tracked:
         return None
     waiting = row.waiting_on or {}
