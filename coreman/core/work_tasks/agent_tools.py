@@ -2044,6 +2044,13 @@ async def submit_result(
                 "不再需要的用 cancel_task 取消（reason 写原因），还要的 wait_for 等它有结果，"
                 "都结束了再交付"
             )
+    if not batch and (ships := await ship.unsettled(session, row)):
+        # 交付会把下面没结束的一起取消：点过同意的合并、发布就没人做了。直接派给员工的也一样。
+        raise Invalid(
+            f"合并卡、发布卡还没有结果（{'、'.join(ships)}）：现在交付会把它们一起取消。"
+            "调用 wait_for 结束这一轮，点了同意平台做完会交回你，有结果再交付；"
+            "没人点、也不要了的用 cancel_task 取消"
+        )
     if args.get("aftercare") and row.parent_id is not None:
         raise Invalid("子任务交付时不写 aftercare：还要别人做的事写进结果，交回上级安排")
     try:
@@ -2141,6 +2148,13 @@ async def wait_for(
     pending = [c for c in children if not settled(c)]
     wake_at = _wake_at(row, (args or {}).get("wake_at"))
     if not pending and wake_at is None:
+        if row.status == "waiting" and (row.waiting_on or {}).get("kind") == "queue":
+            # 等的这一轮里就有结果了（他点了、平台做完了）：已经另排了一轮交回。
+            return {
+                "ok": True,
+                "next": "要等的已经有结果，平台另排了一轮带着结果交回你：直接结束这一轮，"
+                "不要交付，也不要再问一遍",
+            }
         return {"error": "nothing_to_wait", "stop": False, "message": "没有在等结果的子任务或问题"}
     row.status, row.ask = "waiting", None
     when = f"{wake_at.astimezone(WAKE_ZONE):%m-%d %H:%M}（北京时间）" if wake_at else ""

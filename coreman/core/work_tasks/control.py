@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import Bot, User, WorkTask
-from coreman.core.work_tasks import execute, github_hooks, progress, service, sources
+from coreman.core.work_tasks import execute, github_hooks, progress, service, ship, sources
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 
@@ -33,12 +34,20 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, bot: Bot, *, 
         github_hooks.keep_wakes(row)
         return
     note = f"{name_of(user)}在{where}上点了「继续推进」："
+    left = ""
+    if not is_lead(row) and (ships := await ship.unsettled(session, row)):
+        # 直接派给员工的：它这一轮看不到平台手上还有什么，写明了免得它自己去做、或当成都做完了。
+        left = (
+            f"合并卡、发布卡 {'、'.join(ships)} 还没有结果（在等人点，或点过了平台正在做），"
+            "有结果平台会交回你：不要自己去合并、发布，也不要现在交付；"
+            "没有别的要做就调用 wait_for 结束这一轮。"
+        )
     if row.assignee_bot_id != row.dispatcher_bot_id and row.origin_event_id is not None:
         # 交给员工直接办的事：交回它接着做，回复照常挂在群里原来那条消息下面。
-        note += "接着把这件事做完。" + github_hooks.take_wakes(row)
+        note += "接着把这件事做完。" + left + github_hooks.take_wakes(row)
         await sources.hand_back(session, row, row.origin_event_id, note)
         return
-    note += "看一下各件事的状态，接着往下推。" + github_hooks.take_wakes(row)
+    note += "看一下各件事的状态，接着往下推。" + left + github_hooks.take_wakes(row)
     try:
         async with session.begin_nested():
             await execute.start(

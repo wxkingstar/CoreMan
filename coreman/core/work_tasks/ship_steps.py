@@ -875,6 +875,8 @@ async def dispatch(
         if int(memo.get("sends") or 0) >= SENDS_MAX:
             return Failed(f"连不上 GitHub，{env} 的发布没触发成功")
         memo.pop("tried")
+        # 隔了一会儿再触发（整件事暂停过的可能隔了好几天）：重新核对会带上什么。
+        memo.pop("checked", None)
     if check and (stopped := await check()):
         return stopped
     memo["sends"] = int(memo.get("sends") or 0) + 1

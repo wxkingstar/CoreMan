@@ -40,10 +40,13 @@ import httpx
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.audit import record_audit
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.auth.token_providers import TokenProviderError
+from coreman.core.bus import outbox
 from coreman.core.db.models import (
+    WORK_TASK_OPEN,
     BusinessSystem,
     CredentialRequest,
     RepoGate,
@@ -760,7 +763,9 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
     """他在这件事的合并卡、发布卡上点过同意、还没做成的：派员工以他的身份去做时写进本轮，
     不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算
     （在发布服务那边拒绝了也是）；平台自己正在做的也不列，免得员工再做一遍。前面各批的已经交付：
-    只留还开着的 PR 的合并。"""
+    只留还开着的 PR 的合并。整件事暂停着的一件都不列：点过同意的现在也不做。"""
+    if progress.is_paused(root):
+        return []
     opened = delivery.open_prs(root)
     events = await session.execute(
         select(WorkTaskEvent, WorkTask.root_id, WorkTask.parent_id)
@@ -1212,6 +1217,11 @@ async def _load(
             waiting["memo"] = {}
         for key in (*WAITS, *(["since"] if job.do == "build" else [])):
             job.memo.pop(key, None)
+        if job.do == "release" and not (job.memo.get("run") or job.memo.get("tried")):
+            # 还没触发：停了多久都可能，这期间主干会有别的改动，重新核对一次会带上什么。已经发出去、
+            # 不知道收没收到的不清：找到了要按发之前核对的写结果，确实没有、再触发时会重新核对。
+            for key in ("checked", "extra", "unsure"):
+                job.memo.pop(key, None)
     if user is None or user.status != "active":
         return job, Failed(f"{who}已停用，平台没法以他的身份{WORDS[job.action]}")
     if waiting.get("state") == "token":
@@ -2338,16 +2348,87 @@ def unstoppable(raw: dict[str, Any], at: datetime) -> str:
     return ""
 
 
-def dropped(row: WorkTask) -> str:
-    """平台做到一半被取消：做到哪了、什么停不下来，写给取消它的调度员。"""
+async def unsettled(session: AsyncSession, row: WorkTask) -> list[str]:
+    """这件事下面还没了结的合并卡、发布卡：没人点的，和点过同意、平台正在做的。"""
+    rows = await session.scalars(
+        select(WorkTask)
+        .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
+        .order_by(WorkTask.id)
+    )
+    return [c.code for c in rows if progress.shipping(c) or _asks_ship(c.ask or {})]
+
+
+def _asks_ship(ask: dict[str, Any]) -> bool:
+    return bool(ask.get("merge") or ask.get("release"))
+
+
+async def asked(session: AsyncSession, row: WorkTask) -> bool:
+    """这件是不是一张合并卡、发布卡（答过、做完、收掉了的，和沿用上次同意没发卡的都算）。"""
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind.in_(("asked", "ship")),
+            or_(
+                WorkTaskEvent.agent_detail.has_key("merge"),
+                WorkTaskEvent.agent_detail.has_key("release"),
+            ),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def tell_dropped(
+    session: AsyncSession,
+    row: WorkTask,
+    waiting: dict[str, Any],
+    line: str,
+    actor_id: str | None,
+    base_url: str,
+) -> None:
+    """他点过同意、平台还没做完就随整件事取消了（`waiting` 是取消前的 waiting_on）：改掉他点的那张卡，
+    再私聊说一声，不然他以为已经合并、上线了。自己取消的不用告诉自己。"""
+    from coreman.core.work_tasks import cards, reach
+
+    if not base_url:
+        return
+    if waiting.get("ask_id"):
+        await cards.close_ask(session, row, str(waiting["ask_id"]), line, base_url, step="shipped")
+    raw = waiting.get("user_id")
+    user = await session.get(User, uuid.UUID(str(raw))) if raw else None
+    if user is None or user.status != "active" or str(user.id) == actor_id:
+        return
+    pid = await feishu_user_id(session, user.id)
+    bot = await cards.sender(session, row, to=user.id) if pid else None
+    if bot is None:
+        return
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{row.id}:dropped:{waiting.get('ask_id') or ''}",
+        target={"user_id": pid},
+        payload={
+            "card": cards.result_card(row, line, base_url),
+            **reach.mark([row], user.id, tell=False),
+        },
+    )
+
+
+def dropped(row: WorkTask, *, brief: bool = False) -> str:
+    """平台做到一半被取消：做到哪了、什么停不下来，写给取消它的调度员。`brief`：只写停不下来的和
+    没做的，不带链接（经过里一行放不下全部）。"""
     waiting = _state(row.waiting_on)
-    lines, steps, memo = list(waiting.get("lines") or []), waiting["steps"], waiting["memo"]
+    steps, memo = waiting["steps"], waiting["memo"]
+    lines = [] if brief else list(waiting.get("lines") or [])
     if steps[0]["do"] == "release" and (memo.get("run") or memo.get("tried") or memo.get("mcp")):
         env, url = steps[0]["card"].get("env"), memo.get("run_url")
         name = f"{steps[0]['name']} " if steps[0].get("name") else ""
         lines.append(
             f"{name}发到 {env} 的发布已经触发，取消不了，会自己跑完"
-            + (f"（{url}）" if url else "")
+            + (f"（{url}）" if url and not brief else "")
             + "，平台不再跟"
         )
         steps = steps[1:]

@@ -229,7 +229,11 @@ async def resume_parent(
     if parent is None or parent.assignee_bot_id is None:
         return
     codes = list((parent.waiting_on or {}).get("codes") or [])
-    if child is not None and child.code not in codes and _lead_misses(parent):
+    if (
+        child is not None
+        and child.code not in codes
+        and (_lead_misses(parent) or await _ship_missed(session, parent, child))
+    ):
         # 牵头的调度员没在等这件：它这一轮正在做或刚排上（例如被群里的话叫醒，发了确认卡，
         # 人马上就点了），那一轮看不到结果；它收尾时 wait_for 只等还没结果的，这个结果就再
         # 没人交回。和人在这时补的话一样，单独排一轮交给它。
@@ -297,6 +301,23 @@ def _lead_misses(parent: WorkTask) -> bool:
     """牵头的调度员此刻不会自己看到新结果：正在做、刚排上，或在等别的子任务。"""
     return execute.busy_lead(parent) or (
         is_lead(parent) and parent.parent_id is None and waiting_for_children(parent)
+    )
+
+
+async def _ship_missed(session: AsyncSession, parent: WorkTask, child: WorkTask) -> bool:
+    """直接派给员工的事：它问的合并、发布有了结果，它这一轮还在跑、刚排上，或在等别的子任务：
+    也看不到，同样单独排一轮交给它。没有调度员巡检兜底，不交这个结果就再没人知道。"""
+    from coreman.core.work_tasks import ship
+
+    waiting = (parent.waiting_on or {}).get("kind")
+    return (
+        parent.parent_id is None
+        and not is_lead(parent)
+        and (
+            parent.status == "in_progress"
+            or (parent.status == "waiting" and waiting in ("queue", "task"))
+        )
+        and await ship.asked(session, child)
     )
 
 

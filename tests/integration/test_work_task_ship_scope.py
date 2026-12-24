@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import httpx
 import pytest
 
 from coreman.core.db.models import RepoGate, WorkTask, WorkTaskEvent
@@ -13,7 +14,15 @@ from tests.fakes.github import HEAD, MERGED, TAG
 from tests.integration.test_work_task_carry import SAND_CARD, _again
 from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_ship import MERGE_CARD, _click
-from tests.integration.test_work_task_ship_github import PROD, SAND, Case, _case, _push
+from tests.integration.test_work_task_ship_github import (
+    PROD,
+    SAND,
+    Case,
+    _case,
+    _gateway_case,
+    _pause,
+    _push,
+)
 from tests.integration.test_work_task_ship_repos import (
     BOTH,
     WEB,
@@ -561,3 +570,61 @@ async def test_files_are_read_page_by_page():
         return [{"filename": name, "status": "modified"} for name in names]
 
     assert await merge_review.migrations(PR_9, get=get) == [SCHEMA]
+
+
+# ---- 停了一阵再接着发 ----
+
+
+async def test_scope_is_checked_again_after_a_pause_when_github_was_down(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """核对过、触发时断了网，接着整件事暂停：几天后继续，先重新核对再触发，不带上没同意上线的。"""
+    case = await _shipping(db_session, monkeypatch)
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    started = case.github.start
+
+    def lost(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        """连接断了，GitHub 没收到。"""
+        raise httpx.ReadTimeout("lost")
+
+    monkeypatch.setattr(case.github, "start", lost)
+    await case.tick()
+    assert question.waiting_on["memo"]["tried"] and question.waiting_on["memo"]["checked"]
+    monkeypatch.setattr(case.github, "start", started)
+    await _pause(case, True)
+    await case.tick(10)
+    await _other(case, card=LIVE, option="merge_ok")
+    _on_main(case, 5, 7)
+    await _pause(case, False)
+    await case.tick(3 * 86400)
+    assert question.status == "done" and "T-X5 只同意了合并" in await case.note()
+    assert len(case.github.sent("/dispatches")) == 1
+
+
+async def test_scope_is_checked_again_after_a_pause_before_the_gateway_releases(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """经发布服务发的一样：核对过、还没去调就暂停了，继续后重新核对。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    _platform_reads(monkeypatch, case)
+    _online(case)
+    _on_main(case)
+    question = await case.approve(SAND_CARD, "release_ok")
+    save = ship._save
+
+    async def pausing(session: Any, row: WorkTask, job: Any, *args: Any, **kwargs: Any) -> bool:
+        again = await save(session, row, job, *args, **kwargs)
+        if job.memo.get("mcp") and not case.gateway.calls:
+            case.row.status = "waiting"
+            case.row.waiting_on = {"kind": "paused", "human_text": "alice暂停了"}
+        return again
+
+    monkeypatch.setattr(ship, "_save", pausing)
+    await case.tick()
+    assert question.waiting_on["memo"]["checked"] and case.gateway.calls == []
+    monkeypatch.setattr(ship, "_save", save)
+    await _other(case, card=LIVE, option="merge_ok")
+    _on_main(case, 5)
+    await _pause(case, False)
+    await case.tick(3 * 86400)
+    assert case.gateway.calls == [] and "T-X5 只同意了合并" in question.summary
