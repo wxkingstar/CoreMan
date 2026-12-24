@@ -504,7 +504,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         who = found[0] if found else f"**{name_of(await session.get(User, owner))}**"
         text = clip(str(waiting.get("human_text") or "等你处理"), LINE_MAX)
         attn.append(f"wait:{text}")
-        need.append({"tag": "markdown", "content": f"{who} {text}（在群里回复就行）"})
+        # 写操作的确认卡只认点击，在群里回复不算。
+        how = "请在确认卡上点" if waiting.get("write_card") else "在群里回复就行"
+        need.append({"tag": "markdown", "content": f"{who} {text}（{how}）"})
     if root.status == "done":
         attn.append("done")
 

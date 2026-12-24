@@ -179,6 +179,9 @@ async def _waiting_tick(session: AsyncSession, active: set[tuple[str, str]]) -> 
         if root.ask or not progress.group_root(root) or root.dispatcher_bot_id is None:
             continue
         waiting = root.waiting_on or {}
+        if waiting.get("write_card"):
+            # 要点的是写操作的确认卡，它自己有提醒；「等你处理」点进去是没有按钮的进展卡。
+            continue
         raw = waiting.get("user_id") or root.principal_user_id
         to = uuid.UUID(str(raw)) if raw else None
         mid = await card_message_id(session, root)

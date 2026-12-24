@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
@@ -23,7 +23,18 @@ from coreman.core.bus import tasks as bus
 from coreman.core.chat import background_runs
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask
-from coreman.core.work_tasks import cards, cascade, delivery, flow, gate, reach, service, ship, view
+from coreman.core.work_tasks import (
+    aftercare,
+    cards,
+    cascade,
+    delivery,
+    flow,
+    gate,
+    reach,
+    service,
+    ship,
+    view,
+)
 from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, human_event, name_of
 
 CARD = "card"
@@ -84,6 +95,26 @@ def _ships(ask: dict[str, Any]) -> bool:
     return bool(ask.get("merge") or ask.get("release"))
 
 
+async def lock_below(session: AsyncSession, code: str) -> None:
+    """换卡、停掉下面的都会改子任务：先锁它们、再锁这件事（调用方接着锁），和点卡、子任务收尾一样
+    由下往上，正好有人在点同一张卡时不会互相等死。"""
+    top = await session.scalar(select(WorkTask.id).where(WorkTask.code == code))
+    if top is None:
+        return
+    # 子任务的 id 总比上级大。
+    root = select(func.coalesce(WorkTask.root_id, WorkTask.id)).where(WorkTask.id == top)
+    await session.execute(
+        select(WorkTask.id)
+        .where(
+            WorkTask.root_id == root.scalar_subquery(),
+            WorkTask.id > top,
+            WorkTask.status.in_(WORK_TASK_OPEN),
+        )
+        .order_by(WorkTask.id.desc())
+        .with_for_update()
+    )
+
+
 async def hand_over(
     session: AsyncSession,
     row: WorkTask,
@@ -97,8 +128,8 @@ async def hand_over(
     card: str = "",
     base_url: str = "",
 ) -> None:
-    """任务页、命令行上的「指派 / 转交」。调用方在外面收尾 `row`；换的是下面子任务的卡时，
-    那一件在这里收尾。
+    """任务页、命令行上的「指派 / 转交」。调用方先 `lock_below` 再锁 `row`，在外面收尾 `row`；
+    换的是下面子任务的卡时，那一件在这里收尾。
 
     `mode`：不给时，有待答的卡就只换点卡的人，没有就是整件事。`children`：整件事由他负责时，
     没结束的子任务停掉（stop）还是继续（keep）。`card`：有几张卡在等人时换哪张（任务编号）。
@@ -192,6 +223,9 @@ async def _pass_card(
             "to_user_id": str(person.id),
             "said": f"原来问的是{old}，{name_of(user)}换成请你来点" + (f"：{note}" if note else ""),
         }
+        if ask.get("auto_pass_at"):
+            # 到点没人回自动通过：从换到他手上重新算，不能按上一位的时间几分钟后就过了。
+            at.ask["auto_pass_at"] = (datetime.now(UTC) + aftercare.AUTO_PASS_AFTER).isoformat()
         if service.asks_him(at):
             at.assignee_user_id = person.id
         if ask.get("kind") == "review":

@@ -379,7 +379,8 @@ DESCRIPTIONS = {
         + "、".join(f"{key}={meaning}" for key, meaning in MUST.items())
         + "。都不是的先按你推荐的做，放进 settled。"
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
-        "开发类任务（你牵头的，或直接派给你的）请人验收用 acceptance=true：question 写验收什么，context 写要他看什么、"
+        "开发类任务（你牵头的，或直接派给你的）请人验收用 acceptance=true："
+        "question 写验收什么，context 写要他看什么、"
         "每条配链接（卡上整段展开），选项由平台定（「验收通过」，不通过的他写哪里不对）；"
         "to_user_id 不填时问需求负责人，谁报的问题就填谁；prs 写这张卡请他验的是哪几个 PR"
         "（链接，先用 record_stage 记过 pr_open），只开着一个时可以不写。他点通过平台自动记"

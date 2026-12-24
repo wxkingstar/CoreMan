@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,9 +11,22 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import InboundEvent, OutboxItem, Task, WorkTask
+from coreman.api.errors import ApiError
+from coreman.api.routers import work_tasks
+from coreman.core.db.models import InboundEvent, OutboxItem, Task, User, WorkTask
+from coreman.core.db.session import make_session_factory
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, flow, handover, nudges, progress, service, view
+from coreman.core.work_tasks import (
+    aftercare,
+    cards,
+    due,
+    flow,
+    handover,
+    nudges,
+    progress,
+    service,
+    view,
+)
 from coreman.runtime.worker import work_task_cards
 from tests.integration.test_work_task_approval import _answer, _child, _queued
 from tests.integration.test_work_task_group_create import BASE, _person
@@ -157,6 +172,91 @@ async def test_a_shipping_card_only_moves_within_the_list(db_session, monkeypatc
     question.ask = {k: v for k, v in question.ask.items() if k != "gate"}
     await db_session.commit()
     assert "没有登记放行名单" in await _refused(db_session, row, alice, alice)
+
+
+async def test_the_new_reviewer_gets_the_full_time_to_answer(db_session, monkeypatch):
+    """验收卡快到「没人回自动通过」时换了人：从换到他手上重新算。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    item = {"kind": "check", "to_id": str(bob.id), "to_name": "bob", "text": "看看配色"}
+    aftercare.to_check(row, item, "配色已上线")
+    soon = utcnow() + timedelta(minutes=2)
+    row.ask = {**row.ask, "auto_pass_at": soon.isoformat()}
+    await db_session.commit()
+    await _hand_over(db_session, row, alice, carol)
+    assert row.ask["to_user_id"] == str(carol.id)
+    assert await due.auto_pass(db_session, soon + timedelta(minutes=1), BASE) == 0
+    left = datetime.fromisoformat(row.ask["auto_pass_at"]) - utcnow()
+    assert left > aftercare.AUTO_PASS_AFTER - timedelta(minutes=5)
+    late = utcnow() + aftercare.AUTO_PASS_AFTER + timedelta(minutes=5)
+    assert await due.auto_pass(db_session, late, BASE) == 1
+
+
+@pytest.mark.parametrize("body", [{"mode": "card"}, {"mode": "whole", "children": "stop"}])
+async def test_passing_a_card_while_someone_clicks_it(
+    db_engine, db_session, monkeypatch, body: dict[str, str]
+):
+    """任务页上换人、停掉下面的，正好有人在点那张卡：一个做成、另一个照实说变了，不会互相等死。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    question = await _ask(db_session, row, lead, turn, bob)
+    await _use(db_session, row, lead, turn, "wait_for", {})
+    await _finish_runs(db_session, row)
+    await db_session.commit()
+    ids = (question.id, bob.id, question.ask["id"], question.ask["options"][0]["key"])
+    factory, holding = make_session_factory(db_engine), asyncio.Event()
+    real = flow.resume_parent
+
+    async def slowly(*args: Any, **kwargs: Any) -> Any:
+        # 点的人已经锁住了问题那一行，还没锁到上面的整件事。
+        holding.set()
+        await asyncio.sleep(0.3)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(flow, "resume_parent", slowly)
+
+    async def click() -> None:
+        question_id, person_id, ask_id, option = ids
+        async with factory() as session:
+            at = await session.get(WorkTask, question_id, with_for_update=True)
+            person = await session.get(User, person_id)
+            before = at.ask
+            await service.answer(session, at, person, ask_id=ask_id, option=option)
+            await flow.settle(
+                session,
+                at,
+                before_ask=before,
+                before_status="todo",
+                actor_id=person_id,
+                base_url=BASE,
+            )
+            await session.commit()
+
+    app = SimpleNamespace(state=SimpleNamespace(settings=SimpleNamespace(public_base_url=BASE)))
+    code, alice_id = row.code, alice.id
+    to = {"type": "human", "id": str(carol.id)}
+
+    async def assign() -> str:
+        await asyncio.wait_for(holding.wait(), 20)
+        async with factory() as session:
+            user = await session.get(User, alice_id)
+            args = work_tasks.AssignIn(assignee=to, **body)
+            try:
+                await work_tasks.assign_work_task(
+                    code, args, SimpleNamespace(app=app), user=user, session=session
+                )
+            except ApiError as exc:
+                return exc.message
+        return ""
+
+    _, said = await asyncio.gather(click(), assign())
+    await db_session.refresh(question)
+    await db_session.refresh(row)
+    assert question.status == "done"
+    if body["mode"] == "card":
+        assert "没有在等人点的卡" in said and row.assignee_bot_id == lead.id
+    else:
+        assert said == "" and row.assignee_user_id == carol.id
 
 
 # ---- 整件事由他负责 ---------------------------------------------------------------------------
