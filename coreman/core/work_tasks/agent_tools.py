@@ -132,6 +132,9 @@ ASKS_HIM = re.compile(
 DECIDED_FOR_HIM = re.compile(r"(不用|无需|不需要)你再?(选|定|确认)|(不用|无需)再?选|不问你")
 # 提问卡上显示的背景：太长的截断，全文在任务页。
 CONTEXT_SHOWN = 300
+# 关掉整件事时照抄的那句话最多多长；群里说的话按「名字：内容」记进经过，一条一段。
+QUOTE_MAX = 100
+SPEAKER = re.compile(r"^([^：\n]{1,40})：", re.M)
 LINE_MAX = 80
 LONG_MAX = 20000
 ARTIFACTS_MAX = 20
@@ -252,7 +255,9 @@ Feishu documents as a person (request_feishu_access):
 
 Other rules:
 - You cannot cancel this task itself, nor assign anyone a separate new task from here; people do
-  that on the task page. cancel_task only ends subtasks you gave out while leading, and
+  that on the task page. The one exception is close_task, for the dispatcher leading the task
+  when someone who owns it says to drop it. cancel_task only ends subtasks you gave out while
+  leading, and
   create_task only splits this task: when someone asks for another job on the side, put it in
   aftercare when you submit (in a subtask, in output).
 - Use update_task for milestones in long work or when your plan changes; write human_text only
@@ -452,6 +457,14 @@ DESCRIPTIONS = {
         "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
         "用于心跳断了、排队太久、方向不对或要换人做；取消后再派给别人或拆排障子任务。"
         "它下面还没结束的子任务会一并取消（在执行的先叫停），结果里的 cascaded 写了取消了哪些。"
+    ),
+    "close_task": (
+        "牵头时用：发起人、代表人、验收人或管理员说这件事整个不做了，就关掉它（记成已取消），"
+        "下面没结束的子任务一并取消。user_id 是说这句话的人，"
+        f"quote 照抄他的原话（≤{QUOTE_MAX} 字，平台会核对他在这件事里说过），"
+        f"reason ≤{LINE_MAX} 字写为什么不做了。只是先放一放、或只不做其中一步的不要用；"
+        "说得不清楚就先用 ask_human 问他要不要整个关掉。他还要解散群的，先用 dissolve_group "
+        "发确认卡再关：关掉之后这一轮不能再用这些工具。"
     ),
     "resolve_task": (
         "牵头时用：派给同事的子任务或问同事的问题，他没点卡片、用别的方式给了答复"
@@ -774,6 +787,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {"code": _STR, "reason": _STR},
         "required": ["code", "reason"],
+        "additionalProperties": False,
+    },
+    "close_task": {
+        "type": "object",
+        "properties": {"user_id": _STR, "quote": _STR, "reason": _STR},
+        "required": ["user_id", "quote", "reason"],
         "additionalProperties": False,
     },
     "resolve_task": {
@@ -2089,7 +2108,13 @@ async def restart_task(
     held = child.ask if task_service.holds(child) else None
     if held is not None and not note:
         raise Invalid(_held(child))
-    from coreman.core.work_tasks import patrol
+    from coreman.core.work_tasks import patrol, wakeups
+
+    if wakeups.waiting_node(child):
+        raise Invalid(
+            f"{child.code} 的{(child.waiting_on or {}).get('human_text')}，现在叫也做不了："
+            "不用重启；等不及要换一位员工做，才用 cancel_task 取消后另派"
+        )
 
     if await patrol._running(session, child):
         raise Invalid(f"{child.code} 正在跑，不用重启")
@@ -2185,6 +2210,94 @@ async def cancel_task(
     if done.closed:
         result["cascaded"] = done.line(f"{child.code} 已取消")
     return result
+
+
+async def _said(session: AsyncSession, row: WorkTask, user: User, quote: str) -> bool:
+    """他在这件事里说过这句话：群里说的、卡片和任务页上写的都算，按经过里的原话对。"""
+    wanted, name = "".join(quote.split()), name_of(user)
+    events = await session.scalars(
+        select(WorkTaskEvent)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(or_(WorkTask.id == row.id, WorkTask.root_id == row.id))
+    )
+    for event in events:
+        detail = event.agent_detail or {}
+        if event.actor_type == "human" and event.actor_id == str(user.id):
+            texts = [event.human_text, str(detail.get("text") or "")]
+        elif event.kind == "comment" and detail.get("note"):
+            # 群里的话由平台转进来，一条里可能有好几个人说的：只看他名下的那几段。
+            parts = SPEAKER.split(str(detail["note"]))
+            texts = [t for who, t in zip(parts[1::2], parts[2::2], strict=True) if who == name]
+        else:
+            continue
+        if any(wanted in "".join(text.split()) for text in texts):
+            return True
+    return False
+
+
+async def close_task(
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    *,
+    turn: Task | None,
+    base_url: str = "",
+) -> dict[str, Any]:
+    """能管这件事的人说不做了：牵头的调度员把整件事取消，不用他再去任务页点。"""
+    if not is_lead(row) or row.assignee_bot_id != me.id or row.parent_id is not None:
+        raise WorkTaskError(409, "只有牵头这件事的调度员能关掉它")
+    user = await session.get(User, _uuid(args.get("user_id"), "user_id"))
+    if user is None or user.status != "active":
+        raise Invalid("user_id 不存在或已停用")
+    if not task_service.can_manage(row, user):
+        raise Invalid(
+            f"{name_of(user)}说了不算：要发起人、代表人、验收人或管理员说不做了才能关，"
+            "用 ask_human 问代表人"
+        )
+    quote = _text(args, "quote", QUOTE_MAX, "原话")
+    reason = _text(args, "reason", LINE_MAX, "原因")
+    # 他正在直接和你说这件事（私聊、回复你的消息）：这一轮就是他说的话，经过里没有另记。
+    speaking = (
+        turn is not None and turn.user_id == user.id and "work_task_id" not in (turn.payload or {})
+    )
+    if not speaking and not await _said(session, row, user, quote):
+        raise Invalid(
+            f"经过里找不到{name_of(user)}说过这句话：quote 照抄他的原话；"
+            "他没说过整件事不做了，就用 ask_human 问他要不要关掉"
+        )
+    from coreman.core.work_tasks import flow
+
+    platform = [
+        f"{child.code}：{ship.dropped(child)}"
+        for child in await cascade.open_descendants(session, row)
+        if progress.shipping(child)
+    ]
+    before_ask, before_status = row.ask, row.status
+    row.status, row.ask, row.waiting_on, row.closed_at = "cancelled", None, None, task_now()
+    add_event(
+        session,
+        row,
+        kind="cancelled",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=clip(f"{name_of(user)}说「{quote}」，{me.name}关掉了这件事：{reason}", 200),
+        detail={"reason": reason, "by": str(user.id), "quote": quote},
+    )
+    await session.flush()
+    await flow.settle(
+        session,
+        row,
+        before_ask=before_ask,
+        before_status=before_status,
+        actor_id=user.id,
+        base_url=base_url,
+    )
+    return {
+        "ok": True,
+        "next": "已经关掉，没结束的子任务一并取消了：回复一句关掉了就结束这一轮，不要再派活、交付",
+        **({"platform": "；".join(platform)} if platform else {}),
+    }
 
 
 async def resolve_task(
@@ -2653,6 +2766,8 @@ async def invoke(
                     fixed = await resolve_task(session, row, me, args, base_url)
                 await progress.refresh(session, row, base_url=base_url)
                 return fixed
+            if name == "close_task":
+                return await close_task(session, row, me, args, turn=turn, base_url=base_url)
             if name in GROUP_TOOLS:
                 return await _manage(session, row, me, name, args, cipher)
             if name == "wait_for":

@@ -3,10 +3,11 @@
 一轮停下来常常不是因为事情本身，而是因为平台外面的条件：
 - 额度用完：停在「等额度」（`waiting_on.kind == "retry"`，带 `resume_at`），到点由巡检接着做；
   worker 收尾时先试自动切换，换成了就把时间提前（见 chat/capacity.py `_work_after_limit`）。
-- 连接运行时出错、到了一轮的总时限：同样停在「等额度」这一类，一分钟后在同一个会话里接着做；
-  每件事一小时最多自动接着做两次，再出错照旧停下等人。
-- 运行节点不可用、缺命令：照旧停下等人，另记下是哪台节点、当时的版本；节点心跳恢复或升级后
-  （6 小时内）自动接着做一次。
+- 连接运行时出错、被中断、节点满载、到了一轮的总时限：同样停在「等额度」这一类，一分钟后在
+  同一个会话里接着做；每件事一小时最多自动接着做两次，再出错照旧停下等人。
+- 员工所在的运行节点连不上（没有心跳）：停在「等额度」这一类（`reason == "offline"`），不算次数；
+  节点恢复、或员工换到别的节点后自动接着做，满 6 小时还没有就停下等人。
+- 缺命令：照旧停下等人，另记下是哪台节点、当时的版本；节点升级后（6 小时内）自动接着做一次。
 - 向人要凭证：停在等他填写凭证（`waiting_on.credential`）；他在表单或「我的凭证」里存了、
   换了这些凭证，就以他的身份接着做。
 - 等别人在审批系统里审批（`wait_for_approval`，`waiting_on.kind == "approval"`）：审批系统有了
@@ -68,8 +69,10 @@ QUOTA_FALLBACK = timedelta(minutes=30)
 QUOTA_MAX_WAIT = timedelta(days=8)
 # 重置时间按告示算出来后多等一会儿，免得卡在刚好重置的那一刻。
 QUOTA_MARGIN = timedelta(minutes=1)
-# 运行节点：这些错误码算节点不可用；节点恢复或升级要在停下之后这么久之内。
+# 运行节点满载、断开：节点还连得上时和连接出错一样，过一分钟接着做。
 RUNTIME_CODES = ("runtime_busy", "run_interrupted")
+# 节点连不上（或缺命令）：恢复、换机或升级要在停下之后这么久之内，过了就停下等人。
+OFFLINE = "offline"
 RUNTIME_WINDOW = timedelta(hours=6)
 ALIVE = timedelta(seconds=90)
 MISSING_COMMAND = re.compile(
@@ -447,6 +450,62 @@ async def _relay_of(session: AsyncSession, bot_id: uuid.UUID) -> RelayServer | N
     return await session.get(RelayServer, bot.relay_server_id)
 
 
+async def _node_of(session: AsyncSession, bot_id: uuid.UUID | None) -> RuntimeNode | None:
+    """员工现在用的运行节点（换过机器就是新的那台）；不是受管节点的返回 None。"""
+    relay = await _relay_of(session, bot_id) if bot_id else None
+    if relay is None or relay.runtime_node_id is None:
+        return None
+    return await session.get(RuntimeNode, relay.runtime_node_id)
+
+
+def _up(node: RuntimeNode, now: datetime) -> bool:
+    """节点此刻接得了活：启用着、没在排空、90 秒内有过心跳。"""
+    return bool(
+        node.is_active
+        and not node.draining
+        and node.heartbeat_at is not None
+        and now - aware_utc(node.heartbeat_at) <= ALIVE
+    )
+
+
+def waiting_node(row: WorkTask) -> bool:
+    """员工所在的运行节点连不上，停在这里等它恢复或换到别的节点。"""
+    return waiting_retry(row) and (row.waiting_on or {}).get("reason") == OFFLINE
+
+
+def _wait_node(
+    session: AsyncSession,
+    row: WorkTask,
+    node: RuntimeNode,
+    *,
+    failure: str,
+    error_code: str | None,
+    now: datetime,
+    chat_task_id: int | None = None,
+) -> None:
+    text = f"运行节点 {node.name} 暂时用不了，恢复或换到别的节点后自动接着做"
+    row.status, row.ask, row.closed_at = "waiting", None, None
+    row.waiting_on = {
+        "kind": RETRY,
+        "reason": OFFLINE,
+        "node_id": str(node.id),
+        "at": now.isoformat(),
+        "human_text": text,
+        "failure": failure[: service.STUCK_TEXT_MAX],
+        "error_code": error_code,
+    }
+    add_event(
+        session,
+        row,
+        kind=PARKED,
+        actor_type="system",
+        actor_id=None,
+        human_text=text,
+        detail={"reason": OFFLINE, "error_code": error_code, "node_id": str(node.id)},
+        chat_task_id=chat_task_id,
+    )
+
+
 async def park_failed(
     session: AsyncSession,
     row: WorkTask,
@@ -458,10 +517,24 @@ async def park_failed(
     chat_task_id: int,
     now: datetime,
 ) -> bool:
-    """这一轮因额度用完、连接出错或到总时限失败：停在等自动接着做，返回停了没有。
+    """这一轮因额度用完、连接出错、节点连不上或到总时限失败：停在等自动接着做，返回停了没有。
 
-    次数用完（额度一天 6 次，其余一小时 2 次）返回 False，照旧按失败停下等人。
+    次数用完（额度一天 6 次，其余一小时 2 次；节点连不上的不算次数）返回 False，照旧按失败
+    停下等人。
     """
+    broken = error_code in (*TRANSIENT_CODES, *RUNTIME_CODES)
+    node = await _node_of(session, bot_id) if broken else None
+    if node is not None and not _up(node, now):
+        _wait_node(
+            session,
+            row,
+            node,
+            failure=failure,
+            error_code=error_code,
+            now=now,
+            chat_task_id=chat_task_id,
+        )
+        return True
     if error_code == RATE_LIMITED_CODE:
         reason = "quota"
         if await _parked(session, row, ("quota",), now - QUOTA_WINDOW) >= MAX_QUOTA_RETRIES:
@@ -476,12 +549,15 @@ async def park_failed(
             source = "quota" if at is not None else "fallback"
         at = (at or now + QUOTA_FALLBACK) + (QUOTA_MARGIN if source != "fallback" else timedelta())
         text = f"额度用完，{shown(at)} 自动接着做"
-    elif error_code in TRANSIENT_CODES:
+    elif broken:
         reason = "relay"
         if await _parked(session, row, ("relay", "runtime"), now - RETRY_WINDOW) >= MAX_RETRIES:
             return False
         at, source = now + RETRY_DELAY, "delay"
-        label = "这一轮到了总时限" if error_code == "hard_ttl" else "这一轮连接运行时出错"
+        label = {
+            "hard_ttl": "这一轮到了总时限",
+            "runtime_busy": "运行节点满载，这一轮没排上",
+        }.get(str(error_code), "这一轮连接运行时出错")
         text = f"{label}，平台一分钟后自动接着做"
     else:
         return False
@@ -550,27 +626,16 @@ async def mark_runtime(
     row: WorkTask,
     *,
     bot_id: uuid.UUID,
-    error_code: str | None,
     now: datetime,
     chat_task_id: int | None = None,
 ) -> bool:
-    """这一轮因运行节点不可用、缺命令停下等人：记下节点和当时的版本，恢复或升级后自动接着做。"""
+    """这一轮因运行节点缺命令停下等人：记下节点和当时的版本，升级后自动接着做。"""
     waiting = row.waiting_on or {}
     if row.status != "waiting" or waiting.get("kind") != "human":
         return False
-    said = str(waiting.get("human_text") or "")
-    if error_code in RUNTIME_CODES:
-        cause = "offline"
-    elif MISSING_COMMAND.search(said):
-        cause = "command"
-    else:
+    if not MISSING_COMMAND.search(str(waiting.get("human_text") or "")):
         return False
-    relay = await _relay_of(session, bot_id)
-    node = (
-        await session.get(RuntimeNode, relay.runtime_node_id)
-        if relay and relay.runtime_node_id
-        else None
-    )
+    node = await _node_of(session, bot_id)
     if node is None:
         return False
     if await _parked(session, row, ("relay", "runtime"), now - RETRY_WINDOW) >= MAX_RETRIES:
@@ -579,27 +644,22 @@ async def mark_runtime(
         **waiting,
         "auto": {
             "on": "runtime",
-            "cause": cause,
+            "cause": "command",
             "node_id": str(node.id),
             "version": node.version,
             "at": now.isoformat(),
         },
     }
-    text = (
-        f"运行节点 {node.name} 升级后自动接着做"
-        if cause == "command"
-        else f"运行节点 {node.name} 恢复后自动接着做"
-    )
     add_event(
         session,
         row,
         kind=PARKED,
         actor_type="system",
         actor_id=None,
-        human_text=text,
+        human_text=f"运行节点 {node.name} 升级后自动接着做",
         detail={
             "reason": "runtime",
-            "cause": cause,
+            "cause": "command",
             "node_id": str(node.id),
             "version": node.version,
         },
@@ -802,19 +862,53 @@ async def _give_up(session: AsyncSession, row: WorkTask, reason: str, base_url: 
 
 
 def _node_ready(node: RuntimeNode | None, auto: dict[str, Any], now: datetime) -> bool:
-    if node is None or not node.is_active or node.heartbeat_at is None:
-        return False
-    beat = aware_utc(node.heartbeat_at)
-    if now - beat > ALIVE:
+    if node is None or not _up(node, now):
         return False
     if auto.get("cause") == "command":
         return node.version != auto.get("version")
-    # 节点不可用：停下之后又收到了心跳（多等一会儿，免得刚断就重试）。
-    return beat > datetime.fromisoformat(str(auto["at"])) + timedelta(minutes=1)
+    return _back(node, datetime.fromisoformat(str(auto["at"])))
+
+
+def _back(node: RuntimeNode, since: datetime) -> bool:
+    """停下之后又收到了心跳（多等一会儿，免得刚断就重试）。"""
+    beat = node.heartbeat_at
+    return beat is not None and aware_utc(beat) > since + timedelta(minutes=1)
+
+
+async def _on_offline(
+    session: AsyncSession, row: WorkTask, node: RuntimeNode | None, now: datetime, base_url: str
+) -> bool:
+    """停在等节点的：节点恢复、或员工换到了别的节点就接着做，返回接着做了没有。"""
+    waiting = row.waiting_on or {}
+    try:
+        since = datetime.fromisoformat(str(waiting.get("at")))
+    except ValueError:
+        since = now
+    moved = node is None or str(node.id) != waiting.get("node_id")
+    if node is not None and not (_up(node, now) and (moved or _back(node, since))):
+        if now - since > RUNTIME_WINDOW:
+            await _give_up(session, row, f"运行节点 {node.name} 一直没恢复", base_url)
+        return False
+    head = (
+        f"上一轮因运行节点用不了中断了，你已经换到{f'节点 {node.name} ' if node else '别的节点'}上"
+        if moved
+        else "上一轮因运行节点用不了中断了，节点现在恢复了"
+    )
+    if await _restart(
+        session,
+        row,
+        trigger="runtime",
+        note=f"{head}，平台自动接着做。" + NOTE_CONTINUE,
+        detail={"reason": OFFLINE, "node_id": str(node.id) if node else None},
+        quiet=await _interrupted_quietly(session, row),
+    ):
+        return True
+    await _give_up(session, row, "执行员工停用或开不了工", base_url)
+    return False
 
 
 async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
-    """到点的额度、中断接着做；运行节点恢复或升级的接着做。返回接着做了几件。"""
+    """到点的额度、中断接着做；运行节点恢复、换了或升级的接着做。返回接着做了几件。"""
     woke = 0
     due = list(
         await session.scalars(
@@ -832,11 +926,26 @@ async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
         if woke >= BATCH:
             break
         waiting = row.waiting_on or {}
+        node = await _node_of(session, row.assignee_bot_id)
+        if waiting_node(row):
+            woke += await _on_offline(session, row, node, now, base_url)
+            continue
         try:
             at = datetime.fromisoformat(str(waiting.get("resume_at")))
         except ValueError:
             at = now
         if at > now:
+            continue
+        if node is not None and not _up(node, now):
+            # 到点了节点却连不上：叫起来也是白跑一轮，改成等节点。
+            _wait_node(
+                session,
+                row,
+                node,
+                failure=str(waiting.get("failure") or ""),
+                error_code=waiting.get("error_code"),
+                now=now,
+            )
             continue
         if waiting.get("reason") == "quota":
             trigger, head = "quota", "上一轮因运行时额度用完中断，现在额度恢复了（或已换了账号）。"

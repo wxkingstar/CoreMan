@@ -55,6 +55,7 @@ from coreman.core.work_tasks import (
     flow,
     group_manage,
     merge_review,
+    patrol,
     progress,
     service,
     ship,
@@ -487,7 +488,8 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     elif is_lead(row):
         lines = [
             f"这一轮在做{label}（{row.title}）：{row.requester_name or owner}在任务平台上建了这件事"
-            f"并指派给你，{owner}在群里叫你开工，由你牵头。你是在替{owner}办事，"
+            f"并指派给你，{owner}{'在群里' if row.chat_id else ''}叫你开工，由你牵头。"
+            f"你是在替{owner}办事，"
             f"拆出去的子任务也按{owner}的权限做。",
         ]
         if row.summary:
@@ -641,6 +643,11 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "要人定的事用 ask_human；还有没结果的事就调用 wait_for；"
             "目标全部达成时用 submit_result 交付：result 写一句结论，把还要别人接着做的事写进 "
             "aftercare，结论和安排会显示在卡上并 @ 代表人，不用再另外通知他。"
+        )
+    elif ctx.task.payload.get("work_silent") and is_lead(row):
+        reply = (
+            "怎么回复：这一轮的回复不发给任何人。要人定的事用 ask_human；还有没结果的事就调用 "
+            "wait_for；目标全部达成时用 submit_result 交付，平台会告诉代表人。"
         )
     elif ctx.task.payload.get("work_silent"):
         reply = (
@@ -972,7 +979,7 @@ async def settle_background(session: AsyncSession, run: BackgroundRun, base_url:
         log_status=status,
         error_message=error,
         base_url=base_url,
-        # 节点中断按运行节点不可用记：节点恢复后自动接着做（见 wakeups）。
+        # 节点中断：节点恢复后自动接着做（见 wakeups）。
         error_code="run_interrupted" if state == "lost" else None,
     )
 
@@ -994,8 +1001,9 @@ async def _lead_continues(
     now: datetime,
     base_url: str,
 ) -> str | None:
-    """牵头的事这一轮没交付：还有没结束的子任务就接着等（有一件有结果就交回），没有就停在
-    进行中，巡检过一阵会叫醒它。"""
+    """牵头的事这一轮没交付：还有没结束的子任务就接着等（有一件有结果就交回）；没有就是
+    没安排下一步，马上再叫它一轮（见 patrol.nudge）。这一轮本身就是被叫起来的，不连着叫：
+    停在进行中，巡检过一阵再叫。"""
     open_codes = list(
         await session.scalars(
             select(WorkTask.code)
@@ -1013,6 +1021,8 @@ async def _lead_continues(
     if run is not None:
         run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
     await session.flush()
+    if not open_codes and run is not None and run.trigger != patrol.KIND:
+        await patrol.nudge(session, row)
     await flow.settle(
         session,
         row,
@@ -1070,11 +1080,10 @@ async def _lead_to_release(
     """把交回了 PR 的事转给调度员牵头，按开发类推到上线（没上线不能交付，见 delivery）。
 
     `origin` 是调度员派出来的那件事：就是这件事本身，或安排它接着做的那件（见
-    `aftercare.led_origin`），后者的调度员、群和负责人带到这件事上。
-    交不过去（群解散了、调度员停用、代表人用不了它等）返回 False，由调用方停下等代表人。
+    `aftercare.led_origin`），后者的调度员、群和负责人带到这件事上；没有群（在私聊里派的、
+    群解散了）时要人定的事由卡片私聊发给他。
+    交不过去（调度员停用、代表人用不了它等）返回 False，由调用方停下等代表人。
     """
-    if not origin.chat_id:
-        return False
     lead = await session.get(Bot, origin.dispatcher_bot_id)
     if lead is None or not lead.enabled:
         return False
@@ -1123,7 +1132,7 @@ async def _lead_to_release(
                 trigger="handoff",
                 triggered_by={"bot": name},
                 note=note,
-                silent=progress.group_root(row),
+                silent=True,
             )
     except WorkTaskError:
         # 回滚后这件事改过的字段已过期，重新读出来给调用方接着用。
@@ -1320,7 +1329,8 @@ async def _settle_turn(
     if not missing and (found := _MISSING.match(first)):
         missing = found.group(1).strip()
     if submitted is None and reported is None and log_status not in ("success", "ask_user"):
-        # 额度用完、连接出错、到了总时限：不是事情本身做不下去，停下等平台自动接着做。
+        # 额度用完、连接出错、节点连不上、到了总时限：不是事情本身做不下去，停下等平台自动
+        # 接着做。
         failure = (first or error_message or log_status)[:SUMMARY_LIMIT]
         if await wakeups.park_failed(
             session,
@@ -1501,10 +1511,8 @@ async def _settle_turn(
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)
         service.stuck(row, reason, handler=None, candidates=[])
     if outcome == "failed":
-        # 运行节点不可用、缺命令：照旧停下等人，节点恢复或升级后平台自动接着做。
-        await wakeups.mark_runtime(
-            session, row, bot_id=bot_id, error_code=error_code, now=now, chat_task_id=chat_task_id
-        )
+        # 运行节点缺命令：照旧停下等人，节点升级后平台自动接着做。
+        await wakeups.mark_runtime(session, row, bot_id=bot_id, now=now, chat_task_id=chat_task_id)
     if run is not None:
         status = "confirm" if outcome == "input" else outcome
         run.status, run.outcome, run.ended_at = status, text, now

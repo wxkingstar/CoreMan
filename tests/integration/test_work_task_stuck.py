@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from sqlalchemy import select
 
 from coreman.core.db.models import (
     OutboxItem,
+    RuntimeNode,
     Task,
     User,
     UserIdentity,
     UserReached,
     WorkTask,
 )
+from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import agent_tools, execute, service
 from tests.integration.test_work_task_execution import _run
 from tests.integration.worker_helpers import seed_bot
@@ -28,8 +32,11 @@ async def _person(db_session, bot, name: str, pid: str) -> User:
 
 async def _started(db_session):
     """调度员那样自动交出去的任务（不是人派、等人叫开工的），已经排了一轮。"""
-    bot, _, _ = await seed_bot(db_session)
+    bot, relay, _ = await seed_bot(db_session)
     bot.platform = "feishu"
+    # 用例会把时间往后拨：节点一直在线。
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    node.heartbeat_at = utcnow() + timedelta(days=30)
     alice = await _person(db_session, bot, "alice", "ou_a")
     bob = await _person(db_session, bot, "bob", "ou_b")
     carol = await _person(db_session, bot, "carol", "ou_c")
