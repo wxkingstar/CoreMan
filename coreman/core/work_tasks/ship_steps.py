@@ -710,7 +710,9 @@ async def going_live(get: Reader, card: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(back, dict):
             return {"online_unknown": "读不到线上版本之后的改动"}
         out["rolled_back_prs"], gone, seen = _merged_prs(repo, back)
-        others, whole = [*others, *gone], whole and seen
+        out["rolled_back_commits"], whole = int(back.get("total_commits") or 0), whole and seen
+        if out["rolled_back_prs"]:
+            others = [*others, *gone]
     return {**out, "prs": prs, "other_commits": others, "incomplete": not whole}
 
 

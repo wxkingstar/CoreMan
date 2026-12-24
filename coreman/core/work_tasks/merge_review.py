@@ -546,7 +546,8 @@ async def approval(
 async def check_head(
     merge: dict[str, Any], *, pr: PullRequest | None = None, get: Reader | None = None
 ) -> str | None:
-    """确认之后 PR 有没有要重新评审的新提交：有就返回一句原因，没有或读不到返回 None。
+    """确认之后 PR 有没有改目标分支、有没有要重新评审的新提交：有就返回一句原因，没有或读不到
+    返回 None。
 
     之后只同步了主干、只改了测试的，确认照样算数（见 `delta`）。`pr` 是刚读到的 PR，不给就现读。
     """
@@ -555,7 +556,12 @@ async def check_head(
     # 发卡时没读到 PR 的，卡上没有提交：按报告评审的那个提交核对（轻量通道直接比 diff）。
     seen = str(merge.get("head") or "") or report
     light = bool(merge.get("light"))
-    if pr is None or pr.merged or not (seen or light):
+    if pr is None or pr.merged:
+        return None
+    into = str(merge.get("into") or pr.default)
+    if into and pr.base != into:
+        return f"PR 的目标分支改成了 {pr.base}（确认时是 {into}）：看过再重新问"
+    if not (seen or light):
         return None
     if seen and pr.head.startswith(seen):
         return None

@@ -302,4 +302,6 @@ def _note(plan: dict[str, Any], merging: bool) -> str:
     note = f"卡上已列出{besides}一起上线的 {plan.get('count', 0)} 个 PR"
     if plan.get("rolled_back_count"):
         note += f"；要发的比线上旧，会撤下 {plan['rolled_back_count']} 个 PR，卡上已标明是回滚"
+    if gone := plan.get("rolled_back_commits"):
+        note += f"；会撤下线上已有的 {gone} 个提交（查不到对应的 PR），卡上已标明"
     return note

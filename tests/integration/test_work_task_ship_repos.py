@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -47,8 +48,12 @@ from tests.integration.test_work_task_ship_github import (
     NO_GRANT,
     PROD,
     SAND,
+    SHIP_KEY,
     Case,
+    _agreed,
     _case,
+    _config,
+    _gateway_case,
     _push,
     _reader,
     _stages,
@@ -432,7 +437,7 @@ async def test_without_his_token_the_gateway_merges_each(
     done = mcp_client.ToolResult(True, "merged")
     case, web = await _repos(db_session, monkeypatch, [], token=None, reply=done, kind="internal")
 
-    async def call(url, token, name, arguments, *, http=None):
+    async def call(url, token, name, arguments, **_):
         case.gateway.calls.append(arguments)
         case.github.at(f"https://github.com/o/{arguments['repo']}/pull/7")._merge()
         return done
@@ -458,6 +463,50 @@ async def test_without_his_token_the_gateway_merges_each(
     assert question.status == "done" and web.pr["merged"]
 
 
+async def test_one_click_covers_every_repo_at_the_gateway(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """两个仓库点一次同意：合并、发布四次调用都带着他点过的同意，各写明是哪个仓库、哪个 PR。"""
+    done = mcp_client.ToolResult(True, "done", {"executed": True})
+    case, web = await _repos(
+        db_session, monkeypatch, [SAND], token=None, reply=done, kind="internal"
+    )
+    _config(monkeypatch, replace(CONFIG, key=SHIP_KEY))
+    web.pr["head"] = {"sha": NEXT}
+
+    async def call(url, token, name, arguments, **kwargs):
+        if name == CONFIG.merge_tool:
+            case.github.at(f"https://github.com/o/{arguments['repo']}/pull/7")._merge()
+        return await case.gateway.call(url, token, name, arguments, **kwargs)
+
+    monkeypatch.setattr(mcp_client, "call_tool", call)
+    both = {**MERGE_CARD, "more": [{**WEB_ITEM, "report_commit": NEXT}]}
+    question = await case.approve(both, "ship_ok")
+    await case.tick()
+    said = _agreed(case.gateway)
+    assert {(one["task"], one["at"]) for one in said if one} == {(question.code, said[0]["at"])}
+    merged = [(one["repo"], one["number"], one["head"], one["base"]) for one in said[:2]]
+    assert merged == [("o/r", 7, HEAD, "main"), ("o/web", 7, NEXT, "main")]
+    released = [(one["repo"], one["env"], one["rollback"]) for one in said[2:]]
+    assert released == [("o/r", "sand", False), ("o/web", "sand", False)]
+
+
+async def test_merge_card_that_shows_a_rollback_agrees_to_it(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """合并卡上写明了发出去会撤下线上已有的提交，他点了「合并并上线」：发布时写明他同意回滚。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    question = await case.ask(MERGE_CARD)
+    merge = question.ask["merge"]
+    release = {**merge["release"], "plan": ship.plan_of({"rolled_back_commits": 2})}
+    question.ask = {**question.ask, "merge": {**merge, "release": release}}
+    assert "会撤下线上已有的 2 个提交" in str(cards.ask_elements(question, question.ask))
+    await _click(db_session, question, case.bob, "ship_ok", "feishu")
+    await case.tick()
+    said = _agreed(case.gateway)[-1]
+    assert said is not None and (said["action"], said["rollback"]) == ("release", True)
+
+
 async def test_declining_one_of_them_needs_a_new_card_for_the_rest(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -466,7 +515,7 @@ async def test_declining_one_of_them_needs_a_new_card_for_the_rest(
         db_session, monkeypatch, [SAND], token=None, reply=DECLINED, kind="internal"
     )
 
-    async def call(url, token, name, arguments, *, http=None):
+    async def call(url, token, name, arguments, **_):
         case.gateway.calls.append(arguments)
         if arguments["repo"] == "web":
             return DECLINED

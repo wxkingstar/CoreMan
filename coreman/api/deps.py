@@ -82,6 +82,11 @@ def via_cli(request: Request) -> bool:
     return login is not None and login.auth_method == "cli"
 
 
+def on_page(request: Request) -> bool:
+    """本次请求是不是本人在管理台页面上发的：命令行、OAuth 令牌、机器人令牌都可能在 Agent 手里。"""
+    return not via_bot_token(request) and not via_cli(request)
+
+
 async def oauth_user(request: Request, session: AsyncSession, token: str) -> User:
     """`Authorization: Bearer cmo_…` 认人：必须带 `api` scope，不从浏览器页面发起。"""
     from coreman.core.oauth import server

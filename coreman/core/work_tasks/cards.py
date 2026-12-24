@@ -648,16 +648,19 @@ def plan_text(plan: dict[str, Any], *, besides: bool = False, shown: int = PLAN_
         span = f"（线上 `{plan['online']}` → `{plan['target']}`）"
     count, others = int(plan.get("count") or 0), int(plan.get("others_count") or 0)
     back = int(plan.get("rolled_back_count") or 0)
+    gone = plan.get("rolled_back_commits")
     lines: list[str] = []
+    if gone:
+        lines.append(f"**注意：会撤下线上已有的 {gone} 个提交**{span}，查不到对应的 PR")
     if back:
         what = "线上有的、要发的版本里没有" if count or others else "这是回滚"
         lines.append(f"**注意：{what}**{span}，会撤下 {back} 个 PR：")
         lines += _pr_lines((plan.get("rolled_back") or [])[:shown], back)
     if count:
         what = "除了这次的改动，还会" if besides else "这次会"
-        lines.append(f"**{what}一起上线 {count} 个 PR**{'' if back else span}：")
+        lines.append(f"**{what}一起上线 {count} 个 PR**{'' if back or gone else span}：")
         lines += _pr_lines((plan.get("prs") or [])[:shown], count)
-    elif not back and not others:
+    elif not back and not others and not gone:
         lines.append(
             "除了这次的改动，没有别的一起上线"
             if besides

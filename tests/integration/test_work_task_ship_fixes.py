@@ -248,7 +248,7 @@ async def test_the_gateway_waits_for_github_to_look_at_the_next_one(
     case, web = await _fixes(db_session, monkeypatch, [], options)
     second = web.more[8]
 
-    async def call(url, token, name, arguments, *, http=None):
+    async def call(url, token, name, arguments, *, http=None, headers=None):
         case.gateway.calls.append(arguments["number"])
         if arguments["number"] == 7:
             web._merge()
