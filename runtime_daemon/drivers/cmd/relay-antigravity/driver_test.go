@@ -547,8 +547,10 @@ func TestImagesGoAsNativeBlocksAndFilesAsPaths(t *testing.T) {
 	if !strings.HasPrefix(text, "what is this") || !strings.Contains(text, "[Image file: "+filepath.Join(work, ".relay_uploads", "s1")) {
 		t.Fatalf("text=%q", text)
 	}
-	if _, err := os.Stat(filepath.Join(work, ".relay_uploads", "s1")); !os.IsNotExist(err) {
-		t.Fatal("staged uploads are removed after the turn")
+	// A later turn without attachments still finds the original.
+	post(t, map[string]any{"stream": true, "session_id": "s1", "working_dir": work, "messages": user("start over from the original")})
+	if files, _ := filepath.Glob(filepath.Join(work, ".relay_uploads", "s1", "*.png")); len(files) != 1 {
+		t.Fatalf("staged uploads = %v, want the image kept for later turns", files)
 	}
 }
 

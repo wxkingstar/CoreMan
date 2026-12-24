@@ -237,6 +237,26 @@ async def test_node_that_will_not_take_the_call_keeps_its_reason(reason: str, qu
     assert caught.value.unavailable == reason
 
 
+@pytest.mark.parametrize("locale", ["zh", "ja"])
+async def test_expiring_login_is_named_instead_of_a_connection_error(locale: str) -> None:
+    body = {"error": {"code": "credential_expiring", "message": "说明"}}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(503, json=body)),
+        base_url="http://fake",
+    ) as http:
+        client = RelayClient("http://fake", http=http)
+        with pytest.raises(RelayError) as caught:
+            [
+                e
+                async for e in client.chat_stream(
+                    ChatRequest("m", "s", "u", "/tmp", "s", "claude"), total_timeout=5
+                )
+            ]
+    verdict = _classify("", Outcome(error=caught.value), locale=locale)
+    assert verdict.final_text == msg("credential_expiring", locale, relay="test")
+    assert verdict.error_code == "RelayError"
+
+
 @pytest.mark.parametrize(
     "failure",
     [httpx.Response(503, text="upstream down"), httpx.Response(500, text=NODE_OFFLINE)],

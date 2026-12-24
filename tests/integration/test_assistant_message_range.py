@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from coreman.core.assistants import message_range
 from coreman.core.db.models import FeishuPersonalGrant, OutboxItem
 from coreman.core.db.session import make_session_factory
+from coreman.core.feishu_open import webpage
 from coreman.core.feishu_personal import permissions, revocation
 from coreman.core.feishu_personal import service as personal
 from coreman.core.timeutils import utcnow
@@ -110,6 +111,7 @@ async def test_group_only_reauthorizes_without_direct_chats_and_the_watch_finish
     assert [tokens["access_token"] for tokens in revoked] == [who.token]
     card = await db_session.scalar(select(OutboxItem).where(OutboxItem.bot_id == who.bot.id))
     assert card is not None and card.target == {"chat_id": who.chat_id}
+    assert webpage(url) in str(card.payload["card"])
     factory = make_session_factory(db_engine)
     # 本人还没点授权：这一轮只查授权，不轮询、不算失败。
     pending = personal._http

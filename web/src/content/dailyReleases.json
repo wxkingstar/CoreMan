@@ -1,5 +1,171 @@
 [
   {
+    "date": "2026-12-23",
+    "title": "点了「同意」就由 AI 员工接着做 等 20 项更新",
+    "items": [
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "系统提示词去重，牵头规则只发一次，统一互相矛盾的说法",
+        "prs": [
+          806
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "点了「同意」就由 AI 员工接着做",
+        "prs": [
+          819
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "sweep staging directories left by interrupted switches",
+        "prs": [
+          820
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "重启后等拿到平台的探测模型再做定时健康检查",
+        "prs": [
+          821
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "任务的占位会话不再记成本人的私聊",
+        "prs": [
+          822
+        ]
+      },
+      {
+        "type": "new",
+        "area": "runtime",
+        "text": "keep files and session state out of working directories",
+        "prs": [
+          824
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "运行时告警写明原因，短暂异常不再通知",
+        "prs": [
+          825
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "驱动活着不再把模型探活失败的运行时标成健康",
+        "prs": [
+          826
+        ]
+      },
+      {
+        "type": "new",
+        "area": "systems",
+        "text": "业务系统契约支持「任一权限码即可」（x-permission-any）",
+        "prs": [
+          827
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "OpenCode 节点按登录的套餐上报模型并选检查模型",
+        "prs": [
+          828
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "upload large files in small blocks on slow networks",
+        "prs": [
+          829
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "feishu",
+        "text": "飞书授权失效后可以按现在的范围重新授权",
+        "prs": [
+          831
+        ]
+      },
+      {
+        "type": "new",
+        "area": "runtime",
+        "text": "新版本提前准备好，空闲时再切换",
+        "prs": [
+          832
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "给我的建议——本人看自己怎么用 AI 员工、哪里可以改",
+        "prs": [
+          833
+        ]
+      },
+      {
+        "type": "new",
+        "area": "runtime",
+        "text": "切换由节点自己在后台等空闲，最多三天",
+        "prs": [
+          835
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "每日进展改成只发给被卡住的人的私聊汇总",
+        "prs": [
+          836
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "给我的建议改版——重点放前面，原话和改法对照着看",
+        "prs": [
+          837
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "AI 员工页加快捷入口，使用统计加 7/30/90 天并跟随顶栏时区",
+        "prs": [
+          838
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "排行前三名加奖牌，四个列表适配手机，筛选区可折叠",
+        "prs": [
+          840
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "手机上四个列表改成紧凑的两到三行",
+        "prs": [
+          841
+        ]
+      }
+    ]
+  },
+  {
     "date": "2026-12-22",
     "title": "一轮长时间没动静时主动提醒，追问时更新排队卡片 等 18 项更新",
     "items": [

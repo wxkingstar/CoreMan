@@ -11,6 +11,7 @@ from sqlalchemy import select
 from coreman.core.bus import tasks
 from coreman.core.bus.tasks import NewTask
 from coreman.core.db.models import FeishuPersonalGrant, InboundEvent, OutboxItem
+from coreman.core.feishu_open import webpage
 from coreman.core.feishu_personal import permissions, policy, service
 from coreman.runtime.worker.card_actions import CardActionHandler
 from coreman.runtime.worker.chat.personal import intercept
@@ -165,7 +166,11 @@ async def test_personal_card_binds_verified_owner_and_current_selection(
             await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "card_update"))
         ).one()
         assert update.target["message_id"] == "om_card"
-        assert update.payload["card"]["body"]["elements"][1]["text"]["content"] == "前往飞书授权"
+        button = update.payload["card"]["body"]["elements"][1]
+        assert button["text"]["content"] == "前往飞书授权"
+        assert button["behaviors"] == [
+            {"type": "open_url", "default_url": webpage("https://accounts.feishu.cn/verify")}
+        ]
     # A card callback can never become a personal-data tool capability.
     with pytest.raises(ValueError, match="private_human_task_required"):
         await policy.task_scope(db_session, click.id, str(user.id))
