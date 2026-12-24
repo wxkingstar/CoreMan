@@ -769,11 +769,11 @@ onMounted(async () => {
 .backend-codex { background: rgb(16 163 127 / 12%); color: #0b7a5f; }
 .backend-opencode { background: #27272a; color: #fafafa; }
 .backend-opencode img { filter: invert(1); }
-:global(html.dark) .backend-antigravity { color: #7ea6ff; }
-:global(html.dark) .backend-codex { color: #3fcf9f; }
-:global(html.dark) .backend-codex img { filter: invert(1); }
-:global(html.dark) .backend-opencode { background: #e4e4e7; color: #18181b; }
-:global(html.dark) .backend-opencode img { filter: none; }
+:global(html.dark .backend-antigravity) { color: #7ea6ff; }
+:global(html.dark .backend-codex) { color: #3fcf9f; }
+:global(html.dark .backend-codex img) { filter: invert(1); }
+:global(html.dark .backend-opencode) { background: #e4e4e7; color: #18181b; }
+:global(html.dark .backend-opencode img) { filter: none; }
 /* 手机：名称、任务、开关一行；运行时与模型左右并排；团队、创建者与操作一行。 */
 @media (max-width: 767px) {
   .cm-page-intro { display: none; }
