@@ -9,7 +9,7 @@
   people；轻量通道看 diff 变没变）。评审报告、需求方验收照常要管到当前提交。上次选了「只合并」的，
   沿用时也只合并。
 - 发布：同一个仓库、同一个环境，要发的是同一个版本（没指定版本的，是同一次合并），一起上线的改动
-  没有变多。各个环境各算各的：同意发 sand 不能用来发 prod。
+  没有变多，也不会变成回滚。各个环境各算各的：同意发 sand 不能用来发 prod。
 - 他现在还在职、还能放行，平台能替他做；同一次同意最多沿用 `CARRY_MAX` 次，再做不成就请他看看。
 
 他在群里说过先不合、先不发的平台看不出来：调度员带 `recheck` 照常发卡。
@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from typing import Any
 
@@ -47,6 +47,8 @@ class Given:
     pr_url: str
     # 从那以后有什么变化，写进经过。
     since: str = ""
+    # 那次是在哪张卡上、什么时候、从哪里点的（见 `ship.queue`）。
+    agreed: dict[str, str] = field(default_factory=dict)
 
 
 async def find(session: AsyncSession, root: WorkTask, ask: dict[str, Any]) -> Given | None:
@@ -131,7 +133,12 @@ async def _last(
             if user is None:
                 return None
             pr_url = str((detail.get("merge") or {}).get("pr_url") or "")
-            return Given(event.id, code, user, str(detail["chosen"]), card, pr_url)
+            clicked = {
+                "code": code,
+                "at": event.created_at.isoformat(),
+                "channel": str(detail.get("channel") or ""),
+            }
+            return Given(event.id, code, user, str(detail["chosen"]), card, pr_url, agreed=clicked)
     return None
 
 
@@ -139,6 +146,8 @@ async def _same_change(old: dict[str, Any], card: dict[str, Any]) -> str:
     """他同意之后这个 PR 没有要他再看的变化：返回写进经过的一句；有、或看不出来返回空。"""
     if bool(old.get("light")) != bool(card.get("light")):
         return ""
+    if old.get("into") != card.get("into"):
+        return ""  # 改了目标分支
     # 一起同意发布的，合并后要发的还得是那个环境。
     if (old.get("release") or {}).get("env") != (card.get("release") or {}).get("env"):
         return ""
@@ -169,6 +178,8 @@ def _same_release(root: WorkTask, repo: str, given: Given, card: dict[str, Any])
         )
         if not same:
             return False
+    if "rolled_back" in (card.get("plan") or {}):
+        return False  # 现在发是回滚：每次都请他看过再定
     seen = _scope(old.get("plan"))
     if seen is None:
         return True  # 他同意时就没列出来
@@ -193,7 +204,7 @@ async def proceed(
     row.ask, row.assignee_user_id = None, given.user.id
     row.summary = f"沿用 {given.code} 的同意"
     await ship.approve(session, root, given.user, ask, action, carried=basis)
-    doing = ship.queue(row, given.user, action, {**ask, "id": None}, given.option)
+    doing = ship.queue(row, given.user, action, {**ask, "id": None}, given.option, given.agreed)
     add_event(
         session,
         row,

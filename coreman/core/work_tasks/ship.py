@@ -10,7 +10,8 @@
    每一步怎么做见 `ship_steps`。重新问时没有要他再看的变化，就沿用上次的同意接着做（见 `carry`）。
 3. 身份：优先用点的人自己存的 GitHub 令牌（个人凭证 `GITHUB_PERSONAL_TOKEN`）；没有、或没有权限时，
    部署方配了已登记的 MCP 系统（`WORK_TASK_SHIP_SYSTEM`，token_delivery=mcp）就按点的人签发
-   它的令牌、调它的合并、发布工具；都不行就私信请他填一份令牌，填好接着做。内部系统
+   它的令牌、调它的合并、发布工具，并带上他本人点过同意的证明（`ship_proof`），不用他到那边再
+   确认；都不行就私信请他填一份令牌，填好接着做。内部系统
    （`repo_gates.kind = internal`）的放行人是系统负责人，多半没有 GitHub 账号：不请他填，
    写明 MCP 系统为什么没做成，交回调度员去给他开权限。
 4. 做完或做不成：结果写进问题子任务的结果和经过，卡片改成结果，子任务完成，平台照常交回
@@ -54,6 +55,7 @@ from coreman.core.work_tasks import (
     github_person,
     merge_review,
     progress,
+    ship_proof,
     ship_steps,
 )
 from coreman.core.work_tasks.github_person import Person, Refused, Unavailable
@@ -89,6 +91,9 @@ NOT_RUN = re.compile(r"确认|结果未知|上限|暂停")
 # 他本人在发布服务那边拒绝了；括号里是确认单和他写的原因。
 DECLINED = re.compile(r"拒绝了这次操作(?:（(.*)）)?")
 
+# 本人看着卡片点的同意。命令行和令牌（api）可能在 Agent 手里，在 GitHub 上批准的没看过卡片。
+ON_CARD = ("web", "feishu")
+
 # 一次 tick 最多看这么多件；同一次认领里最多连着走这么多步。
 ROWS_MAX = 200
 ROUNDS_MAX = 20
@@ -117,6 +122,8 @@ WAITS = ("head_at", "quiet_at", "unknown_at", "run_at", "confirm_at")
 @dataclass(frozen=True)
 class Config:
     system: str = ""
+    # 和那个系统共用的密钥，签本人点过的同意（见 `ship_proof`）。
+    key: str = field(default="", repr=False)
     merge_tool: str = ""
     merge_args: str = ""
     release_tool: str = ""
@@ -153,6 +160,7 @@ def config() -> Config:
         return Config()
     return Config(
         system=s.work_task_ship_system.strip(),
+        key=s.work_task_ship_key.get_secret_value() if s.work_task_ship_key else "",
         merge_tool=s.work_task_merge_tool.strip(),
         merge_args=s.work_task_merge_args,
         release_tool=s.work_task_release_tool.strip(),
@@ -346,6 +354,10 @@ def plan_of(data: dict[str, Any]) -> dict[str, Any]:
     if back:
         plan["rolled_back"] = back[:PLAN_PRS_MAX]
         plan["rolled_back_count"] = len(back)
+    elif gone := data.get("rolled_back_commits"):
+        # 会撤下的提交没有对应的 PR：列不出来，也要写明是回滚。
+        plan["rolled_back"] = []
+        plan["unknown"] = f"这是回滚，会撤下线上已有的 {gone} 个提交（查不到对应的 PR）"
     if online := _version(data.get("online")):
         plan["online"] = online
     if target := _version(data.get("target")):
@@ -662,8 +674,18 @@ def manual_note(ask: dict[str, Any], option: str) -> str:
     )
 
 
-def queue(row: WorkTask, user: User, action: str, ask: dict[str, Any], option: str) -> str:
-    """问题子任务停在「平台正在做」：不算有结果，做完才交回调度员。返回经过里记的那句。"""
+def queue(
+    row: WorkTask,
+    user: User,
+    action: str,
+    ask: dict[str, Any],
+    option: str,
+    agreed: dict[str, str],
+) -> str:
+    """问题子任务停在「平台正在做」：不算有结果，做完才交回调度员。返回经过里记的那句。
+
+    `agreed`：他在哪张卡上（code）、什么时候（at）、从哪里（channel）点的同意。
+    """
     steps = plan_steps(ask, option)
     row.status, row.closed_at = "waiting", None
     row.waiting_on = {
@@ -674,6 +696,7 @@ def queue(row: WorkTask, user: User, action: str, ask: dict[str, Any], option: s
         "ask_id": ask.get("id"),
         "human_text": (line := _doing(name_of(user), steps)),
         "queued_at": now().isoformat(),
+        "agreed": agreed,
         "steps": steps,
         "memo": {},
         **({"pr_url": ask["merge"]["pr_url"]} if action == "merge" else {}),
@@ -1187,9 +1210,22 @@ async def _token(
     return system.mcp_url, token.value
 
 
-async def _call(job: _Job, action: str, values: dict[str, str]) -> mcp_client.ToolResult | str:
+def _proof(job: _Job, action: str, token: str, said: dict[str, Any] | None) -> dict[str, str]:
+    """他本人在卡片上点过同意的证明（见 `ship_proof`）。不是在卡片上点的、说不准同意了什么的、
+    没配密钥的不带，发布服务照旧请他到那边确认。"""
+    agreed = job.waiting.get("agreed") or {}
+    at = parse_time(agreed.get("at"))
+    if not job.cfg.key or said is None or at is None or agreed.get("channel") not in ON_CARD:
+        return {}
+    said = {"task": agreed["code"], "at": int(at.timestamp()), "action": action, **said}
+    return {ship_proof.HEADER: ship_proof.sign(job.cfg.key, token, said)}
+
+
+async def _call(
+    job: _Job, action: str, values: dict[str, str], said: dict[str, Any] | None
+) -> mcp_client.ToolResult | str:
     """以他的身份调一次 MCP 系统的合并、发布工具；没调成也按工具说没做成返回。
-    平台签不出他在那边的身份时返回原因。"""
+    平台签不出他在那边的身份时返回原因。`said`：他同意的是什么，写进带去的证明。"""
     tool = job.cfg.tool(action)
     async with job.factory() as session:
         user = await session.get(User, job.user_id)
@@ -1203,7 +1239,8 @@ async def _call(job: _Job, action: str, values: dict[str, str]) -> mcp_client.To
     try:
         args = render(job.cfg.args(action), values)
         async with mcp_client.make_http(got[0], timeout=CALL_TIMEOUT) as http:
-            return await mcp_client.call_tool(got[0], got[1], tool, args, http=http)
+            proof = _proof(job, action, got[1], said)
+            return await mcp_client.call_tool(got[0], got[1], tool, args, http=http, headers=proof)
     except mcp_client.McpError as exc:
         return mcp_client.ToolResult(False, exc.reason)
 
@@ -1267,8 +1304,12 @@ async def _mcp_merge(job: _Job) -> Outcome:
     if held := await _held(job):
         return held
     head = (pr.head if pr is not None else "") or str(card.get("head") or "")
+    said = None
+    # 读不到 PR、卡上没记是哪个提交的，说不准他同意的是不是现在这个：不带证明。
+    if pr is not None and any(card.get(key) for key in ("head", "report_commit", "light")):
+        said = {"repo": f"{owner}/{repo}", "number": int(number), "head": head, "base": pr.base}
     result = await _call(
-        job, "merge", {"owner": owner, "repo": repo, "number": number, "head": head}
+        job, "merge", {"owner": owner, "repo": repo, "number": number, "head": head}, said
     )
     if isinstance(result, str):
         return _no_token(job, result)
@@ -1310,7 +1351,13 @@ async def _mcp_release(job: _Job) -> Outcome:
         return Later(0)
     job.fresh.discard("mcp")
     values = {key: str(card.get(key) or "") for key in ("owner", "repo", "env", "tag")}
-    result = await _call(job, "release", values)
+    said = {
+        "repo": f"{values['owner']}/{values['repo']}",
+        "env": env,
+        "tag": values["tag"],
+        "rollback": "rolled_back" in (card.get("plan") or {}),
+    }
+    result = await _call(job, "release", values, said)
     if isinstance(result, str):
         return (
             _no_token(job, result) if card.get("workflow") else Failed(f"发布没触发成功：{result}")

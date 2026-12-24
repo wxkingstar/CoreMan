@@ -27,6 +27,7 @@ from tests.integration.test_work_task_patrol import _finish_runs, _use
 from tests.integration.test_work_task_ship import (
     CONFIG,
     MERGE_CARD,
+    _click,
     _compare,
     _fake_github,
     _patch,
@@ -37,7 +38,9 @@ from tests.integration.test_work_task_ship_github import (
     SAND,
     UNCONFIRMED,
     Case,
+    _agreed,
     _case,
+    _gateway_case,
     _push,
     _stages,
 )
@@ -405,6 +408,31 @@ async def test_release_is_carried_only_for_the_same_version(
     assert question.status == "done" and case.row.delivery["stage"] == "released"
 
 
+@pytest.mark.parametrize("channel", ["feishu", "api"])
+async def test_carried_approval_tells_the_gateway_when_he_gave_it(
+    db_session, monkeypatch: pytest.MonkeyPatch, channel: str
+):
+    """沿用时带给发布服务的是他原来点的那次；那次不是在卡片上点的，沿用也不带。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    case.gateway.result = mcp_client.ToolResult(False, "sand 上有别的发布在跑")
+    card = {**SAND_CARD, "release_tag": TAG}
+    first = await case.ask(card)
+    await _click(db_session, first, case.bob, "release_ok", channel)
+    await case.tick()
+    assert first.status == "done" and "没触发成功" in first.summary
+
+    case.gateway.result = mcp_client.ToolResult(True, "done", {"executed": True})
+    out, question = await _again(case, card)
+    assert out["skipped"] == "approved" and question is not None, out
+    await case.tick()
+    before, after = _agreed(case.gateway)
+    if channel == "api":
+        assert before is after is None
+    else:
+        assert before is not None and after is not None and after["task"] == first.code
+        assert abs(after.pop("at") - before.pop("at")) <= 1 and after == before
+
+
 LIGHT = {"pr_url": PR, "light": True, "digest": "d1"}
 FULL = {"pr_url": PR, "head": HEAD, "base": "main"}
 
@@ -417,6 +445,9 @@ FULL = {"pr_url": PR, "head": HEAD, "base": "main"}
         # 发卡时读不到提交的，不知道他看的是哪个。
         ({**FULL, "head": ""}, FULL, ""),
         (FULL, {**FULL, "head": ""}, ""),
+        # 改了目标分支：合进的是另一条分支。
+        (FULL, {**FULL, "base": "release/9", "into": "release/9"}, ""),
+        ({**LIGHT, "into": "release/9"}, LIGHT, ""),
         # 轻量通道看的是 diff：没变才算；换了通道的不算。
         (LIGHT, {**LIGHT, "head": NEXT}, "改动没变"),
         (LIGHT, {**LIGHT, "digest": "d2"}, ""),
@@ -480,6 +511,9 @@ def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
         (_plan(1), _plan(1, 2), False),
         (_plan(1), {"error": "超时"}, False),
         (_plan(1), _plan(1, count=3), False),
+        # 他同意之后线上又更新了，现在发会变成回滚。
+        (_plan(1), _plan(rolled_back=[{"number": 2}], rolled_back_count=1), False),
+        (None, _plan(rolled_back=[], unknown="这是回滚"), False),
     ],
 )
 def test_release_with_more_changes_needs_a_new_look(before, after, same: bool):
