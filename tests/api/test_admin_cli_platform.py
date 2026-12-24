@@ -605,7 +605,7 @@ async def test_tasks_person_to_person_flow(cli, db_session, tmp_path):
         "--as",
         "alice",
     )
-    assert code == 0 and "todo" in out and "等鲍勃回答" in out, err
+    assert code == 0 and "todo" in out and "等鲍勃做" in out, err
     row = await db_session.scalar(select(WorkTask).where(WorkTask.title == "整理供应商名单"))
     assert row is not None and row.priority == "high" and row.brief.startswith("列出上季度")
     assert row.due_at == datetime(2026, 12, 1, 10, tzinfo=UTC)
@@ -617,16 +617,20 @@ async def test_tasks_person_to_person_flow(cli, db_session, tmp_path):
     code, out, _ = await cli("tasks", "list", "--assignee", "user:bob", "--as", "alice")
     assert task in out
     code, out, _ = await cli("tasks", "show", task, "--as", "bob")
-    assert code == 0 and "待回答（accept，问 鲍勃）" in out and "accept=接受" in out
+    assert code == 0 and "待回答（accept，问 鲍勃）" in out and "done=已完成" in out
+    assert "decline=不该我做" in out and "接受" not in out
     assert "代表人" in out and "爱丽丝" in out
 
-    # 拒绝要写理由：命令行先拦下。
+    # 不该我做要写理由：命令行先拦下。
     code, _, err = await cli("tasks", "answer", task, "decline", "--as", "bob")
     assert code == 1 and "要写一句说明" in err
     code, out, err = await cli("tasks", "answer", task, "accept", "--as", "bob")
     assert code == 0 and "in_progress" in out, err
+    # 旧脚本里的 accept 照收：等于自己做，问题还在他手上，再来一次也不报错。
+    code, out, _ = await cli("tasks", "show", task, "--as", "bob")
+    assert "做完点「已完成」" in out
     code, _, err = await cli("tasks", "answer", task, "accept", "--as", "bob")
-    assert code == 1 and "没有待回答的问题" in err
+    assert code == 0, err
 
     code, out, err = await cli("tasks", "comment", task, "推荐 A 供应商", "--as", "carol")
     assert code == 0, err
@@ -700,4 +704,4 @@ async def test_tasks_hand_to_an_agent_and_resolve_assignee(cli, db_session):
     code, out, err = await cli(
         "tasks", "assign", data["code"], "user:sales", "--note", "改人做", "--as", "alice"
     )
-    assert code == 0 and "等销售回答" in out, err
+    assert code == 0 and "等销售做" in out, err

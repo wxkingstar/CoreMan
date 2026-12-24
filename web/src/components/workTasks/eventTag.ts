@@ -8,6 +8,8 @@ const TAGS: Record<string, [label: string, type: EventTagType]> = {
   pick: ['handoff', 'primary'],
   claimed: ['claimed', 'primary'],
   accept: ['claimed', 'primary'],
+  accept_try_ai: ['handoff', 'primary'],
+  card_passed: ['handoff', 'primary'],
   handle: ['claimed', 'primary'],
   rerun: ['claimed', 'primary'],
   started: ['started', 'info'],

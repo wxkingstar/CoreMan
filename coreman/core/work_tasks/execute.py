@@ -39,6 +39,7 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
 # 恢复或升级、人存好了凭证），见 wakeups。feishu：人点了「以你的身份操作飞书文档」的卡片（同意、
 # 不同意或过期），见 feishu_access。approved：人点了「同意，交给 AI 做」（见 approval）。
+# try_ai：派给人的事他点了「交给 AI 试试」（见 service._try_ai）。
 # batch：上一批交付了，没做完的和新报的接着开下一批（见 batches）。
 # 不出声的复查（见 start 的 `quiet`）：排的那一轮记在 payload 上，收尾时据此决定要不要补一句。
 QUIET_KEY = "work_quiet"
@@ -63,6 +64,7 @@ TRIGGERS = (
     "approval",
     "feishu",
     "batch",
+    "try_ai",
 )
 # 不需要「待领取」状态就能开工的触发方式。
 _RESTART = (
@@ -239,6 +241,7 @@ async def start(
         "approval": f"{bot.name}复查审批结果",
         "handoff": f"转交给{bot.name}",
         "batch": f"接着上一批，{bot.name}开始这一批",
+        "try_ai": f"{who}交给{bot.name}做，以{who}的身份做",
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None and trigger != "approved":
         line += f"，以{name_of(as_user)}的身份做"
@@ -544,10 +547,16 @@ async def answer(
                 human_text=f"没能自动交回{bot.name}重做：{exc.message}",
                 detail={"reason": exc.message, "note": note},
             )
-    if result.resume_note is not None:
+    resume_note = result.resume_note if result.try_note is None else result.try_note
+    if resume_note is not None:
         try:
             await _hand_back(
-                session, row, user, result.resume_note, approved=result.approved is not None
+                session,
+                row,
+                user,
+                resume_note,
+                approved=result.approved is not None,
+                trying=result.try_note is not None,
             )
         except WorkTaskError as exc:
             # 交不出去：问题放回去、写明原因，不能点完就停在那里没人管。换一个新编号，卡片重画。
@@ -568,7 +577,7 @@ async def answer(
                 actor_type="system",
                 actor_id=None,
                 human_text=f"没能交给 AI 员工接着做：{exc.message}",
-                detail={"reason": exc.message, "note": result.resume_note},
+                detail={"reason": exc.message, "note": resume_note},
             )
 
 
@@ -600,11 +609,18 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) ->
 
 
 async def _hand_back(
-    session: AsyncSession, row: WorkTask, user: User, note: str, *, approved: bool = False
+    session: AsyncSession,
+    row: WorkTask,
+    user: User,
+    note: str,
+    *,
+    approved: bool = False,
+    trying: bool = False,
 ) -> None:
     """`resume` 的本体，交不回去时抛 `WorkTaskError`。
 
     `approved`：他点了「同意，交给 AI 做」：这一轮一定以他的身份做，代表人锁定时也一样。
+    `trying`：他点了「交给 AI 试试」，同样以他的身份做。
     """
     from coreman.core.work_tasks import github_hooks  # 它引用本模块
 
@@ -612,7 +628,7 @@ async def _hand_back(
     # 和群里的补充一样，不等它这一轮停下来。
     busy = busy_lead(row) and service.can_manage(row, user)
     if row.assignee_bot_id is None or not (
-        service.wakeable(row, user) or busy or (approved and service.not_started(row))
+        service.wakeable(row, user) or busy or ((approved or trying) and service.not_started(row))
     ):
         raise WorkTaskError(409, "任务现在不在等人")
     bot = await session.get(Bot, row.assignee_bot_id)
@@ -639,12 +655,14 @@ async def _hand_back(
                 session,
                 row,
                 bot=bot,
-                trigger="approved" if approved else "comment",
+                trigger="approved" if approved else "try_ai" if trying else "comment",
                 triggered_by={"user_id": str(user.id), "name": name_of(user)},
                 note=note,
                 silent=row.requester_bot_id is not None,
                 wake=wake,
-                as_user=user if approved and row.principal_user_id != user.id else None,
+                as_user=(
+                    user if (approved or trying) and row.principal_user_id != user.id else None
+                ),
             )
     except WorkTaskError:
         row.principal_user_id, row.delivery = before

@@ -108,6 +108,9 @@ export interface WorkTaskAsk {
   } | null
   /** 只能由人动手的事：为什么 AI 员工做不了。 */
   human_only?: string
+  /** 他自己做时照着做的方案；AI 卡住要他处理时写明的要做什么、去哪做。 */
+  doing?: { action: string; impact?: string; verify?: string; rollback?: string } | null
+  steps?: { todo?: string; where?: string } | null
   merge?: WorkTaskAskMerge | null
   release?: WorkTaskAskRelease | null
   /** 验收卡：选项是「验收通过」，不通过的写哪里有问题。 */
@@ -188,6 +191,12 @@ export interface WorkTaskOverview {
   decisions: { code: string; question: string; by: string; at: string | null; answer: string; notice?: boolean }[]
   latest: { text: string; at: string; actor_name: string } | null
 }
+/** AI 员工牵头的事转交给人时：能换人的卡（`only` 是只能换给谁，null 不限），没结束的子任务和没答的问题。 */
+export interface WorkTaskHandover {
+  cards: { code: string; question: string; to: WorkTaskActor | null; only: string[] | null }[]
+  steps: WorkTaskLeft[]; questions: WorkTaskLeft[]
+}
+export interface WorkTaskLeft { code: string; title: string; status: WorkTaskStatus; who: string }
 export interface WorkTaskDetail extends WorkTask {
   watching: boolean; watchers: { id: string; name: string }[]
   /** 提到的成员名字 → 头像地址（没头像的不在里面）。 */
@@ -197,6 +206,7 @@ export interface WorkTaskDetail extends WorkTask {
   continued_in?: string | null
   /** 下面还在执行的任务：关这件时会被一并叫停、取消，关之前提示。 */
   running_descendants?: { code: string; title: string }[]
+  handover?: WorkTaskHandover | null
   overview: WorkTaskOverview
   /** 新建或指派时选了现在开工但没开成的原因（只在那一次的返回里有）。 */
   start_error?: string
@@ -225,6 +235,8 @@ export interface WorkTaskQuery {
   /** 只看还没结束的。 */
   unfinished?: boolean
 }
+/** AI 员工牵头的事转交给人：只换个人点某张卡（`card` 是那件的编号），或整件事由他负责、没结束的停掉还是继续。 */
+export interface HandoverIn { mode?: 'card' | 'whole'; card?: string; children?: 'stop' | 'keep' }
 export interface AssigneeIn { type: 'human' | 'bot'; id: string }
 export interface WorkTaskCreate {
   title: string; summary?: string; brief?: string; assignee?: AssigneeIn | null
@@ -277,7 +289,7 @@ export const workTasks = {
     (await http.get<string>(one(code), { params: { format: 'md' }, responseType: 'text' })).data,
   stats: (days = 30) => call<WorkTaskStats>(http.get(`${base}/stats`, { params: { days } })),
   create: (body: WorkTaskCreate) => call<WorkTaskDetail>(http.post(base, body)),
-  assign: (code: string, body: { assignee: AssigneeIn; note?: string; review_required?: boolean | null; start?: boolean }) =>
+  assign: (code: string, body: { assignee: AssigneeIn; note?: string; review_required?: boolean | null; start?: boolean } & HandoverIn) =>
     call<WorkTaskDetail>(http.post(`${one(code)}/assign`, body)),
   /** 交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。 */
   /** 叫任务上的 AI 员工开工或接着做：以点的人的身份做。 */

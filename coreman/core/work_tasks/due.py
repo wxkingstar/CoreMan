@@ -36,6 +36,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import get_logger
 from coreman.core.work_tasks import aftercare, cards, view
 from coreman.core.work_tasks.service import (
+    ACCEPT,
     add_event,
     ask_to,
     clip,
@@ -116,6 +117,10 @@ def _advice(row: WorkTask, to: uuid.UUID, names: dict[str, str], bot: str) -> tu
     person = waiting_person(row)
     if row.status == "review" and person == to:
         return "等你验收：去任务页看交付结果，通过或退回", True
+    if person == to and (row.ask or {}).get("kind") == ACCEPT:
+        if (row.ask or {}).get("proposal"):
+            return "等你批准：在卡片或任务页上选一项，同意后 AI 员工去做；确实来不及再延期", True
+        return "做完在卡片或任务页上点「已完成」；做不完就延期，让大家知道新的时间", True
     if person == to:
         return "这件事在等你：先去任务页处理，处理好它会接着做；确实来不及再延期", True
     if person is not None:
@@ -127,7 +132,7 @@ def _advice(row: WorkTask, to: uuid.UUID, names: dict[str, str], bot: str) -> tu
     if _unstarted(row):
         return f"{bot}还没开工：去任务页点「开工」；不急就延期", True
     if to == row.assignee_user_id:
-        return "做不完就延期，让大家知道新的时间", False
+        return "做完在任务页点「已完成」；做不完就延期，让大家知道新的时间", False
     return f"{bot}还没做完：去任务页看看进展；需要更多时间就延期", False
 
 

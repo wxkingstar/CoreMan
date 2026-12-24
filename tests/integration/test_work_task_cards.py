@@ -74,24 +74,28 @@ async def test_assigning_a_person_sends_a_card_that_answers_like_the_web(db_sess
     card = sent.payload["card"]
     assert card["task_id"] == f"personal:{row.id}"
     flat = str(card)
-    assert "接受" in flat and "拒绝" in flat and "其他" in flat
+    assert "已完成" in flat and "不该我做" in flat and "提问" in flat
+    assert "接受" not in flat and "拒绝" not in flat
     assert f"{BASE}/work-tasks/{row.code}" in flat
     sent.status = "sent"
     sent.payload = {**sent.payload, "_feishu_message_id": "om_card"}
     await db_session.commit()
 
     ask_id = row.ask["id"]
-    # 拒绝没写理由：卡片不动，让他补上。
+    # 不该我做没写理由：卡片不动，让他补上。
     assert await _click(db_session, bot, row, user="bob", level=f"{ask_id}:decline") == "needs_text"
     assert await _click(db_session, bot, row, user="bob", level=f"{ask_id}:accept") == "answered"
+    # 早先的卡上点「接受」：等于「我自己做」，换成一张带「已完成」的卡，不报错。
     row = await db_session.scalar(
         select(WorkTask).where(WorkTask.id == row.id).execution_options(populate_existing=True)
     )
-    assert row.status == "in_progress" and row.ask is None
+    assert row.status == "in_progress" and row.ask["own"] is True
     closed = await db_session.scalar(
         select(OutboxItem).where(OutboxItem.dedupe_key == f"work-task:{row.id}:ask:{ask_id}:closed")
     )
-    assert closed.target["message_id"] == "om_card" and "bob：接受" in str(closed.payload["card"])
+    assert closed.target["message_id"] == "om_card" and "bob：我自己做" in str(
+        closed.payload["card"]
+    )
     # 网页上已经答过了，卡片上再点：卡片改成现状。
     assert await _click(db_session, bot, row, user="bob", level=f"{ask_id}:decline", text="x") == (
         "stale"
@@ -183,10 +187,10 @@ async def test_declining_hands_the_task_back_to_the_requester_with_a_card(db_ses
     assert row.assignee_user_id is None and row.status == "waiting"
     assert row.ask["kind"] == "returned" and row.ask["to_user_id"] == str(alice.id)
     names = {str(alice.id): "alice"}
-    assert service.current_line(row, names) == "已退回，等alice处理。bob没接：不归我管"
+    assert service.current_line(row, names) == "已退回，等alice处理。bob说不该他做：不归我管"
     (sent,) = await _sends(db_session, "alice")
     flat = str(sent.payload["card"])
-    assert "bob没接「开通权限」" in flat and "bob：不归我管" in flat
+    assert "bob说「开通权限」不该他做" in flat and "bob：不归我管" in flat
     assert "再问一次" in flat and "我自己做" in flat and "取消任务" in flat
     # 选人在任务页上选：卡片上是带着选项的链接。
     assert f"{BASE}/work-tasks/{row.code}?answer=reassign" in flat
@@ -210,14 +214,16 @@ async def test_the_requester_can_do_a_returned_task_themselves_or_cancel_it(db_s
     await _click(db_session, bot, row, user="alice", level=f"{row.ask['id']}:self")
     await db_session.refresh(row)
     assert row.assignee_user_id == alice.id and row.status == "in_progress"
-    assert row.ask is None and row.waiting_on is None
+    # 他自己做：卡上有「已完成」，点了就交付；自己提的事没有人可以退回。
+    assert row.waiting_on is None and "你自己做「开通权限」" in row.ask["question"]
+    assert [o["label"] for o in service.options_of(row, row.ask)] == ["已完成"]
 
     other = await service.create(
         db_session, alice, title="另一件", assignee=service.Assignee("human", alice.id)
     )
     other.status = "todo"
     other.ask = service.ask_accept(other, alice.id, "alice")
-    # 提出人自己没接：退回给他自己，没有「再问一次」。
+    # 提出人自己说不该他做：退回给他自己，没有「再问一次」。
     await service.answer(
         db_session, other, alice, ask_id=other.ask["id"], option="decline", text="算了"
     )
@@ -254,7 +260,7 @@ async def test_transferring_asks_the_new_person_and_tells_the_requester(db_sessi
     assert "bob：空间是你建的" in str((await _sends(db_session, "carol"))[0].payload["card"])
     (told,) = await _sends(db_session, "alice")
     assert "bob：bob → carol：空间是你建的" in str(told.payload["card"])
-    # carol 没接：退回提出人，不退给中间转手的 bob。
+    # carol 说不该他做：退回提出人，不退给中间转手的 bob。
     await service.answer(
         db_session, row, carol, ask_id=row.ask["id"], option="decline", text="没空"
     )

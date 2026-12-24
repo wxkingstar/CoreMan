@@ -1350,12 +1350,31 @@ def register_tasks(sub: Any) -> None:
     p.add_argument("--start", action="store_true", help=START_HELP)
     add_task_fields(p)
 
-    p = leaf(ops, "assign", "指派或改派（交给成员或 AI 员工）", tasks_assign)
+    p = leaf(
+        ops,
+        "assign",
+        "指派或改派（交给成员或 AI 员工）；AI 员工牵头的转给成员时，默认只换个人点这张卡",
+        tasks_assign,
+    )
     p.add_argument("code", help="任务编号")
     p.add_argument("assignee", metavar="执行人", help=ASSIGNEE_HELP)
     p.add_argument("--note", default="", help="交接说明")
     p.add_argument("--review", type=on_off, metavar="on|off", help="交付后是否要验收")
     p.add_argument("--start", action="store_true", help=START_HELP)
+    p.add_argument(
+        "--mode",
+        choices=("card", "whole"),
+        help="AI 员工牵头的事转给成员：card 只换个人点这张卡，AI 继续牵头（有卡在等人时的默认）；"
+        "whole 整件事由他负责，AI 停下",
+    )
+    p.add_argument(
+        "--children",
+        choices=("stop", "keep"),
+        help="配合 --mode whole：没结束的子任务和没答的问题，停掉还是继续（有结果私聊告诉他）",
+    )
+    p.add_argument(
+        "--card", metavar="任务编号", help="配合 --mode card：有几张卡在等人时，换哪件任务上的那张"
+    )
 
     leaf(ops, "start", "叫任务上的 AI 员工开工或接着做（以你的身份做）", tasks_start).add_argument(
         "code", help="任务编号"
@@ -1364,13 +1383,14 @@ def register_tasks(sub: Any) -> None:
     p = leaf(
         ops,
         "answer",
-        "回答任务上待回答的问题（接受/转给别人/拒绝、验收通过/退回、其他）",
+        "回答任务上待回答的问题（已完成/交给 AI 试试/转给别人/不该我做、验收通过/退回、其他）",
         tasks_answer,
     )
     p.add_argument("code", help="任务编号")
     p.add_argument(
         "option",
-        help="选项 key：accept、decline、pass、reject、other 或问题给出的其他选项",
+        help="选项 key：done（已完成）、try_ai（交给 AI 试试）、decline（不该我做 / 不同意）、"
+        "accept（写了方案的：我自己做）、pass、reject、other 或问题给出的其他选项",
     )
     p.add_argument("--to", metavar="执行人", help="转给别人（transfer）、改派（reassign）时交给谁")
     p.add_argument(
@@ -1389,7 +1409,7 @@ def register_tasks(sub: Any) -> None:
 
     for name, help_text in (
         ("comment", "评论；AI 员工停下来等人时，能管这件事的人评论会交回它接着做"),
-        ("complete", "标记完成，可附交付说明"),
+        ("complete", "你手上的事做完了：标记已完成，结果说明可以不写"),
         ("reopen", "重新打开已完成或已取消的任务，可附原因"),
         ("cancel", "取消任务，可附原因"),
     ):
@@ -1598,6 +1618,13 @@ def print_task(data: dict[str, Any]) -> None:
             print(f"影响范围：{plan['impact']}")
             print(f"怎么核对：{plan['verify']}")
             print(f"怎么回滚：{plan['rollback']}")
+        if doing := ask.get("doing"):
+            print(
+                f"照这个做：{doing['action']}（影响范围：{doing['impact']}；核对：{doing['verify']}）"
+            )
+        if steps := ask.get("steps"):
+            print(f"要做什么：{steps.get('todo') or '-'}")
+            print(f"去哪做：{steps.get('where') or '-'}")
         if ask.get("human_only"):
             print(f"目前只能由人执行：{ask['human_only']}")
         keys = [f"{o['key']}={o['label']}" for o in ask["options"]]
@@ -1715,6 +1742,9 @@ async def tasks_assign(c: AdminClient, args: argparse.Namespace) -> int:
         body["review_required"] = args.review
     if args.start:
         body["start"] = True
+    for key in ("mode", "children", "card"):
+        if value := getattr(args, key):
+            body[key] = value
     result = await c.request("POST", f"{TASKS}/{args.code}/assign", body=body)
     return echo(args, started_or_why(result))
 

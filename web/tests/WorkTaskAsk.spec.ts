@@ -1,5 +1,5 @@
-import { mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 
@@ -82,6 +82,57 @@ describe('WorkTaskAsk', () => {
     expect(old.find('[data-test="ask-release-evidence"]').exists()).toBe(false)
   })
 
+  const mine = {
+    kind: 'accept', context: '', context_full: '', other_label: '有话要问', why: '做完点「已完成」',
+    options: [
+      { key: 'done', label: '已完成' }, { key: 'try_ai', label: '交给 AI 试试' },
+      { key: 'transfer', label: '转给别人' }, { key: 'decline', label: '不该我做' },
+    ],
+    needs_text: ['decline', 'other'], needs_assignee: ['reassign', 'transfer'],
+  }
+
+  it('派给他做的事：点「已完成」就交付，写了结果的带上，不写也行', async () => {
+    const wrapper = mountIt({ ask: ask(mine) })
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-option-done"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenLastCalledWith('T-1-Q1', { ask_id: 'a1', option: 'done', text: '' })
+    await wrapper.get('[data-test="ask-result"]').setValue(' 已经换好了 ')
+    await wrapper.get('[data-test="ask-option-done"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenLastCalledWith('T-1-Q1', { ask_id: 'a1', option: 'done', text: '已经换好了' })
+  })
+
+  it('不该我做：要写理由；已经写在结果框里的留着，不用重写', async () => {
+    const wrapper = mountIt({ ask: ask(mine) })
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-result"]').setValue('这是财务的事')
+    await wrapper.get('[data-test="ask-option-decline"]').trigger('click')
+    expect(workTasks.answer).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="ask-submit"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', { ask_id: 'a1', option: 'decline', text: '这是财务的事' })
+  })
+
+  it('下面还有在执行的子任务：点「已完成」先让人确认，不确认就不提交', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
+    const wrapper = mountIt({ ask: ask(mine), running: [{ code: 'T-9', title: '补图' }] })
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-option-done"]').trigger('click')
+    await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('T-9 补图')
+    expect(workTasks.answer).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="ask-option-done"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.answer).toHaveBeenCalledTimes(1)
+    confirm.mockRestore()
+  })
+
+  it('他自己做的列出方案，AI 卡住的写明要他做什么、去哪做', () => {
+    const own = mountIt({ compact: true, ask: ask({ ...mine, doing: { action: '更新 12 条记录', verify: '再查一遍' } }) })
+    expect(own.get('[data-test="ask-proposal"]').text()).toBe('做什么更新 12 条记录怎么核对再查一遍')
+    const stuck = mountIt({ ask: ask({ ...mine, steps: { todo: '开通账号', where: 'https://example.com/accounts' } }) })
+    expect(stuck.get('[data-test="ask-proposal"]').text()).toBe('要你做开通账号去哪做https://example.com/accounts')
+  })
+
+  // 已经发出去的旧数据：选项还是「接受」，照样能答。
   const accept = {
     kind: 'accept', context: '', context_full: '', other_label: '有话要问', said: 'alice：就你有权限',
     options: [{ key: 'accept', label: '接受' }, { key: 'transfer', label: '转给别人' }, { key: 'decline', label: '拒绝' }],

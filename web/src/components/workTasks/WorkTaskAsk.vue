@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 待选择事项：一个问题、几个选项按钮，最后固定「其他」。要写理由的选项和「其他」点了先出输入框。
- * 飞书卡片上同时有一份，哪边先回答哪边生效。一次问好几条（items）时每条点一个选项、可写备注，
+ * 派给他做的事一直留着「已完成」，结果说明可以不写。飞书卡片上同时有一份，哪边先回答哪边生效。一次问好几条（items）时每条点一个选项、可写备注，
  * 默认选中推荐的，一起提交。
  */
 import { computed, ref } from 'vue'
@@ -12,8 +12,11 @@ import { errorMessage } from '@/utils/errors'
 import AssigneePicker from './AssigneePicker.vue'
 import WorkTaskAskWarnings from './WorkTaskAskWarnings.vue'
 import WorkTaskReleasePlan from './WorkTaskReleasePlan.vue'
+import { confirmClose } from './confirmClose'
 
-const props = defineProps<{ code: string; ask: WorkTaskAsk; onBehalf?: boolean; compact?: boolean }>()
+const props = defineProps<{ code: string; ask: WorkTaskAsk; onBehalf?: boolean; compact?: boolean
+  /** 点「已完成」会一并叫停的子任务，先让人确认。 */
+  running?: { code: string; title: string }[] }>()
 const emit = defineEmits<{ answered: [detail: WorkTaskDetail] }>()
 const { t } = useI18n()
 const picked = ref('')
@@ -37,9 +40,12 @@ const preset = new URLSearchParams(window.location.search).get('answer') ?? ''
 if (!props.compact && props.ask.needs_assignee?.includes(preset) && props.ask.options.some(o => o.key === preset)) {
   picked.value = preset
 }
+// 派给他做的事：输入框一直在，点「已完成」时写了什么就带上什么。
+const resultBox = computed(() => !props.compact && !picked.value && props.ask.options.some(o => o.key === 'done'))
 function pick(option: string): void {
+  // 已经在结果框里写了的，改点「不该我做」「有话要问」时留着。
+  if (!resultBox.value) text.value = ''
   picked.value = option
-  text.value = ''
   assignee.value = null
 }
 
@@ -79,10 +85,20 @@ const shipNote = computed(() => {
   return t(several.value ? 'workTasks.shipReleaseAll' : 'workTasks.shipRelease')
 })
 
-// 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示。
+// 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示；他自己做的列方案和要他做什么、去哪做。
 const proposal = computed(() => {
   const p = props.ask.proposal
-  if (!p) return []
+  if (!p) {
+    const { doing, steps } = props.ask
+    return [
+      { label: t('workTasks.planAction'), text: doing?.action },
+      { label: t('workTasks.planImpact'), text: doing?.impact },
+      { label: t('workTasks.planVerify'), text: doing?.verify },
+      { label: t('workTasks.planRollback'), text: doing?.rollback },
+      { label: t('workTasks.stepTodo'), text: steps?.todo },
+      { label: t('workTasks.stepWhere'), text: steps?.where },
+    ].filter(line => line.text)
+  }
   return [
     { label: t('workTasks.planAction'), text: p.action },
     { label: t('workTasks.planBot'), text: t('workTasks.planBotAs', { name: p.bot_name }) },
@@ -129,6 +145,7 @@ async function submit(option: string): Promise<void> {
     pick(option)
     return
   }
+  if (option === 'done' && !(await confirmClose(props.running ?? [], t))) return
   busy.value = true
   try {
     const detail = await workTasks.answer(props.code, {
@@ -408,6 +425,15 @@ async function submit(option: string): Promise<void> {
         </el-button>
       </div>
     </div>
+    <el-input
+      v-if="resultBox"
+      v-model="text"
+      type="textarea"
+      :autosize="{ minRows: 1, maxRows: 6 }"
+      maxlength="2000"
+      :placeholder="t('workTasks.resultNote')"
+      data-test="ask-result"
+    />
     <div class="task-ask-options">
       <el-button
         v-for="(option, index) in options"

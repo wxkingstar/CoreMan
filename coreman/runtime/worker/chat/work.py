@@ -84,6 +84,7 @@ HISTORY_KINDS = (
     "accept_accept",
     "accept_decline",
     "accept_other",
+    "accept_try_ai",
     "returned_again",
     "asked_again",
     "review_reject",
@@ -587,6 +588,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "credential",
             "approval",
             "approved",
+            "try_ai",
             batches.TRIGGER,
         ):
             lines.append(extra)
@@ -1569,6 +1571,7 @@ async def _settle_turn(
             candidates=[p for p in people if p is not None],
             choices=[str(c) for c in detail.get("choices") or []],
             human_only=str(detail.get("human_only") or ""),
+            steps=detail.get("steps"),
         )
     else:
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)

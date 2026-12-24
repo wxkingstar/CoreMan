@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
@@ -26,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox
+from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import (
     Bot,
     InboundEvent,
@@ -38,6 +40,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.work_tasks import approval, delivery, gate, merge_review, progress
 from coreman.core.work_tasks.service import (
+    ACCEPT,
     ITEM_NOTE_MAX,
     ITEMS,
     NEEDS_ASSIGNEE,
@@ -50,6 +53,8 @@ from coreman.core.work_tasks.service import (
     options_of,
     other_label,
     owner_of,
+    question_of,
+    why_of,
 )
 
 EVENT_KEY = "work_task_ask"
@@ -250,6 +255,10 @@ def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> li
     ]
 
 
+# 卡住要人处理时写明的：要他做什么、去哪做（见 agent_tools.report_stuck）。
+STEPS = {"todo": "要你做", "where": "去哪做"}
+
+
 def _panel(title: str, elements: list[dict[str, Any]], *, expanded: bool) -> dict[str, Any]:
     return {
         "tag": "collapsible_panel",
@@ -274,17 +283,41 @@ def acceptance_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
 
 
 def todo_elements(row: WorkTask) -> list[dict[str, Any]]:
-    """派给人的事「要你做的」：接之前就看得到，接了也还在。同事自己在网页上派的，
-    正文是人写的，不当 markdown 画，照旧去任务页看。"""
-    written = row.source in ("agent", "chat") and row.brief
-    return _whole("要你做的", row.brief) if written else []
+    """派给人的事「要你做的」：卡在他手上时一直看得到。同事自己在网页上派的，
+    正文是人写的，不当 markdown 画，只放一段纯文本。"""
+    if row.source in ("agent", "chat"):
+        return _whole("要你做的", row.brief) if row.brief else []
+    # 只写了一句说明的也要看得到；说明和正文一样时不重复。
+    parts = [part for part in dict.fromkeys((row.summary, row.brief)) if part]
+    if not parts:
+        return []
+    text = "\n".join(parts)
+    more = "\n（只显示前一部分，全文见任务页）" if len(text) > CONTEXT_CARD_MAX else ""
+    shown = f"要你做的：{text[:CONTEXT_CARD_MAX]}{more}"
+    return [{"tag": "div", "text": {"tag": "plain_text", "content": shown}}]
+
+
+_URL = re.compile(r"https?://[^\s，。；、）)」》<>]+")
+
+
+def _where_button(ask: dict[str, Any]) -> list[dict[str, Any]]:
+    """卡住要人处理的：写了去哪做、里面有链接的，给一个直接打开的按钮。"""
+    found = _URL.search(str((ask.get("steps") or {}).get("where") or ""))
+    return [_open_button("打开要处理的地方", found[0], False)] if found else []
 
 
 def plan_lines(ask: dict[str, Any]) -> list[str]:
     """点同意之前要看清的方案；只能由人做的写明为什么。"""
     if ask.get("proposal"):
         return approval.lines(ask["proposal"])
-    return [f"目前只能由你执行：{ask['human_only']}"] if ask.get("human_only") else []
+    # 他自己做的：方案照着做，不写原来打算交给谁。
+    plan, steps = ask.get("doing") or {}, ask.get("steps") or {}
+    names = {"action": "做什么", **{k: v for k, v in approval.FIELDS.items() if k != "action"}}
+    lines = [f"{name}：{plan[key]}" for key, name in names.items() if plan.get(key)]
+    lines += [f"{name}：{steps[key]}" for key, name in STEPS.items() if steps.get(key)]
+    if ask.get("human_only"):
+        lines.append(f"目前只能由你执行：{ask['human_only']}")
+    return lines
 
 
 def ask_elements(
@@ -307,13 +340,16 @@ def ask_elements(
     elements: list[dict[str, Any]] = []
     if mention:
         elements.append({"tag": "markdown", "content": mention})
-    question = f"{number}. {ask['question']}" if number else ask["question"]
+    question = f"{number}. {question_of(ask)}" if number else question_of(ask)
     elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
-    if ask.get("why"):
-        elements.append({"tag": "markdown", "content": f"<font color='grey'>{ask['why']}</font>"})
+    if why := why_of(ask):
+        if ask.get("kind") == ACCEPT:
+            why = escape_markdown(why)  # 里面有上级的标题、计划，按原样显示
+        elements.append({"tag": "markdown", "content": f"<font color='grey'>{why}</font>"})
     if plan := plan_lines(ask):
         # 员工写的方案：只放进纯文本，不当 markdown 解析。
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(plan)}})
+        elements += _where_button(ask)
     merge = ask.get("merge") or {}
     if merge:
         elements += merge_elements(merge)
@@ -324,7 +360,7 @@ def ask_elements(
     elif ask.get("context"):
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
         elements += context_elements(row, ask["context"])
-    elif ask.get("kind") == "accept" and not ask.get("proposal"):
+    elif ask.get("kind") == ACCEPT and not ask.get("proposal"):
         elements += todo_elements(row)
     if ask.get("said"):
         # 对方写的话：只放进纯文本，不当 markdown 解析。
@@ -374,6 +410,8 @@ def ask_elements(
     choices = [submit(o["key"], o["label"], o["key"] == first_plain) for o in options]
     reasons = "、".join(o["label"] for o in texted)
     hint = f"{reasons}理由，或其他意见" if texted else "其他意见"
+    if ask.get("kind") == ACCEPT and not ask.get("proposal"):
+        hint = "结果说明（可以不写）" + (f"，或{reasons}的理由" if texted else "")
     if ask.get("acceptance") is not None:
         hint = "哪里不对"
     if ask.get("kind") in OWNER_KINDS:
@@ -899,10 +937,9 @@ def result_card(
     *,
     rich: bool = False,
     links: list[dict[str, Any]] | None = None,
-    body: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """`rich`：`line` 是 markdown（例如带 `<local_datetime>` 按看卡人时区显示的时间）。
-    `links`：交付时附的产出（title、url），一条一行。`body`：结果下面还要留着的内容。"""
+    `links`：交付时附的产出（title、url），一条一行。"""
     text = (
         {"tag": "markdown", "content": line}
         if rich
@@ -917,7 +954,6 @@ def result_card(
         "body": {
             "elements": [
                 text,
-                *(body or []),
                 *(
                     {"tag": "markdown", "content": f"[{_plain(str(a['title']))}]({a['url']})"}
                     for a in links or []
@@ -929,6 +965,27 @@ def result_card(
             ]
         },
     }
+
+
+# 告诉负责人子任务有了结果的那张卡上的按钮：和他手上那张卡的「交给 AI 接着做」一样。
+RESUME_AI = "resume_ai"
+
+
+def child_card(parent: WorkTask, child: WorkTask, said: str, base_url: str) -> dict[str, Any]:
+    """整件事由他负责之后，还在继续的子任务有了结果（见 handover.tell_holder）。"""
+    card = result_card(child, said, base_url)
+    ask = parent.ask or {}
+    card["task_id"] = card_task_id(parent)
+    card["header"]["template"] = "blue"
+    line = f"「{clip(parent.title, 40)}」现在由你负责，这件子任务有了结果"
+    card["body"]["elements"].insert(
+        0, {"tag": "div", "text": {"tag": "plain_text", "content": line}}
+    )
+    buttons = [_open_button("看整件事", task_url(base_url, parent.code), True)]
+    if ask.get("kind") == ACCEPT and (ask.get("helper") or {}).get("resume"):
+        buttons.insert(0, _button(parent, ask["id"], RESUME_AI, "交给 AI 接着做", False))
+    card["body"]["elements"] += _option_rows(buttons)
+    return card
 
 
 def _ask_key(row: WorkTask, ask_id: str) -> str:
@@ -1069,7 +1126,6 @@ async def close_ask(
     *,
     step: str = "closed",
     links: list[dict[str, Any]] | None = None,
-    body: list[dict[str, Any]] | None = None,
 ) -> None:
     """把旧问题的卡片改成结果；卡片还没发出去（或没发成）就不改。
 
@@ -1090,7 +1146,7 @@ async def close_ask(
         kind="card_update",
         dedupe_key=f"{_ask_key(row, ask_id)}:{step}",
         target={"chat_id": "", "message_id": message_id},
-        payload={"card": result_card(row, line, base_url, links=links, body=body)},
+        payload={"card": result_card(row, line, base_url, links=links)},
     )
 
 
@@ -1190,19 +1246,8 @@ async def sync(
         return
     after_id = (row.ask or {}).get("id")
     if before_ask and before_ask.get("id") != after_id:
-        # 被问的人接下了、正要照着做：「要你做的」留在卡上，不能一点接受就没了；
-        # 转给别人、别人接过去做的不留。
-        took = row.status == "in_progress" and before_ask.get("to_user_id") == str(
-            row.assignee_user_id
-        )
-        await close_ask(
-            session,
-            row,
-            before_ask["id"],
-            await outcome_line(session, row),
-            base_url,
-            body=todo_elements(row) if took else None,
-        )
+        line = await outcome_line(session, row)
+        await close_ask(session, row, before_ask["id"], line, base_url)
     if after_id and (before_ask or {}).get("id") != after_id:
         await _send_ask(session, row, base_url)
         if (row.ask or {}).get("passed_by"):

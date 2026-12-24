@@ -6,7 +6,7 @@
 - check（验收）：这件事不直接完成，交给他验收（「通过 / 退回」），`AUTO_PASS_AFTER` 没回就自动通过；
 - decide（拍板）：另起一件事交回交付的员工，由它问这个人、按他的答复办；
 - todo（人去办）：建成派给他的任务，有截止，进他的「待我处理」，到期照常提醒；写了 proposal 的
-  他点同意就由 AI 员工去做，只能由人动手的写 human_only（见 approval）；
+  他点同意就由 AI 员工去做，只能由人动手的写 human_only（见 by_hand）；
 - ai（AI 员工接着做）：建成派给那位员工的任务，等代表人叫它开工；原来那件事由调度员牵头的，
   交回 PR 时转给调度员推到上线（见 `led_origin`）；
 - notice（知会）：在群里 @ 他说一声，不算待办。
@@ -27,15 +27,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import approval, cards, execute, progress
+from coreman.core.work_tasks import approval, by_hand, cards, execute, progress
 from coreman.core.work_tasks.service import (
     REVIEW_OPTIONS,
     SUMMARY_MAX,
     TITLE_MAX,
     WorkTaskError,
     add_event,
-    ask_accept,
     clip,
+    hand_card,
     make_ask,
     name_of,
     now,
@@ -60,7 +60,10 @@ class Invalid(ValueError):
 
 
 async def parse(
-    session: AsyncSession, raw: Any, principal_id: uuid.UUID | None, me_id: uuid.UUID
+    session: AsyncSession,
+    raw: Any,
+    principal_id: uuid.UUID | None,
+    me_id: uuid.UUID,
 ) -> list[dict[str, Any]]:
     """核对交付的员工（`me_id`）写的安排，返回规范化的一份（存进交付记录，完成时按它分流）。"""
     if raw in (None, ""):
@@ -101,6 +104,9 @@ async def parse(
             label = f"aftercare 第 {i} 条的 "
             try:
                 proposal, only = approval.choice(item, label)
+                only = by_hand.reason(item, only, label)
+                if proposal is None:
+                    by_hand.refuse_shipping([text, only], label=label)
                 if proposal is not None:
                     doer = await usable_bot(
                         session, uuid.UUID(str(item["proposal"].get("bot_id"))), to_id
@@ -272,10 +278,13 @@ async def _todo(
     person = uuid.UUID(item["to_id"])
     task = _new(row, item, brief=f"{item['text']}\n\n{_background(row, result)}")
     task.assignee_user_id, task.start_mode = person, "manual"
+    # 「交给 AI 试试」优先交回安排它的这位员工。
+    task.origin_bot_id = bot.id
     session.add(task)
     await session.flush()
     task.root_id = task.id
-    task.ask = ask_accept(
+    task.ask = await hand_card(
+        session,
         task,
         person,
         bot.name,

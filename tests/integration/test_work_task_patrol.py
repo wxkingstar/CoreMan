@@ -96,6 +96,7 @@ async def test_human_held_work_is_not_chased(db_session, monkeypatch: pytest.Mon
             "brief": "确认口径",
             "assignee": {"type": "human", "id": str(bob.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     assert made.get("code"), made
