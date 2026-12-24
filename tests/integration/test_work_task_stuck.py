@@ -61,6 +61,7 @@ async def _queued(db_session, row: WorkTask) -> list[Task]:
         await db_session.scalars(
             select(Task)
             .where(Task.session_key == f"work:{row.code}", Task.status == "queued")
+            .order_by(Task.id)
             .execution_options(populate_existing=True)
         )
     )
