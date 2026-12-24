@@ -6,14 +6,16 @@
 - CI（workflow_run / check_suite 跑完）：AI 员工用 `wait_for_ci` 说「我在等 PR X 的 CI」（可以
   同时等几个），这个 PR 当前提交的检查都跑完了，就把结论、没过的 job 和运行链接交回它，其余的
   接着等。又推了新提交就改等新提交；一直没有检查的，看是冲突还是没触发，告诉它；等太久没消息
-  也叫它。
+  也叫它。没有人在等的，没过就直接叫做这个 PR 的员工去修（见 pr_news）；等着发合并卡的，都过了
+  自动发（见 merge_ready）。
 - PR 合并、关掉（pull_request closed）：当场记阶段（与 pr_watch 同一套逻辑，轮询只作兜底），
   叫牵头的 AI 员工；一件事登记过几个 PR 的，哪一个都认。有新提交（synchronize）记下当前提交。
-- 默认分支有推送（push）：查这个仓库还开着的任务 PR 能不能合并，变成冲突就叫牵头的员工，
-  同一个提交只叫一次。
+- 默认分支有推送（push）：查这个仓库还开着的任务 PR 能不能合并，变成冲突就叫做它的员工，叫不了
+  再叫牵头的，同一个提交只叫一次。
 - 技术负责人在 GitHub 上批准（review approved）或评论 `/merge`：当作在合并卡上点了同意；
-  一张卡问几个 PR 的不算，要在卡上点。
-- 发布 workflow 跑完（名字按 GITHUB_DEPLOY_WORKFLOWS 认环境）：记发布结果，叫牵头的员工。
+  一张卡问几个 PR 的不算，要在卡上点。其余的评论、评审意见交给做它的员工（见 pr_talk）。
+- 发布 workflow 跑完（名字按 GITHUB_DEPLOY_WORKFLOWS 认环境）：记发布结果，叫牵头的员工；没在等它
+  的发布成功只存着，跟着下一轮一起交。
 
 人暂停了的事照常记，不叫牵头的员工：要说的话攒着，和继续的那一轮一起交给它（见 `take_wakes`）。
 叫不起来的（代表人、员工停用了等）隔 1、5、15 分钟再试，还不行就留着，等下次因为别的原因开工时
@@ -49,6 +51,7 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.logging import failure_fields, get_logger
+from coreman.core.systems_catalog.service import Issuance
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     approval,
@@ -102,7 +105,11 @@ KEEP = timedelta(days=30)
 BATCH = 200
 NOTE_LIMIT = 6000
 WAKES_MAX = 10
+# 一条评论、评审意见存多长。
+SAID_MAX = 2000
 MERGE_COMMAND = "/merge"
+# 发布被取消：等这么久，没有更新的一次才告诉牵头的员工（多半是被新的一次顶掉了）。
+CANCEL_GRACE = timedelta(minutes=3)
 # PR 当前提交、开着没有会变的动静。
 HEAD_ACTIONS = ("opened", "reopened", "synchronize", "ready_for_review")
 # 没处理成的事件在载荷里记第几次、什么时候再来。
@@ -158,6 +165,16 @@ def _numbers(items: Any) -> list[int]:
     return out
 
 
+def _said(obj: dict[str, Any], at: str) -> dict[str, Any]:
+    """评论、评审里说了什么、什么时候说的、是不是机器人账号（见 pr_talk）。"""
+    return {
+        "id": obj.get("id"),
+        "body": str(obj.get("body") or "")[:SAID_MAX],
+        "user_type": (obj.get("user") or {}).get("type"),
+        "at": obj.get(at),
+    }
+
+
 def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
     """只留处理要用的字段（表里不存整份载荷）；不处理的事件返回 None。"""
     repo_obj = payload.get("repository") or {}
@@ -196,6 +213,7 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
             "state": str(review.get("state") or "").lower(),
             "commit_id": review.get("commit_id"),
             "user": _login(review.get("user")),
+            **_said(review, "submitted_at"),
         }
     elif event == "issue_comment":
         issue = payload.get("issue") or {}
@@ -206,8 +224,8 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         out["payload"] = {
             "number": issue.get("number"),
             "html_url": (issue.get("pull_request") or {}).get("html_url") or issue.get("html_url"),
-            "body": str(comment.get("body") or "")[:200],
             "user": _login(comment.get("user")),
+            **_said(comment, "created_at"),
         }
     elif event == "push":
         out["head_sha"] = str(payload.get("after") or "")
@@ -369,12 +387,16 @@ async def _repo_roots(session: AsyncSession, repo: str, *, merged: bool = False)
     ]
 
 
-def _queue(root: WorkTask, now: datetime, note: str) -> None:
-    """记一句要告诉牵头员工的话：它这一轮没在跑时一并叫醒它（见 `_lead_wakes`）。"""
+def _queue(root: WorkTask, now: datetime, note: str, **marks: Any) -> None:
+    """记一句要告诉牵头员工的话：它这一轮没在跑时一并叫醒它（见 `_lead_wakes`）。
+
+    `marks`：PR 上的动静另外记下的（见 pr_news），这样的话调用方已经限过长；其中 `quiet` 的不为它
+    单独叫醒，跟着下一轮一起交。
+    """
     data = dict(root.delivery or {})
     wakes = [
         *(data.get("github_wake") or []),
-        {"at": now.isoformat(), "note": clip(note, 1000)},
+        {"at": now.isoformat(), "note": note if marks else clip(note, 1000), **marks},
     ]
     # 冲突只说一次，暂停、叫不起来又可能很久：这期间的都留着；停下的那一轮的说明也不能挤掉。
     keep = progress.is_paused(root) or any("tries" in w or "turn" in w for w in wakes)
@@ -429,8 +451,13 @@ def take_wakes(root: WorkTask) -> str:
 
 
 async def with_missed(session: AsyncSession, row: WorkTask, note: str) -> str:
-    """因为别的原因开了一轮：之前没能叫起来、一直留着的话接在说明后面一起交，不再单独叫。"""
-    if not any("tries" in wake for wake in (row.delivery or {}).get("github_wake") or []):
+    """因为别的原因开了一轮：之前没能叫起来、不值得单独叫醒的，一直留着的话接在说明后面一起交。"""
+    from coreman.core.work_tasks import pr_news  # 它引用本模块
+
+    if told := await pr_news.carried(session, row):
+        note += f"\n\n{turns.MISSED_LEAD}（按先后，可能又变了，先看现在的状态）：\n\n{told}"
+    wakes = (row.delivery or {}).get("github_wake") or []
+    if not any("tries" in wake or wake.get("quiet") for wake in wakes):
         return note
     await session.flush()
     await session.refresh(row, attribute_names=["delivery"], with_for_update=True)
@@ -447,8 +474,13 @@ def keep_wakes(root: WorkTask) -> None:
 
 def kept(root: WorkTask) -> bool:
     """攒着的话都是 `keep_wakes` 留下来的；之后又来了新动静的不算，照常叫醒、一起交。"""
-    wakes = (root.delivery or {}).get("github_wake") or []
+    wakes = _loud((root.delivery or {}).get("github_wake") or [])
     return bool(wakes) and all(wake.get("kept") for wake in wakes)
+
+
+def _loud(wakes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """值得为它单独叫醒的。"""
+    return [wake for wake in wakes if not wake.get("quiet")]
 
 
 # ---- 叫醒 --------------------------------------------------------------------------------------
@@ -614,6 +646,7 @@ def _from_events(
             if deploy_env(repo, str(p.get("name") or ""), deploy):
                 continue
             runs[("run", p.get("id"))] = {
+                "id": p.get("id"),
                 "name": str(p.get("name") or "workflow"),
                 "status": p.get("status") or e.action,
                 "conclusion": p.get("conclusion"),
@@ -624,6 +657,7 @@ def _from_events(
             if actions and p.get("app") == "github-actions":
                 continue
             runs[("suite", p.get("id"))] = {
+                "id": p.get("id"),
                 "name": str(p.get("name") or p.get("app") or "check"),
                 "status": p.get("status") or e.action,
                 "conclusion": p.get("conclusion"),
@@ -631,8 +665,17 @@ def _from_events(
             }
     if not runs or any(r["status"] != "completed" for r in runs.values()):
         return None
-    failed = [(r["name"], r["url"]) for r in runs.values() if r["conclusion"] in FAILED]
-    return not failed, failed, len(runs)
+    rows = [r for r in runs.values() if not superseded(r, list(runs.values()))]
+    failed = [(r["name"], r["url"]) for r in rows if r["conclusion"] in FAILED]
+    return not failed, failed, len(rows)
+
+
+def superseded(row: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    """这一项被取消了，同一个提交上又有同名更新的一次：看那一次，不算没过。"""
+    return row.get("conclusion") == "cancelled" and any(
+        other.get("name") == row.get("name") and int(other.get("id") or 0) > int(row.get("id") or 0)
+        for other in rows
+    )
 
 
 async def _action_jobs(
@@ -775,6 +818,7 @@ async def ci_result(
             if any(r.get("status") != "completed" for r in runs):
                 ci["unfinished"] = latest
                 return None, latest
+            runs = [r for r in runs if not superseded(r, runs)]
             failed = [
                 (str(r.get("name") or "check"), str(r.get("html_url") or ""))
                 for r in runs
@@ -938,6 +982,7 @@ async def _look(
         if moved is not None:
             return moved, None
         said = "通过" if result.passed else "没通过或没结果"
+        ci["head_sha"] = result.head
         return ci, (ci_note(ci, result), f"CI 跑完了：{said}")
     ci["seen"] = seen
     if note := _overdue_ci(ci, now):
@@ -975,6 +1020,8 @@ async def _look(
 async def _ci_waits(
     session: AsyncSession, now: datetime, cfg: Config, client: httpx.AsyncClient
 ) -> int:
+    from coreman.core.work_tasks import pr_news  # 它引用本模块
+
     waiting_ci = (WorkTask.status == "waiting", WorkTask.waiting_on.has_key("ci"))
     ids = list(await session.scalars(select(WorkTask.id).where(*waiting_ci).order_by(WorkTask.id)))
     await session.commit()
@@ -988,6 +1035,7 @@ async def _ci_waits(
         looked = [
             (ci, *await _look(session, ci, now, cfg, client))
             for ci in waits.cis(row.waiting_on or {})
+            if not ci.get("card")  # 等着自动发合并卡的，见 merge_ready
         ]
         row = await one_by_one.lock(session, row_id, *waiting_ci)
         if row is None:
@@ -1010,6 +1058,8 @@ async def _ci_waits(
         if reason == "running":
             row.waiting_on = waiting
             return 0
+        for ci, told in done:
+            pr_news.known(row, str(ci.get("pr_url")), str(ci.get("head_sha") or ""), told[0])
         line = clip("；".join(told[1] for _, told in done), 120)
         if reason is not None:
             # 交不回去：这几个不再等，话留着过一会儿再交；其余的照旧等。
@@ -1296,6 +1346,10 @@ async def _on_review(
     session: AsyncSession, ev: GithubWebhookEvent, cfg: Config, client: httpx.AsyncClient
 ) -> str:
     p = ev.payload or {}
+    if ev.action == "submitted" and p.get("state") in ("changes_requested", "commented"):
+        from coreman.core.work_tasks import pr_talk  # 它引用本模块
+
+        return await pr_talk.heard(session, ev)
     if ev.action != "submitted" or p.get("state") != "approved":
         return "ignored: not an approval"
     return await _approve(
@@ -1313,8 +1367,12 @@ async def _on_comment(
     session: AsyncSession, ev: GithubWebhookEvent, cfg: Config, client: httpx.AsyncClient
 ) -> str:
     p = ev.payload or {}
-    if ev.action != "created" or str(p.get("body") or "").strip().lower() != MERGE_COMMAND:
-        return "ignored: not /merge"
+    if ev.action != "created":
+        return "ignored: not a new comment"
+    if str(p.get("body") or "").strip().lower() != MERGE_COMMAND:
+        from coreman.core.work_tasks import pr_talk  # 它引用本模块
+
+        return await pr_talk.heard(session, ev)
     return await _approve(
         session,
         ev,
@@ -1408,7 +1466,15 @@ async def released_sha(
 
 
 def _news(
-    root: WorkTask, repo: str, env: str, merged: str, *, ok: bool, sure: bool, manual: bool
+    root: WorkTask,
+    repo: str,
+    env: str,
+    merged: str,
+    *,
+    ok: bool,
+    sure: bool,
+    manual: bool,
+    cancelled: bool = False,
 ) -> bool:
     """这次发布要不要告诉牵头的员工。主干上别人之后的每次发布都包含这次合并，逐次说只会反复叫醒它：
 
@@ -1432,7 +1498,56 @@ def _news(
         return sure or all(entry.get("conclusion") != "success" for entry in said)
     if manual and (root.delivery or {}).get("stage") != "release_approved":
         return False
-    return not said
+    # 说过被取消的，之后真没成功还要说一次。
+    return not said if cancelled else all(e.get("conclusion") == "cancelled" for e in said)
+
+
+async def _expected(session: AsyncSession, root: WorkTask, env: str) -> bool:
+    """这个环境发布成功要不要为它单独叫醒牵头的员工：批准了发布、正问着能不能发的要；明明在等
+    别的（子任务、CI、人的答复），或整件事已经上线的不用。看不出在等什么的，照旧叫。"""
+    stage = (root.delivery or {}).get("stage")
+    if stage in ("release_approved", "released"):
+        return bool(stage == "release_approved")
+    waiting = waits.current(root)
+    if not (waiting.get("codes") or waits.cis(waiting) or waiting.get("kind") == "human"):
+        return True
+    asks = await session.scalars(
+        select(WorkTask.ask).where(
+            WorkTask.code.in_(waiting.get("codes") or []), WorkTask.ask.is_not(None)
+        )
+    )
+    for ask in (root.ask or {}, *asks):
+        ask = ask or {}  # 答过的存的是空
+        cards = merge_review.each(ask.get("release") or {})
+        cards += [card.get("release") or {} for card in merge_review.each(ask.get("merge") or {})]
+        if any(card.get("env") == env for card in cards):
+            return True
+    return False
+
+
+async def _replaced(session: AsyncSession, ev: GithubWebhookEvent, env: str, cfg: Config) -> bool:
+    """同一个仓库的这个环境，后面又有更新的一次发布（在排队、在跑、跑完了都算）。"""
+    mine = (int(ev.payload.get("id") or 0), int(ev.payload.get("run_attempt") or 0))
+    rows = await session.scalars(
+        select(GithubWebhookEvent.payload).where(
+            GithubWebhookEvent.event == "workflow_run",
+            GithubWebhookEvent.repo == ev.repo,
+            GithubWebhookEvent.received_at > ev.received_at - timedelta(days=1),
+        )
+    )
+    for p in rows:
+        if deploy_env(ev.repo, str(p.get("name") or ""), cfg.deploy) == env:
+            if (int(p.get("id") or 0), int(p.get("run_attempt") or 0)) > mine:
+                return True
+    return False
+
+
+class _Later(Exception):
+    """这条事件过一会儿再看，不是没处理成。"""
+
+    def __init__(self, at: datetime) -> None:
+        super().__init__(at.isoformat())
+        self.at = at
 
 
 async def _on_workflow_run(
@@ -1442,9 +1557,13 @@ async def _on_workflow_run(
     cfg: Config,
     client: httpx.AsyncClient,
 ) -> str:
+    from coreman.core.work_tasks import pr_news  # 它引用本模块
+
     p = ev.payload or {}
     env = deploy_env(ev.repo, str(p.get("name") or ""), cfg.deploy)
     if ev.action != "completed" or env is None:
+        if ev.action and env is None:
+            return await pr_news.finished(session, ev)
         return "ci" if ev.action else "ignored"
     repo = ev.repo.lower()
     candidates = [
@@ -1454,9 +1573,12 @@ async def _on_workflow_run(
         and delivery.deployed(r, repo, env, merged) is None
     ]
     conclusion = str(p.get("conclusion") or "")
-    if not candidates or conclusion == "cancelled":
-        # 取消的多半是被更新的一次顶掉了，看那一次的结果。
+    if not candidates:
         return f"deploy {env}: no task"
+    cancelled = conclusion == "cancelled"
+    if cancelled and await _replaced(session, ev, env, cfg):
+        # 被更新的一次顶掉了，看那一次的结果。
+        return f"deploy {env}: newer run"
     # 看不出发的版本时（手动触发、标题没写提交号、也没有对得上的发布记录）仍按触发时的提交
     # 找任务、照常通知，但不记成包含这次合并（发布记录不写 sha、merge_sha），
     # 发卡前核对不会据此跳过。
@@ -1468,13 +1590,18 @@ async def _on_workflow_run(
         if await _contains(client, cfg.token, ev.repo, merged, deployed or ev.head_sha)
     ]
     ok = conclusion == "success"
-    reasons = [] if ok else await _failure(client, cfg.token, ev.repo, p.get("id"))
     url = str(p.get("html_url") or "")
     manual, told = p.get("trigger") == "workflow_dispatch", 0
+    how = {"ok": ok, "sure": bool(deployed), "manual": manual, "cancelled": cancelled}
+    if cancelled and now < (at := ev.received_at + CANCEL_GRACE):
+        if any(_news(root, repo, env, merged, **how) for root, merged in roots):
+            raise _Later(at)
+        return f"deploy {env}: no task"
+    reasons = [] if ok or cancelled else await _failure(client, cfg.token, ev.repo, p.get("id"))
     for root, merged in roots:
         if (
             not await _lock_open(session, root)
-            or not _news(root, repo, env, merged, ok=ok, sure=bool(deployed), manual=manual)
+            or not _news(root, repo, env, merged, **how)
             or await ship.busy(session, root, repo_url=ev.repo, env=env)
         ):
             # 说过了；或是平台自己发的，由它跟到跑完、记结果、交回。
@@ -1500,6 +1627,8 @@ async def _on_workflow_run(
             **({"failed": reasons} if reasons else {}),
         }
         text = f"{env} 环境发布{'成功' if ok else '没成功（' + (conclusion or '未知') + '）'}"
+        if cancelled:
+            text = f"{env} 环境的发布被取消了，之后没有更新的一次"
         delivery.add_deployment(session, root, entry, text=text)
         version = (
             f"提交 {deployed[:7]}"
@@ -1512,10 +1641,14 @@ async def _on_workflow_run(
         note += (
             "接着按流程推进（验证或上线）。"
             if ok
+            else "这次改动没有发上去：看是谁、为什么取消的，还要发就重新发。"
+            if cancelled
             else "看失败原因，派人修好或重跑，不用再派人去查发没发上去。"
             "这次合并之后再没发成不另外通知，发成了会通知你。"
         )
-        _queue(root, now, note)
+        # 没人在等的发布成功只记下来，跟着下一轮一起交。
+        quiet = ok and not await _expected(session, root, env)
+        _queue(root, now, note, **({"quiet": True} if quiet else {}))
     return f"deploy {env}: {told} task(s)" if told else f"deploy {env}: no task"
 
 
@@ -1536,8 +1669,10 @@ async def _process(
         return await _on_push(session, ev, now, cfg)
     if ev.event == "workflow_run":
         return await _on_workflow_run(session, ev, now, cfg, client)
-    # check_suite：只在等 CI 时用到（见 `_ci_waits`）。
-    return "ci"
+    # check_suite：等 CI 时用到（见 `_ci_waits`），没人等的记下来看一眼。
+    from coreman.core.work_tasks import pr_news  # 它引用本模块
+
+    return await pr_news.finished(session, ev)
 
 
 async def _events(
@@ -1579,6 +1714,10 @@ async def _handle(
     try:
         async with session.begin_nested():
             outcome = await _process(session, ev, now, cfg, client)
+    except _Later as exc:
+        tries = int(((ev.payload or {}).get(RETRY_KEY) or {}).get("n") or 0)
+        ev.payload = {**(ev.payload or {}), RETRY_KEY: {"n": tries, "at": exc.at.isoformat()}}
+        return
     except Exception as exc:  # noqa: BLE001 一条出错不拖累后面的
         payload = dict(ev.payload or {})
         tries = int((payload.get(RETRY_KEY) or {}).get("n") or 0)
@@ -1608,6 +1747,8 @@ async def _mergeable(
 ) -> int:
     if not cfg.token:
         return 0
+    from coreman.core.work_tasks import pr_news, pr_state  # 它们引用本模块
+
     checking = (
         WorkTask.parent_id.is_(None),
         WorkTask.status.in_(WORK_TASK_OPEN),
@@ -1670,31 +1811,22 @@ async def _mergeable(
             row.delivery = data
             return 0
         data.pop("mergeable_check", None)
-        base, url = str(check.get("base") or ""), str(data.get("pr_url"))
+        url = str(data.get("pr_url"))
         key, head = merge_review.pr_key(url), str((pr.get("head") or {}).get("sha") or "")
         # 每个 PR 说过冲突的是哪个提交：默认分支再往前走不重复说；推了新提交还冲突、
         # 解决过又冲突了，再说一次。
         told = data.get("conflict_heads") or {}
         if state == "dirty" and pr.get("state") == "open" and told.get(key) != head:
-            data["conflict_heads"] = {**told, key: head}
-            add_event(
-                session,
-                row,
-                kind="github",
-                actor_type="system",
-                actor_id=None,
-                human_text="PR 和默认分支冲突了，要先解决冲突",
-                detail={"pr_url": url, "base": base, "mergeable_state": state},
-            )
+            if await ship.busy(session, row, pr_url=url):
+                # 平台正在合并它：合不上会自己交回，先不说，合完还开着再看。
+                data["mergeable_check"] = {**check, "read_at": now.isoformat()}
+                row.delivery = data
+                return 0
             row.delivery = data
-            _queue(
-                row,
-                now,
-                f"PR {url} 现在和默认分支冲突了（默认分支新提交 {base[:7]}）：先派做这个 PR 的员工"
-                "把默认分支合进来、解决冲突并重新验证，再问合并。"
-                "PR 没有新提交之前不再提醒这个冲突。",
+            _, new = await pr_news.call_maker(
+                session, row, pr_state.State(url, head, conflict=True), now
             )
-            return 1
+            return int(new)
         if pr.get("mergeable") and key in told:
             data["conflict_heads"] = {k: v for k, v in told.items() if k != key}
         row.delivery = data
@@ -1708,7 +1840,9 @@ def _wakeable(row: WorkTask, now: datetime) -> bool:
         # 人暂停了，或继续后还在等人批准：话留着，和之后那一轮一起交。
         return False
     wakes = (row.delivery or {}).get("github_wake") or []
-    return not wakes or any(_wake_due(wake, now) for wake in wakes)
+    if wakes and not _loud(wakes):
+        return row.status not in WORK_TASK_OPEN  # 已经结束的：没有下一轮了，去掉
+    return not wakes or any(_wake_due(wake, now) for wake in _loud(wakes))
 
 
 async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
@@ -1747,16 +1881,23 @@ async def tick(
     now: datetime,
     cfg: Config,
     http: httpx.AsyncClient | None = None,
+    issuance: Issuance | None = None,
 ) -> int:
     """处理新收到的事件、检查等 CI 的任务、冲突检查、叫醒牵头员工。返回叫醒和记下的件数。
 
     每条事件、每件任务处理完各自提交，`session` 里不要带着没提交的改动进来。
     """
+    from coreman.core.work_tasks import merge_ready, pr_news, pr_talk  # 它们引用本模块
+
     client = http or httpx.AsyncClient(timeout=TIMEOUT)
     try:
         handled = await _events(session, now, cfg, client)
-        count = await _ci_waits(session, now, cfg, client)
+        count = await pr_news.look(session, now, cfg, client)
+        count += await pr_talk.tick(session, now, cfg, client)
+        count += await _ci_waits(session, now, cfg, client)
         count += await _mergeable(session, now, cfg, client)
+        count += await merge_ready.tick(session, now, cfg, client, issuance)
+        count += await pr_news.deliver(session, now)
         count += await _lead_wakes(session, now, cfg)
     finally:
         if http is None:
@@ -1818,7 +1959,10 @@ async def wait_ci(
         if http is None:
             await client.aclose()
     if result is not None:
+        from coreman.core.work_tasks import pr_news  # 它引用本模块
+
         waits.drop(row, prs=[ci["pr_url"]])
+        pr_news.known(row, ci["pr_url"], result.head, ci_note(ci, result))
         return {
             "ok": True,
             "done": True,
