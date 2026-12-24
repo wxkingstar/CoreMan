@@ -123,7 +123,12 @@ async def start(
     elif not (
         (row.status == "todo" and row.claimed_at is None)
         or service.restartable(row)
-        or (wake and row.status in ("in_progress", "waiting") and not service.holds(row))
+        or (
+            wake
+            and row.status in ("in_progress", "waiting")
+            and not service.holds(row)
+            and not progress.is_paused(row)
+        )
     ):
         if service.holds(row):
             raise WorkTaskError(409, f"{row.code} 在等人批准：请他在卡片上回答，答复后平台自动交回")

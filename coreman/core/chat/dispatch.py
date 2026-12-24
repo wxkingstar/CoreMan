@@ -1363,11 +1363,8 @@ async def stop(
         )
     who = name_of(user)
     if mode == "pause":
-        # 和进展卡上的「暂停」一样：在等的 CI、没答的卡都留着，继续时接着等。
-        row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": f"{who}暂停了"})
-        row.status = "waiting"
-        if row.assignee_bot_id is None:
-            row.ask = None
+        row.status, row.ask = "waiting", None
+        row.waiting_on = {"kind": "paused", "human_text": f"{who}暂停了"}
         add_event(
             session,
             row,

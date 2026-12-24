@@ -696,7 +696,7 @@ async def wait_for_form(session: AsyncSession, row: WorkTask, form: CredentialRe
     user = await session.get(User, form.user_id)
     keys = sorted(str(f.get("key")) for f in form.fields)
     text = f"等{name_of(user)}填写凭证（{'、'.join(keys)}）"
-    row.waiting_on = waits.beside(
+    row.waiting_on = waits.aside(
         waits.current(row),
         {
             "kind": "human",

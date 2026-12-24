@@ -445,8 +445,8 @@ DESCRIPTIONS = {
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
         "wake_on=any 时有一件有结果就交回你（其余的接着等）。"
         "正在用 wait_for_ci 等的 CI 照旧一起等，不要了写 drop_ci=true；"
-        "以前定的 wake_at 以这次写的为准，没写就是不要了；你手里还没人答的卡会收回，"
-        "只是接着等他答就直接结束这一轮，不用调用。"
+        "以前定的 wake_at 以这次写的为准，没写就是不要了；你手里还没人答的卡照样有效，"
+        "不用他答了写 drop_card=true 收回。"
         "什么都没在等、也没写 wake_at 时会失败，这时直接交付。"
         "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘（从 10 分钟起，没有新进展"
         "就一次比一次长）；要到某个时间再接着做（例如额度几点恢复、说好几点再叫某位员工），"
@@ -784,6 +784,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "wake_on": {"type": "string", "enum": ["all", "any"]},
             "wake_at": _STR,
             "drop_ci": {"type": "boolean"},
+            "drop_card": {"type": "boolean"},
         },
         "additionalProperties": False,
     },
@@ -2000,10 +2001,14 @@ async def wait_for(
     wake_on = (args or {}).get("wake_on")
     if wake_on not in (None, "all", "any"):
         raise Invalid("wake_on 要是 all 或 any")
+    if (args or {}).get("drop_card") and waits.card(row):
+        left = waits.current(row)
+        row.ask, row.waiting_on = None, waits.shape({**left, "kind": None}) or None
     if (args or {}).get("drop_ci"):
         waits.drop(row, prs=[str(ci.get("pr_url")) for ci in waits.cis(waits.current(row))])
+    ready = _not_handed_back(row, pending)
     left = waits.current(row)
-    if not pending and wake_at is None:
+    if not pending and not ready and wake_at is None:
         done = left.get("codes") or []
         waits.drop(row, codes=done)
         left = waits.current(row)
@@ -2017,15 +2022,14 @@ async def wait_for(
         row.status, row.waiting_on = "waiting", left
         said = f"{'、'.join(done)} 已经有结果了，先看结果；" if done else ""
         return {"ok": True, "next": f"{said}结束这一轮后平台照旧替你等着：{left['human_text']}"}
-    row.status, row.ask = "waiting", None
+    row.status = "waiting"
+    # 没提到的 CI、没答的卡照旧等：不要了才写 drop_ci、drop_card。
     row.waiting_on = waits.shape(
         {
-            "codes": [c.code for c in pending],
+            **left,
+            "codes": [*ready, *(c.code for c in pending)],
             "wake_at": wake_at.isoformat() if wake_at else None,
             "wake_on": wake_on,
-            # 没提到的 CI 照旧等：不要了才写 drop_ci。
-            "ci": left.get("ci"),
-            "ci_more": left.get("ci_more"),
         }
     )
     add_event(
@@ -2039,7 +2043,23 @@ async def wait_for(
             **({"wake_at": wake_at.isoformat()} if wake_at else {}),
         },
     )
-    return {"ok": True, "next": "结束这一轮；有结果或到点时平台交回你"}
+    said = "结束这一轮；有结果或到点时平台交回你"
+    if ready and not pending:
+        said = f"{'、'.join(ready)} 已经有结果了：结束这一轮，平台马上把结果交回你"
+    if waits.card(row):
+        said += (
+            "。你发出去还没人答的卡仍有效，他点了也交回你；不用他答了，带 drop_card=true 再调一次"
+        )
+    return {"ok": True, "next": said}
+
+
+def _not_handed_back(row: WorkTask, pending: list[WorkTask]) -> list[str]:
+    """在等的子任务里，这一轮跑着时有了结果、还没交回它的：留在等的里面，这一轮结束平台就交回
+    （见 flow.resume_parent）。牵头的不算：有结果时平台当场另排了一轮，它也会自己取消子任务。"""
+    if is_lead(row) and row.parent_id is None:
+        return []
+    still = {c.code for c in pending}
+    return [c for c in waits.current(row).get("codes") or [] if c not in still]
 
 
 def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
@@ -2098,10 +2118,11 @@ async def wait_for_ci(
     children = await session.scalars(
         select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
     )
-    pending = [c.code for c in children if not settled(c)]
+    pending = [c for c in children if not settled(c)]
+    codes = [*_not_handed_back(row, pending), *(c.code for c in pending)]
     try:
         return await github_hooks.wait_ci(
-            session, row, me.id, str(args.get("pr_url") or "").strip(), pending, task_now()
+            session, row, me.id, str(args.get("pr_url") or "").strip(), codes, task_now()
         )
     except ValueError as exc:
         raise Invalid(str(exc)) from None
@@ -2831,6 +2852,9 @@ async def invoke(
                 speakers = {str(x) for x in payload.get("work_speakers") or []}
                 if not task_service.holds(child) and str(child.assignee_user_id) not in speakers:
                     raise Invalid(f"{child.code} 在等的人没在这批讨论里说话，不能按这批话记成完成")
+            if name in _LEAVES and progress.is_paused(row):
+                # 点了暂停，正在收尾的这一轮还能调工具：不能因此改掉「已暂停」，等人点继续。
+                raise Invalid("有人把这件事暂停了：直接结束这一轮，等他点「继续推进」平台再叫你")
             if name in _LEAVES and task_service.holds(row):
                 raise Invalid("还在等人批准：直接结束这一轮，他点了卡片平台交回你，再等别的或转交")
             if name in _LEAVES and await session.scalar(
@@ -2938,7 +2962,6 @@ async def invoke(
                 return waited
             if name == "wait_for_ci":
                 waited = await wait_for_ci(session, row, me, args)
-                await _withdrawn(session, row, card, base_url)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited
     except Invalid as exc:

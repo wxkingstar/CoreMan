@@ -170,7 +170,8 @@ async def _close(session: AsyncSession, row: WorkTask, text: str, chat_task_id: 
     # 有人没答的卡时，另叫的这一轮没交出去：卡仍有效，只记下来。
     left = waits.current(row)
     if waits.card(row):
-        row.status, row.waiting_on = "waiting", left
+        if not service.holds(row):
+            row.status, row.waiting_on = "waiting", left
     else:
         _wait_on_principal(row, f"没交出去：{text}")
         row.waiting_on = waits.beside(left, row.waiting_on or {})
@@ -625,7 +626,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             " submit_result。"
         )
     elif left := waits.current(row):
-        lines.append(await _still_waiting(session, row, left))
+        lines.append(await _still_waiting(session, row, left, _answers_card(ctx, row, intake)))
     # 讨论汇总不以谁的身份做事，只读排查不动手，还在等批准：都不写批准。
     granted = (
         None
@@ -746,15 +747,37 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     return "\n".join(lines)
 
 
-async def _still_waiting(session: AsyncSession, row: WorkTask, left: dict[str, Any]) -> str:
-    """别的事叫它起来的这一轮：平台还替它等着什么，不重新安排也不会丢。"""
+def _answers_card(ctx: TaskContext, row: WorkTask, intake: Intake) -> bool:
+    """卡上问的就是他，他自己来找它说了：当他答了，这一轮开始时卡就收回（见 mark_started）。"""
+    return (
+        waits.card(row)
+        and "work_task_id" not in ctx.task.payload
+        and waits.answered_by(row, intake.speaker.user_id)
+    )
+
+
+async def _still_waiting(
+    session: AsyncSession, row: WorkTask, left: dict[str, Any], answered: bool
+) -> str:
+    """别的事叫它起来的这一轮：平台还替它等着什么，不重新安排也不会丢。
+
+    `answered`：这一轮就是卡上问的人来说话（见 _answers_card）。
+    """
     lines = []
-    if waits.card(row):
+    if answered:
+        to = await _user(session, (row.ask or {}).get("to_user_id"))
+        lines.append(
+            f"你发卡在等的就是{name_of(to)}：「{(row.ask or {}).get('question')}」。他自己来说了，"
+            "卡已经收回：按他说的接着做；还定不下来，就把还差什么重新报一次卡住（会再发一张卡），"
+            "不要就这么结束，平台不再替你等他。"
+        )
+    elif waits.card(row):
         to = await _user(session, (row.ask or {}).get("to_user_id"))
         lines.append(
             f"你之前发给{name_of(to)}的卡还没人答：「{(row.ask or {}).get('question')}」。"
             "卡还有效，他点了平台交回你。这一轮没有别的要安排就直接结束，平台接着等他；"
-            "你改用 wait_for、wait_for_ci 去等别的，报卡住或交付，这张卡就收回。"
+            "用 wait_for、wait_for_ci 去等别的，这张卡也照样留着，不用他答了才写 drop_card=true；"
+            "重新报卡住或交付，这张卡就收回。"
             f"他的事已经解决、活也做完了的，照常交付（第一行写「{row.code} 完成：」）。"
         )
     if any(left.get(key) for key in waits.PARTS):
@@ -832,11 +855,7 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
         # 在等人批准时有人接着找它：照常回答，批准卡仍有效，点了才交回它做。
         # 在等子任务时有人接着找它（例如带编号 @ 它）：照常回答，任务仍在等子任务的结果。
         # 在等 CI、等到点、有没答的卡时也一样：先收着，这一轮没有另作安排就接着等（见 waits）。
-        if (
-            waits.card(row)
-            and "work_task_id" not in payload
-            and waits.answered_by(row, intake.speaker.user_id)
-        ):
+        if _answers_card(ctx, row, intake):
             row.ask = None  # 卡上问的就是他：他自己来说了，不用再点
         row.waiting_on = waits.keep(row, {}) or None
         row.ask = row.ask if waits.card(row) else None
@@ -1341,6 +1360,10 @@ async def _settle_turn(
         _approval_unsent(session, wanted)
         if run is not None:
             run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
+        if flow.waiting_for_children(row) and not (is_lead(row) and row.parent_id is None):
+            # 它说接着等时，等的子任务已经有了结果、还没交回它：这就交回（见 wait_for）。
+            await session.flush()
+            await flow.resume_parent(session, row.id, base_url=base_url)
         return await state_line(session, row)
     confirmer = (
         await systems_confirm.awaiting(session, chat_task_id)
@@ -1452,6 +1475,8 @@ async def _settle_turn(
         return await _lead_continues(session, row, run, first, now, base_url)
     left = waits.current(row)
     broke = log_status not in ("success", "ask_user")
+    # 它在回复里问了要人确认的：照常去问，在等的先收着（见下面 confirm 那一支）。
+    asks = row.tracked and "确认" in body and approval.asks_in(body)
     if (
         left
         and submitted is None
@@ -1459,7 +1484,7 @@ async def _settle_turn(
         and not stuck
         and not missing
         and not first.startswith(f"{row.code} 完成")
-        and (log_status == "success" or (broke and waits.card(row)))
+        and ((log_status == "success" and not asks) or (broke and waits.card(row)))
     ):
         # 别的事叫它起来的这一轮没有另作安排：在等的 CI、没答的卡都没等到，接着等，不算做完。
         row.status, row.waiting_on, row.updated_at = "waiting", left, now
@@ -1624,9 +1649,11 @@ async def _settle_turn(
     else:
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)
         service.stuck(row, reason, handler=None, candidates=[])
-        if broke:
-            # 没跑成，不是它不等了：在等的 CI 有结果照样交回。
-            row.waiting_on = waits.beside(left, row.waiting_on or {})
+    if outcome in ("confirm", "input", "failed"):
+        # 停下等人，不是不等 CI、子任务了。没跑成的、只是请人处理的，有结果照样交回；要他先批准、
+        # 先补充的，等他答复之后再接着等。
+        side = broke or (waits.card(row) and not service.holds(row))
+        row.waiting_on = (waits.beside if side else waits.aside)(left, row.waiting_on or {})
     if outcome == "failed":
         # 运行节点缺命令：照旧停下等人，节点升级后平台自动接着做。
         await wakeups.mark_runtime(session, row, bot_id=bot_id, now=now, chat_task_id=chat_task_id)
@@ -1694,7 +1721,7 @@ async def _wait_for_write_card(
     else:
         place = ""
     said = f"等{name_of(user)}在确认卡上确认这一轮的写操作{place}，点了才执行"
-    row.waiting_on = waits.beside(
+    row.waiting_on = waits.aside(
         waits.current(row),
         {
             "kind": "human",

@@ -238,12 +238,13 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             "也没在等任何子任务或人。查一下停在哪：该派的派出去、该问的问、该交付的交付，"
             "然后 wait_for 等结果。"
         )
-    if row.status == "waiting" and waiting.get("kind") == "human":
+    codes = list(waiting.get("codes") or [])
+    if row.status == "waiting" and waiting.get("kind") == "human" and not codes:
         return await _orphans(session, row, now, patrolled)
-    if row.status != "waiting" or waiting.get("kind") != "task":
+    # 手里有没答的卡、同时也在等子任务的，和只等子任务的一样看。
+    if row.status != "waiting" or waiting.get("kind") not in ("task", "human"):
         # 排队、暂停、额度：球不在 AI 员工手里，不定时跟进。
         return None
-    codes = list(waiting.get("codes") or [])
     children = list(
         await session.scalars(
             select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.code.in_(codes))
