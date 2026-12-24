@@ -1682,9 +1682,9 @@ def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[s
             "不要请他填 GitHub 令牌；批下来后"
         )
     elif detail.get("confirm") == "declined":
-        fix = "按他拒绝的原因处理，没写清楚的先问他；好了再"
+        fix = "处理好他拒绝的原因（没写清楚的先问他），"
     elif detail.get("confirm") == "missed":
-        fix = "不用改什么，直接"
+        fix = "不用改什么，"
     if step["do"] == "merge":
         if detail.get("conflict"):
             return (
