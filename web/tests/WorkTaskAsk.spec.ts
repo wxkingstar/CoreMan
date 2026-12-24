@@ -51,6 +51,25 @@ describe('WorkTaskAsk', () => {
     }
   })
 
+  it('验收：列出点通过会一起开工的事和自动通过的日子；旧数据没有就不显示', async () => {
+    const review = {
+      kind: 'review', needs_text: ['reject'],
+      options: [{ key: 'pass', label: '通过，后续一起开工' }, { key: 'pass_only', label: '通过，后续先不做' }, { key: 'reject', label: '退回' }],
+      follow: [{ code: 'T-9', to_name: '数据助手', text: '补测试' }], auto_pass_at: '2026-01-05T02:00:00Z', held: '',
+    }
+    const wrapper = mountIt({ ask: ask(review) })
+    expect(wrapper.get('[data-test="ask-follow"]').text()).toContain('数据助手：补测试（T-9）')
+    expect(wrapper.get('[data-test="ask-auto-pass"]').text()).toContain('还没人验收就自动通过')
+    // 默认的主按钮是一起开工，点了直接提交。
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-option-pass"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', expect.objectContaining({ option: 'pass' }))
+    const held = mountIt({ ask: ask({ ...review, held: 'PR #7 还没合并或关闭' }) })
+    expect(held.get('[data-test="ask-auto-pass"]').text()).toBe('先不自动通过：PR #7 还没合并或关闭')
+    const old = mountIt()
+    expect(old.find('[data-test="ask-follow"]').exists() || old.find('[data-test="ask-auto-pass"]').exists()).toBe(false)
+  })
+
   it('请人批准：方案逐项列出，点同意直接提交；不同意要写理由', async () => {
     const proposal = { bot_id: 'b1', bot_name: '数据助手', action: '更新 12 条记录', impact: '只有测试库', verify: '再查一遍', rollback: '用备份恢复' }
     const wrapper = mountIt({ compact: true, ask: ask({

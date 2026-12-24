@@ -239,6 +239,7 @@ async def start(
         else f"子任务上有卡没送到人手里，交回{bot.name}看一下",
         "ci": f"CI 有结果了，{bot.name}接着做",
         "github": f"GitHub 有新动静，{bot.name}接着推",
+        "retest": f"合并后要安排复测，{bot.name}接着推",
         "quota": f"额度恢复，{bot.name}自动接着做",
         "retry": f"上一轮中断，{bot.name}自动接着做",
         "runtime": f"运行节点可用了，{bot.name}自动接着做",
@@ -515,6 +516,7 @@ async def answer(
             "claimed_at",
         )
     }
+    follow = [x["code"] for x in (row.ask or {}).get("follow") or []]
     result = await service.answer(
         session,
         row,
@@ -527,6 +529,10 @@ async def answer(
         notes=notes,
         assignee=assignee,
     )
+    if follow and option == "pass" and row.status == "done":
+        from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
+        await aftercare.start_all(session, row, user, follow)
     if result.changed_note is not None:
         from coreman.core.work_tasks import flow  # flow 引用本模块
 

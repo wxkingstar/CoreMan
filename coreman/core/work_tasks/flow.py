@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, cascade, execute, progress, trial_env
+from coreman.core.work_tasks import cards, cascade, execute, progress, review_pass, trial_env
 from coreman.core.work_tasks.service import (
     ACCEPT,
     PLAN_BRIEF_PREFIX,
@@ -117,6 +117,12 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
         who = name_of(await session.get(User, child.assignee_user_id))
     status = {"done": "完成", "cancelled": "取消"}.get(child.status, "停下来等人")
     lines = [f"### {child.code} {child.title}（{who}，{status}）", f"结果：{child.summary or '—'}"]
+    if child.status == "done" and await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(WorkTaskEvent.work_task_id == child.id, WorkTaskEvent.kind == "review_auto_pass")
+        .limit(1)
+    ):
+        lines.append(f"没人验收，到期自动通过：{review_pass.MEANING}")
     if child.status == "waiting":
         lines.append(f"卡在：{(child.waiting_on or {}).get('human_text') or ''}")
     if (child.brief or "").startswith(PLAN_BRIEF_PREFIX):

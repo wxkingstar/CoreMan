@@ -37,6 +37,7 @@ from coreman.core.s3_store import S3ObjectStore
 from coreman.core.systems_catalog import work_writes
 from coreman.core.wecom.media import mime_for
 from coreman.core.work_tasks import (
+    aftercare,
     attachments,
     execute,
     flow,
@@ -587,6 +588,24 @@ async def start_work_task(
 
     async def op(row: WorkTask) -> None:
         await execute.drive_start(session, row, user)
+
+    return await _act(request, session, user, code, op)
+
+
+@router.post("/{code}/start-follow-ups")
+async def start_follow_ups(
+    code: str,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """交付后安排给 AI 员工、还没开工的一起开工：和飞书结果卡上的「全部开工」一样。"""
+
+    async def op(row: WorkTask) -> None:
+        if not service.can_manage(row, user):
+            raise WorkTaskError(403, "只有发起人、代表人、执行人、验收人或管理员能这样做")
+        if row.status != "done" or not await aftercare.start_all(session, row, user):
+            raise WorkTaskError(409, "没有还没开工的安排了，请刷新")
 
     return await _act(request, session, user, code, op)
 

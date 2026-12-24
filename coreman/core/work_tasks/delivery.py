@@ -249,9 +249,11 @@ def _missing(root: WorkTask, pr_url: str, head: str) -> str:
     )
 
 
-async def disputed(session: AsyncSession, root: WorkTask, pr_url: str) -> str:
+async def disputed(
+    session: AsyncSession, root: WorkTask, pr_url: str, *, since: datetime | None = None
+) -> str:
     """有人在验收卡上说这个 PR 有问题，之后他没有复验通过，负责人也没有通过：写明是谁、怎么办，没有
-    是空。每个人只看他最近答的那张；别人通过了不算他也通过。"""
+    是空。每个人只看他最近答的那张；别人通过了不算他也通过。`since`：只看这之后答的。"""
     key, first = merge_review.pr_key(pr_url), _first_pr(root)
     settle = {*gate.requirement_owners(root), _owner(root, "tech")} - {""}
     # 群里调度出来、没有负责人的事：发起人、代表人就是拿主意的人。
@@ -263,6 +265,8 @@ async def disputed(session: AsyncSession, root: WorkTask, pr_url: str) -> str:
         if card.user_id in seen or key not in (card.heads or {first or key: ""}):
             continue
         seen.add(card.user_id)
+        if since is not None and card.at <= since:
+            continue
         if card.chosen != OTHER or any(
             datetime.fromisoformat(entry.get("passed_at") or entry["at"]) > card.at
             and (

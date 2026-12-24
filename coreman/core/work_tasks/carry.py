@@ -33,7 +33,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import delivery, gate, merge_review, ship, ship_scope
+from coreman.core.work_tasks import delivery, gate, merge_review, retest, ship, ship_scope
 from coreman.core.work_tasks.service import add_event, name_of, now
 
 CARRY_MAX = 3
@@ -72,6 +72,10 @@ async def find(
         # 重新发卡：他看的是这张卡上列的，不再按上一次看过的比。
         for card in cards:
             (card.get("release") or card).pop("seen", None)
+            if action == "release":
+                # 也不沿用「复测通过后再上」：新卡上写的是点同意就直接上线。
+                for key in ("verify", "verify_prs"):
+                    card.pop(key, None)
     return given, {action: merge_review.together(cards)}
 
 
@@ -286,6 +290,8 @@ async def _same_change(
         return ""
     if old.get("into") != card.get("into"):
         return ""  # 改了目标分支
+    if card.get("money") and not old.get("money"):
+        return ""  # 现在说涉及钱、价格，他上次在卡上没看到
     # 一起同意发布的，合并后要发的还得是那个环境；这次改成只合并、发布另外问的，比他同意的少。
     release, was = card.get("release") or {}, old.get("release") or {}
     if was.get("env") != release.get("env") and not card.get("held"):
@@ -331,7 +337,14 @@ async def _same_release(
             return False
     if ship.rolls_back(card.get("plan")) or "replaces" in card:
         return False  # 现在发是回滚：每次都请他看过再定
-    return await _same_scope(session, repo, old, card, ship_scope.numbers(repo, given.pr_urls))
+    if not await _same_scope(session, repo, old, card, ship_scope.numbers(repo, given.pr_urls)):
+        return False
+    if old.get("verify") and not await retest.passed(
+        session, root, repo, str(card.get("merge_sha") or "")
+    ):
+        # 他同意的是合并、复测通过后上线：复测还没做（停在构建这些步骤上）的，这次照样先复测。
+        card["verify"], card["verify_prs"] = True, given.pr_urls or old.get("verify_prs")
+    return True
 
 
 async def _same_scope(

@@ -1967,6 +1967,12 @@ def register_repo_gates(sub: Any) -> None:
         "输入的值里 {tag} 是要发的版本。例 sand=promote.yml,tag={tag}。migrate: 开头的是带表结构"
         "改动时才加上的输入，不登记的平台发布时不执行表结构改动。不写保持原来登记的",
     )
+    p.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="和 --release 一起用：这个仓库没有测试环境，合并后不先派 AI 复测、直接上线"
+        "（只登记一个环境的仓库默认先复测）",
+    )
     p.add_argument("--no-releases", action="store_true", help="清掉登记的发布步骤")
     leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
 
@@ -2011,7 +2017,8 @@ def repo_gate_releases(row: dict[str, Any]) -> str:
             f"{item['env']}（{item['workflow']}"
             + (f"，执行表结构改动：{extra}）" if extra else "）")
         )
-    return " → ".join(steps)
+    off = any(item.get("verify") is False for item in row.get("releases") or [])
+    return " → ".join(steps) + ("（合并后不复测）" if off else "")
 
 
 async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
@@ -2036,7 +2043,12 @@ async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
 async def repo_gates_set(c: AdminClient, args: argparse.Namespace) -> int:
     if args.release and args.no_releases:
         raise CliError("--release 和 --no-releases 不能一起用")
-    releases = [repo_release(raw) for raw in args.release or []]
+    if args.no_verify and not args.release:
+        raise CliError("--no-verify 要和 --release 一起用")
+    releases = [
+        {**repo_release(raw), **({"verify": False} if args.no_verify else {})}
+        for raw in args.release or []
+    ]
     approvers = [(await c.user(ref))["id"] for ref in args.approver]
     body: dict[str, Any] = {"kind": args.kind, "approvers": approvers, "note": args.note}
     if releases or args.no_releases:

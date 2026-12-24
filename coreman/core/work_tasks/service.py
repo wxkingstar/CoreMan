@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import and_, delete, exists, func, or_, select
@@ -245,6 +245,10 @@ APPROVE_OPTIONS = [
     _DECLINE,
 ]
 REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label": "退回"}]
+# 后面有安排给 AI 员工的事时（见 aftercare.offer）：「通过」会带着一起开工，另给这一项。
+PASS_ONLY = {"key": "pass_only", "label": "通过，后续先不做"}
+# AI 员工交付的事请人验收，多久没人回就自动通过（见 review_pass）。
+AUTO_PASS_AFTER = timedelta(days=3)
 # 问题卡上的「该问别人」：被问的人觉得不该由他定，点一下交回提问的员工按群公告改问别人。
 FORWARD = {"key": "forward", "label": "该问别人"}
 # 验收卡（ask 里有 acceptance）的选项：点了由平台记验收通过；不通过的写在「有问题」里。
@@ -690,13 +694,20 @@ def ask_owner(row: WorkTask, owner: User, person: User, kind: str, text: str) ->
     }
 
 
+def review_times() -> dict[str, Any]:
+    """验收卡上记的：到什么时候没人验收就自动通过，前一天提醒过没有。"""
+    return {"auto_pass_at": (now() + AUTO_PASS_AFTER).isoformat(), "reminded": False}
+
+
 def ask_review(row: WorkTask, to_user_id: uuid.UUID, result: str) -> dict[str, Any]:
-    return make_ask(
+    ask = make_ask(
         kind="review",
         to_user_id=to_user_id,
         question=clip(f"「{row.title}」已交付：{result}。通过吗？", SUMMARY_MAX),
         options=REVIEW_OPTIONS,
     )
+    # 人交付的一直等人验收，不自动通过。
+    return ask | review_times() if row.assignee_bot_id is not None else ask
 
 
 # 讨论结论确认卡（agent_tools.propose_plan）的背景开头：交回调度员时带上确认的是哪版结论。
@@ -1314,7 +1325,7 @@ async def answer(
                 "human_text": clip(f"{name_of(user)}说不该他做：{text}，等重新指派", SUMMARY_MAX),
             }
     elif kind == "review":
-        if option == "pass":
+        if option in ("pass", PASS_ONLY["key"]):
             finish(row, "")
         else:
             row.ask, row.closed_at, row.waiting_on = None, None, None
@@ -1330,6 +1341,8 @@ async def answer(
                 row.status = "todo"
             if row.assignee_bot_id:
                 result.rerun_note = text
+    if option == PASS_ONLY["key"]:
+        option = "pass"  # 也是通过：后续做不做看这条里选的是哪一项（见 aftercare.offered）
     human_event(session, row, user, f"{kind}_{option}", line, detail)
     return result
 
@@ -1524,7 +1537,10 @@ async def update(
             # 验收中换人：问题改问新验收人（没指定时问代表人）。
             to = reviewer or row.principal_user_id
             if to is not None:
+                before = row.ask or {}
                 row.ask = ask_review(row, to, row.summary)
+                if before.get("follow"):
+                    row.ask |= {"options": before["options"], "follow": before["follow"]}
         changes.append("验收人")
     if "review_required" in fields:
         row.review_required = bool(fields["review_required"])

@@ -54,6 +54,7 @@ from coreman.core.work_tasks import (
     merge_review,
     progress,
     repo_card,
+    retest,
     ship,
     trial_env,
 )
@@ -343,6 +344,8 @@ DESCRIPTIONS = {
         "你自己做之前要人批准的不用拆子任务，用 request_approval 或 ask_human；"
         "牵头的事里请人验收也不派任务，用 ask_human 发验收卡；"
         "要他定、要他回答的也不派任务，用 ask_human 问。"
+        "verifies 可选：只在平台叫你安排上线前复测时填，写它给的那个编号，派一位 AI 员工"
+        "（不能是写这个 PR 的）去测试环境复测；它提交通过后平台自动接着上线，不用再问人。"
         "派给同事的 brief 整段显示在他的卡上：开头就写要他做什么，链接写全。"
         f"步骤多、要分几段做时填 phase（≤{PHASE_MAX} 字，如「退货联调」），"
         "同一阶段的步骤在任务页上排在一起。"
@@ -375,6 +378,13 @@ DESCRIPTIONS = {
         "验收按 PR 分开算：你自己记 accepted 时，开着几个 PR 的用 url 写明是哪个，一次记一个；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
     ),
+    "submit_verification": (
+        "上线前的复测提交结论：passed 写通过没有（true 或 false），evidence 写怎么测的、看到什么"
+        f"（≤{retest.EVIDENCE_MAX} 字：哪个环境、什么版本、跑了哪些用例，没通过的写明哪里没过）。"
+        "通过后平台自动把这次合并上线，不再问人：只写你在测试环境真的看到的，没测全、环境打不开、"
+        "版本不对的不能写通过。只认一次，提交后用 submit_result 交付；测不了的不要提交，"
+        "用 report_stuck 说明。"
+    ),
     "ask_human": (
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
         "why ≤40 字，context 写全背景。to_user_id 不填时问代表人。对方在飞书卡片或网页上回答，"
@@ -404,6 +414,7 @@ DESCRIPTIONS = {
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
+        f"问合并每个 PR 都必须写 touches_money：{merge_review.MONEY_HOW}"
         "开发类的 PR 要先过了需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
         "同步主干、改测试）要评审员只评审新增的改动、重出报告再问。"
@@ -421,7 +432,9 @@ DESCRIPTIONS = {
         "已经有没答的，返回那张卡的链接（already_asked），把链接给他，不重复发、不长篇解释。"
         "人点同意后平台以他的身份去合并、发布，做完把结果和接下来做什么交回你。仓库登记了"
         "发布步骤的：合并卡点一次同意，就从合并做到发完第一个环境（等构建、跟发布、核对线上"
-        "版本都由平台做）；PR 带表结构改动的只合并，发布另外问；一张卡里有的仓库后面还有环境、"
+        "版本都由平台做；一步就到正式环境的，构建好后平台先派一位 AI 员工在测试环境复测，通过了接着"
+        "上线，没通过、没等到结论的停下交回你）；"
+        "PR 带表结构改动、涉及钱或价格的只合并，发布另外问；一张卡里有的仓库后面还有环境、"
         "有的一步就到正式环境的，后者先只合并，发正式时再一起问。"
         "后面每个环境再问一次，release_env 填登记的环境名，不填 release_tag。"
         "线上出了问题要退回旧版本时，用 release_tag 写要退回的那个版本：不是那里现在跑着的就发卡，"
@@ -471,12 +484,14 @@ DESCRIPTIONS = {
         "aftercare 可选：交付后还要别人接着做的事，每条 {kind, to_id, text, due_at?}，"
         f"最多 {aftercare.ITEMS_MAX} 条，平台按 kind 安排下去，不会只是写在卡上："
         "check=请这位同事验收（这件事先停在待验收，他点通过才完成，"
-        f"{aftercare.AUTO_PASS_AFTER.days} 天没回自动通过；只能一位）；"
+        f"{task_service.AUTO_PASS_AFTER.days} 天没回自动通过，那只算收尾、不算他验收过；"
+        "只能一位）；"
         "decide=请这位同事拍板（例如要不要另开任务修某个问题），平台另起一件事交回你去问他、"
         "按答复办；todo=要这位同事点头或亲手做的事，建成派给他的任务，和 create_task 派给同事一样"
         "必须写 proposal（他点同意就由那位 AI 员工去做）或 human_only 加 human_reason"
         "（为什么只能由人做），要合并或发布代码的不写成 todo；"
-        "ai=这位 AI 员工接着做的事，建成派给它的任务、等人叫开工；"
+        "ai=这位 AI 员工接着做的事，建成派给它的任务，列在验收卡或交付结果卡上，"
+        "人点一下就一起开工（只是开工，合并、发布仍各走各的卡），不用另外问要不要做；"
         "notice=只是让他知道、不用做什么（在群里 @ 他说一声）。"
         "to_id 用 find_assignees 查（ai 填 AI 员工 id，其余填同事 id）；"
         f"text 写要他做什么（≤{aftercare.TEXT_MAX} 字，不用写他的名字）；"
@@ -499,7 +514,7 @@ DESCRIPTIONS = {
     "handoff_task": (
         "把当前任务整件转交给另一位 AI 员工：to_bot_id，reason ≤80 字给人看，handoff 交接包"
         "（做到哪了、结论、还剩什么、产出在哪、踩过的坑、建议下一步）。之后结束这一轮。"
-        "只能转给 AI 员工，而且要等所有子任务和问题都有结果。"
+        "只能转给 AI 员工，而且要等所有子任务和问题都有结果；上线前的复测不能转。"
     ),
     "wait_for": (
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
@@ -646,6 +661,13 @@ DESCRIPTIONS = {
     ),
 }
 _STR = {"type": "string"}
+MONEY_SCHEMA = {
+    "touches_money": {
+        "type": "boolean",
+        "description": "合并卡必填：这个 PR 涉不涉及钱、价格、预约报价",
+    },
+    "money_note": {"type": "string", "description": "touches_money=true 时：一句话说明"},
+}
 SCHEMAS: dict[str, dict[str, Any]] = {
     "request_feishu_access": {
         "type": "object",
@@ -678,6 +700,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "due_at": {"type": "string", "description": "ISO 8601，可选"},
             "phase": {"type": "string", "description": "这一步属于哪个阶段，可选"},
+            "verifies": {
+                "type": "string",
+                "description": "平台叫你安排上线前复测时：它给的那个编号，可选",
+            },
             "proposal": approval.PROPOSAL_SCHEMA,
             **by_hand.SCHEMAS,
             "on_behalf_of": {
@@ -688,6 +714,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             },
         },
         "required": ["title", "brief", "assignee"],
+        "additionalProperties": False,
+    },
+    "submit_verification": {
+        "type": "object",
+        "properties": {"passed": {"type": "boolean"}, "evidence": _STR},
+        "required": ["passed", "evidence"],
         "additionalProperties": False,
     },
     "ask_human": {
@@ -710,6 +742,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "report_url": _STR,
             "report_commit": _STR,
             "light": {"type": "boolean"},
+            **MONEY_SCHEMA,
             "release_repo": _STR,
             "release_env": _STR,
             "release_tag": _STR,
@@ -728,6 +761,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                         "preview_url": _STR,
                         "report_url": _STR,
                         "report_commit": _STR,
+                        **MONEY_SCHEMA,
                         "release_repo": _STR,
                         "release_env": _STR,
                         "release_tag": _STR,
@@ -1016,16 +1050,22 @@ class AskLimit(Exception):
 
 
 def definitions(
-    *, group_lead: bool = False, discussion: bool = False, ci: bool = False
+    *,
+    group_lead: bool = False,
+    discussion: bool = False,
+    ci: bool = False,
+    verify: bool = False,
 ) -> list[dict[str, Any]]:
     """列给这一轮的工具：讨论汇总那一轮只有 `DISCUSSION_TOOLS`，其余轮次没有 propose_plan；
-    `ci`：平台收 GitHub webhook 时才有 wait_for_ci。"""
+    `ci`：平台收 GitHub webhook 时才有 wait_for_ci；`verify`：这一件是上线前的复测时才有
+    submit_verification。"""
     return [
         {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
         for name in DESCRIPTIONS
         if (name in DISCUSSION_TOOLS if discussion else name != "propose_plan")
         and (group_lead or name not in GROUP_TOOLS)
         and (ci or name != "wait_for_ci")
+        and (verify or name != "submit_verification")
     ]
 
 
@@ -1254,7 +1294,7 @@ def _no_ship_question(row: WorkTask, args: dict[str, Any]) -> None:
 
 
 # 卡上给人看、点了就照着做的：有一项不一样就不是同一张卡。
-MERGE_SHOWN = ("head", "light", "preview_url", "report_url")
+MERGE_SHOWN = ("head", "light", "preview_url", "report_url", "money")
 RELEASE_SHOWN = ("env", "tag", "merge_sha", "evidence", "report_url")
 
 
@@ -1264,12 +1304,15 @@ async def _waiting_card(
     """同样的合并卡、发布卡已经发过、还没答的：返回它的编号和链接，不再发一张。`asking` 是新卡的内容
     和放行名单（gate）；没登记放行人的，问的是 `person` 才算同一张。"""
 
+    def shown(card: dict[str, Any], keys: tuple[str, ...]) -> list[Any]:
+        return [card.get(key) or None for key in keys]  # 以前发的卡没有的项，和没填一样
+
     def content(ask: dict[str, Any]) -> list[Any]:
         merges = merge_review.each(ask["merge"]) if ask.get("merge") else []
         releases = merge_review.each(ask["release"]) if ask.get("release") else []
         return [
-            *([merge_review.pr_key(str(m["pr_url"])), *map(m.get, MERGE_SHOWN)] for m in merges),
-            *([ship.repo_of(r), *map(r.get, RELEASE_SHOWN)] for r in releases),
+            *([merge_review.pr_key(str(m["pr_url"])), *shown(m, MERGE_SHOWN)] for m in merges),
+            *([ship.repo_of(r), *shown(r, RELEASE_SHOWN)] for r in releases),
             ask.get("gate") or str(ask.get("to_user_id") or person.id),
         ]
 
@@ -1313,8 +1356,9 @@ async def create_task(
             due_at = datetime.fromisoformat(str(args["due_at"]))
         except ValueError:
             raise Invalid("due_at 要是 ISO 8601 时间") from None
-    await _check_room(session, row, person=kind == "human")
-    child = _child(row, me, title=title, summary=summary, brief=brief)
+    tested = await _to_retest(session, row, args.get("verifies"), kind)
+    await _check_room(session, tested or row, person=kind == "human")
+    child = _child(tested or row, me, title=title, summary=summary, brief=brief)
     if args.get("on_behalf_of"):
         root = await delivery.root_of(session, row)
         approved = await delivery.approver(
@@ -1337,26 +1381,32 @@ async def create_task(
             label="assignee.id",
             principal=child.principal_user_id,
         )
-        child.assignee_bot_id, child.start_mode = bot.id, "auto"
-        session.add(child)
-        await session.flush()
-        add_event(
-            session,
-            child,
-            kind="created",
-            actor_type="bot",
-            actor_id=str(me.id),
-            human_text=f"{me.name}派给{bot.name}",
-            detail={"brief": brief, "parent": row.code},
-        )
-        await execute.start(
-            session,
-            child,
-            bot=bot,
-            trigger="subtask",
-            triggered_by={"bot": me.name, "parent": row.code},
-            silent=True,
-        )
+        if tested is not None:
+            try:
+                await retest.reassign(session, tested, child, bot, me, parent=row.code)
+            except retest.Refused as exc:
+                raise Invalid(str(exc)) from None
+        else:
+            child.assignee_bot_id, child.start_mode = bot.id, "auto"
+            session.add(child)
+            await session.flush()
+            add_event(
+                session,
+                child,
+                kind="created",
+                actor_type="bot",
+                actor_id=str(me.id),
+                human_text=f"{me.name}派给{bot.name}",
+                detail={"brief": brief, "parent": row.code},
+            )
+            await execute.start(
+                session,
+                child,
+                bot=bot,
+                trigger="subtask",
+                triggered_by={"bot": me.name, "parent": row.code},
+                silent=True,
+            )
         who = bot.name
     elif kind == "human":
         person = await session.get(User, _uuid(target.get("id"), "assignee.id"))
@@ -1420,7 +1470,25 @@ async def create_task(
         # 阶段记在这一笔上：任务页按它把同一阶段的步骤排在一起。
         detail={"child": child.code, "brief": brief, **({"phase": phase} if phase else {})},
     )
+    if tested is not None:
+        return {
+            "code": child.code,
+            "assignee": who,
+            "next": f"{who}去复测了，通过后平台自动接着上线；没有别的要做就 wait_for",
+        }
     return {"code": child.code, "assignee": who, "next": "派完要等的，调用 wait_for 后结束这一轮"}
+
+
+async def _to_retest(session: AsyncSession, row: WorkTask, code: Any, kind: Any) -> WorkTask | None:
+    """`verifies`：派的是哪件合并问题的上线前复测；没填的返回 None。"""
+    if not code:
+        return None
+    if kind != "bot":
+        raise Invalid("上线前的复测派给 AI 员工（assignee.type=bot），要请人看就用验收卡")
+    try:
+        return await retest.question_for(session, row, str(code).strip())
+    except retest.Refused as exc:
+        raise Invalid(str(exc)) from None
 
 
 async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
@@ -2060,6 +2128,20 @@ async def _check_batch(session: AsyncSession, row: WorkTask, args: dict[str, Any
         raise Invalid(f"平台正在合并或发布（{'、'.join(doing)}）：wait_for 等它有结果再交付")
 
 
+async def submit_verification(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    """上线前复测的结论：只认被派的那一件，绑着那次合并（见 `retest`）。"""
+    passed = args.get("passed")
+    if not isinstance(passed, bool):
+        raise Invalid("passed 只能是 true（通过）或 false（没通过）")
+    evidence = _text(args, "evidence", retest.EVIDENCE_MAX, "依据")
+    try:
+        return await retest.submit(session, row, me, passed, evidence)
+    except retest.Refused as exc:
+        raise Invalid(str(exc)) from None
+
+
 async def submit_result(
     session: AsyncSession,
     row: WorkTask,
@@ -2145,6 +2227,11 @@ async def submit_result(
             "到下一批里用 ask_human 问"
         )
     missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
+    if not missing and await retest.owes_verdict(session, row):
+        raise Invalid(
+            "这是上线前的复测：先用 submit_verification 提交通过没有，再交付；"
+            "测不了的不要交付，用 report_stuck 说明卡在哪"
+        )
     if not batch and not missing:
         # 按批交付的带到下一批去，缺东西停下的还没交付：都先不收。
         await trial_env.close_unanswered(session, row, me, base_url)
@@ -2188,6 +2275,11 @@ async def handoff_task(
     handoff = _long(args, "handoff", "交接包")
     from coreman.core.work_tasks.flow import settled
 
+    if await retest.assigned(session, row):
+        raise Invalid(
+            "上线前的复测不能自己转给别人，换了人结论不算：测不了的用 report_stuck 说明，"
+            "请调度员另派一位"
+        )
     pending = await session.scalar(
         select(WorkTask.id).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
     )
@@ -3140,6 +3232,8 @@ async def invoke(
                 # 这一行的最近进展、后面的步骤都画在群里的清单上。
                 await progress.refresh(session, row, base_url=base_url)
                 return updated
+            if name == "submit_verification":
+                return await submit_verification(session, row, me, args)
             if name == "submit_result":
                 return await submit_result(session, row, me, args, chat_task_id, base_url)
             if name == "handoff_task":

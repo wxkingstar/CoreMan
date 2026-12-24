@@ -126,6 +126,10 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         # 他自己做时照着做的方案；卡住要人处理时写明的要他做什么、去哪做。
         "doing": approval.shown(ask.get("doing")),
         "steps": ask.get("steps"),
+        # 点「通过」会一起开工的；哪天自动通过、为什么先不自动通过（见 review_pass）。
+        "follow": ask.get("follow") or [],
+        "auto_pass_at": ask.get("auto_pass_at"),
+        "held": ask.get("held") or "",
         "merge": ask.get("merge"),
         "release": ask.get("release"),
         "acceptance": ask.get("acceptance") is not None,
@@ -503,6 +507,8 @@ async def overview(
         "done": finished,
         # 交付后的安排：请谁验收、拍板、去办、哪位员工接着做、知会谁，建成的任务带上现状。
         "aftercare": await aftercare.view(session, row),
+        # 其中安排给 AI 员工、还没开工的：能一起开工（见 aftercare.offered）。
+        "follow": [task.code for task in await aftercare.offered(session, row)],
         "decisions": decisions_of(tree, names),
         "latest": (
             {

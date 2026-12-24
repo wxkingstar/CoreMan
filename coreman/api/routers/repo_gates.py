@@ -38,17 +38,24 @@ _Inputs = dict[
 
 class RepoReleaseIn(BaseModel):
     """发到一个环境：在默认分支上触发这个 workflow 文件。输入的值里可以写 {tag}（要发的版本）和
-    {env}；填完是空的不传。`migrate_inputs`：这次带表结构改动、放行人点了同意时再加上的输入。"""
+    {env}；填完是空的不传。`migrate_inputs`：这次带表结构改动、放行人点了同意时再加上的输入。
+    `verify`：只登记了一个环境的仓库，合并后先派 AI 在测试环境复测、通过了才上线（默认）；没有测试
+    环境的关掉。"""
 
     model_config = ConfigDict(extra="forbid")
     env: str = Field(pattern=r"^[\w.-]{1,40}$")
     workflow: str = Field(pattern=r"^[\w.-]{1,100}\.ya?ml$")
     inputs: _Inputs = Field(default_factory=dict, max_length=10)
     migrate_inputs: _Inputs = Field(default_factory=dict, max_length=10)
+    verify: bool = True
 
     def saved(self) -> dict[str, Any]:
-        """存进登记的样子：没填执行表结构改动用的输入就不写。"""
-        return self.model_dump(exclude=None if self.migrate_inputs else {"migrate_inputs"})
+        """存进登记的样子：没填执行表结构改动用的输入、照默认复测的就不写。"""
+        skip = {
+            *(() if self.migrate_inputs else ("migrate_inputs",)),
+            *(("verify",) if self.verify else ()),
+        }
+        return self.model_dump(exclude=skip)
 
 
 class RepoGateIn(BaseModel):

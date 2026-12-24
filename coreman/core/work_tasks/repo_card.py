@@ -113,7 +113,10 @@ def _parse[T](
     shared = {key: args[key] for key in SHARED if args.get(key)}
     found: list[T] = []
     reasons = []
-    for given in (args, *({**shared, **{k: v for k, v in one.items() if v}} for one in more)):
+    for given in (
+        args,
+        *({**shared, **{k: v for k, v in one.items() if v or v is False}} for one in more),
+    ):
         try:
             ask = kind(given)
         except ValueError as exc:
@@ -198,6 +201,8 @@ def _held(got: list[Any]) -> list[Any]:
                 f"等 {'、'.join(held['after'])} 发正式时一起发"
                 if held["why"] == "with"
                 else "卡上有表结构改动，发布另外用发布卡问"
+                if held["why"] == "schema"
+                else "卡上有涉及钱、价格的改动，上线另外用发布卡问"
             )
         out.append(card)
     return out
@@ -338,6 +343,8 @@ async def _releases(
             if ship.repo_of(card) not in on
         ]
     await asyncio.gather(*(ship.note_broken(top, ask) for ask, _ in on_card))
+    for ask, found in on_card:
+        await ship.note_retest(session, top, ask, found)
     return RepoCard("release", [ask for ask, _ in on_card], [found for _, found in on_card], lines)
 
 

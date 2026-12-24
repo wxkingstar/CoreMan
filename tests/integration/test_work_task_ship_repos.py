@@ -61,7 +61,7 @@ from tests.integration.test_work_task_ship_github import (
 
 WEB_REPO, WEB = "https://github.com/o/web", "https://github.com/o/web/pull/7"
 NEXT = "b" * 40
-WEB_ITEM = {"pr_url": WEB, "report_commit": HEAD}
+WEB_ITEM = {"pr_url": WEB, "report_commit": HEAD, "touches_money": False}
 BOTH = {**MERGE_CARD, "more": [WEB_ITEM]}
 SHIP_BOTH = {"release_repo": "https://github.com/o/r", "more": [{"release_repo": WEB_REPO}]}
 MORE = f"release_repo 是 {WEB_REPO}"
@@ -925,7 +925,10 @@ async def test_every_pr_needs_its_own_acceptance(db_session, monkeypatch: pytest
     [
         ({"more": "web"}, "more 是其余的 PR 或仓库，每项是一个对象"),
         ({"more": [WEB_ITEM] * repo_card.CARD_MAX}, "一张卡最多放 8 个，多的另发一张"),
-        ({"more": [{"pr_url": PR, "report_commit": HEAD}]}, "同一个 PR 在一张卡上只能放一次"),
+        (
+            {"more": [{"pr_url": PR, "report_commit": HEAD, "touches_money": False}]},
+            "同一个 PR 在一张卡上只能放一次",
+        ),
         ({"more": [{"release_repo": WEB_REPO, "release_env": "sand"}]}, "要么都问合并"),
         ({"more": [{"report_commit": HEAD}]}, "要么都问合并"),
         ({"pr_url": "", "more": [WEB_ITEM]}, "要么都问合并"),

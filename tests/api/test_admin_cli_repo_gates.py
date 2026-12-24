@@ -81,6 +81,15 @@ async def test_repo_gates_release_steps(cli, db_session):  # noqa: F811
     code, out, _ = await cli("repo-gates", "list", "--as", "ops")
     assert code == 0 and "promote.yml" in out
 
+    code, out, err = await cli(*base, "--release", "prod=prod.yml", "--no-verify")
+    assert code == 0 and "合并后不复测" in out, err
+    off = [{"env": "prod", "workflow": "prod.yml", "inputs": {}, "verify": False}]
+    assert await db_session.scalar(select(RepoGate.releases)) == off
+    assert (await cli(*base, "--no-verify"))[0] == 1
+    again = ["--release", "sand=promote.yml,tag={tag},dry-run=false"]
+    again += ["--release", "prod=prod.yml,migrate:run-migrations=true"]
+    assert (await cli(*base, *again))[0] == 0
+
     # 只改别的不动发布步骤；写法不对、两个一起给都拦下；--no-releases 清掉。
     assert (await cli(*base, "--note", "主站"))[0] == 0
     assert await db_session.scalar(select(RepoGate.releases)) == steps

@@ -42,7 +42,7 @@ async def _ask_and_answer(db_session, row, lead, turn, person):
 PR = "https://github.com/o/r/pull/7"
 PREVIEW = "https://r-session-1.dev.example.com"
 REPORT = "https://files.example.com/review-7.html"
-REVIEW = {"report_url": REPORT, "report_commit": "a" * 40}
+REVIEW = {"report_url": REPORT, "report_commit": "a" * 40, "touches_money": False}
 
 
 async def _accept(db_session, row, lead, turn, person):
@@ -319,6 +319,7 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
             "preview_url": PREVIEW,
             "report_url": REPORT,
             "report_commit": "AAAAAAA",
+            "touches_money": False,
         },
     )
     question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
@@ -328,6 +329,7 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         "preview_url": PREVIEW,
         "report_url": REPORT,
         "report_commit": "aaaaaaa",
+        "money": "",
         # 没配只读令牌：卡上写明没能核对。
         "migrations_unknown": True,
         "title": "Return intake",
@@ -468,6 +470,7 @@ async def test_acceptance_is_bound_to_the_commit(db_session, monkeypatch: pytest
         "preview_url": PREVIEW,
         "report_url": REPORT,
         "report_commit": "b" * 40,
+        "touches_money": False,
     }
     stale = await _use(db_session, row, lead, turn, "ask_human", ask)
     assert stale["error"] == "invalid_arguments" and "按当前提交复验" in stale["message"]
@@ -523,6 +526,7 @@ async def test_light_lane_merge_approved_without_separate_acceptance(
             "to_user_id": str(bob.id),
             "pr_url": PR,
             "light": True,
+            "touches_money": False,
         },
     )
     assert asked.get("code"), asked

@@ -441,6 +441,7 @@ class SchedulerService(Service):
             patrol,
             pr_watch,
             reach,
+            review_pass,
             sources,
             waiting_digest,
             wakeups,
@@ -457,7 +458,10 @@ class SchedulerService(Service):
                     async with self._factory() as session:
                         reminded = await due.tick(session, now, get_settings().public_base_url)
                         reminded += await due.remind_asks(session, now, self._cipher)
-                        reminded += await due.auto_pass(
+                        await session.commit()
+                    # 验收快到期的提醒、到期自动通过：要读 GitHub，另起事务。
+                    async with self._factory() as session:
+                        reminded += await review_pass.tick(
                             session, now, get_settings().public_base_url
                         )
                         await session.commit()
