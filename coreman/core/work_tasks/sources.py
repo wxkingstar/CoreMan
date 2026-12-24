@@ -1,7 +1,7 @@
 """群里的事依据的消息被撤回、被改过：平台回头查，不靠飞书事件，不经模型。
 
 每件群里的事记下它依据的消息（发起、补充、续上的话、发来的文件），调度器每分钟用收到那条消息的
-机器人身份读一遍 48 小时内、事情还没结束的那些（`tick`）：
+机器人身份读一遍 48 小时内、事情还没结束的那些（`tick`，单独一条循环，读得慢不拖别的）：
 
 - 撤回 = 暂停 + 复盘：撤回说明对刚发的那条不认可，可能重发，也可能不做了。先暂停这件事（停掉
   正在跑的那一轮、删掉那条消息带来的附件），`RESEND_WAIT` 后再看：同一个人在同一个群里、撤回
@@ -16,13 +16,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,6 +44,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import mention_names, render
+from coreman.core.work_tasks import one_by_one
 from coreman.core.work_tasks.service import add_event, clip, name_of
 
 log = get_logger(__name__)
@@ -51,6 +53,8 @@ TRACK = timedelta(hours=48)
 CHECK_EVERY = timedelta(minutes=1)
 RESEND_WAIT = timedelta(minutes=5)
 PER_TICK = 60
+# 同时读几条消息。
+PARALLEL = 8
 TEXT_MAX = 2000
 # 飞书「消息已删除 / 已撤回」。
 DELETED_CODES = frozenset({230110})
@@ -134,13 +138,25 @@ async def remember(session: AsyncSession, root: WorkTask, event: InboundEvent) -
     )
 
 
-async def probe(bot: Bot, cipher: Cipher, message_id: str) -> Probe | None:
-    """用机器人身份读一条消息；读不到（权限、网络）返回 None，不当成撤回。"""
-    try:
-        config = credentials(bot, cipher)
-    except ValueError:
-        return None
-    client = FeishuClient(config["app_id"], config["app_secret"])
+async def probe(
+    bot: Bot,
+    cipher: Cipher,
+    message_id: str,
+    clients: dict[uuid.UUID, FeishuClient] | None = None,
+) -> Probe | None:
+    """用机器人身份读一条消息；读不到（权限、网络）返回 None，不当成撤回。
+
+    `clients`：一起读好几条时按机器人共用的客户端（令牌只取一次），由调用方关。
+    """
+    client = clients.get(bot.id) if clients is not None else None
+    if client is None:
+        try:
+            config = credentials(bot, cipher)
+        except ValueError:
+            return None
+        client = FeishuClient(config["app_id"], config["app_secret"])
+        if clients is not None:
+            clients[bot.id] = client
     try:
         body = await client.call("GET", f"/open-apis/im/v1/messages/{message_id}")
     except FeishuError as exc:
@@ -152,7 +168,8 @@ async def probe(bot: Bot, cipher: Cipher, message_id: str) -> Probe | None:
         log.info("work_task_source_probe_failed", **failure_fields(exc))
         return None
     finally:
-        await client.aclose()
+        if clients is None:
+            await client.aclose()
     items = ((body or {}).get("data") or {}).get("items") or []
     item = next(
         (i for i in items if isinstance(i, dict) and i.get("message_id") == message_id), None
@@ -449,12 +466,16 @@ async def edited(
 
 
 async def tick(session: AsyncSession, now: datetime, cipher: Cipher, base_url: str) -> int:
-    """查一轮：读该查的依据消息，处理撤回、改过；撤回满 `RESEND_WAIT` 的复盘。返回处理了几件。"""
-    changed = 0
+    """查一轮：读该查的依据消息，处理撤回、改过；撤回满 `RESEND_WAIT` 的复盘。返回处理了几件。
+
+    读消息时不占着事务，几条一起读；读完一条一个短事务写回，写之前锁住重读：读的这几秒里事情可能
+    结束了，或这条已经由开工前的核对处理过了。
+    """
     due = list(
         await session.execute(
-            select(WorkTaskMessage, WorkTask)
+            select(WorkTaskMessage.id, WorkTaskMessage.message_id, WorkTask.id, Bot)
             .join(WorkTask, WorkTask.id == WorkTaskMessage.work_task_id)
+            .join(Bot, Bot.id == WorkTaskMessage.bot_id, isouter=True)
             .where(
                 WorkTaskMessage.state == "alive",
                 WorkTaskMessage.created_at >= now - TRACK,
@@ -468,38 +489,103 @@ async def tick(session: AsyncSession, now: datetime, cipher: Cipher, base_url: s
             .limit(PER_TICK)
         )
     )
-    bots: dict[uuid.UUID, Bot | None] = {}
-    for row, root in due:
-        if row.bot_id not in bots:
-            bots[row.bot_id] = await session.get(Bot, row.bot_id)
-        bot = bots[row.bot_id]
-        if bot is None or bot.platform != "feishu":
-            row.checked_at = now
-            continue
-        seen = await probe(bot, cipher, row.message_id)
-        row.checked_at = now
-        if seen is None:
-            continue
+    await session.commit()
+    read = await _probe_all([(message_id, bot) for _, message_id, _, bot in due], cipher)
+    found = {
+        mark_id: (root_id, seen) for (mark_id, _, root_id, _), seen in zip(due, read, strict=True)
+    }
+
+    async def checked(mark_id: int) -> int:
+        root_id, seen = found[mark_id]
+        if seen is None or not (seen.deleted or seen.updated):
+            # 没变、没读到：只记查过了，不用动这件事。
+            await _mark_checked(session, mark_id, now, alive=seen is not None)
+            return 0
+        root = await one_by_one.lock(session, root_id)
+        if root is None:
+            return 0
+        mark = await _lock_mark(session, mark_id, root_id, "alive")
+        if mark is None or not _root_open(root):
+            return 0
+        mark.checked_at = now
         if seen.deleted:
-            await recalled(session, root, row, now, base_url)
-            changed += 1
-        else:
-            row.alive_at = now
-            if seen.updated and substantively_changed(row.content, seen):
-                await edited(session, root, row, seen.text, base_url)
-                changed += 1
-    waiting = list(
-        await session.execute(
-            select(WorkTaskMessage, WorkTask)
-            .join(WorkTask, WorkTask.id == WorkTaskMessage.work_task_id)
+            await recalled(session, root, mark, now, base_url)
+            return 1
+        mark.alive_at = now
+        if not substantively_changed(mark.content, seen):
+            return 0
+        await edited(session, root, mark, seen.text, base_url)
+        return 1
+
+    changed = await one_by_one.each(session, found, "source", checked)
+    waiting = {
+        mark_id: root_id
+        for mark_id, root_id in await session.execute(
+            select(WorkTaskMessage.id, WorkTaskMessage.work_task_id)
             .where(
                 WorkTaskMessage.state == "recalled",
                 WorkTaskMessage.recalled_at <= now - RESEND_WAIT,
             )
             .limit(PER_TICK)
         )
+    }
+    await session.commit()
+
+    async def reviewed(mark_id: int) -> int:
+        root = await one_by_one.lock(session, waiting[mark_id])
+        if root is None:
+            return 0
+        mark = await _lock_mark(session, mark_id, root.id, "recalled")
+        if mark is None:
+            return 0
+        await review(session, root, mark, base_url)
+        return 1
+
+    return changed + await one_by_one.each(session, waiting, "recall", reviewed)
+
+
+async def _probe_all(items: list[tuple[str, Bot | None]], cipher: Cipher) -> list[Probe | None]:
+    """一起读这些消息，同时最多 `PARALLEL` 条；同一个机器人共用一个客户端。没读到的是 None。"""
+    clients: dict[uuid.UUID, FeishuClient] = {}
+    slots = asyncio.Semaphore(PARALLEL)
+
+    async def one(message_id: str, bot: Bot | None) -> Probe | None:
+        if bot is None or bot.platform != "feishu":
+            return None
+        async with slots:
+            try:
+                return await probe(bot, cipher, message_id, clients)
+            except Exception as exc:  # noqa: BLE001 一条出错不拖累别的
+                log.warning("work_task_source_probe_failed", **failure_fields(exc))
+                return None
+
+    try:
+        return await asyncio.gather(*(one(message_id, bot) for message_id, bot in items))
+    finally:
+        for client in clients.values():
+            await client.aclose()
+
+
+async def _mark_checked(session: AsyncSession, mark_id: int, now: datetime, *, alive: bool) -> None:
+    await session.execute(
+        update(WorkTaskMessage)
+        .where(WorkTaskMessage.id == mark_id, WorkTaskMessage.state == "alive")
+        .values(checked_at=now, **({"alive_at": now} if alive else {}))
     )
-    for row, root in waiting:
-        await review(session, root, row, base_url)
-        changed += 1
-    return changed
+
+
+async def _lock_mark(
+    session: AsyncSession, mark_id: int, root_id: int, state: str
+) -> WorkTaskMessage | None:
+    """锁住这条依据的消息并重读；状态变了、转到了别的任务名下的返回 None。先锁任务再锁它。"""
+    mark: WorkTaskMessage | None = await session.scalar(
+        select(WorkTaskMessage)
+        .where(
+            WorkTaskMessage.id == mark_id,
+            WorkTaskMessage.work_task_id == root_id,
+            WorkTaskMessage.state == state,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return mark

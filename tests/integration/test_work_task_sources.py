@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from coreman.core.db.models import (
     WorkTaskAttachment,
     WorkTaskMessage,
 )
+from coreman.core.db.session import make_session_factory
 from coreman.core.work_tasks import sources
 from coreman.runtime.worker import work_task_control_cards
 from tests.integration.test_group_dispatch import another_bot
@@ -71,7 +73,7 @@ async def _setup(db_session, now):  # type: ignore[no-untyped-def]
 
 
 def _probe(monkeypatch, result):  # type: ignore[no-untyped-def]
-    async def fake(bot, cipher, message_id):  # type: ignore[no-untyped-def]
+    async def fake(bot, cipher, message_id, clients=None):  # type: ignore[no-untyped-def]
         return result
 
     monkeypatch.setattr(sources, "probe", fake)
@@ -307,3 +309,136 @@ async def test_an_update_right_after_sending_is_not_an_edit(monkeypatch, times, 
     )
     seen = await sources.probe(SimpleNamespace(), CIPHER, "om_ask")
     assert seen is not None and seen.updated is edited
+
+
+async def _more(db_session, row, origin, now, count):  # type: ignore[no-untyped-def]
+    """同一件事再补 `count` 条群消息。"""
+    for n in range(count):
+        event = InboundEvent(
+            bot_id=origin.bot_id,
+            platform="feishu",
+            platform_msg_id=f"om_{n}",
+            kind="message",
+            chat_type="group",
+            chat_id=CHAT,
+            sender_platform_user_id="u1",
+            sender_open_id="ou_u1",
+            payload={"parts": [{"type": "text", "text": f"补充 {n}"}]},
+            reply_context={"chat_id": CHAT, "message_id": f"om_{n}"},
+            received_at=now - timedelta(minutes=3),
+        )
+        db_session.add(event)
+        await db_session.flush()
+        await sources.remember(db_session, row, event)
+    await db_session.commit()
+
+
+async def test_messages_are_read_together_with_one_client_per_bot(db_session, monkeypatch):
+    """一条一条读太慢：最多 8 条一起读；同一个机器人只建一个客户端，不必每条重取令牌。"""
+    now = datetime.now(UTC)
+    row, origin, _ = await _setup(db_session, now)
+    await _more(db_session, row, origin, now, 19)
+    made, closed, reading, most = [], [], 0, 0
+
+    class Client:
+        def __init__(self, app_id: str, secret: str) -> None:
+            made.append(app_id)
+
+        async def call(self, method: str, path: str, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal reading, most
+            reading += 1
+            most = max(most, reading)
+            await asyncio.sleep(0.01)
+            reading -= 1
+            return {}
+
+        async def aclose(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(
+        sources, "credentials", lambda bot, cipher: {"app_id": str(bot.id), "app_secret": "s"}
+    )
+    monkeypatch.setattr(sources, "FeishuClient", Client)
+    assert await sources.tick(db_session, now, CIPHER, "") == 0
+    await db_session.commit()
+    assert made == [str(origin.bot_id)] and closed == [True]
+    assert most == 8
+    marks = await db_session.scalars(
+        select(WorkTaskMessage).execution_options(populate_existing=True)
+    )
+    assert {mark.checked_at for mark in marks} == {now}
+
+
+async def test_no_transaction_is_held_while_reading(db_session, monkeypatch):
+    now = datetime.now(UTC)
+    await _setup(db_session, now)
+
+    async def fake(bot, cipher, message_id, clients=None):  # type: ignore[no-untyped-def]
+        assert not db_session.in_transaction()
+        return None
+
+    monkeypatch.setattr(sources, "probe", fake)
+    await sources.tick(db_session, now, CIPHER, "")
+
+
+async def test_one_bad_message_does_not_stop_the_others(db_session, monkeypatch):
+    """一条读着出错、一条写回时出错：别的照常处理，已经处理的不回滚。"""
+    now = datetime.now(UTC)
+    row, origin, worker = await _setup(db_session, now)
+    await _more(db_session, row, origin, now, 2)
+
+    async def fake(bot, cipher, message_id, clients=None):  # type: ignore[no-untyped-def]
+        if message_id == "om_0":
+            raise RuntimeError("bug")
+        return sources.Probe(False, True, f"改过的 {message_id}")
+
+    monkeypatch.setattr(sources, "probe", fake)
+    real = sources.edited
+
+    async def edited(session, root, mark, new, base_url):  # type: ignore[no-untyped-def]
+        await real(session, root, mark, new, base_url)
+        if mark.message_id == "om_1":
+            raise RuntimeError("bug")
+
+    monkeypatch.setattr(sources, "edited", edited)
+    assert await sources.tick(db_session, now, CIPHER, "") == 1
+    await db_session.refresh(worker)
+    (turn,) = await _queued(db_session, worker)
+    assert "改过的 om_ask" in turn.payload["work_note"]
+    marks = {
+        mark.message_id: mark.content
+        for mark in await db_session.scalars(
+            select(WorkTaskMessage).execution_options(populate_existing=True)
+        )
+    }
+    assert marks == {"om_ask": "改过的 om_ask", "om_0": "补充 0", "om_1": "补充 1"}
+
+
+@pytest.mark.parametrize("meanwhile", ["done", "recalled"])
+async def test_what_changed_while_reading_is_respected(
+    db_session, db_engine, monkeypatch, meanwhile
+):
+    """读消息这几秒里，事情结束了，或这条撤回已经由开工前的核对处理过了：不再处理一遍。"""
+    now = datetime.now(UTC)
+    row, _, worker = await _setup(db_session, now)
+
+    async def fake(bot, cipher, message_id, clients=None):  # type: ignore[no-untyped-def]
+        async with make_session_factory(db_engine)() as other:
+            if meanwhile == "done":
+                (await other.get(WorkTask, row.id)).status = "done"
+            else:
+                (await other.scalar(select(WorkTaskMessage))).state = "settled"
+            await other.commit()
+        return sources.Probe(True, False, "")
+
+    monkeypatch.setattr(sources, "probe", fake)
+    assert await sources.tick(db_session, now, CIPHER, "") == 0
+    await db_session.commit()
+    await db_session.refresh(row)
+    mark = await db_session.scalar(
+        select(WorkTaskMessage).execution_options(populate_existing=True)
+    )
+    if meanwhile == "done":
+        assert (row.status, mark.state) == ("done", "alive")
+    else:
+        assert (row.status, mark.state) == ("in_progress", "settled")
