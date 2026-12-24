@@ -23,7 +23,7 @@ from coreman.core.bus import tasks as bus
 from coreman.core.chat import background_runs
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask
-from coreman.core.work_tasks import cards, cascade, flow, gate, service, view
+from coreman.core.work_tasks import cards, cascade, flow, gate, progress, service, view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, human_event, name_of
 
 CARD = "card"
@@ -191,6 +191,9 @@ async def _pass_card(
             at.assignee_user_id = person.id
         if ask.get("kind") == "review":
             at.reviewer_user_id = person.id
+            if at.assignee_bot_id is not None:
+                # 换了验收人：自动通过的日子从现在重新算。
+                at.ask = {**at.ask, **service.review_times(), "held": ""}
         if (at.waiting_on or {}).get("user_id"):
             at.waiting_on = {**(at.waiting_on or {}), "user_id": str(person.id)}
         human_event(
@@ -273,6 +276,8 @@ async def tell_holder(
         or parent.assignee_user_id is None
         or parent.assignee_user_id == child.assignee_user_id
         or parent.status not in service.HELD
+        # 合并问题下面的复测：结论由平台接着用，不用告诉放行人每一步。
+        or progress.shipping(parent)
     ):
         return
     bot = await cards.sender(session, parent)

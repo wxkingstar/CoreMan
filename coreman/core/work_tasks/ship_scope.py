@@ -2,7 +2,7 @@
 
 从他点同意到平台触发，主干上可能又合并了别的 PR。没多出来的照发；多出来的，发到前面的环境照发、
 结果里写明；发到最后一个环境的，每个 PR 查它是哪件任务的：没有任务记过（人自己合的）、或那件任务里
-放行人已经同意上线的照发，其余的和带表结构改动的停下，交回去用发布卡重新问，新卡会列出它们。算不
+放行人已经同意上线（合并后要先复测的，复测也通过了）的照发，其余的和带表结构改动的停下，交回去用发布卡重新问，新卡会列出它们。算不
 出来的照发，结果里写明没能核对。沿用上次的同意时按同一条规则比（见 carry）。
 """
 
@@ -162,7 +162,7 @@ async def _not_agreed(
 ) -> str:
     """这件任务里放行人还没同意这个 PR 上线（发到 `env`）：写明他同意到哪一步；同意过了返回空。
     只看最近一次；点了同意、后来那张卡取消了的不算。"""
-    from coreman.core.work_tasks import ship  # ship 引用本模块
+    from coreman.core.work_tasks import retest, ship  # ship 引用本模块
 
     key, merged = f"{repo}#{number}", _merged_at(root, f"{repo}#{number}")
     rows = await session.execute(
@@ -192,6 +192,8 @@ async def _not_agreed(
                 continue
             if agreed and status != "cancelled" and "replaces" not in card:
                 if not await ship.void(session, event, own=True):
+                    if card.get("verify") and not await retest.cleared(session, event):
+                        return "合并了，还没在测试环境复测通过"
                     return ""
             return upto or ("只同意了合并，没同意上线" if merged_only else "放行人没同意它上线")
     return upto or ("只同意了合并，没同意上线" if merged_only else "还没有放行人同意它上线")

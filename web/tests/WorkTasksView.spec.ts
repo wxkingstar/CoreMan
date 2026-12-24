@@ -70,6 +70,7 @@ vi.mock('@/api/workTasks', () => ({
     markdown: vi.fn().mockResolvedValue('# T-7 查上周退货率\n\n- 状态：待开始\n'),
     answer: vi.fn().mockResolvedValue({ ...asked, ask: null, status: 'in_progress' }),
     start: vi.fn(),
+    startFollowUps: vi.fn(),
     comment: vi.fn(),
     assign: vi.fn(),
     complete: vi.fn(),
@@ -314,6 +315,30 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('starts everything handed to agents after delivery with one click', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    const left = (follow: string[]) => ({
+      ...full, status: 'done', needs_drive: false, can_manage: true,
+      overview: {
+        ...full.overview, state: 'done', asks: [], doing: [], plan: [], latest: null, follow,
+        aftercare: [{ kind: 'ai', to_name: '数据助手', text: '补测试', code: 'T-21', status: 'todo' }],
+      },
+    })
+    vi.mocked(workTasks.get).mockResolvedValueOnce(left(['T-21']) as never)
+    vi.mocked(workTasks.startFollowUps).mockResolvedValueOnce(left([]) as never)
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    const button = wrapper.find('[data-test="start-follow-ups"]')
+    expect(button.text()).toBe('全部开工（1 件）')
+    await button.trigger('click')
+    await flushPromises()
+    expect(workTasks.startFollowUps).toHaveBeenCalledWith('T-7')
+    expect(wrapper.find('[data-test="start-follow-ups"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('lists where the after-delivery items went and what was decided', async () => {
     const full = await vi.mocked(workTasks.get)('T-7')
     const done = {
@@ -340,6 +365,8 @@ describe('WorkTasksView', () => {
     expect(rows[0].text()).toContain(i18n.global.t('workTasks.overview.aftercareKinds.todo'))
     expect(rows[0].text()).toContain('韩梅梅：把结论发给财务')
     expect(rows[1].text()).toContain(i18n.global.t('workTasks.overview.aftercareKinds.notice'))
+    // 没有安排给 AI 员工、还没开工的：不出「全部开工」。
+    expect(wrapper.find('[data-test="start-follow-ups"]').exists()).toBe(false)
     // 定过的事集中一栏：问题、谁定的、答了什么。
     const decided = wrapper.find('[data-test="overview-decisions"]')
     expect(decided.text()).toContain('退货率按单数还是按金额算？')

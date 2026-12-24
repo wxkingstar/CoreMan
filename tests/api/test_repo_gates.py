@@ -169,6 +169,12 @@ async def test_release_steps_are_kept_until_given_again(
         )
     ]
     assert changed[0] and changed[1] is None and changed[2]
+    # 复测默认开着，不写；关掉的写明。
+    off = [{**steps[0], "verify": False}]
+    reply = await client.put(path, json={**body, "releases": off})
+    assert reply.json()["data"]["releases"] == off
+    on = {**body, "releases": [{**sent[0], "verify": True}, steps[1]]}
+    assert (await client.put(path, json=on)).json()["data"]["releases"] == steps
 
 
 async def test_release_steps_validation(

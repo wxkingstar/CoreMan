@@ -16,7 +16,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
 )
-from coreman.core.work_tasks import service
+from coreman.core.work_tasks import aftercare, service
 from tests.api.conftest import _attach_session, login_as
 from tests.api.my_assistant_helpers import as_bot_token, as_cli
 from tests.integration.worker_helpers import seed_bot
@@ -229,6 +229,35 @@ async def test_detail_lists_where_the_after_delivery_items_went(
     ]
     gone = await client.post(f"/api/admin/work-tasks/{code}/followups/0", json={"done": True})
     assert gone.status_code in (404, 405)
+
+
+async def test_starting_everything_handed_to_agents_after_delivery(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """交付后安排给 AI 员工的事：任务页上点一下一起开工，以点的人的身份做；管不了的人点不了。"""
+    bot = await _feishu_bot(db_session)
+    alice = await login_as(client, db_session, display_name="alice")
+    db_session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
+    await db_session.commit()
+    made = await client.post("/api/admin/work-tasks", json={"title": "对接仓储系统"})
+    row = await db_session.scalar(
+        select(WorkTask).where(WorkTask.code == made.json()["data"]["code"])
+    )
+    row.status, row.summary = "done", "已上线"
+    item = {"kind": "ai", "to_id": str(bot.id), "to_name": bot.name, "text": "补测试"}
+    await aftercare.route(db_session, row, [item], bot=bot, result="已上线", base_url="")
+    await db_session.commit()
+    page = f"/api/admin/work-tasks/{row.code}"
+    (code,) = (await client.get(page)).json()["data"]["overview"]["follow"]
+
+    started = await client.post(f"{page}/start-follow-ups")
+    assert started.json()["data"]["overview"]["follow"] == []
+    task = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
+    await db_session.refresh(task)
+    assert task.claimed_at is not None and task.principal_user_id == alice.id
+    assert (await client.post(f"{page}/start-follow-ups")).status_code == 409
+    await login_as(client, db_session, display_name="bob")
+    assert (await client.post(f"{page}/start-follow-ups")).status_code == 403
 
 
 async def test_the_list_leaves_out_automatic_records_unless_asked(

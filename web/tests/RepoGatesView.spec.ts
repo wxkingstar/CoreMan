@@ -26,6 +26,7 @@ vi.mock('@/api/admin', () => ({
 }))
 
 import { repoGates } from '@/api/admin'
+import type { RepoGateOut } from '@/api/types'
 import { i18n } from '@/i18n'
 import RepoGatesView from '@/views/RepoGatesView.vue'
 
@@ -100,6 +101,29 @@ describe('RepoGatesView', () => {
       kind: 'external', approvers: ['u1'], note: '',
       releases: [{ env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}', 'dry-run': 'false' }, migrate_inputs: { migrate: 'true' } }],
     })
+    wrapper.unmount()
+  })
+
+  it('retests a single-environment repository unless it is switched off', async () => {
+    vi.mocked(repoGates.list).mockResolvedValue([
+      { ...ROW, kind: 'external', releases: [{ env: 'prod', workflow: 'prod.yml', inputs: {}, verify: false }] },
+    ])
+    const wrapper = mount(RepoGatesView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.text()).toContain('合并后不复测，直接上线')
+    await wrapper.get('[data-test="edit-example-org/web-app"]').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: Form & { verify: boolean } }
+    // 关掉的打开来还是关着，原样存回去；打开就不写。
+    expect(vm.form.verify).toBe(false)
+    await clickSave()
+    expect(vi.mocked(repoGates.save).mock.calls[0]![1].releases).toEqual([{ env: 'prod', workflow: 'prod.yml', inputs: {}, verify: false }])
+    await wrapper.get('[data-test="edit-example-org/web-app"]').trigger('click')
+    vm.form.verify = true
+    await flushPromises()
+    await clickSave()
+    expect(vi.mocked(repoGates.save).mock.calls[1]![1].releases).toEqual([{ env: 'prod', workflow: 'prod.yml', inputs: {} }])
+    vi.mocked(repoGates.list).mockResolvedValue([ROW as RepoGateOut])
     wrapper.unmount()
   })
 

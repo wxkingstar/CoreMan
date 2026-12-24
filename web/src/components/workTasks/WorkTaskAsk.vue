@@ -9,6 +9,7 @@ import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { workTasks, type AssigneeIn, type WorkTaskAsk, type WorkTaskAskMerge, type WorkTaskDetail } from '@/api/workTasks'
 import { errorMessage } from '@/utils/errors'
+import { formatClock } from '@/utils/format'
 import AssigneePicker from './AssigneePicker.vue'
 import WorkTaskAskWarnings from './WorkTaskAskWarnings.vue'
 import WorkTaskReleasePlan from './WorkTaskReleasePlan.vue'
@@ -78,9 +79,12 @@ function mergeThen(merge: WorkTaskAskMerge): string {
 // 仓库登记了发布步骤：点同意之后平台接着做什么；不是合进主干的写明不会上线。
 const shipNote = computed(() => {
   const { merge } = props.ask
-  if (merges.value.length > 1) return t(merges.value.some(m => m.release) ? 'workTasks.shipMergeAll' : 'workTasks.shipMergeOnly')
+  if (merges.value.length > 1) {
+    if (!merges.value.some(m => m.release)) return t('workTasks.shipMergeOnly')
+    return t(merges.value.some(m => m.release?.verify) ? 'workTasks.shipMergeAllVerify' : 'workTasks.shipMergeAll')
+  }
   if (merge?.into) return t('workTasks.mergeInto', { branch: merge.into })
-  if (merge?.release) return t('workTasks.shipMerge', { env: envName(merge.release) })
+  if (merge?.release) return t(merge.release.verify ? 'workTasks.shipMergeVerify' : 'workTasks.shipMerge', { env: envName(merge.release) })
   if (merge || !releases.value.length || !releases.value.every(r => r.workflow)) return ''
   return t(several.value ? 'workTasks.shipReleaseAll' : 'workTasks.shipRelease')
 })
@@ -106,6 +110,13 @@ const proposal = computed(() => {
     { label: t('workTasks.planVerify'), text: p.verify },
     { label: t('workTasks.planRollback'), text: p.rollback },
   ]
+})
+
+// AI 员工交付的事：哪天自动通过，或为什么先不自动通过。
+const autoPass = computed(() => {
+  const { auto_pass_at: at, held } = props.ask
+  if (!at) return ''
+  return held ? t('workTasks.autoPassHeld', { reason: held }) : t('workTasks.autoPass', { at: formatClock(at) })
 })
 
 const contextLines = computed(() => {
@@ -198,6 +209,27 @@ async function submit(option: string): Promise<void> {
       class="muted"
     >
       {{ ask.why }}
+    </div>
+    <div
+      v-if="ask.follow?.length"
+      class="task-ask-said"
+      data-test="ask-follow"
+    >
+      <strong>{{ t('workTasks.askFollow') }}</strong>
+      <div
+        v-for="item in ask.follow"
+        :key="item.code"
+      >
+        {{ item.to_name }}：{{ item.text }}（{{ item.code }}）
+      </div>
+      <span class="muted">{{ t('workTasks.askFollowNote') }}</span>
+    </div>
+    <div
+      v-if="autoPass"
+      class="muted"
+      data-test="ask-auto-pass"
+    >
+      {{ autoPass }}
     </div>
     <dl
       v-if="proposal.length"

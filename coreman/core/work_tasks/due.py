@@ -34,14 +34,13 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import aftercare, cards, reach, view
+from coreman.core.work_tasks import cards, reach, view
 from coreman.core.work_tasks.service import (
     ACCEPT,
     add_event,
     ask_to,
     clip,
     current_line,
-    finish,
     name_of,
     parent_open,
 )
@@ -411,46 +410,3 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
             )
             sent += 1
     return sent
-
-
-async def auto_pass(session: AsyncSession, now: datetime, base_url: str) -> int:
-    """交付后请人验收（见 aftercare.to_check）到点没人回：自动通过，记一笔，卡片跟着更新。
-
-    只管交付时写明请谁验收的；人建任务时要求的验收不自动通过。
-    """
-    from coreman.core.work_tasks import flow
-
-    rows = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(
-                WorkTask.status == "review",
-                WorkTask.ask["kind"].astext == "review",
-                cast(WorkTask.ask["auto_pass_at"].astext, DateTime(timezone=True)) <= now,
-            )
-            .order_by(WorkTask.id)
-            .limit(BATCH)
-            .with_for_update(skip_locked=True)
-        )
-    )
-    for row in rows:
-        before_ask, before_status = row.ask, row.status
-        finish(row, "")
-        add_event(
-            session,
-            row,
-            kind="review_auto_pass",
-            actor_type="system",
-            actor_id=None,
-            human_text=f"验收 {aftercare.AUTO_PASS_AFTER.days} 天没人回，自动通过",
-        )
-        await session.flush()
-        await flow.settle(
-            session,
-            row,
-            before_ask=before_ask,
-            before_status=before_status,
-            actor_id=None,
-            base_url=base_url,
-        )
-    return len(rows)

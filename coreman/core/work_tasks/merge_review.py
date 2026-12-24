@@ -532,6 +532,16 @@ async def light_diff(pr_url: str, *, get: Reader | None = None) -> Diff:
     return Diff(lines, names, patch, digest)
 
 
+# touches_money 怎么判断，写给员工看。
+MONEY_HOW = (
+    "这个 PR 会不会改到钱、价格或预约报价——售价、成本、佣金、运费、税费、汇率、优惠、支付、退款、"
+    "结算、打款、开票，和给客户的预约报价，它们的计算、写入、展示、开关和默认值都算；"
+    "看改动本身，不看改了几行，拿不准就写 true。写 true 的另写 money_note"
+    "（一句话：改了哪个金额、会影响谁），显示在卡上，这次只合并，上线另外问一次。"
+)
+MONEY_NOTE_MAX = 100
+
+
 @dataclass(frozen=True)
 class Links:
     pr_url: str
@@ -539,6 +549,8 @@ class Links:
     report_url: str
     report_commit: str
     light: bool = False
+    # 涉及钱、价格、预约报价的一句说明；不涉及是空的。
+    money: str = ""
 
 
 def links(args: dict[str, Any]) -> Links | None:
@@ -561,7 +573,7 @@ def links(args: dict[str, Any]) -> Links | None:
     if light:
         if preview_url and not preview_url.startswith(("https://", "http://")):
             raise ValueError("preview_url 要以 https:// 开头")
-        return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], "", "", light=True)
+        return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], "", "", True, _money(args))
     if not preview_url.startswith(("https://", "http://")):
         raise ValueError(
             "合并前要给分支测试环境的 URL（preview_url，人点开就能验证这个分支）；"
@@ -577,7 +589,28 @@ def links(args: dict[str, Any]) -> Links | None:
             "report_url 不能是任务页链接：要填评审员出的评审报告本身（点开就能在线看的网页）；"
             "评审员只在任务里写了结论、没出报告的，先让它补一份报告再问合并"
         )
-    return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], report_url[:URL_MAX], report_commit)
+    return Links(
+        pr_url[:URL_MAX],
+        preview_url[:URL_MAX],
+        report_url[:URL_MAX],
+        report_commit,
+        money=_money(args),
+    )
+
+
+def _money(args: dict[str, Any]) -> str:
+    """员工写明的：这个 PR 涉不涉及钱、价格、预约报价（见 `MONEY_HOW`）。"""
+    touches = args.get("touches_money")
+    note = " ".join(str(args.get("money_note") or "").split())
+    if not isinstance(touches, bool):
+        raise ValueError(f"问合并必须写 touches_money（true 或 false）：{MONEY_HOW}")
+    if not touches:
+        return ""
+    if not note:
+        raise ValueError("touches_money=true 时要写 money_note：一句话说改了哪个金额、会影响谁")
+    if len(note) > MONEY_NOTE_MAX:
+        raise ValueError(f"money_note 最多 {MONEY_NOTE_MAX} 字，现在 {len(note)} 字")
+    return note
 
 
 async def merged_facts(found: Links, pr: PullRequest) -> dict[str, Any]:
@@ -589,6 +622,7 @@ async def merged_facts(found: Links, pr: PullRequest) -> dict[str, Any]:
         "title": pr.title,
         "head": pr.head,
         "merged": True,
+        "money": found.money,
         **await _tables(found.pr_url),
         **_into(pr),
     }
@@ -616,6 +650,7 @@ async def facts(found: Links) -> dict[str, Any]:
             "digest": diff.digest,
             # 改到迁移的走不了轻量通道，上面已经看过。
             "migrations": [],
+            "money": found.money,
             **_into(pr),
         }
     note = ""
@@ -637,6 +672,7 @@ async def facts(found: Links) -> dict[str, Any]:
         "head": pr.head if pr else "",
         "base": pr.base if pr else "",
         **({"report_note": note} if note else {}),
+        "money": found.money,
         **await _tables(found.pr_url),
         **_into(pr),
     }

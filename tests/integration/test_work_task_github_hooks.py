@@ -357,6 +357,7 @@ async def _ask_merge(db_session, row, lead, turn, bob) -> WorkTask:
             "preview_url": "https://r-1.dev.example.com",
             "report_url": "https://files.example.com/review-7.html",
             "report_commit": HEAD,
+            "touches_money": False,
         },
     )
     assert asked.get("code"), asked

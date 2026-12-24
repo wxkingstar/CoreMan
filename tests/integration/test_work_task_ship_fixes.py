@@ -36,8 +36,10 @@ from tests.integration.test_work_task_ship_repos import (
 )
 
 WEB_8, SHA_7, SHA_8 = "https://github.com/o/web/pull/8", "d" * 40, "e" * 40
-ITEM_7, ITEM_8 = [{"pr_url": url, "report_commit": HEAD} for url in (WEB, WEB_8)]
-R_ITEM = {"pr_url": PR, "report_commit": HEAD}
+ITEM_7, ITEM_8 = [
+    {"pr_url": url, "report_commit": HEAD, "touches_money": False} for url in (WEB, WEB_8)
+]
+R_ITEM = {"pr_url": PR, "report_commit": HEAD, "touches_money": False}
 # o/web 的两个修复；再加上 o/r 的一个。
 FIXES = {**MERGE_CARD, "pr_url": WEB, "more": [ITEM_8]}
 THREE = {**FIXES, "more": [ITEM_8, R_ITEM]}

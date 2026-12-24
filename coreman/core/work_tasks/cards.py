@@ -38,7 +38,15 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import approval, delivery, gate, merge_review, progress, reach
+from coreman.core.work_tasks import (
+    approval,
+    delivery,
+    gate,
+    merge_review,
+    progress,
+    reach,
+    review_pass,
+)
 from coreman.core.work_tasks.service import (
     ACCEPT,
     ITEM_NOTE_MAX,
@@ -373,6 +381,12 @@ def ask_elements(
         elements += context_elements(row, ask["context"])
     elif ask.get("kind") == ACCEPT and not ask.get("proposal"):
         elements += todo_elements(row)
+    if ask.get("follow"):
+        from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
+        elements += aftercare.follow_elements(ask)
+    if auto := review_pass.note(ask):
+        elements.append({"tag": "markdown", "content": f"<font color='grey'>{auto}</font>"})
     if ask.get("said"):
         # 对方写的话：只放进纯文本，不当 markdown 解析。
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": ask["said"]}})
@@ -506,6 +520,14 @@ def _tables(merge: dict[str, Any]) -> list[str]:
     return [_grey("没能核对有没有表结构改动")] if merge.get("migrations_unknown") else []
 
 
+def _money(merge: dict[str, Any]) -> list[str]:
+    """合并卡上这个 PR 涉及的钱、价格或预约报价：员工发卡时写的一句。"""
+    if note := merge.get("money"):
+        only = "。这次只合并，上线另外问" if merge.get("held") else ""
+        return [f"**涉及钱、价格**：{_plain(note)}{only}"]
+    return []
+
+
 def _held(cards: list[dict[str, Any]]) -> list[str]:
     """这张卡上先只合并、不发布的（见 `ship.hold_back`）。"""
     lines = []
@@ -543,6 +565,8 @@ def _heads_up(release: dict[str, Any], among: int = 1) -> list[str]:
     """发布前要他看到的：主干构建没过、表结构改动。`among`：这张卡上有几个，平分能列的行数。"""
     broken = (release.get("broken") or {}).get("note")
     lines = [f"**{broken}**。点同意就带着它发"] if broken else []
+    if release.get("retest"):
+        lines.append(f"**{_plain(release['retest'])}**。点同意就直接上线")
     return [*lines, *([text] if (text := schema_text(release, shown=max(1, 10 // among))) else [])]
 
 
@@ -571,7 +595,8 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
             {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
         )
     elements += [
-        {"tag": "markdown", "content": line} for line in (*_changed(merge), *_tables(merge))
+        {"tag": "markdown", "content": line}
+        for line in (*_changed(merge), *_tables(merge), *_money(merge))
     ]
     if merge.get("waived"):
         elements.append({"tag": "markdown", "content": _waived(merge["waived"])})
@@ -590,7 +615,11 @@ def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
     if not release:
         return []
     then = "上线到" if release.get("last") else "发布到"
-    elements = [_ship_note(f"合并，构建好就{then} {_env(release)}")]
+    line = f"合并，构建好就{then} {_env(release)}"
+    if release.get("verify"):
+        line = f"合并，构建好先由 AI 员工在测试环境复测，通过了就{then} {_env(release)}"
+        line += "；没通过、没等到结论的不上线，会告诉你"
+    elements = [_ship_note(line)]
     if release.get("plan"):
         elements.append({"tag": "markdown", "content": plan_text(release["plan"], besides=True)})
     return elements + [{"tag": "markdown", "content": line} for line in _heads_up(release)]
@@ -631,7 +660,7 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
             lines.append(_waived(card["waived"]))
         if card.get("into"):
             lines.append(_not_main(card["into"]))
-        lines += [*_changed(card), *_tables(card)]
+        lines += [*_changed(card), *_tables(card), *_money(card)]
         if plan := (card.get("release") or {}).get("plan"):
             lines.append(plan_text(plan, besides=True, shown=PLAN_LINES // plans))
         lines += _heads_up(card.get("release") or {}, len(cards))
@@ -659,11 +688,12 @@ def _same(cards: list[dict[str, Any]], key: str) -> str:
 def _in_order(cards: list[dict[str, Any]]) -> str:
     """几个 PR 点了同意之后怎么做：同一个仓库的只发布一次。"""
     targets: dict[str, dict[str, None]] = {}
-    live = False
+    live = tested = False
     only: list[str] = []
     for card, name in zip(cards, merge_review.names(cards), strict=True):
         if release := card.get("release"):
             live = live or bool(release.get("last"))
+            tested = tested or bool(release.get("verify"))
             repos = targets.setdefault(_env(release), {})
             repos[merge_review.repo_name(card)] = None
         else:
@@ -679,9 +709,8 @@ def _in_order(cards: list[dict[str, Any]]) -> str:
     word = ("依次" if sum(map(len, targets.values())) > 1 else "一起") + (
         "上线" if live else "发布"
     )
-    return f"{line}，都合并、构建好后{word}{where}" + (
-        f"；{'、'.join(only)} 只合并" if only else ""
-    )
+    after = "，都合并、构建好后" + ("先由 AI 员工在测试环境复测，都通过了" if tested else "")
+    return f"{line}{after}{word}{where}" + (f"；{'、'.join(only)} 只合并" if only else "")
 
 
 def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
@@ -701,6 +730,7 @@ def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
         {"tag": "markdown", "content": summary},
         {"tag": "markdown", "content": f"```diff\n{patch}\n```"},
         _side_by_side(buttons),
+        *({"tag": "markdown", "content": line} for line in _money(merge)),
         *_then_release(merge),
     ]
 
@@ -1182,12 +1212,14 @@ async def _notify(
     )
     quiet = row.requester_bot_id is not None or (row.parent_id is None and progress.group_root(row))
     people = watchers if quiet else {row.requester_user_id, row.principal_user_id} | watchers
+    from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
     for user_id in people - {None, actor_id}:
         assert user_id is not None
         user = await session.get(User, user_id)
         pid = await feishu_user_id(session, user_id) if user and user.status == "active" else None
         bot = await sender(session, row, origin_first=True, to=user_id) if pid else None
-        if bot is None:
+        if bot is None or user is None:
             continue
         await outbox.add(
             session,
@@ -1197,7 +1229,7 @@ async def _notify(
             dedupe_key=f"work-task:{row.id}:{row.status}:{row.updated_at.timestamp()}:{user_id}",
             target={"user_id": pid},
             payload={
-                "card": result_card(row, line, base_url),
+                "card": await aftercare.result_card(session, row, line, base_url, user),
                 **reach.mark([row], user_id, tell=False),
             },
         )
@@ -1291,7 +1323,14 @@ async def outcome_line(session: AsyncSession, row: WorkTask) -> str:
         .limit(1)
     )
     if row.status == "done":
-        return f"已完成：{row.summary}" if row.summary else "已完成"
+        line = f"已完成：{row.summary}" if row.summary else "已完成"
+        started = await session.scalar(
+            select(WorkTaskEvent.human_text)
+            .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == "follow_started")
+            .order_by(WorkTaskEvent.id.desc())
+            .limit(1)
+        )
+        return f"{line}。{started}" if started else line
     if row.status == "cancelled":
         return text or "已取消"
     return text or "已处理"

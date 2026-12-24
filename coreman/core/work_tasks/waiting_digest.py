@@ -1,6 +1,7 @@
 """每天一张「等你处理」汇总卡：只发给被事情卡住的人，不用模型。
 
-每天北京时间 10 点，凡是停在谁手上的事（等他做、回答、确认、验收、补充），合成一张私聊发给他，
+每天北京时间 10 点，凡是停在谁手上的事（等他做、回答、确认、验收、补充，平台替人发布时在等他确认、
+填令牌的，见 `ship_wait`），合成一张私聊发给他，
 列出每件事要他做什么、在他手上多久了、耽误了什么，等得最久的排最前；没有在等他的事就不发。
 都是同一位调度员牵头的由它发，没有人牵头的、分属几位调度员的由默认调度员发：一个人一天只收一张。
 刚开始等时的即时提醒见 `nudges`。暂停的事不算；AI 员工自己卡住的由 `patrol` 叫醒调度员处理，
@@ -26,7 +27,7 @@ from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, progress, reach
+from coreman.core.work_tasks import cards, progress, reach, ship_wait
 from coreman.core.work_tasks.due import _span
 from coreman.core.work_tasks.service import (
     ACCEPT,
@@ -85,6 +86,8 @@ class Item:
     moving: bool
     # 它下面还有没结束的子任务：点「已完成」会一并取消。
     below: bool = False
+    # 平台的发布停在这里：那次运行的链接。
+    run_url: str = ""
 
 
 def _slot(now: datetime) -> datetime | None:
@@ -182,10 +185,15 @@ async def collect(
         if root is None or progress.is_paused(root) or (row.ask or {}).get("parked"):
             continue
         found = await _item(session, row, root)
-        if found is None or now - found[1].since < MIN_WAIT:
-            continue
-        to, item = found
-        mine.setdefault(to, []).append(replace(item, moving=root.id in busy, below=row.id in above))
+        held = [
+            (one.user_id, Item(row, root, one.verb, one.text, one.since, False, run_url=one.url))
+            for one in await ship_wait.waits(session, row)
+        ]
+        for to, item in [*([found] if found else []), *held]:
+            if now - item.since < MIN_WAIT:
+                continue
+            item = replace(item, moving=root.id in busy, below=row.id in above)
+            mine.setdefault(to, []).append(item)
     default = next(iter(await dispatchers(session)), None)
     out: dict[tuple[uuid.UUID, uuid.UUID], list[Item]] = {}
     for user_id, items in mine.items():
@@ -254,6 +262,8 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
             f"**{item.verb}**：{escape_markdown(clip(item.text, QUESTION_MAX))}",
             f"<font color='grey'>在你手上 {_span(now - item.since)} · {_effect(item, now)}</font>",
         ]
+        if item.run_url:
+            lines.append(f"[发布的运行记录]({item.run_url})，确认之后平台自动接着发")
         done = finishable(item.row) is not None
         if done and item.below:
             lines.append("<font color='grey'>点「已完成」，下面还没结束的子任务会一并取消</font>")

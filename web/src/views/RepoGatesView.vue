@@ -42,8 +42,8 @@ const editingRepo = ref<string | null>(null)
 const formRef = ref<FormInstance>()
 /** 表单里一个环境的发布步骤；输入写成一行 `名称=值,名称=值`，`migrate` 是带表结构改动时才加上的。 */
 interface ReleaseRow { env: string; workflow: string; inputs: string; migrate?: string }
-interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[] }
-const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [] })
+interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[]; verify: boolean }
+const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [], verify: true })
 const form = reactive<GateForm>(blank())
 /** 已登记的放行人交给选择器，已选项才显示得出名字。 */
 const initialApprovers = ref<{ id: string; display_name: string; login_name: string | null }[]>([])
@@ -73,6 +73,9 @@ function toRow(release: RepoRelease): ReleaseRow {
   return { env: release.env, workflow: release.workflow, inputs: toLine(release.inputs), migrate: toLine(release.migrate_inputs) }
 }
 
+/** 只有一个环境的仓库合并后默认先复测；登记里关掉的。 */
+const skipsVerify = (row: RepoGateOut) => (row.releases ?? []).some((item) => item.verify === false)
+
 const formRules = computed<FormRules>(() => ({
   repo: [{ required: true, message: t('repoGates.repoRequired'), trigger: 'blur' }],
   approvers: [{ type: 'array', required: true, min: 1, message: t('repoGates.approversRequired'), trigger: 'change' }],
@@ -93,7 +96,7 @@ function openEdit(row: RepoGateOut): void {
   editingRepo.value = row.repo
   Object.assign(form, {
     repo: row.repo, kind: row.kind, approvers: row.approvers.map((u) => u.id), note: row.note,
-    releases: (row.releases ?? []).map(toRow),
+    releases: (row.releases ?? []).map(toRow), verify: !skipsVerify(row),
   })
   initialApprovers.value = row.approvers.map((u) => ({ id: u.id, display_name: u.name || u.id, login_name: null }))
   dialogVisible.value = true
@@ -110,7 +113,8 @@ async function submit(): Promise<void> {
     // 贴的是链接时去掉站点前缀再放进路径；大小写、.git、PR 链接由后端归一。
     await api.save(form.repo.trim().replace(/^https:\/\/github\.com\//, ''), {
       kind: form.kind, approvers: form.approvers, note: form.note,
-      releases: form.releases.map(toRelease).filter((item) => item !== null),
+      releases: form.releases.map(toRelease).filter((item) => item !== null)
+        .map((item) => (form.verify || form.releases.length > 1 ? item : { ...item, verify: false })),
     })
     ElMessage.success(t('common.saved'))
     dialogVisible.value = false
@@ -222,6 +226,12 @@ defineExpose({ form, load })
             class="hint"
           >
             {{ t('repoGates.releaseMigrateShown', { env: item.env, inputs: toLine(item.migrate_inputs) }) }}
+          </div>
+          <div
+            v-if="skipsVerify(row)"
+            class="hint"
+          >
+            {{ t('repoGates.verifyOffShown') }}
           </div>
         </template>
       </el-table-column>
@@ -373,6 +383,13 @@ defineExpose({ form, load })
           <div class="hint">
             {{ t('repoGates.releasesHint') }}
           </div>
+          <el-checkbox
+            v-if="form.releases.length === 1"
+            v-model="form.verify"
+            data-test="release-verify"
+          >
+            {{ t('repoGates.verify') }}
+          </el-checkbox>
         </el-form-item>
         <el-form-item
           :label="t('repoGates.note')"

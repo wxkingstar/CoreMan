@@ -849,7 +849,7 @@ coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理�
 ```bash
 coreman repo-gates list
 coreman repo-gates set example-org/web-app --kind external --approver alice --approver bob [--note 备注] \
-  [--release 'sand=promote.yml,tag={tag}' --release 'prod=prod.yml,tag={tag},migrate:run-migrations=true' | --no-releases]
+  [--release 'sand=promote.yml,tag={tag}' --release 'prod=prod.yml,tag={tag},migrate:run-migrations=true' [--no-verify] | --no-releases]
 coreman repo-gates remove example-org/web-app
 ```
 
@@ -858,6 +858,7 @@ coreman repo-gates remove example-org/web-app
 - `--approver` 可重复，至少一位（登录名、邮箱、姓名或 id）。名单里任何一位点同意都算数；先后决定默认先问谁、没人答时提醒谁。`set` 整条覆盖，调整顺序就按新的顺序重写一遍。
 - `--release 环境=流程文件[,输入=值…]` 登记发布步骤，可重复，先后就是发布的先后：在默认分支上触发这个 workflow 文件，输入的值里 `{tag}` 是要发的版本、`{env}` 是环境名，填完是空的不传。登记后，放行人点一次同意，平台就以他的身份合并并发布到第一个环境，跟到跑完；后面的环境验证过再逐个问。最后一个环境就是正式环境，按钮和说明写「上线（正式环境）」。不写保持原来登记的，`--no-releases` 清掉。
 - `--release` 里 `migrate:` 开头的输入（如 `migrate:run-migrations=true`）只在这次带表结构改动（PR 改到了数据库迁移文件）、放行人在发布卡上看过并点了同意时才加上。没登记的，发布卡写明「平台发布时不会执行表结构改动，要先由人执行」。发布服务（`WORK_TASK_SHIP_SYSTEM`）带不了这些输入：放行人都没有 GitHub 令牌、只经它发布的仓库不要登记，登记了遇到表结构改动就发不出去。
+- 只登记了一个环境的仓库（一步就到正式环境），点了「同意，合并并上线」后，平台合并、等主干构建好，先派一位 AI 员工在测试环境复测，通过了才接着上线，不再问人；没通过、60 分钟没有结论的停下交回。没有测试环境的仓库加 `--no-verify` 关掉。
 - 没登记的仓库照旧由调度员决定问谁。默认那一条 `*` 不能登记发布步骤。
 
 ## 调度员知识库

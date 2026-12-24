@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /**
- * 点同意之前要看到的提醒，和飞书卡片上写的一样：上次同意之后变了什么、表结构改动、主干构建没过、
+ * 点同意之前要看到的提醒，和飞书卡片上写的一样：上次同意之后变了什么、表结构改动、涉及钱和价格、主干构建没过、
+ * 复测没通过、
  * 这次先只合并的仓库。
  */
 import { computed } from 'vue'
@@ -16,8 +17,10 @@ const lines = computed(() => {
   return [
     merge?.changed && t('workTasks.askChanged', { text: merge.changed }),
     merge?.migrations?.length && t('workTasks.askMigrations', { files: merge.migrations.join('、') }),
+    merge?.money && t(held ? 'workTasks.askMoneyOnly' : 'workTasks.askMoney', { note: merge.money }),
     held?.why === 'with' && t('workTasks.askHeld', { repo: held.repo, after: (held.after ?? []).join('、') }),
     release?.broken && t('workTasks.askBroken', { note: release.broken.note }),
+    release?.retest && t('workTasks.askRetest', { note: release.retest }),
   ].filter((line): line is string => !!line)
 })
 const unknown = computed(() => [

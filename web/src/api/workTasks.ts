@@ -52,9 +52,11 @@ export interface WorkTaskAskMerge {
   files?: string[]
   patch?: string
   /** 仓库登记了发布步骤：点一次同意，合并后接着发到这个环境；直接上线的列出一起上线的改动。 */
-  release?: { env: string; plan?: WorkTaskReleasePlan } & WorkTaskReleaseWarnings
-  /** 登记了发布步骤、但这次只合并：表结构改动另外问（schema），或等别的仓库发正式时一起发（with）。 */
-  held?: { repo: string; env: string; why: 'schema' | 'with'; after?: string[] }
+  release?: { env: string; plan?: WorkTaskReleasePlan; verify?: boolean } & WorkTaskReleaseWarnings
+  /** 登记了发布步骤、但这次只合并：表结构改动（schema）、涉及钱和价格（money）的另外问，或等别的仓库发正式时一起发（with）。 */
+  held?: { repo: string; env: string; why: 'schema' | 'money' | 'with'; after?: string[] }
+  /** 涉及钱、价格、预约报价的一句说明；不涉及是空的，以前的卡没有。 */
+  money?: string
   /** 改到的数据库迁移文件；没能读到改了哪些文件的写 migrations_unknown。 */
   migrations?: string[]
   migrations_unknown?: boolean
@@ -73,6 +75,8 @@ export interface WorkTaskReleaseWarnings {
   /** 登记的最后一个环境，就是正式环境。 */
   last?: boolean
   broken?: { sha: string; note: string }
+  /** 合并后在测试环境的复测没通过、没等到结论。 */
+  retest?: string
   schema?: { prs: { number: number; title: string; url: string }[]; unknown?: boolean }
   /** 登记了执行表结构改动用的输入：点了同意，发布时一起执行。 */
   migrate?: Record<string, string>
@@ -113,6 +117,9 @@ export interface WorkTaskAsk {
   steps?: { todo?: string; where?: string } | null
   merge?: WorkTaskAskMerge | null
   release?: WorkTaskAskRelease | null
+  /** 点「通过」会一起开工的事；AI 员工交付的到什么时候自动通过，`held` 是为什么先不自动通过。 */
+  follow?: { code: string; to_name: string; text: string }[]
+  auto_pass_at?: string | null; held?: string
   /** 验收卡：选项是「验收通过」，不通过的写哪里有问题。 */
   acceptance?: boolean
   /** 调度员先定下、不等人答的：每条默认是它定的那样，还能改。 */
@@ -187,6 +194,8 @@ export interface WorkTaskOverview {
   doing: WorkTaskStep[]; plan: string[]; done: WorkTaskStep[]
   /** 办完后还要人处理的事：每件带上办没办、谁勾的，或者建成了哪个任务。 */
   aftercare: { kind: 'check' | 'decide' | 'todo' | 'ai' | 'notice'; to_name: string; text: string; code: string; status: string }[]
+  /** 其中安排给 AI 员工、还没开工的，能一起开工。 */
+  follow?: string[]
   /** 这件事上上下下定过的事：谁、什么时候、答了什么；`notice` 是调度员先定下、没人改的。 */
   decisions: { code: string; question: string; by: string; at: string | null; answer: string; notice?: boolean }[]
   latest: { text: string; at: string; actor_name: string } | null
@@ -299,6 +308,8 @@ export const workTasks = {
   /** 交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。 */
   /** 叫任务上的 AI 员工开工或接着做：以点的人的身份做。 */
   start: (code: string) => call<WorkTaskDetail>(http.post(`${one(code)}/start`)),
+  /** 交付后安排给 AI 员工、还没开工的一起开工。 */
+  startFollowUps: (code: string) => call<WorkTaskDetail>(http.post(`${one(code)}/start-follow-ups`)),
   answer: (
     code: string,
     body: {

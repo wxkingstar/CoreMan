@@ -26,7 +26,14 @@ from coreman.core.db.models import (
     WorkTaskAttachment,
 )
 from coreman.core.systems_catalog.service import Issuance
-from coreman.core.work_tasks import agent_tools, attachments, group_create, group_manage, tools
+from coreman.core.work_tasks import (
+    agent_tools,
+    attachments,
+    group_create,
+    group_manage,
+    retest,
+    tools,
+)
 
 router = APIRouter(tags=["work-tasks"])
 MAX_BODY = 65_536
@@ -108,6 +115,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 # 讨论汇总那一轮：只列能用的几个（调用时 agent_tools.invoke 也会拦）。
                 discussion=(task.payload or {}).get("work_mode") == DISCUSSION,
                 ci=_webhook_on(request),
+                verify=await retest.assigned(session, current),
             )
             if current
             else []

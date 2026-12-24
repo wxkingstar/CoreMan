@@ -61,8 +61,15 @@ from tests.integration.test_work_task_ship import (
 )
 from tests.integration.worker_helpers import MASTER
 
-SAND = {"env": "sand", "workflow": "promote.yml", "inputs": {"tag": "{tag}"}}
-PROD = {"env": "prod", "workflow": "prod.yml", "inputs": {"tag": "{tag}", "dry-run": "false"}}
+# 这里看的是合并、发布本身：上线前的复测关掉（见 test_work_task_retest）。
+OFF = {"verify": False}
+SAND = {"env": "sand", "workflow": "promote.yml", "inputs": {"tag": "{tag}"}, **OFF}
+PROD = {
+    "env": "prod",
+    "workflow": "prod.yml",
+    "inputs": {"tag": "{tag}", "dry-run": "false"},
+    **OFF,
+}
 CIPHER = Cipher(MASTER)
 ISSUANCE = Issuance(cipher=CIPHER, issuer="coreman", external_key=None, providers={})
 FIELD = {"key": github_person.KEY, "label": "GitHub 令牌", "secret": True}

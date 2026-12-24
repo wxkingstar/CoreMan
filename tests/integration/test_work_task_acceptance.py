@@ -71,7 +71,8 @@ class Dev:
     async def merge(self, *urls: str) -> dict[str, Any]:
         """问合并，几个 PR 的放一张卡。"""
         first, *more = [
-            {"pr_url": url, "report_commit": self.at(url)["head"]} for url in urls or (PR,)
+            {"pr_url": url, "report_commit": self.at(url)["head"], "touches_money": False}
+            for url in urls or (PR,)
         ]
         return await self.use(
             "ask_human",
@@ -380,7 +381,7 @@ async def test_the_light_lane_does_not_wait_for_acceptance_cards(
     monkeypatch.setattr(merge_review, "_get", get)
     await dev.ask()
     assert (await dev.merge())["error"]
-    light = {"to_user_id": str(dev.bob.id), "pr_url": PR, "light": True}
+    light = {"to_user_id": str(dev.bob.id), "pr_url": PR, "light": True, "touches_money": False}
     asked = {"question": "同意合并吗？", "context": "改文案", **light}
     assert (await dev.use("ask_human", asked)).get("code")
 

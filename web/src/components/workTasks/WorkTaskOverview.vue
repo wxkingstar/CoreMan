@@ -19,7 +19,7 @@ import { formatClock } from '@/utils/format'
 
 const props = defineProps<{ detail: WorkTaskDetail }>()
 const emit = defineEmits<{
-  answered: [code: string, detail: WorkTaskDetail]; start: []
+  answered: [code: string, detail: WorkTaskDetail]; start: []; follow: []
 }>()
 const { t } = useI18n()
 const router = useRouter()
@@ -364,6 +364,19 @@ async function copyDrive(): Promise<void> {
             </div>
           </li>
         </ul>
+        <div
+          v-if="view.follow?.length && detail.can_manage"
+          class="follow"
+        >
+          <el-button
+            type="primary"
+            size="small"
+            data-test="start-follow-ups"
+            @click="emit('follow')"
+          >
+            {{ t('workTasks.startFollowUps', { n: view.follow.length }) }}
+          </el-button>
+        </div>
       </section>
 
       <section
@@ -619,6 +632,7 @@ async function copyDrive(): Promise<void> {
 .group, .group > ul { display: contents; }
 .group > .label { grid-column: 1 / -1; margin: 20px 0 2px; }
 .group:first-child > .label { margin-top: 0; }
+.follow { grid-column: 1 / -1; margin-top: 6px; }
 .row {
   display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: baseline;
   list-style: none; padding: 9px 10px; margin: 0 -10px; border-radius: 8px; cursor: pointer;

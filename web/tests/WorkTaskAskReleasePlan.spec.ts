@@ -110,6 +110,28 @@ describe('WorkTaskAsk warnings before approving', () => {
   })
 })
 
+describe('WorkTaskAsk with a retest or money involved', () => {
+  const base: Ask = { ...ask(undefined), release: null }
+  const merge: WorkTaskAskMerge = { pr_url: 'https://github.com/o/r/pull/7', title: '改报价', head: 'abc1234' }
+  const text = (a: Ask) => mountAsk(a).find('[data-test="ask-merge"]').text()
+
+  it('says the retest comes before going live', () => {
+    const release = { env: 'prod', last: true, verify: true }
+    expect(text({ ...base, merge: { ...merge, release } })).toContain('先由 AI 员工在测试环境复测，通过了就上线到 prod（正式环境）')
+    const more = [{ ...merge, pr_url: 'https://github.com/o/web/pull/7', release }]
+    expect(text({ ...base, merge: { ...merge, release, more } })).toContain('都通过了依次发布')
+    const failed = mountAsk({ ...ask(undefined), release: { ...ask(undefined).release!, retest: '复测没通过：金额是空的' } })
+    expect(failed.text()).toContain('复测没通过：金额是空的。点同意就直接上线')
+  })
+
+  it('says what money it touches, and that going live is asked about separately', () => {
+    const held = { repo: 'r', env: 'prod', why: 'money' as const }
+    expect(text({ ...base, merge: { ...merge, money: '改了报价', held } })).toContain('涉及钱、价格：改了报价。这次只合并，上线另外问')
+    expect(text({ ...base, merge: { ...merge, money: '改了报价' } })).toMatch(/涉及钱、价格：改了报价$/)
+    for (const money of ['', undefined]) expect(text({ ...base, merge: { ...merge, money } })).not.toContain('涉及钱')
+  })
+})
+
 describe('WorkTaskAsk with several repositories on one card', () => {
   const pull = (repo: string, extra: Partial<WorkTaskAskMerge> = {}): WorkTaskAskMerge => ({
     pr_url: `https://github.com/o/${repo}/pull/7`, title: `改 ${repo}`, head: 'abc1234567', preview_url: 'https://preview.example.com', ...extra,

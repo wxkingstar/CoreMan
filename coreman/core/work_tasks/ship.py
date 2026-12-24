@@ -10,7 +10,8 @@
    一张卡上有几个 PR 的，先等每个都能合并了，按卡上的顺序全部合并，再依次发布（同一个仓库的几个
    合完只发一次）；哪一步没成就停下，后面的不做。每一步怎么做见 `ship_steps`。触发发布之前再看
    一次会带上什么、主干构建过没过（`_check`）：发到最后一个环境、有他在卡上没看过的，停下交回，
-   写明是什么，重新发卡请他看（见 `ship_scope`）。重新问时没有要他再看的变化，就沿用上次的同意
+   写明是什么，重新发卡请他看（见 `ship_scope`）。一步就到最后环境的仓库，构建好之后先派 AI 员工
+   在测试环境复测，通过了才接着上线（见 `retest`）。重新问时没有要他再看的变化，就沿用上次的同意
    接着做（见 `carry`）。
 3. 身份：优先用点的人自己存的 GitHub 令牌（个人凭证 `GITHUB_PERSONAL_TOKEN`）；没有、或没有权限时，
    部署方配了已登记的 MCP 系统（`WORK_TASK_SHIP_SYSTEM`，token_delivery=mcp）就按点的人签发
@@ -60,9 +61,11 @@ from coreman.core.work_tasks import (
     github_person,
     merge_review,
     progress,
+    retest,
     ship_proof,
     ship_scope,
     ship_steps,
+    ship_wait,
 )
 from coreman.core.work_tasks.github_person import Person, Refused, Unavailable
 from coreman.core.work_tasks.service import (
@@ -217,7 +220,15 @@ def attach_release(merge: dict[str, Any], found: RepoGate | None) -> None:
         "owner": owner,
         "repo": repo,
         **step,
+        # 一步就到最后环境的：合并后先在测试环境复测，通过了才接着上线（见 `retest`）；登记里能关。
+        **({"verify": True} if step.get("last") and _verifies(found) else {}),
     }
+
+
+def _verifies(found: RepoGate | None) -> bool:
+    return found is not None and all(
+        step.get("verify") is not False for step in found.releases or []
+    )
 
 
 def attach_step(release: dict[str, Any], found: RepoGate | None, root: WorkTask | None) -> None:
@@ -245,19 +256,21 @@ def hold_back(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     - 别的仓库后面还有环境、这个一步就到正式环境的（with）：点的是「发到前面的环境」，不能让它跟着
       上线；等 `after` 里的仓库发正式时一起发。
     - 卡上有 PR 带表结构改动的（schema）：只合并，发布另外用发布卡问，写明要执行哪些。
+    - 卡上有 PR 涉及钱、价格、预约报价的（money，员工发卡时写明）：同样只合并，上线另问一次。
 
     以前发出去的卡没有分开写，点了以后也按这个做。
     """
     after = [merge_review.repo_name(c) for c in cards if (c.get("release") or {}).get("next_env")]
     schema = any(card.get("migrations") for card in cards)
+    money = any(card.get("money") for card in cards)
     out = []
     for card in cards:
         release = card.get("release")
         why: dict[str, Any] = {}
         if release and after and release.get("last"):
             why = {"why": "with", "after": list(dict.fromkeys(after))}
-        elif release and schema:
-            why = {"why": "schema"}
+        elif release and (schema or money):
+            why = {"why": "schema" if schema else "money"}
         if release and why:
             held = {key: value for key, value in release.items() if key != "plan"}
             card = {key: value for key, value in card.items() if key != "release"}
@@ -565,9 +578,12 @@ def plan_steps(ask: dict[str, Any], option: str) -> list[dict[str, Any]]:
     """点了同意后平台要做的几步。登记了发布流程、没指定版本的，发布前先等主干构建好。
 
     有几项的先看每个 PR 能不能合并（ready），全部合并完再按同样的顺序发布，同一个仓库只发一次；
-    每步带着是哪个 PR、哪个仓库（name），写进结果和进展里的每句话前面。
+    每步带着是哪个 PR、哪个仓库（name），写进结果和进展里的每句话前面。有要先复测的（verify），
+    各仓库的构建都等好、复测通过了，再依次发布。
     """
     steps: list[dict[str, Any]] = []
+    builds: list[dict[str, Any]] = []
+    releases: list[dict[str, Any]] = []
     if approved_action(ask, option) == "merge":
         cards = hold_back(merge_review.each(ask["merge"]))
         if len(cards) > 1:
@@ -593,8 +609,31 @@ def plan_steps(ask: dict[str, Any], option: str) -> list[dict[str, Any]]:
             card["rollback"] = True
         name = merge_review.repo_name(card)
         if card.get("workflow") and not card.get("tag"):
-            steps.append({"do": "build", "card": card, "name": name})
-        steps.append({"do": "release", "card": card, "name": name})
+            builds.append({"do": "build", "card": card, "name": name})
+        releases.append({"do": "release", "card": card, "name": name})
+    if tested := [step["card"] for step in releases if step["card"].get("verify")]:
+        of = [one for one in cards if any(_same_repo(one, card) for card in tested)]
+        steps += [
+            *builds,
+            {
+                "do": "verify",
+                "card": tested[0],
+                "cards": tested,
+                "name": "上线前",
+                "prs": [
+                    *(str(one["pr_url"]) for one in of if one.get("pr_url")),
+                    *(url for card in tested for url in card.get("verify_prs") or []),
+                ],
+                "reports": list(
+                    dict.fromkeys(str(one["report_url"]) for one in of if one.get("report_url"))
+                ),
+            },
+            *releases,
+        ]
+    else:
+        by_repo = {repo_of(step["card"]): step for step in builds}
+        for step in releases:
+            steps += [one for one in (by_repo.get(repo_of(step["card"])), step) if one]
     if len(cards) == 1:
         for step in steps:
             step.pop("name")
@@ -841,6 +880,12 @@ def answered(detail: dict[str, Any]) -> list[tuple[str, dict[str, Any], bool]]:
                 for card in cards
                 if card.get("release")
             ),
+            # 涉及钱、价格的只问了合并，上线另问一次：之前连着上线的同意不能再拿来上线。
+            *(
+                ("release", card["held"], False)
+                for card in cards
+                if (card.get("held") or {}).get("why") == "money"
+            ),
         ]
     if release := detail.get("release"):
         agreed = chosen == RELEASE_APPROVE["key"]
@@ -941,6 +986,8 @@ def _doing(who: str, steps: list[dict[str, Any]]) -> str:
         what = f"把 {len(releases)} 个仓库" if len(releases) > 1 else ""
         return f"平台正在以{who}的身份{what}发布到 {envs}"
     line = f"平台正在以{who}的身份合并" + (f" {len(merges)} 个 PR" if len(merges) > 1 else "")
+    if any(step["do"] == "verify" for step in steps):
+        return f"{line}，合并后先在测试环境复测，通过了接着发布到 {envs}"
     return line + (f"，合并后接着发布到 {envs}" if envs else "")
 
 
@@ -982,6 +1029,8 @@ class _Job:
     # 这件事在这个仓库合并过的 PR：发布卡没列出范围时，它们不算多带的。
     mine: set[int] = field(default_factory=set)
     seen: dict[str, merge_review.PullRequest] = field(default_factory=dict)
+    # 哪一件合并、发布问题。
+    row_id: int = 0
     # 只在这次认领里有效的记号：刚写下「正在触发」（mcp，断了再来的进程没有它，就不会重复发布）、
     # 正在用原来的令牌再试一次（probe）。
     fresh: set[str] = field(default_factory=set)
@@ -1198,15 +1247,21 @@ async def _load(
         last=delivery.merge_sha(root, repo),
         others=await others(session, root, {repo}) if step["do"] == "release" else [],
         mine=own_prs(root, repo),
+        row_id=row.id,
         fresh=fresh,
     )
+    if job.do == "verify":
+        # 复测的结论绑着这次合并的提交。
+        job.memo.setdefault(
+            "commits", {repo_of(card): _sha(root, waiting, card) for card in step["cards"]}
+        )
     if progress.is_paused(root):
         return job, _paused(waiting)
     if "paused" in waiting:
         waiting["human_text"] = waiting.pop("paused")
         if job.do == "ready":
             waiting["memo"] = {}
-        for key in (*WAITS, *(["since"] if job.do == "build" else [])):
+        for key in (*WAITS, *(["since"] if job.do in ("build", "verify") else [])):
             job.memo.pop(key, None)
     if user is None or user.status != "active":
         return job, Failed(f"{who}已停用，平台没法以他的身份{WORDS[job.action]}")
@@ -1253,6 +1308,8 @@ async def _step(job: _Job) -> Outcome:
         if isinstance(built, Done) and (note := built.detail.get("note")):
             return _unbuilt(job, str(note)) or built
         return built
+    if job.do == "verify":
+        return await retest.step(job)
     return await _release(job)
 
 
@@ -1316,6 +1373,7 @@ async def _save(
         waiting["next_at"] = (job.at + timedelta(seconds=result.seconds)).isoformat()
         waiting.pop("claimed_at", None)
     row.waiting_on = waiting
+    await ship_wait.blocked_first(session, row, base_url)
     if waiting["human_text"] != before:
         await _say(session, row, base_url=base_url)
     return again
@@ -1957,8 +2015,21 @@ async def _record(session: AsyncSession, row: WorkTask, job: _Job, result: Done)
     detail = result.detail
     if job.do in ("ready", "build"):
         if detail.get("note"):
-            # 主干构建没过：接着的就是发布这个仓库那一步。
-            job.rest[0]["note"] = detail["note"]
+            # 主干构建没过：写在发布这个仓库那一步上。
+            for step in job.rest:
+                if step["do"] == "release" and _same_repo(step["card"], job.card):
+                    step["note"] = detail["note"]
+        return
+    if job.do == "verify":
+        add_event(
+            session,
+            row,
+            kind="ship",
+            actor_type="system",
+            actor_id=None,
+            human_text=clip(result.line, 300),
+            detail={"action": job.action, "ok": True, "result": result.line, **detail},
+        )
         return
     user = await session.get(User, job.user_id)
     root = await delivery.root_of(session, row)
@@ -2093,6 +2164,11 @@ def _unsent(waiting: dict[str, Any], many: bool) -> str:
         lines.append(
             f"含表结构改动，这次只合并：接着用{_release_card(schema, many)}问发布，版本不用填，"
             "卡上会写明要执行哪几个 PR 的表结构改动"
+        )
+    if money := [card for card in held if card["why"] == "money"]:
+        lines.append(
+            f"涉及钱、价格或预约报价，这次只合并：在测试环境验过之后用{_release_card(money, many)}"
+            "问上线，版本不用填"
         )
     if after := [card for card in held if card["why"] == "with"]:
         lines.append(_later(after))
@@ -2384,6 +2460,8 @@ def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[s
     if detail.get("reask") == "build":
         fix = "派人看没过的是哪一项、修好再发；看过不影响这次发布的，"
         again = "新卡会写明主干构建没过，他看着点了同意平台才发"
+    elif detail.get("reask") == "verify":
+        return merged + _after_retest(waiting, detail[retest.KEY], many)
     elif detail.get("reask"):
         fix = "等那几个 PR 在自己的任务里验收、同意上线后再问；要一起上线的，现在就"
         again = "新卡会把它们列出来，请他看过重新点"
@@ -2393,6 +2471,30 @@ def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[s
         tags = "、".join(f"{card['repo']} 的 release_tag 照旧写 {card['tag']}" for card in back)
         ask, again = f"{ask}（{tags}）", again or "换掉线上版本的每次都请他重新点"
     return f"{merged}{fix}用{ask}重新问：" + (again or "同一个版本沿用这次的同意，不用他再点")
+
+
+def _after_retest(waiting: dict[str, Any], tested: dict[str, Any], many: bool) -> str:
+    """上线前的复测没通过、没等到结论：之后怎么办，写给调度员。"""
+    cards = [s["card"] for s in waiting["steps"] if s["do"] == "release"]
+    ask = _release_card(cards, many)
+    if tested.get("passed") is False:
+        return (
+            "派开发员工按上面没过的地方修好：修复开一个新 PR，评审、验收过了重新问合并，"
+            "平台合并后会再复测。放行人已经收到通知；他看过认为可以先上的，"
+            f"用{ask}问，卡上会写明复测没通过，他点了同意平台才发"
+        )
+    return (
+        "放行人已经收到通知。可以换一位员工复测：用 create_task 派它在测试环境把这次的改动验一遍"
+        f"（不填 verifies），过了用{ask}问，report_url 带上它的报告；"
+        "放行人也可以在这张发布卡上点同意直接上，卡上会写明没有等到复测结论"
+    )
+
+
+def note_retest(root: WorkTask | None, release: dict[str, Any]) -> None:
+    """发布卡：这次合并在上线前的复测没通过、没等到结论的，写明。"""
+    known = stopped(root, release).get("retest") or {}
+    if known.get("note") and known.get("sha") == str(release.get("merge_sha") or ""):
+        release["retest"] = known["note"]
 
 
 def _several(step: dict[str, Any]) -> bool:
@@ -2419,6 +2521,9 @@ async def _stopped(
     data, known = root.delivery or {}, dict(stopped(root, card))
     if detail.get("broken"):
         known["broken"] = detail["broken"]
+    if tested := detail.get(retest.KEY):
+        sha = str((tested.get("commits") or {}).get(repo_of(card)) or "")
+        known["retest"] = {"sha": sha, "note": tested["note"]}
     # 前几次停下时写上过的也留着：新卡少列一个，他点了又会因为那一个停下。
     prs = {pr["number"]: pr for pr in [*(known.get("prs") or []), *(detail.get("prs") or [])]}
     tables = {*(known.get("tables") or []), *(detail.get("tables") or [])}
@@ -2466,7 +2571,19 @@ async def _finish(
         },
     )
     if not ok and result.detail.get("reask"):
-        await _stopped(session, row, step["card"], result.detail)
+        for card in step.get("cards") or [step["card"]]:
+            await _stopped(session, row, card, result.detail)
+    if not ok and result.detail.get("reask") == "verify":
+        # 卡片原地更新不提醒人：放行人以为点完就上线了，另外告诉他一声。
+        await ship_wait.tell(
+            session,
+            row,
+            f"{row.code}：{result.line}。可以换人复测；你看过认为可以直接上的，"
+            "AI 员工会发一张发布卡，点同意就上线。",
+            key="retest",
+            base_url=base_url,
+            to=uuid.UUID(str(waiting["user_id"])),
+        )
     if not ok and step["do"] == "release":
         failed = str(result.detail.get("failed") or "")
         await _release_failed(session, row, step, waiting["memo"], failed)

@@ -210,6 +210,13 @@ async function startTask(): Promise<void> {
   const d = detail.value
   if (d) await act(() => workTasks.start(d.code), t('workTasks.started'))
 }
+/** 交付后安排给 AI 员工的一起开工，以点的人的身份做；没开成的写在经过里。 */
+async function startFollowUps(): Promise<void> {
+  const d = detail.value
+  if (d && await act(() => workTasks.startFollowUps(d.code)) && detail.value?.overview.follow?.length) {
+    ElMessage.warning(t('workTasks.followUpsLeft', { n: detail.value.overview.follow.length }))
+  }
+}
 
 const confirmRunning = (d: WorkTaskDetail): Promise<boolean> => confirmClose(d.running_descendants ?? [], t)
 
@@ -674,6 +681,7 @@ function commentKey(e: KeyboardEvent): void {
           :detail="detail"
           @answered="answered"
           @start="startTask"
+          @follow="startFollowUps"
         />
       </section>
       <div
