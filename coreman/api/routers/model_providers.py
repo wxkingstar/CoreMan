@@ -13,9 +13,10 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from coreman.api.deps import client_ip, get_session
-from coreman.api.errors import ApiError, not_found
+from coreman.api.errors import VERSION_CONFLICT, ApiError, not_found
 from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
 from coreman.core.audit import diff_dict, record_audit
@@ -36,6 +37,7 @@ from coreman.core.relay.custom_providers import (
     encrypt_extra_headers,
     normalize_models,
     probe_provider,
+    sync_external_only_health,
     validate_endpoints,
     validate_extra_headers,
     validate_protocol_for_backend,
@@ -76,6 +78,7 @@ class ProviderPatch(BaseModel):
     extra_headers: dict[str, str] | None = None
     models: list[ModelEntryIn] | None = Field(default=None, max_length=500)
     is_active: bool | None = None
+    version: int | None = None
 
 
 class ProviderTestIn(BaseModel):
@@ -264,9 +267,12 @@ async def update_provider(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     provider = await _load_provider(session, provider_id)
-    fields = body.model_fields_set
+    if body.version is not None and body.version != provider.version:
+        raise ApiError(409, VERSION_CONFLICT, "记录已被他人修改，请刷新后重试")
+    fields = body.model_fields_set - {"version"}
     if not fields:
         raise ApiError(422, 422, "至少修改一个字段")
+    old_active = provider.is_active
     cipher = _cipher(request)
     before = provider_plain(cipher, provider)
     existing = await _provider_bindings(session, provider.id)
@@ -329,19 +335,25 @@ async def update_provider(
         if body.is_active is None:
             raise ApiError(422, 422, "is_active 不能为空")
         provider.is_active = body.is_active
-    await session.flush()
-    after = provider_plain(cipher, provider)
-    await record_audit(
-        session,
-        action="model_provider.update",
-        actor_id=actor.id,
-        actor_login=actor.login_name,
-        target_type="model_provider",
-        target_id=str(provider.id),
-        diff=diff_dict(before, after, SECRET_FIELDS),
-        ip=client_ip(request),
-    )
-    await session.commit()
+    try:
+        await session.flush()
+        if provider.is_active != old_active:
+            await sync_external_only_health(session, [relay for _, relay in existing])
+        after = provider_plain(cipher, provider)
+        await record_audit(
+            session,
+            action="model_provider.update",
+            actor_id=actor.id,
+            actor_login=actor.login_name,
+            target_type="model_provider",
+            target_id=str(provider.id),
+            diff=diff_dict(before, after, SECRET_FIELDS),
+            ip=client_ip(request),
+        )
+        await session.commit()
+    except StaleDataError as exc:
+        await session.rollback()
+        raise ApiError(409, VERSION_CONFLICT, "记录已被他人修改，请刷新后重试") from exc
     await session.refresh(provider)
     return {"code": 0, "data": provider_out(cipher, provider)}
 

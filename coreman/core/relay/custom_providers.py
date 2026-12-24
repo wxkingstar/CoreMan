@@ -7,13 +7,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import ipaddress
 import json
 import re
+import socket
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from sqlalchemy import or_, select
@@ -29,6 +33,8 @@ from coreman.core.db.models import (
     RuntimeNode,
 )
 from coreman.core.db.models.bots import Bot
+from coreman.core.relay.safe_transport import allowed_address, validate_host
+from coreman.core.timeutils import utcnow
 
 # 协议枚举与模型里的 CheckConstraint 共用同一份定义。
 PROTOCOLS: tuple[str, ...] = PROVIDER_PROTOCOLS
@@ -48,6 +54,7 @@ UNSUPPORTED_BACKENDS = {"antigravity": "Antigravity 不支持自定义外部模�
 MAX_MODELS = 500
 MAX_ALLOWED_MODELS = 200
 MAX_HEADERS = 50
+HEARTBEAT_HEALTH_DETAIL = "AI 未安装或未登录"
 
 
 class CustomProviderError(ValueError):
@@ -400,6 +407,53 @@ async def load_bindings_for_relay(
     return (await load_bindings(session, {relay_id}, active_only=active_only)).get(relay_id, [])
 
 
+async def sync_external_only_health(
+    session: AsyncSession,
+    relays: Sequence[RelayServer],
+    *,
+    now: datetime | None = None,
+) -> None:
+    """按节点当前能力与有效绑定，即时同步纯外部（login=required）实例的 health_status。
+
+    与心跳同一口径：有有效外部绑定时不标 auth_fail（恢复 unknown）；失去有效绑定时恢复
+    auth_fail。绑定/供应商启停后立即调用，无需等下一次心跳。
+    """
+    if not relays:
+        return
+    node_ids = {relay.runtime_node_id for relay in relays if relay.runtime_node_id is not None}
+    if not node_ids:
+        return
+    nodes = {
+        node.id: node
+        for node in (
+            await session.scalars(select(RuntimeNode).where(RuntimeNode.id.in_(node_ids)))
+        ).all()
+    }
+    bindings_by_relay = await load_bindings(session, {relay.id for relay in relays})
+    moment = now or utcnow()
+    for relay in relays:
+        node = nodes.get(relay.runtime_node_id) if relay.runtime_node_id else None
+        if node is None:
+            continue
+        cap = (node.capabilities or {}).get(relay.model_provider)
+        if not isinstance(cap, Mapping):
+            continue
+        if cap.get("installed") is not True or cap.get("login") != "required":
+            continue
+        available = cap.get("custom_provider_v1") is True and has_valid_external_binding(
+            relay, bindings_by_relay.get(relay.id, [])
+        )
+        if available:
+            if relay.health_status in ("down", "auth_fail"):
+                relay.health_status = "unknown"
+                relay.health_detail = None
+                relay.health_checked_at = moment
+        else:
+            relay.health_status = "auth_fail"
+            relay.health_detail = str(cap.get("detail") or HEARTBEAT_HEALTH_DETAIL)
+            relay.health_checked_at = moment
+
+
 async def load_binding_by_id(
     session: AsyncSession, binding_id: uuid.UUID
 ) -> RelayProviderBinding | None:
@@ -593,18 +647,67 @@ async def resolve_provider_config(
 
 
 def _join_test_url(base_url: str, suffix: str) -> str:
-    base = base_url.rstrip("/")
+    parsed = urlparse(base_url)
+    base = parsed.path.rstrip("/")
     if base.endswith("/v1") and suffix.startswith("/v1/"):
         suffix = suffix[len("/v1") :]
-    return base + suffix
+    return urlunparse(parsed._replace(path=base + suffix))
 
 
 def test_target_url(base_url: str, protocol: str) -> str:
     if protocol == "anthropic":
         return _join_test_url(base_url, "/v1/messages")
-    if protocol == "openai_chat":
-        return _join_test_url(base_url, "/v1/chat/completions")
-    return _join_test_url(base_url, "/v1/responses")
+    suffix = "/chat/completions" if protocol == "openai_chat" else "/responses"
+    # openai_chat / openai_responses 可能部署在带版本前缀的网关上（如 /api/paas/v4、
+    # /v1beta/openai）：始终直接拼在既有 path 后面；只有 base_url 没有 path 时才补 /v1。
+    if urlparse(base_url).path.strip("/"):
+        return _join_test_url(base_url, suffix)
+    return _join_test_url(base_url, "/v1" + suffix)
+
+
+async def _probe_addresses(host: str, port: int) -> list[str] | None:
+    """解析目标主机；解析失败返回 None（交给实际请求按网络错误回报）。"""
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM),
+            timeout=5,
+        )
+    except (OSError, TimeoutError):
+        return None
+    return [str(info[4][0]) for info in infos]
+
+
+def _probe_ip_allowed(address: str) -> bool:
+    try:
+        return allowed_address(address)
+    except ValueError:
+        return False
+
+
+async def validate_probe_target(url: str) -> None:
+    """连通性测试目标校验：允许 RFC1918 私网，拒绝链路本地 / 回环 / 云元数据地址。"""
+    parsed = urlparse(url)
+    host = parsed.hostname
+    if not host:
+        raise CustomProviderError("供应商地址缺少主机名")
+    try:
+        validate_host(host)
+    except ValueError as exc:
+        raise CustomProviderError("供应商地址指向不允许访问的主机") from exc
+    try:
+        ipaddress.ip_address(host)
+        return
+    except ValueError:
+        pass
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise CustomProviderError("供应商地址端口不合法") from exc
+    addresses = await _probe_addresses(host, port)
+    if addresses is not None and (
+        not addresses or any(not _probe_ip_allowed(address) for address in addresses)
+    ):
+        raise CustomProviderError("供应商地址解析到了不允许访问的网段")
 
 
 def _http_client(timeout: float = 10.0) -> httpx.AsyncClient:
@@ -650,6 +753,7 @@ async def probe_provider(
     except Exception as exc:  # noqa: BLE001
         raise CustomProviderError("供应商密钥解密失败") from exc
     url = test_target_url(endpoints[protocol], protocol)
+    await validate_probe_target(url)
     headers = {"content-type": "application/json"}
     if protocol == "anthropic":
         headers.update({"x-api-key": api_key, "anthropic-version": "2023-06-01"})

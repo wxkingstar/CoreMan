@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import datetime
 
 import httpx
 import pytest
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from coreman.api.routers import model_providers as model_providers_router
 from coreman.core.db.models import (
     AuditLog,
     ModelProvider,
@@ -17,6 +19,7 @@ from coreman.core.db.models import (
     RelayServer,
     RuntimeNode,
 )
+from coreman.core.errors import VERSION_CONFLICT
 from coreman.core.relay import custom_providers
 from coreman.core.relay.client import ChatRequest
 from coreman.core.relay.custom_providers import (
@@ -203,6 +206,11 @@ async def test_provider_connectivity_probe(
     client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await login_as(client, db_session, role="platform_admin")
+
+    async def fake_addresses(host: str, port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    monkeypatch.setattr(custom_providers, "_probe_addresses", fake_addresses)
     provider = await _create_provider(client)
     captured: dict = {}
 
@@ -599,3 +607,163 @@ async def test_resolve_provider_config_and_to_body(
             db_session, relay, "claude/ext/gw/claude-opus-4-6", app.state.cipher
         )
     assert await db_session.scalar(select(func.count()).select_from(RelayProviderBinding)) == 1
+
+
+async def test_provider_probe_blocks_metadata_and_allows_private_versioned_paths(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    meta_payload = provider_payload("meta")
+    meta_payload["endpoints"] = {"openai_chat": "http://169.254.169.254/latest/meta-data"}
+    created = await client.post(BASE, json=meta_payload)
+    assert created.status_code == 201, created.text
+    meta_id = created.json()["data"]["id"]
+
+    called: list[str] = []
+
+    def no_client(timeout: float = 10.0) -> httpx.AsyncClient:
+        called.append("client")
+        raise AssertionError("blocked probe must not create an HTTP client")
+
+    monkeypatch.setattr(custom_providers, "_http_client", no_client)
+    blocked = await client.post(
+        f"{BASE}/{meta_id}/test", json={"protocol": "openai_chat", "model_id": "gpt-5.4"}
+    )
+    assert blocked.status_code == 422, blocked.text
+    assert called == []
+
+    # RFC1918 私网网关可用；已有 path（/api/paas/v4）时直接拼 /chat/completions。
+    private_payload = provider_payload("intranet")
+    private_payload["endpoints"] = {"openai_chat": "http://10.0.0.8:8080/api/paas/v4"}
+    created = await client.post(BASE, json=private_payload)
+    assert created.status_code == 201, created.text
+    private_id = created.json()["data"]["id"]
+    captured: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        return httpx.Response(200, json={"id": "ok"})
+
+    monkeypatch.setattr(
+        custom_providers,
+        "_http_client",
+        lambda timeout=10.0: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    ok = await client.post(
+        f"{BASE}/{private_id}/test", json={"protocol": "openai_chat", "model_id": "gpt-5.4"}
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["data"]["ok"] is True
+    assert captured["url"] == "http://10.0.0.8:8080/api/paas/v4/chat/completions"
+
+
+async def test_provider_patch_version_conflict(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    created = await _create_provider(client)
+    assert created["version"] == 1
+    updated = await client.patch(
+        f"{BASE}/{created['id']}", json={"display_name": "改名", "version": 1}
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["data"]["version"] == 2
+
+    stale = await client.patch(
+        f"{BASE}/{created['id']}", json={"display_name": "旧版本", "version": 1}
+    )
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["code"] == VERSION_CONFLICT
+    row = await db_session.get(ModelProvider, uuid.UUID(created["id"]), populate_existing=True)
+    assert row is not None and row.display_name == "改名" and row.version == 2
+
+    # 并发写入触发 SQLAlchemy StaleDataError 时同样转成 409 VERSION_CONFLICT。
+    bump_sql = text("UPDATE model_providers SET version = version + 1 WHERE id = :id")
+
+    async def bump_version(session: AsyncSession, provider_id: uuid.UUID) -> list[object]:
+        async with db_engine.begin() as conn:
+            await conn.execute(bump_sql, {"id": provider_id})
+        return []
+
+    monkeypatch.setattr(model_providers_router, "_provider_bindings", bump_version)
+    conflict = await client.patch(f"{BASE}/{created['id']}", json={"display_name": "并发修改"})
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["code"] == VERSION_CONFLICT
+
+
+async def test_binding_and_provider_toggle_syncs_external_health_immediately(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    provider = await _create_provider(client)
+    _, relay = await _custom_relay(db_session, "claude", login="required")
+    relay.health_status = "auth_fail"
+    relay.health_detail = "AI 未安装或未登录"
+    await db_session.commit()
+    base = f"/api/admin/relay-servers/{relay.id}/provider-bindings"
+
+    async def health(relay_id: uuid.UUID) -> tuple[str, str | None, datetime | None]:
+        row = await db_session.get(RelayServer, relay_id, populate_existing=True)
+        assert row is not None
+        return row.health_status, row.health_detail, row.health_checked_at
+
+    # 新建启用绑定：纯外部节点从 auth_fail 立即恢复 unknown。
+    created = await client.post(
+        base,
+        json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
+    )
+    assert created.status_code == 201, created.text
+    binding_id = created.json()["data"]["id"]
+    status, detail, checked = await health(relay.id)
+    assert status == "unknown" and detail is None and checked is not None
+
+    # 停用绑定 -> auth_fail；再启用 -> unknown。
+    patched = await client.patch(f"{base}/{binding_id}", json={"is_active": False})
+    assert patched.status_code == 200, patched.text
+    status, detail, _ = await health(relay.id)
+    assert status == "auth_fail" and detail
+    patched = await client.patch(f"{base}/{binding_id}", json={"is_active": True})
+    assert patched.status_code == 200, patched.text
+    status, detail, _ = await health(relay.id)
+    assert status == "unknown" and detail is None
+
+    # 供应商停用/启用即时同步。
+    disabled = await client.patch(f"{BASE}/{provider['id']}", json={"is_active": False})
+    assert disabled.status_code == 200, disabled.text
+    status, detail, _ = await health(relay.id)
+    assert status == "auth_fail" and detail
+    enabled = await client.patch(f"{BASE}/{provider['id']}", json={"is_active": True})
+    assert enabled.status_code == 200, enabled.text
+    status, detail, _ = await health(relay.id)
+    assert status == "unknown" and detail is None
+
+    # 删除绑定后恢复 auth_fail，实例列表视图同步可见。
+    deleted = await client.delete(f"{base}/{binding_id}")
+    assert deleted.status_code == 200, deleted.text
+    status, detail, _ = await health(relay.id)
+    assert status == "auth_fail" and detail
+    item = next(
+        x
+        for x in (await client.get("/api/admin/relay-servers")).json()["data"]["items"]
+        if x["id"] == str(relay.id)
+    )
+    assert item["health_status"] == "auth_fail"
+
+    # 已正常登录的实例不被绑定/供应商启停改写健康状态。
+    _, ready = await _custom_relay(db_session, "claude", login="ready")
+    ready.health_status = "healthy"
+    await db_session.commit()
+    created = await client.post(
+        f"/api/admin/relay-servers/{ready.id}/provider-bindings",
+        json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
+    )
+    assert created.status_code == 201, created.text
+    await client.patch(f"{BASE}/{provider['id']}", json={"is_active": False})
+    status, _, _ = await health(ready.id)
+    assert status == "healthy"
+    await client.patch(f"{BASE}/{provider['id']}", json={"is_active": True})
+    status, _, _ = await health(ready.id)
+    assert status == "healthy"
