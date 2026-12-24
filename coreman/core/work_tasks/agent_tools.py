@@ -11,7 +11,6 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,6 +53,7 @@ from coreman.core.work_tasks import (
     progress,
     repo_card,
     ship,
+    waits,
 )
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
@@ -76,13 +76,13 @@ from coreman.core.work_tasks.service import (
     name_of,
 )
 from coreman.core.work_tasks.service import now as task_now
+from coreman.core.work_tasks.waits import WAKE_ZONE
 
 MAX_DEPTH = 3
 # 一件事下面同时在做的 AI 子任务最多几件；在等人的问题、任务另算，也是这么多（见 _check_room）。
 MAX_OPEN_CHILDREN = 5
 # wait_for 的 wake_at：到点由巡检叫醒牵头的调度员；时间按北京时间写给人看。
 WAKE_MAX = timedelta(days=7)
-WAKE_ZONE = ZoneInfo("Asia/Shanghai")
 MAX_ASKS_PER_CHAIN = 3
 # 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。必经的流程（合并、批准发布、
 # 验收、讨论结论）和只是发给他看的（见 service.is_notice）不算在里面，认事件里的这几个键。
@@ -444,7 +444,10 @@ DESCRIPTIONS = {
     "wait_for": (
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
         "wake_on=any 时有一件有结果就交回你（其余的接着等）。"
-        "没有在等的子任务或问题、也没写 wake_at 时会失败，这时直接交付。"
+        "正在用 wait_for_ci 等的 CI 照旧一起等，不要了写 drop_ci=true；"
+        "以前定的 wake_at 以这次写的为准，没写就是不要了；你手里还没人答的卡照样有效，"
+        "不用他答了写 drop_card=true 收回。"
+        "什么都没在等、也没写 wake_at 时会失败，这时直接交付。"
         "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘（从 10 分钟起，没有新进展"
         "就一次比一次长）；要到某个时间再接着做（例如额度几点恢复、说好几点再叫某位员工），"
         "写 wake_at（带时区，如 2026-12-04T18:30:00+08:00，7 天以内），到点平台叫醒你，"
@@ -455,8 +458,9 @@ DESCRIPTIONS = {
         "等 GitHub 上一个 PR 的 CI：pr_url 填 PR 链接。推完提交后调用，然后结束这一轮，"
         "不要在这一轮里 gh run watch 或 gh pr checks --watch；这个 PR 当前提交的检查都跑完时，"
         "平台把结论、没过的 job 和运行链接交回你（已经跑完的直接返回结果）。"
-        "还有没结果的子任务时一起等，哪个先有结果先交回你；子任务先交回时 CI 的等待随之结束，"
-        "要接着等就再调一次。"
+        "可以对几个 PR 各调一次，哪个先跑完先交回哪个，其余接着等；还没结果的子任务、"
+        "定好的 wake_at 也一起等，哪个先到先交回你，剩下的不用再调一次。"
+        "PR 又推了新提交，自动改等新提交的；有冲突、仓库没触发检查，几分钟内告诉你。"
     ),
     "wait_for_approval": (
         f"等别人在审批系统里审批（权限申请、发布门禁、变更单这类）：what ≤{LINE_MAX} 字写在等谁"
@@ -779,6 +783,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "properties": {
             "wake_on": {"type": "string", "enum": ["all", "any"]},
             "wake_at": _STR,
+            "drop_ci": {"type": "boolean"},
+            "drop_card": {"type": "boolean"},
         },
         "additionalProperties": False,
     },
@@ -1992,26 +1998,40 @@ async def wait_for(
 
     pending = [c for c in children if not settled(c)]
     wake_at = _wake_at(row, (args or {}).get("wake_at"))
-    if not pending and wake_at is None:
-        return {"error": "nothing_to_wait", "stop": False, "message": "没有在等结果的子任务或问题"}
-    row.status, row.ask = "waiting", None
-    when = f"{wake_at.astimezone(WAKE_ZONE):%m-%d %H:%M}（北京时间）" if wake_at else ""
-    if pending:
-        text = f"等 {'、'.join(c.code for c in pending)} 的结果" + (f"，{when}再看" if when else "")
-    else:
-        text = f"{when}再接着做"
-    row.waiting_on = {
-        "kind": "task",
-        "codes": [c.code for c in pending],
-        "human_text": clip(text, SUMMARY_MAX),
-    }
-    if wake_at is not None:
-        row.waiting_on["wake_at"] = wake_at.isoformat()
     wake_on = (args or {}).get("wake_on")
-    if wake_on is not None:
-        if wake_on not in ("all", "any"):
-            raise Invalid("wake_on 要是 all 或 any")
-        row.waiting_on["wake_on"] = wake_on
+    if wake_on not in (None, "all", "any"):
+        raise Invalid("wake_on 要是 all 或 any")
+    if (args or {}).get("drop_card") and waits.card(row):
+        left = waits.current(row)
+        row.ask, row.waiting_on = None, waits.shape({**left, "kind": None}) or None
+    if (args or {}).get("drop_ci"):
+        waits.drop(row, prs=[str(ci.get("pr_url")) for ci in waits.cis(waits.current(row))])
+    ready = _not_handed_back(row, pending)
+    left = waits.current(row)
+    if not pending and not ready and wake_at is None:
+        done = left.get("codes") or []
+        waits.drop(row, codes=done)
+        left = waits.current(row)
+        if not left:
+            return {
+                "error": "nothing_to_wait",
+                "stop": False,
+                "message": "没有在等结果的子任务或问题",
+            }
+        # 没有新的要等，但原来在等的 CI、约好的时间、没答的卡还没等到：接着等它们。
+        row.status, row.waiting_on = "waiting", left
+        said = f"{'、'.join(done)} 已经有结果了，先看结果；" if done else ""
+        return {"ok": True, "next": f"{said}结束这一轮后平台照旧替你等着：{left['human_text']}"}
+    row.status = "waiting"
+    # 没提到的 CI、没答的卡照旧等：不要了才写 drop_ci、drop_card。
+    row.waiting_on = waits.shape(
+        {
+            **left,
+            "codes": [*ready, *(c.code for c in pending)],
+            "wake_at": wake_at.isoformat() if wake_at else None,
+            "wake_on": wake_on,
+        }
+    )
     add_event(
         session,
         row,
@@ -2023,7 +2043,23 @@ async def wait_for(
             **({"wake_at": wake_at.isoformat()} if wake_at else {}),
         },
     )
-    return {"ok": True, "next": "结束这一轮；有结果或到点时平台交回你"}
+    said = "结束这一轮；有结果或到点时平台交回你"
+    if ready and not pending:
+        said = f"{'、'.join(ready)} 已经有结果了：结束这一轮，平台马上把结果交回你"
+    if waits.card(row):
+        said += (
+            "。你发出去还没人答的卡仍有效，他点了也交回你；不用他答了，带 drop_card=true 再调一次"
+        )
+    return {"ok": True, "next": said}
+
+
+def _not_handed_back(row: WorkTask, pending: list[WorkTask]) -> list[str]:
+    """在等的子任务里，这一轮跑着时有了结果、还没交回它的：留在等的里面，这一轮结束平台就交回
+    （见 flow.resume_parent）。牵头的不算：有结果时平台当场另排了一轮，它也会自己取消子任务。"""
+    if is_lead(row) and row.parent_id is None:
+        return []
+    still = {c.code for c in pending}
+    return [c for c in waits.current(row).get("codes") or [] if c not in still]
 
 
 def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
@@ -2082,10 +2118,11 @@ async def wait_for_ci(
     children = await session.scalars(
         select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
     )
-    pending = [c.code for c in children if not settled(c)]
+    pending = [c for c in children if not settled(c)]
+    codes = [*_not_handed_back(row, pending), *(c.code for c in pending)]
     try:
         return await github_hooks.wait_ci(
-            session, row, me.id, str(args.get("pr_url") or "").strip(), pending, task_now()
+            session, row, me.id, str(args.get("pr_url") or "").strip(), codes, task_now()
         )
     except ValueError as exc:
         raise Invalid(str(exc)) from None
@@ -2242,7 +2279,8 @@ async def restart_task(
     if bot is None:
         raise WorkTaskError(409, f"{child.code} 的 AI 员工不存在了，取消后换人")
     before = child.status
-    child.waiting_on = None
+    if held is not None:
+        child.ask = None
     said = f"牵头的{me.name}看到这件事停了，叫你接着做" + (f"：{note}" if note else "。")
     if held is not None:
         # 撤回不是批准：批准记录里没有这一笔，员工要做有后果的事仍要重新请人点头。
@@ -2757,6 +2795,21 @@ async def _read_attachment(
     }
 
 
+async def _withdrawn(
+    session: AsyncSession, row: WorkTask, card: dict[str, Any] | None, base_url: str
+) -> None:
+    """它手里原来有张没答的卡，这一轮改去等别的、转给别人了：卡收回，私聊里发过的也改成已处理。"""
+    if card and row.ask is None:
+        await cards.sync(
+            session,
+            row,
+            before_ask=card,
+            before_status=row.status,
+            actor_id=None,
+            base_url=base_url,
+        )
+
+
 # 让任务转去等别的事、转给别人的工具：和请人批准不能在同一轮，批准卡会发不出去或失效。
 _LEAVES = (
     "wait_for",
@@ -2791,6 +2844,7 @@ async def invoke(
         }
     if name == "propose_plan" and not discussion:
         return {"error": "refused", "stop": False, "message": "propose_plan 只在讨论汇总那一轮用"}
+    card = row.ask
     try:
         async with session.begin_nested():
             if discussion and name == "resolve_task":
@@ -2798,6 +2852,9 @@ async def invoke(
                 speakers = {str(x) for x in payload.get("work_speakers") or []}
                 if not task_service.holds(child) and str(child.assignee_user_id) not in speakers:
                     raise Invalid(f"{child.code} 在等的人没在这批讨论里说话，不能按这批话记成完成")
+            if name in _LEAVES and progress.is_paused(row):
+                # 点了暂停，正在收尾的这一轮还能调工具：不能因此改掉「已暂停」，等人点继续。
+                raise Invalid("有人把这件事暂停了：直接结束这一轮，等他点「继续推进」平台再叫你")
             if name in _LEAVES and task_service.holds(row):
                 raise Invalid("还在等人批准：直接结束这一轮，他点了卡片平台交回你，再等别的或转交")
             if name in _LEAVES and await session.scalar(
@@ -2849,7 +2906,9 @@ async def invoke(
             if name == "submit_result":
                 return await submit_result(session, row, me, args, chat_task_id)
             if name == "handoff_task":
-                return await handoff_task(session, row, me, args)
+                handed = await handoff_task(session, row, me, args)
+                await _withdrawn(session, row, card, base_url)
+                return handed
             if name == "request_approval":
                 return await request_approval(session, row, me, args, chat_task_id)
             if name == "report_stuck":
@@ -2863,6 +2922,7 @@ async def invoke(
                     )
                 except feishu_access.Refused as exc:
                     raise Invalid(str(exc)) from None
+                await _withdrawn(session, row, card, base_url)
                 await progress.refresh(session, row, base_url=base_url)
                 return requested
             if name == "add_to_group":
@@ -2892,10 +2952,12 @@ async def invoke(
                 return await _manage(session, row, me, name, args, cipher)
             if name == "wait_for":
                 waited = await wait_for(session, row, me, args)
+                await _withdrawn(session, row, card, base_url)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited
             if name == "wait_for_approval":
                 waited = await wait_for_approval(session, row, me, args)
+                await _withdrawn(session, row, card, base_url)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited
             if name == "wait_for_ci":

@@ -380,8 +380,18 @@ def ask_approve(
     wait_on_ask(row)
 
 
+# `waiting_on` 里先收着的、原来在等的那些（见 waits）。
+KEPT = "kept"
+
+
+def _kept(row: WorkTask) -> dict[str, Any]:
+    kept = (row.waiting_on or {}).get(KEPT)
+    return {KEPT: kept} if kept else {}
+
+
 def wait_on_ask(row: WorkTask) -> None:
-    """停在等人回答那张批准卡（见 holds）：请批准时、暂停后继续、有人补充之后都按卡片写。"""
+    """停在等人回答那张批准卡（见 holds）：请批准时、暂停后继续、有人补充之后都按卡片写。
+    原来在等的 CI 这些照旧收着，他答复之后接着等。"""
     ask = row.ask or {}
     said = (
         f"等确认：{ask['action']}" if ask["kind"] == "approve" else f"等他自己做完：{ask['reason']}"
@@ -391,6 +401,7 @@ def wait_on_ask(row: WorkTask) -> None:
         "kind": "human",
         "user_id": ask["to_user_id"],
         "human_text": clip(said, STUCK_TEXT_MAX),
+        **_kept(row),
     }
 
 
@@ -919,6 +930,7 @@ async def answer(
                 "kind": "human",
                 "user_id": str(user.id),
                 "human_text": clip(f"{name_of(user)}自己做：{action}", STUCK_TEXT_MAX),
+                **_kept(row),
             }
         else:
             row.ask = None
@@ -1281,9 +1293,12 @@ def waiting_for_children(row: WorkTask) -> bool:
 
 
 def wakeable(row: WorkTask, user: User) -> bool:
-    """人补了话或叫开工时能不能交回 AI 员工：停下等人的谁都能叫；在等子任务的，
+    """人补了话或叫开工时能不能交回 AI 员工：停下等人的谁都能叫；在等子任务、等 CI 的，
     只有能管这件事的人能叫（交回后等不等由它决定）。"""
-    return restartable(row) or (waiting_for_children(row) and can_manage(row, user))
+    waiting = waiting_for_children(row) or (
+        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "ci"
+    )
+    return restartable(row) or (waiting and can_manage(row, user))
 
 
 def needs_drive(row: WorkTask) -> bool:

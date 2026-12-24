@@ -44,7 +44,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import mention_names, render
-from coreman.core.work_tasks import one_by_one
+from coreman.core.work_tasks import one_by_one, waits
 from coreman.core.work_tasks.service import add_event, clip, name_of
 
 log = get_logger(__name__)
@@ -249,12 +249,11 @@ async def recalled(
     who = await _sender_name(session, row)
     if not progress.is_paused(root):
         await _cancel_turns(session, root, "依据的消息被撤回")
-        root.status, root.ask = "waiting", None
-        root.waiting_on = {
-            "kind": "paused",
-            "by": RECALL_KIND,
-            "human_text": "原消息已撤回，先暂停",
-        }
+        root.ask = None
+        root.waiting_on = waits.keep(
+            root, {"kind": "paused", "by": RECALL_KIND, "human_text": "原消息已撤回，先暂停"}
+        )
+        root.status = "waiting"
     add_event(
         session,
         root,
@@ -321,7 +320,6 @@ async def hand_back(session: AsyncSession, root: WorkTask, event_id: int, note: 
             )
             or ""
         )
-    root.waiting_on = None
     await hand_off(
         session, root, event_id=event_id, requester_pid=pid, note=note, dedupe=uuid.uuid4().hex
     )

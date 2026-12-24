@@ -47,7 +47,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
 )
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
-from coreman.core.work_tasks import board, gate
+from coreman.core.work_tasks import board, gate, waits
 from coreman.core.work_tasks.service import (
     ask_to,
     can_manage,
@@ -1046,6 +1046,8 @@ async def record(
                             **actor,
                         )
                     )
+                if discussion is None and waits.answered_by(target, requester_id):
+                    target.ask = None  # 卡上问的就是他：他自己说话了，不用再点
                 note = plan.note
                 if is_lead(target):
                     said = (
@@ -1431,12 +1433,12 @@ async def hand_off(
         note = await github_hooks.with_missed(session, row, note)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
-    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。
+    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等人处理的，这一轮没有另作
+    # 安排就接着等（见 waits）。
     if holds(row):
         wait_on_ask(row)
     elif not (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"):
-        row.status, row.ask = "waiting", None
-        row.waiting_on = {"kind": "queue", "human_text": f"排队等{bot.name}开始"}
+        waits.queue(row, bot.name)
     if row.claimed_at is None:
         row.claimed_at = row.updated_at
     await bus.enqueue(

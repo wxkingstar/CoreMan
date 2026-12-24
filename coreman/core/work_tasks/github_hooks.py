@@ -3,8 +3,10 @@
 接口（api/routers/github_webhook.py）验签、按 X-GitHub-Delivery 去重后只存一份裁剪过的载荷，
 调度器用单独一条循环、每 5 秒按顺序处理一次：
 
-- CI（workflow_run / check_suite 跑完）：AI 员工用 `wait_for_ci` 说「我在等 PR X 的 CI」，
-  这个 PR 当前提交的检查都跑完了，就把结论、没过的 job 和运行链接交回它；等太久没消息也叫它。
+- CI（workflow_run / check_suite 跑完）：AI 员工用 `wait_for_ci` 说「我在等 PR X 的 CI」（可以
+  同时等几个），这个 PR 当前提交的检查都跑完了，就把结论、没过的 job 和运行链接交回它，其余的
+  接着等。又推了新提交就改等新提交；一直没有检查的，看是冲突还是没触发，告诉它；等太久没消息
+  也叫它。
 - PR 合并、关掉（pull_request closed）：当场记阶段（与 pr_watch 同一套逻辑，轮询只作兜底），
   叫牵头的 AI 员工；一件事登记过几个 PR 的，哪一个都认。有新提交（synchronize）记下当前提交。
 - 默认分支有推送（push）：查这个仓库还开着的任务 PR 能不能合并，变成冲突就叫牵头的员工，
@@ -60,6 +62,7 @@ from coreman.core.work_tasks import (
     progress,
     ship,
     ship_steps,
+    waits,
 )
 from coreman.core.work_tasks.service import WorkTaskError, add_event, ask_to, clip, holds
 
@@ -80,6 +83,10 @@ FAILED = frozenset(
 CI_GRACE = timedelta(seconds=45)
 # 等 CI 这么久还没收到结果（事件丢了、CI 没触发）：叫它自己看一眼。
 CI_TIMEOUT = timedelta(minutes=90)
+# 事件说跑完了、接口还没跟上，或看不出有没有触发：隔这么久再查一次，不干等下一条事件。
+CI_RECHECK = timedelta(seconds=90)
+# 登记等待这么久还没收到这个提交的任何检查：去看是有冲突，还是仓库没触发检查。
+CI_STARTS_WITHIN = timedelta(minutes=3)
 # 默认分支推送后 GitHub 要算一会儿能不能合并：算不出来这么久就不再查。
 MERGEABLE_GIVE_UP = timedelta(minutes=10)
 # 能不能合并、CI 明细没有新事件时隔这么久才再读一次 GitHub（循环本身 5 秒一轮）。
@@ -431,7 +438,10 @@ def kept(root: WorkTask) -> bool:
 
 async def _wake(session: AsyncSession, row: WorkTask, note: str, trigger: str) -> str | None:
     """排一轮叫它接着做，调用方已锁住这一行。返回 None 表示叫了；否则是没叫的原因：running 这一轮
-    还在跑，not_active 已经不归它做了，其余是没叫起来（给人看的一句，见 `_missed`）。"""
+    还在跑，not_active 已经不归它做了，其余是没叫起来（给人看的一句，见 `_missed`）。
+
+    在等的 CI、约好的时间、没答的卡不因为叫了这一轮作废（见 waits）。
+    """
     if row.assignee_bot_id is None or row.status not in ("in_progress", "waiting"):
         return "not_active"
     if await patrol.running(session, row):
@@ -442,7 +452,6 @@ async def _wake(session: AsyncSession, row: WorkTask, note: str, trigger: str) -
     code = row.code
     try:
         async with session.begin_nested():
-            row.waiting_on = None
             await execute.start(
                 session,
                 row,
@@ -668,12 +677,16 @@ async def _event_head(session: AsyncSession, repo: str, number: int) -> str:
 
 def _unread(mark: dict[str, Any], now: datetime) -> bool:
     """GitHub 没答上来：在 `mark` 里记下什么时候再读，隔得越来越久（同 `EVENT_RETRIES`）。
-    都试过了返回 False。"""
+    都试过了返回 False，还要接着读的按最长的那一档。"""
     tries = int(mark.get("unread") or 0)
-    if tries >= len(EVENT_RETRIES):
-        return False
-    mark["unread"], mark["next"] = tries + 1, (now + EVENT_RETRIES[tries]).isoformat()
-    return True
+    after = EVENT_RETRIES[min(tries, len(EVENT_RETRIES) - 1)]
+    mark["unread"], mark["next"] = tries + 1, (now + after).isoformat()
+    return tries < len(EVENT_RETRIES)
+
+
+def _resting(mark: dict[str, Any], now: datetime) -> bool:
+    """上次没答上来，还没到再读的时候。"""
+    return bool(mark.get("next")) and now < datetime.fromisoformat(str(mark["next"]))
 
 
 def _answered(mark: dict[str, Any]) -> None:
@@ -683,9 +696,12 @@ def _answered(mark: dict[str, Any]) -> None:
 
 def _read_lately(mark: dict[str, Any], now: datetime) -> bool:
     """`RECHECK` 之内读过 GitHub 了，或上次没答上来、还没到再读的时候：没有新事件就先不读。"""
-    if again := mark.get("next"):
-        return now < datetime.fromisoformat(str(again))
-    at = mark.get("read_at")
+    if mark.get("next"):
+        return _resting(mark, now)
+    return _within(mark.get("read_at"), now)
+
+
+def _within(at: Any, now: datetime) -> bool:
     return bool(at) and now - datetime.fromisoformat(str(at)) < RECHECK
 
 
@@ -723,23 +739,23 @@ async def ci_result(
         return None, seen
     again = False
     if cfg.token:
-        if ci.get("read_for") != latest:
+        if ci.get("read_for", 0) != latest:
             _answered(ci)
         elif not force and _read_lately(ci, now):
             return None, seen
         ci["read_at"], ci["read_for"] = now.isoformat(), latest
+        runs = None
         try:
-            data = await _get(
-                client, cfg.token, f"/repos/{repo}/commits/{head}/check-runs?per_page=100"
-            )
-            if data is None:
-                data = await _action_jobs(client, cfg.token, repo, head, cfg.deploy)
+            runs = await _check_runs(client, cfg.token, repo, head, cfg.deploy)
             _answered(ci)
         except Unreadable:
-            data, again = None, _unread(ci, now)
-        runs = (data or {}).get("check_runs") if isinstance(data, dict) else None
+            again = _unread(ci, now)
+            if ci.get("unfinished") == latest:
+                # 接口上次说还没跑完，之后也没有新事件：不能反过来按那些事件说跑完了。
+                return None, seen
         if runs:
             if any(r.get("status") != "completed" for r in runs):
+                ci["unfinished"] = latest
                 return None, latest
             failed = [
                 (str(r.get("name") or "check"), str(r.get("html_url") or ""))
@@ -747,7 +763,8 @@ async def ci_result(
                 if r.get("conclusion") in FAILED
             ]
             return CiResult(head, not failed, failed, len(runs)), latest
-        if data is not None:
+        if runs is not None:
+            ci["unfinished"] = latest
             return None, latest
     found = _from_events(events, repo, cfg.deploy)
     if found is None:
@@ -776,49 +793,214 @@ def ci_note(ci: dict[str, Any], result: CiResult) -> str:
     return "\n".join(lines)
 
 
+async def _check_runs(
+    client: httpx.AsyncClient,
+    token: str,
+    repo: str,
+    head: str,
+    deploy: dict[str, dict[str, str]],
+) -> list[dict[str, Any]] | None:
+    """这个提交上的检查明细；接口被拒、查不到返回 None，一个都没有返回空列表，没答上来抛
+    `Unreadable`。"""
+    data = await _get(client, token, f"/repos/{repo}/commits/{head}/check-runs?per_page=100")
+    if data is None:
+        data = await _action_jobs(client, token, repo, head, deploy)
+    return list(data.get("check_runs") or []) if isinstance(data, dict) else None
+
+
+def _since(ci: dict[str, Any], key: str, now: datetime) -> datetime:
+    try:
+        return datetime.fromisoformat(str(ci.get(key)))
+    except ValueError:
+        return now
+
+
+async def _pushed(session: AsyncSession, ci: dict[str, Any], now: datetime) -> str:
+    """登记等待之后，这个 PR 的事件里最新的提交；没收到、还是在等的那个提交返回空。"""
+    head = await session.scalar(
+        select(GithubWebhookEvent.head_sha)
+        .where(
+            GithubWebhookEvent.event == "pull_request",
+            GithubWebhookEvent.repo == ci.get("repo"),
+            GithubWebhookEvent.pr_numbers.contains([ci.get("number")]),
+            GithubWebhookEvent.head_sha != "",
+            GithubWebhookEvent.received_at >= _since(ci, "since", now),
+        )
+        .order_by(GithubWebhookEvent.id.desc())
+        .limit(1)
+    )
+    return str(head) if head is not None and head != ci.get("head_sha") else ""
+
+
+async def _on_new_head(
+    session: AsyncSession,
+    ci: dict[str, Any],
+    now: datetime,
+    cfg: Config,
+    client: httpx.AsyncClient,
+) -> dict[str, Any] | None:
+    """PR 又推了新提交：改等新提交的，从现在算起；没有新提交返回 None。
+
+    接口读不到（包括没答上来）时只认登记等待之后收到的事件：更早的事件里可能是旧提交。
+    """
+    pr = await _peek(client, cfg.token, f"/repos/{ci.get('repo')}/pulls/{ci.get('number')}")
+    head = (
+        str((pr.get("head") or {}).get("sha") or "")
+        if isinstance(pr, dict)
+        else await _pushed(session, ci, now)
+    )
+    if not head or head == ci.get("head_sha"):
+        return None
+    # 看过、读过、什么时候再读这些记的都是旧提交的。
+    same = {key: ci.get(key) for key in ("pr_url", "repo", "number")}
+    return {**same, "head_sha": head, "since": now.isoformat(), "seen": 0}
+
+
+async def _never_ran(
+    ci: dict[str, Any], now: datetime, cfg: Config, client: httpx.AsyncClient
+) -> tuple[str, str] | None:
+    """登记了几分钟，一条这个提交的检查事件都没收到：没有检查的，返回（给它的说明，经过里
+    那一句）；有检查在跑、或还看不出来，返回 None，过一会儿再查。GitHub 没答上来抛
+    `Unreadable`：不能当成没有检查。"""
+    repo, url, head = str(ci.get("repo")), str(ci.get("pr_url")), str(ci.get("head_sha") or "")
+    if not cfg.token or not head:
+        return None
+    runs = await _check_runs(client, cfg.token, repo, head, cfg.deploy)
+    if runs:
+        return None
+    pr = await _get(client, cfg.token, f"/repos/{repo}/pulls/{ci.get('number')}")
+    if not isinstance(pr, dict) or (pr.get("head") or {}).get("sha") not in (None, head):
+        return None
+    if pr.get("mergeable_state") == "dirty":
+        return (
+            f"你等的 PR {url} 和目标分支冲突了，GitHub 因此没有触发 CI（提交 {head[:7]}）："
+            "把目标分支合进来、解决冲突再推上去，然后重新用 wait_for_ci 等。",
+            "PR 有冲突，CI 没有触发",
+        )
+    if runs is None:
+        return None  # 接口没查到，不能说成没触发
+    since = _since(ci, "since", now)
+    if (
+        pr.get("mergeable") is None
+        and pr.get("state") == "open"
+        and now - since < MERGEABLE_GIVE_UP
+    ):
+        return None  # GitHub 还没算出能不能合并
+    return (
+        f"你等的 PR {url} 没有冲突，但提交 {head[:7]} 推上去后平台一个检查都没看到："
+        "多半是这个仓库没有触发检查（没配 CI，或这次改动不在触发范围里）。用 gh pr checks 看一次"
+        "（不要 --watch）：确实没有，就按仓库的规矩自己验证后接着往下做；有别的检查在跑，平台收不到"
+        "它的结果，不要再用 wait_for_ci 等这个提交，过一会儿自己再看。",
+        "没看到这个提交的检查，多半没有触发",
+    )
+
+
+async def _look(
+    session: AsyncSession,
+    ci: dict[str, Any],
+    now: datetime,
+    cfg: Config,
+    client: httpx.AsyncClient,
+) -> tuple[dict[str, Any], tuple[str, str] | None]:
+    """看一个在等的 PR。返回（更新后的等待，有结论时（给它的说明，经过里那一句））。
+
+    GitHub 没答上来的，什么时候再读记在这个 PR 自己的等待里：不下结论，也不耽误别的 PR。
+    """
+    ci = dict(ci)
+    if cfg.token and not _within(ci.get("head_at"), now) and await _pushed(session, ci, now):
+        ci["head_at"] = now.isoformat()
+        ci = await _on_new_head(session, ci, now, cfg, client) or ci
+    resting = _resting(ci, now)
+    due = bool(ci.get("check_at")) and now >= _since(ci, "check_at", now) and not resting
+    before = int(ci.get("seen") or 0)
+    result, seen = await ci_result(session, ci, now, cfg, client, force=due)
+    if result is not None:
+        # 交回之前再看一眼当前提交：推了新提交时，旧提交的运行多半是被取消的，不是结论。
+        moved = await _on_new_head(session, ci, now, cfg, client) if cfg.token else None
+        if moved is not None:
+            return moved, None
+        said = "通过" if result.passed else "没通过或没结果"
+        return ci, (ci_note(ci, result), f"CI 跑完了：{said}")
+    ci["seen"] = seen
+    if note := _overdue_ci(ci, now):
+        return ci, (note, "等 CI 超时，没收到结果")
+    if not cfg.token:
+        return ci, None
+    repo, head = str(ci.get("repo") or ""), str(ci.get("head_sha") or "")
+    events = await _ci_events(session, repo, int(ci.get("number") or 0), head)
+    if events:
+        # 事件说都跑完了，接口还没跟上：不会再有新事件来提醒，过一会儿自己再查。
+        lags = _from_events(events, repo, cfg.deploy) is not None
+        if lags and (due or seen > before):
+            ci["check_at"] = (now + CI_RECHECK).isoformat()
+        elif not lags:
+            ci.pop("check_at", None)
+        return ci, None
+    if (
+        now - _since(ci, "since", now) < CI_STARTS_WITHIN
+        or resting
+        or (ci.get("check_at") and not due)
+    ):
+        return ci, None
+    ci["check_at"] = (now + CI_RECHECK).isoformat()
+    if _resting(ci, now):
+        return ci, None  # 刚才就没答上来
+    if moved := await _on_new_head(session, ci, now, cfg, client):
+        return moved, None
+    try:
+        return ci, await _never_ran(ci, now, cfg, client)
+    except Unreadable:
+        _unread(ci, now)
+        return ci, None
+
+
 async def _ci_waits(
     session: AsyncSession, now: datetime, cfg: Config, client: httpx.AsyncClient
 ) -> int:
-    waits = (WorkTask.status == "waiting", WorkTask.waiting_on.has_key("ci"))
-    ids = list(await session.scalars(select(WorkTask.id).where(*waits).order_by(WorkTask.id)))
+    waiting_ci = (WorkTask.status == "waiting", WorkTask.waiting_on.has_key("ci"))
+    ids = list(await session.scalars(select(WorkTask.id).where(*waiting_ci).order_by(WorkTask.id)))
     await session.commit()
 
     async def one(row_id: int) -> int:
-        # 先不锁着读 GitHub，读完再锁住核对等的还是不是这一个。
+        # 先不锁着把 GitHub 都问完，再锁住核对等的还是不是这几个：接口慢时点卡、评论都不用等着。
         row = await session.get(WorkTask, row_id, populate_existing=True)
         if row is None or await patrol.running(session, row):
-            # 这一轮还在跑，有结果也交不回去：先不读。
+            # 有一轮在排队或在跑，有结论也交不回去：等它结束再问。
             return 0
-        before = dict((row.waiting_on or {}).get("ci") or {})
-        if not before:
+        looked = [
+            (ci, *await _look(session, ci, now, cfg, client))
+            for ci in waits.cis(row.waiting_on or {})
+        ]
+        row = await one_by_one.lock(session, row_id, *waiting_ci)
+        if row is None:
             return 0
-        ci = dict(before)
-        result, seen = await ci_result(session, ci, now, cfg, client)
-        note = ci_note(ci, result) if result is not None else _overdue_ci(ci, now)
-        if seen != int(ci.get("seen") or 0):
-            ci["seen"] = seen
-        if not note and ci == before:
+        waiting = dict(row.waiting_on or {})
+        prs = waits.cis(waiting)
+        # 这期间换了提交、重新登记过、不等了的，这次看到的不算数。
+        still = [(new, told) for old, new, told in looked if old in prs]
+        fresh = {ci["pr_url"]: ci for ci, _ in still}
+        if (left := [fresh.get(ci.get("pr_url"), ci) for ci in prs]) != prs:
+            row.waiting_on = waits.with_cis(waiting, left)
+        done = [(ci, told) for ci, told in still if told is not None]
+        if not done:
             return 0
-        row = await one_by_one.lock(session, row_id, *waits)
-        if row is None or (row.waiting_on or {}).get("ci") != before:
-            return 0
-        if not note:
-            row.waiting_on = {**(row.waiting_on or {}), "ci": ci}
-            return 0
+        note = "\n\n".join(told[0] for _, told in done)
+        # 只摘掉有结论的这几个 PR，其余的 PR、子任务、约好的时间照旧等。
+        urls = [str(ci.get("pr_url")) for ci, _ in done]
+        waits.drop(row, prs=urls)
         reason = await _wake(session, row, note, "ci")
         if reason == "running":
+            row.waiting_on = waiting
             return 0
+        line = clip("；".join(told[1] for _, told in done), 120)
         if reason is not None:
-            # 交不回去：不再等 CI，这句话留着过一会儿再交。
-            waiting = dict(row.waiting_on or {})
-            waiting.pop("ci", None)
-            if waiting.get("kind") == "ci":
-                row.status, row.waiting_on = "in_progress", None
-            else:
-                row.waiting_on = waiting
-            _queue(row, now, note)
+            # 交不回去：这几个不再等，话留着过一会儿再交；其余的照旧等。
+            if row.waiting_on is None:
+                row.status = "in_progress"
+            for _, told in done:
+                _queue(row, now, told[0])
             why = "没有执行员工" if reason == "not_active" else reason
-            await _missed(session, row, now, why, cfg, "CI 有结果了")
+            await _missed(session, row, now, why, cfg, line)
             return 0
         add_event(
             session,
@@ -826,10 +1008,8 @@ async def _ci_waits(
             kind="github",
             actor_type="system",
             actor_id=None,
-            human_text=clip(
-                "CI 跑完了：" + ("通过" if result and result.passed else "没通过或没结果"), 200
-            ),
-            detail={"pr_url": ci.get("pr_url"), "note": note},
+            human_text=line,
+            detail={"pr_url": urls[0], "note": note},
         )
         return 1
 
@@ -838,10 +1018,7 @@ async def _ci_waits(
 
 def _overdue_ci(ci: dict[str, Any], now: datetime) -> str:
     """等了太久没结果：叫它自己看一眼的话；还没到时候返回空串。"""
-    try:
-        since = datetime.fromisoformat(str(ci.get("since")))
-    except ValueError:
-        since = now
+    since = _since(ci, "since", now)
     if now - since < CI_TIMEOUT:
         return ""
     minutes = int((now - since).total_seconds() // 60)
@@ -1583,7 +1760,7 @@ async def wait_ci(
 ) -> dict[str, Any]:
     """`wait_for_ci`：CI 已经跑完就直接给结果；否则这件事改成等 CI，这一轮结束。
 
-    还有没结果的子任务时一起等：子任务的结果和 CI 的结果，哪个先到就先交回。
+    还有没结果的子任务、在等别的 PR、约好了时间时一起等，哪个先到就先交回哪个。
     """
     parsed = parse_pr(pr_url)
     if parsed is None:
@@ -1615,6 +1792,7 @@ async def wait_ci(
         if http is None:
             await client.aclose()
     if result is not None:
+        waits.drop(row, prs=[ci["pr_url"]])
         return {
             "ok": True,
             "done": True,
@@ -1623,19 +1801,15 @@ async def wait_ci(
             "next": "CI 已经跑完了，照结果接着做，不用等",
         }
     ci["seen"] = seen
-    text = clip(f"等 PR #{number} 的 CI 结果", 60)
-    prior = row.waiting_on or {}
-    if pending_codes:
-        waiting: dict[str, Any] = {
-            "kind": "task",
-            "codes": pending_codes,
-            "wake_on": prior.get("wake_on") if prior.get("kind") == "task" else "any",
-            "human_text": clip(f"等 {'、'.join(pending_codes)} 的结果和 CI", 60),
-            "ci": ci,
-        }
-    else:
-        waiting = {"kind": "ci", "human_text": text, "ci": ci}
-    row.status, row.ask, row.waiting_on = "waiting", None, waiting
+    left = waits.current(row)
+    others = [c for c in waits.cis(left) if c.get("pr_url") != ci["pr_url"]]
+    waiting = {
+        **left,
+        "codes": pending_codes,
+        "wake_on": left.get("wake_on") if left.get("codes") else "any",
+    }
+    row.waiting_on = waits.shape(waits.with_cis(waiting, [*others, ci]))
+    row.status, row.ask = "waiting", row.ask if waits.card(row) else None
     add_event(
         session,
         row,

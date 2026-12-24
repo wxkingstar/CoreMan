@@ -702,7 +702,8 @@ async def test_no_task_row_is_locked_while_github_is_asked(
             check = {"name": "tests", "status": "completed", "conclusion": "success"}
             return httpx.Response(200, json={"check_runs": [check]})
         if "/pulls/" in path:
-            return httpx.Response(200, json={"state": "open", "head": {"sha": HEAD}})
+            head = NEW_HEAD if path.endswith("/8") else HEAD
+            return httpx.Response(200, json={"state": "open", "head": {"sha": head}})
         return httpx.Response(404)
 
     async with _http(handler) as http:
@@ -804,6 +805,9 @@ async def test_ci_that_github_would_not_answer_is_read_again(
     seen: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if "/pulls/" in request.url.path:
+            # 有了结论，交回之前核对一次还是不是当前提交。
+            return httpx.Response(200, json={"state": "open", "head": {"sha": NEW_HEAD}})
         seen.append(minute)
         if minute < 2:
             return _refused("rate_limit")

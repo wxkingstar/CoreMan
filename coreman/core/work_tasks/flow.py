@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, cascade, execute, progress
+from coreman.core.work_tasks import cards, cascade, execute, progress, waits
 from coreman.core.work_tasks.service import (
     PLAN_BRIEF_PREFIX,
     WorkTaskError,
@@ -52,6 +52,15 @@ def settled(row: WorkTask) -> bool:
 
 def waiting_for_children(row: WorkTask) -> bool:
     return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"
+
+
+def awaits_children(row: WorkTask) -> bool:
+    """停着、有子任务的结果要交回它：在等子任务，或手里的卡没人答、同时也在等子任务。"""
+    return waiting_for_children(row) or (
+        row.status == "waiting"
+        and (row.waiting_on or {}).get("kind") == "human"
+        and bool((row.waiting_on or {}).get("codes"))
+    )
 
 
 async def settle(
@@ -209,7 +218,7 @@ async def resume_parent(
         # 没人交回。和人在这时补的话一样，单独排一轮交给它。
         await _hand_back_unwaited(session, parent, child)
         return
-    if not waiting_for_children(parent):
+    if not awaits_children(parent):
         return
     children = list(
         await session.scalars(
@@ -234,7 +243,8 @@ async def resume_parent(
     ]
     if held:
         note += "\n\n" + await _held_note(session, held)
-    parent.waiting_on = None
+    # 只摘掉交回的这几件：其余的子任务、CI、约好的时间照旧等（见 waits）。
+    waits.drop(parent, codes=[c.code for c in children])
     as_user = await _answerer(session, parent, children)
     try:
         async with session.begin_nested():
@@ -251,11 +261,14 @@ async def resume_parent(
             )
     except WorkTaskError as exc:
         parent.status = "waiting"
-        parent.waiting_on = {
-            "kind": "human",
-            "user_id": str(parent.principal_user_id) if parent.principal_user_id else None,
-            "human_text": f"子任务都有结果了，但没能交回{bot.name}：{exc.message}"[:60],
-        }
+        parent.waiting_on = waits.beside(
+            waits.current(parent),
+            {
+                "kind": "human",
+                "user_id": str(parent.principal_user_id) if parent.principal_user_id else None,
+                "human_text": f"子任务都有结果了，但没能交回{bot.name}：{exc.message}"[:60],
+            },
+        )
         add_event(
             session,
             parent,
@@ -270,7 +283,7 @@ async def resume_parent(
 def _lead_misses(parent: WorkTask) -> bool:
     """牵头的调度员此刻不会自己看到新结果：正在做、刚排上，或在等别的子任务。"""
     return execute.busy_lead(parent) or (
-        is_lead(parent) and parent.parent_id is None and waiting_for_children(parent)
+        is_lead(parent) and parent.parent_id is None and awaits_children(parent)
     )
 
 
@@ -326,6 +339,7 @@ async def _hand_back_unwaited(
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
             )
+            waits.drop(parent, codes=[child.code])
     except WorkTaskError as exc:
         add_event(
             session,

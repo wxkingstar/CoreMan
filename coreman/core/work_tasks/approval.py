@@ -242,14 +242,29 @@ def _clear(asked: str) -> bool:
     return len(asked) <= SCOPE_MAX and not _UNCLEAR.search(asked)
 
 
+def _rows(body: str) -> list[str]:
+    rows = [line.strip().strip("*#>- ").strip() for line in body.splitlines()]
+    return [line for line in rows if line]
+
+
+def asks_in(body: str) -> bool:
+    """回复里有没有真的在请人确认的一句；只是提到「确认」（已经确认过了）的不算。"""
+    for line in _rows(body):
+        found = _EXPLICIT.match(line)
+        if found and not _NOTHING.fullmatch(found.group(1).strip("* ")):
+            return True
+        if _ASKS.search(line) and not _SETTLED.search(line):
+            return True
+    return False
+
+
 def question_in(body: str) -> tuple[str, bool]:
     """从回复里找出真正要人确认的那句话；第二项：是不是明确在请人同意（可以给同意按钮）。
 
     按约定写的「<编号> 待确认：…」要在行首，在哪一行都认（写「无」的不算）；
     没按约定写的，取最后一句在请人确认的话。
     """
-    rows = [line.strip().strip("*#>- ").strip() for line in body.splitlines()]
-    rows = [line for line in rows if line]
+    rows = _rows(body)
     for line in rows:
         found = _EXPLICIT.match(line)
         if found and not _NOTHING.fullmatch(asked := found.group(1).strip("* ")):

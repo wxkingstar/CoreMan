@@ -51,7 +51,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.logging import get_logger
 from coreman.core.timeutils import aware_utc
-from coreman.core.work_tasks import execute, flow, one_by_one, progress, service
+from coreman.core.work_tasks import execute, flow, one_by_one, progress, service, waits
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
@@ -480,6 +480,13 @@ def waiting_node(row: WorkTask) -> bool:
     return waiting_retry(row) and (row.waiting_on or {}).get("reason") == OFFLINE
 
 
+def _park(row: WorkTask, waiting: dict[str, Any]) -> None:
+    """停下等平台自动接着做：没答的卡、在等的 CI 这些先收着，接着做的那一轮之后照旧等。"""
+    row.waiting_on = waits.keep(row, waiting)
+    row.ask = row.ask if waits.card(row) else None
+    row.status, row.closed_at = "waiting", None
+
+
 def _wait_node(
     session: AsyncSession,
     row: WorkTask,
@@ -491,16 +498,18 @@ def _wait_node(
     chat_task_id: int | None = None,
 ) -> None:
     text = f"运行节点 {node.name} 暂时用不了，恢复或换到别的节点后自动接着做"
-    row.status, row.ask, row.closed_at = "waiting", None, None
-    row.waiting_on = {
-        "kind": RETRY,
-        "reason": OFFLINE,
-        "node_id": str(node.id),
-        "at": now.isoformat(),
-        "human_text": text,
-        "failure": failure[: service.STUCK_TEXT_MAX],
-        "error_code": error_code,
-    }
+    _park(
+        row,
+        {
+            "kind": RETRY,
+            "reason": OFFLINE,
+            "node_id": str(node.id),
+            "at": now.isoformat(),
+            "human_text": text,
+            "failure": failure[: service.STUCK_TEXT_MAX],
+            "error_code": error_code,
+        },
+    )
     add_event(
         session,
         row,
@@ -568,16 +577,18 @@ async def park_failed(
         text = f"{label}，平台一分钟后自动接着做"
     else:
         return False
-    row.status, row.ask, row.closed_at = "waiting", None, None
-    row.waiting_on = {
-        "kind": RETRY,
-        "reason": reason,
-        "resume_at": at.isoformat(),
-        "human_text": text,
-        # 放弃自动接着做时停下等人用的那句话。
-        "failure": failure[: service.STUCK_TEXT_MAX],
-        "error_code": error_code,
-    }
+    _park(
+        row,
+        {
+            "kind": RETRY,
+            "reason": reason,
+            "resume_at": at.isoformat(),
+            "human_text": text,
+            # 放弃自动接着做时停下等人用的那句话。
+            "failure": failure[: service.STUCK_TEXT_MAX],
+            "error_code": error_code,
+        },
+    )
     add_event(
         session,
         row,
@@ -691,13 +702,16 @@ async def wait_for_form(session: AsyncSession, row: WorkTask, form: CredentialRe
     user = await session.get(User, form.user_id)
     keys = sorted(str(f.get("key")) for f in form.fields)
     text = f"等{name_of(user)}填写凭证（{'、'.join(keys)}）"
+    row.waiting_on = waits.aside(
+        waits.current(row),
+        {
+            "kind": "human",
+            "user_id": str(form.user_id),
+            "human_text": text[: service.STUCK_TEXT_MAX],
+            "credential": {"user_id": str(form.user_id), "bot_id": str(form.bot_id), "keys": keys},
+        },
+    )
     row.status, row.ask, row.closed_at = "waiting", None, None
-    row.waiting_on = {
-        "kind": "human",
-        "user_id": str(form.user_id),
-        "human_text": text[: service.STUCK_TEXT_MAX],
-        "credential": {"user_id": str(form.user_id), "bot_id": str(form.bot_id), "keys": keys},
-    }
     return text
 
 
@@ -847,7 +861,13 @@ async def _give_up(session: AsyncSession, row: WorkTask, reason: str, base_url: 
     """自动接着做没排上：转成停下等人，照常叫醒在等它的上级。"""
     waiting = row.waiting_on or {}
     before_ask, before_status = row.ask, row.status
-    service.stuck(row, str(waiting.get("failure") or reason), handler=None, candidates=[])
+    left = waits.current(row)
+    if waits.card(row):
+        # 卡还在人手上：接着等他，不换成一张「卡住了」。
+        row.waiting_on = left
+    else:
+        service.stuck(row, str(waiting.get("failure") or reason), handler=None, candidates=[])
+        row.waiting_on = waits.beside(left, row.waiting_on or {})
     add_event(
         session,
         row,
@@ -940,7 +960,7 @@ async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
     每件各自提交；动手前锁住重读，还停在原来那种等待上才接着做（GitHub 的动静可能先把它叫起来了）。
     """
     kind = WorkTask.waiting_on["kind"].astext
-    waits: tuple[tuple[str, Resume, tuple[Any, ...]], ...] = (
+    kinds: tuple[tuple[str, Resume, tuple[Any, ...]], ...] = (
         (RETRY, _retry, (kind == RETRY,)),
         (service.APPROVAL, _recheck_approval, (kind == service.APPROVAL,)),
         (
@@ -950,7 +970,7 @@ async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
         ),
     )
     woke = 0
-    for step, resume, where in waits:
+    for step, resume, where in kinds:
         still = (WorkTask.status == "waiting", WorkTask.assignee_bot_id.is_not(None), *where)
         ids = list(await session.scalars(select(WorkTask.id).where(*still).order_by(WorkTask.id)))
         await session.commit()
