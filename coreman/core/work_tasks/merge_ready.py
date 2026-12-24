@@ -7,7 +7,8 @@
   这些都照原来的走。
 - 登记着的时候，原来在等的子任务照旧等：做 PR 的员工没修好就交回、别的子任务做完，都交给提它的员工。
   一直没修好的，过一阵也叫它一次（见 `_stuck`）。
-- 牵头的员工又问了其中一个 PR、整件事暂停、结束、PR 都合并或关掉了、平台正在合并它的，登记作废。
+- 牵头的员工又问了其中一个 PR、整件事暂停、结束、PR 都合并或关掉了，登记作废；平台正在合并其中一个
+  的，合完再看剩下的。
 """
 
 from __future__ import annotations
@@ -396,6 +397,8 @@ async def _one(
     if over is not None or asker is None:
         _void(root, asker, before, now, over or "")
         return 0
+    if await patrol.running(session, asker) or not _idle(asker):
+        return 0  # 读 GitHub 的这一会儿又排了一轮、又停着等别的了：之后再看
     pending = {**before, "seen": seen}
     if unread and github_hooks._unread(pending, now):
         _update(root, pending)
@@ -406,7 +409,8 @@ async def _one(
         return 0
     for url in before["prs"].values():
         if await ship.busy(session, root, pr_url=str(url)):
-            _void(root, asker, before, now, "")
+            # 他在别的卡上点过其中一个，平台正在合并：合完再看，剩下的照样替它发。
+            _update(root, {**before, "next": (now + RECHECK).isoformat()})
             return 0
     waiting = [state for state in known if state.open and (state.broken or state.running)]
     if waiting and not unread:

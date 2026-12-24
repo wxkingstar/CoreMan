@@ -66,6 +66,7 @@ from coreman.core.work_tasks import (
     patrol,
     pr_watch,
     progress,
+    results,
     service,
     ship,
     ship_steps,
@@ -1909,11 +1910,11 @@ async def _mergeable(
 
 
 def _wakeable(row: WorkTask, now: datetime) -> bool:
-    if progress.is_paused(row) or (holds(row) and kept(row)):
-        # 人暂停了，或继续后还在等人批准：话留着，和之后那一轮一起交。
+    if progress.is_paused(row) or results.on_a_click(row) or (holds(row) and kept(row)):
+        # 人暂停了、停着等人点卡，或继续后还在等人批准：话留着，和之后那一轮一起交。
         return False
-    if row.status == "review":
-        return False  # 交付了在等验收：现在不叫，退回重做时和那一轮一起交
+    if row.status in ("todo", "review"):
+        return False  # 改派了还没开工、交付了在等验收：开工、退回重做时和那一轮一起交
     wakes = (row.delivery or {}).get("github_wake") or []
     if wakes and not _loud(wakes):
         return row.status not in WORK_TASK_OPEN  # 已经结束的：没有下一轮了，去掉

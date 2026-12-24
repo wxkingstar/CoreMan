@@ -8,9 +8,9 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import Task, WorkTask
+from coreman.core.db.models import Task, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import execute, github_hooks, pr_talk
+from coreman.core.work_tasks import execute, github_hooks, patrol, pr_talk
 from tests.integration.test_work_task_control import _click
 from tests.integration.test_work_task_github_hooks import HEAD, PR, _event, _turns
 from tests.integration.test_work_task_patrol import _finish_runs
@@ -26,6 +26,7 @@ from tests.integration.test_work_task_pr_news import (
     tick,
 )
 from tests.integration.test_work_task_waits import (
+    _call,
     _lead,
     _webhook_on,  # noqa: F401 整个文件都当作开了 webhook
 )
@@ -349,3 +350,49 @@ def test_only_what_is_needed_of_a_comment_is_stored():
     assert kept is not None and len(kept["payload"]["body"]) == github_hooks.SAID_MAX
     assert kept["payload"]["association"] == "NONE"
     assert pr_talk.ROUNDS == 6
+
+
+async def test_a_stranger_does_not_count_as_progress(db_session, monkeypatch):
+    """外人每留一句言都算新进展的话，没人推进的事就一直等不到巡检。"""
+    s, hub, _ = await _case(db_session, monkeypatch)
+    s.row.status, s.row.waiting_on = "in_progress", None
+    earlier = utcnow() - timedelta(hours=2)
+    for event in await s.db.scalars(select(WorkTaskEvent)):
+        event.created_at = earlier
+    await s.db.commit()
+    await _comment(s, login="outsider", association="NONE")
+    assert await tick(s, hub) == 0 and len(await history(s)) == 1
+    assert await patrol.tick(s.db, utcnow()) == 1
+
+
+async def _early(s, body: str = "这里少了判空", at: datetime | None = None):
+    """PR 开好了、还没记到任务上时，有人就在上面说了话。"""
+    s.row.delivery = {}
+    await s.db.commit()
+    event = await _comment(s, body, at=at)
+    assert await github_hooks.tick(s.db, utcnow(), github_hooks.Config()) == 0
+    await s.db.refresh(event)
+    assert event.outcome == "ignored: no task"
+    return event
+
+
+async def test_a_comment_before_the_pr_is_registered_is_not_lost(db_session, monkeypatch):
+    s, hub, child = await _case(db_session, monkeypatch)
+    await _early(s)
+    for _ in range(2):  # 同一个 PR 又记一遍，不重复交
+        assert (await _call(s, "record_stage", stage="pr_open", url=PR))["ok"]
+    await s.db.commit()
+    await tick(s, hub)
+    (note,) = await notes(s, child)
+    assert note.count("这里少了判空") == 1
+
+
+async def test_an_old_comment_is_not_dug_up(db_session, monkeypatch):
+    """早就说过的不翻出来：登记的可能是一个开了很久的 PR。"""
+    s, hub, child = await _case(db_session, monkeypatch)
+    event = await _early(s)
+    event.received_at = utcnow() - timedelta(hours=3)
+    await s.db.commit()
+    assert (await _call(s, "record_stage", stage="pr_open", url=PR))["ok"]
+    await tick(s, hub)
+    assert await notes(s, child) == [] and "pr_talk" not in s.row.delivery

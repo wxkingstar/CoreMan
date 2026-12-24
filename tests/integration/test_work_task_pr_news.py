@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from coreman.core.db.models import WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import github_hooks, pr_news, ship, waits
+from coreman.core.work_tasks import github_hooks, pr_news, pr_state, ship, waits
 from tests.integration.test_work_task_control import _click
 from tests.integration.test_work_task_github_hooks import (
     HEAD,
@@ -72,6 +72,7 @@ class Hub:
         self.statuses: list[dict[str, Any]] = []
         self.reviews: list[dict[str, Any]] = []
         self.inline: dict[int, list[dict[str, Any]]] = {}
+        self.comments: dict[int, list[dict[str, Any]]] = {number: [] for number in self.prs}
         self.down = False
         self.asked: list[str] = []
         self.cfg = github_hooks.Config(
@@ -103,6 +104,8 @@ class Hub:
             body = self.reviews
         elif parts[0] == "pulls" and parts[-1] == "comments":
             body = self.inline.get(int(parts[3]), [])
+        elif parts[0] == "issues" and parts[-1] == "comments":
+            body = self.comments.get(int(parts[1]))
         elif parts[0] == "pulls" and len(parts) == 2:
             body = self.prs.get(int(parts[1]))
         return httpx.Response(200, json=body) if body is not None else httpx.Response(404)
@@ -752,3 +755,79 @@ async def test_a_cancelled_release_while_paused_is_only_recorded(db_session, mon
     await tick(s, hub, 4 * MINUTE)
     assert s.row.waiting_on == waiting and await _turns(s.db, s.row) == []
     assert s.row.delivery["deployments"][-1]["conclusion"] == "cancelled"
+
+
+# ---- 事件丢了、一直修不好 ----------------------------------------
+
+
+async def test_waiting_for_a_ci_whose_end_was_never_reported(db_session, monkeypatch):
+    """它在等检查，「跑完」的事件却没送到：平台已经看到没过，过几分钟就告诉它，不等到超时。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    start = utcnow()
+    hub.checks[HEAD] = [check("unit", None, 5)]
+    got = await github_hooks.wait_ci(s.db, child, s.staff.id, PR, [], start, hub.http)
+    assert not got.get("done"), got
+    hub.checks[HEAD] = [check("unit", "failure", 5)]
+    state = await pr_state.read(s.db, PR, start, hub.cfg, hub.http)
+    assert await pr_news.call_maker(s.db, s.row, state, start, must=True) == (child, True)
+    await s.db.commit()
+    await pr_news.deliver(s.db, start + 2 * MINUTE)
+    assert await notes(s, child) == []  # 通常它自己等得到，先不重复说
+    await pr_news.deliver(s.db, start + 6 * MINUTE)
+    (note,) = await notes(s, child)
+    assert "unit" in note and "pr_news" not in s.row.delivery
+
+
+async def _red_again(s, hub: Hub, n: int) -> str:
+    """又推了一个提交，还是没过。"""
+    head = f"{n:040x}"
+    hub.prs[7]["head"] = {"sha": head}
+    hub.checks[head] = [check("unit", "failure", n)]
+    pr = {"number": 7, "head": {"sha": head}, "state": "open", "html_url": PR}
+    await _event(s.db, "pull_request", {"action": "synchronize", "pull_request": pr})
+    await ci(s, run=n, head=head)
+    return head
+
+
+async def test_a_pr_that_keeps_failing_goes_to_the_lead(db_session, monkeypatch):
+    """修了好几次还没过：不再一直叫它照样修，告诉牵头的员工换个办法，之后再重新数。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    for n in range(1, 6):
+        await _red_again(s, hub, n)
+        await tick(s, hub, 3 * n * MINUTE)
+        assert len(await notes(s, child)) == 1 and await notes(s, s.row) == [], n
+        await rests(s, child)
+    await _red_again(s, hub, 6)
+    await tick(s, hub, 18 * MINUTE)
+    (note,) = await notes(s, s.row)
+    assert await notes(s, child) == []
+    assert "5 次" in note and child.code in note and "unit" in note
+    await _finish_runs(s.db, s.row)
+    await _red_again(s, hub, 7)
+    await tick(s, hub, 21 * MINUTE)
+    assert len(await notes(s, child)) == 1
+
+
+async def test_an_employee_on_its_own_is_told_to_stop_and_think(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub = Hub(monkeypatch)
+    await _handed_to_staff(s.db, s.row, s.lead, [s.staff])
+    s.row.goal_kind = "development"
+    for n in range(1, 7):
+        await rests(s, s.row)
+        await _red_again(s, hub, n)
+        await tick(s, hub, 3 * n * MINUTE)
+        (note,) = await notes(s, s.row)
+        assert ("report_stuck" in note) is (n == 6), note
+
+
+async def test_failing_now_and_then_is_not_a_streak(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    for n in range(1, 8):
+        await _red_again(s, hub, n)
+        await tick(s, hub, n * 60 * MINUTE)
+        assert len(await notes(s, child)) == 1, n
+        await rests(s, child)

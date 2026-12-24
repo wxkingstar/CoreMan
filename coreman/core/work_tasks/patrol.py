@@ -126,9 +126,15 @@ async def _queued_long(session: AsyncSession, row: WorkTask, now: datetime) -> b
 running = _running
 
 
+# 外人在 PR 上留言只记一句（见 pr_talk），不算有人动过：不然谁都能让巡检一直往后推。
+_OURS = func.coalesce(WorkTaskEvent.agent_detail["outsider"].astext, "") != "true"
+
+
 async def _last_activity(session: AsyncSession, row: WorkTask) -> datetime:
     last = await session.scalar(
-        select(func.max(WorkTaskEvent.created_at)).where(WorkTaskEvent.work_task_id == row.id)
+        select(func.max(WorkTaskEvent.created_at)).where(
+            WorkTaskEvent.work_task_id == row.id, _OURS
+        )
     )
     return last or row.created_at
 
@@ -138,7 +144,7 @@ async def _progress_at(session: AsyncSession, row: WorkTask) -> datetime:
     ids = select(WorkTask.id).where(or_(WorkTask.root_id == row.id, WorkTask.id == row.id))
     last = await session.scalar(
         select(func.max(WorkTaskEvent.created_at)).where(
-            WorkTaskEvent.work_task_id.in_(ids), WorkTaskEvent.kind.not_in(_ROUTINE)
+            WorkTaskEvent.work_task_id.in_(ids), WorkTaskEvent.kind.not_in(_ROUTINE), _OURS
         )
     )
     return last or row.created_at

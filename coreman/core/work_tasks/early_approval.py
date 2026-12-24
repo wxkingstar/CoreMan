@@ -1,9 +1,12 @@
 """合并卡还没发，能放行的人已经在 GitHub 上批准了这个提交：当他点了「同意合并」，不再问他。
 
-只认批准的正是卡上这个提交、之后没有人要求修改的；只合并，不接着发布。读不到的、平台不能替他合并的
-照常发卡。卡还没发，没有人在卡上看过，所以比卡发出之后的批准多核对两样：
+只认批准的正是卡上这个提交、现在没有人还在要求修改的（每个人以他最后的表态为准）；只合并，不接着
+发布。读不到的、平台不能替他合并的照常发卡。卡还没发，没有人在卡上看过，所以比卡发出之后的批准多
+核对几样：
 
 - 是他本人点的：AI 员工常用真人的 GitHub 令牌评审，批准那一刻正有以他的身份在跑的一轮的不算；
+- 批准之后，他没有再在 PR 上说过话，也没有别人的话还没人看过：平台不判断说的是不是「先别合」，请他
+  看着卡再点一次；
 - 批准之后，这个 PR 没有在卡上答过：他后来说先不合的不能拿更早的批准顶，同意过的由 carry 看能不能
   沿用。
 """
@@ -11,7 +14,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -35,6 +38,8 @@ log = get_logger(__name__)
 
 # 一页最多这么多条评审：满一页的看不到后面的，不算。
 PAGE = 100
+# 算表态的几种；只写意见的（commented）不算。
+DECIDED = ("approved", "changes_requested", "dismissed")
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,44 @@ async def _answered_since(session: AsyncSession, top: WorkTask, url: str, at: da
     return False
 
 
+async def _spoke_since(
+    session: AsyncSession,
+    repo: str,
+    number: int,
+    reviews: list[Review],
+    login: str,
+    at: datetime,
+) -> bool:
+    """批准（`at`）之后他又在 PR 上说过话：写了评审意见，或留了言。读不到的当说过。"""
+    who = login.lower()
+    if any(
+        r.login.lower() == who and r.state == "commented" and (r.at is None or r.at > at)
+        for r in reviews
+    ):
+        return True
+    events = await session.scalars(
+        select(GithubWebhookEvent).where(
+            GithubWebhookEvent.event == "issue_comment",
+            GithubWebhookEvent.repo == repo,
+            GithubWebhookEvent.pr_numbers.contains([number]),
+            GithubWebhookEvent.received_at >= at,
+        )
+    )
+    if any(str((event.payload or {}).get("user") or "").lower() == who for event in events):
+        return True
+    cfg = github_hooks.config()
+    if cfg.token:
+        # 事件可能没送到，再读一次。
+        since = at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with merge_ready.connect() as client:
+            path = f"/repos/{repo}/issues/{number}/comments?since={since}&per_page={PAGE}"
+            rows = await github_hooks._peek(client, cfg.token, path)
+        if not isinstance(rows, list) or len(rows) >= PAGE:
+            return True
+        return any(github_hooks._login(row.get("user")).lower() == who for row in rows)
+    return False
+
+
 async def _approver(
     session: AsyncSession, top: WorkTask, ask: dict[str, Any], card: dict[str, Any]
 ) -> tuple[User, str] | None:
@@ -126,14 +169,20 @@ async def _approver(
     head = str(card.get("head") or "") or await _head(session, *parsed)
     if not head:
         return None
+    if merge_review.pr_key(url) in pr_talk.unheard(top):
+        return None
+    reviews = await _reviews(session, *parsed)
+    # 每个人最后的表态，按先后；只写了意见的不改变之前的。
+    latest: dict[str, Review] = {}
+    for review in reviews:
+        if review.state in DECIDED:
+            latest.pop(review.login.lower(), None)
+            latest[review.login.lower()] = review
+    if any(review.state == "changes_requested" for review in latest.values()):
+        return None
     found: User | None = None
-    dismissed: set[str] = set()
-    for review in reversed(await _reviews(session, *parsed)):
-        if review.state == "changes_requested":
-            return None  # 之后又有人要求修改
-        if review.state == "dismissed":
-            dismissed.add(review.login.lower())
-        if review.state != "approved" or review.login.lower() in dismissed or review.robot:
+    for review in reversed(latest.values()):
+        if review.state != "approved" or review.robot:
             continue
         if not github_hooks._same_commit(review.commit.lower(), head.lower()):
             continue
@@ -146,6 +195,7 @@ async def _approver(
             or not await ship.able(session, ask, "merge", user)
             or await pr_talk.acting(session, top, user.id, review.at)
             or await _answered_since(session, top, url, review.at)
+            or await _spoke_since(session, *parsed, reviews, review.login, review.at)
         ):
             continue
         found = found or user

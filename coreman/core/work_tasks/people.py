@@ -24,18 +24,17 @@ from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask, WorkTaskEvent
 from coreman.core.work_tasks import (
     execute,
-    feishu_access,
     flow,
     folding,
     gate,
     later,
     progress,
+    results,
     service,
     turns,
     unsettled,
     view,
     waits,
-    wakeups,
 )
 from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now
 
@@ -228,7 +227,7 @@ async def _tell(
         or row.status not in ("in_progress", "waiting", "review")
     ):
         return
-    if _not_now(row):
+    if results.on_hold(row):
         later.keep(row, f"{TRIGGER}:{uuid.uuid4().hex}", said)
         return
     note = said
@@ -267,19 +266,6 @@ async def _tell(
             human_text=clip(f"没能告诉{bot.name}：{exc.message}；它下次开工时一起交给它", 200),
             detail={"reason": exc.message},
         )
-
-
-def _not_now(row: WorkTask) -> bool:
-    """只记、不叫：暂停了；在等额度、等节点，叫了也跑不成；停着等人填凭证、点写操作的确认卡、
-    点飞书授权，插进来一轮之后就没人记得还在等他，他办完（或过期，见 expiry）那一轮一起交。"""
-    waiting = row.waiting_on or {}
-    return progress.is_paused(row) or (
-        row.status == "waiting"
-        and (
-            waiting.get("kind") in (wakeups.RETRY, feishu_access.WAITING_KIND)
-            or bool(waiting.get("write_card") or waiting.get("credential"))
-        )
-    )
 
 
 def _gathered_by(user: User) -> tuple[Any, ...]:

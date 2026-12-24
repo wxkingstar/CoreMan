@@ -106,16 +106,27 @@ def told(row: WorkTask, user_id: uuid.UUID) -> list[dict[str, Any]]:
 
 def put_back(row: WorkTask, turn: Task, *, own: bool = False) -> None:
     """带着这些的那一轮被人停掉了，不会重来：子任务的结果、不是他自己说的话、平台告诉它的动静放回来，
-    下一轮再带。`own`：不是他停的（换了员工、取消了），他自己说的也放回来。"""
+    下一轮再带。`own`：不是他停的（换了员工、取消了），他自己说的也放回来。叫停时已经收走的，真的
+    停下时不再放一次。"""
+    if turns.taken(turn):
+        return
+    turns.take(turn)
     payload = turn.payload or {}
     for code in turns.results_in(str(payload.get("work_note") or "")):
         store(row, code)
     said, stored = payload.get(turns.SAID_KEY) or [], _said(row)
     if news := turns.join(*(str(item["news"]) for item in said if "news" in item)):
-        later.keep(row, f"stopped:{turn.id}", f"{STOPPED}{news}")
+        later.keep(row, f"stopped:{turn.id}", f"{STOPPED}{turns.without_results(news)}")
     words = [item for item in said if "news" not in item and item not in stored]
     back = [item for item in words if own or item["user_id"] != str(turn.user_id)]
     _write(row, WORDS, [*back, *stored])
+
+
+def carries(turn: Task) -> bool:
+    """这一轮带着平台只交一次的：子任务的结果、别人在子任务上说的话、GitHub 上的动静。"""
+    payload = turn.payload or {}
+    note = str(payload.get("work_note") or "")
+    return bool(payload.get(turns.SAID_KEY) or turns.results_in(note))
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:
@@ -134,28 +145,40 @@ async def _running(session: AsyncSession, row: WorkTask) -> bool:
     return found is not None
 
 
-def _on_a_person(row: WorkTask, *, spoken: bool) -> bool:
-    """停下等人，他办完之前别的事不叫它：等填凭证、点确认卡；子任务的结果还要让着「等补充」「等
-    确认」——这两种没有卡，另叫一轮就把它们冲掉了，任务上再看不出在等他。有人开了口（`spoken`）
-    照常叫。"""
+def on_a_click(row: WorkTask) -> bool:
+    """停着等人填凭证、点写操作的确认卡、点飞书授权：插进来一轮之后就没人记得还在等他，别的都等他
+    办完（或过期，见 expiry）那一轮一起交。"""
     waiting = row.waiting_on or {}
-    if row.status != "waiting" or waiting.get("kind") != "human":
-        return False
-    if any(key in waiting for key in ("write_card", "credential")):
-        return True
-    return not spoken and (KEPT in waiting or not (waits.card(row) or waiting.get("codes")))
+    return row.status == "waiting" and (
+        waiting.get("kind") == "feishu_grant"
+        or bool(waiting.get("write_card") or waiting.get("credential"))
+    )
+
+
+def on_hold(row: WorkTask) -> bool:
+    """只记、不叫：暂停了；在等人点（见 `on_a_click`）；在等额度、等节点，叫了也跑不成。"""
+    retry = row.status == "waiting" and (row.waiting_on or {}).get("kind") == "retry"
+    return progress.is_paused(row) or on_a_click(row) or retry
+
+
+def _wants_words(row: WorkTask) -> bool:
+    """停在「等补充」「等确认」：没有卡，因为子任务的结果另叫一轮就冲掉了，任务上再看不出在等他。"""
+    waiting = row.waiting_on or {}
+    return (
+        row.status == "waiting"
+        and waiting.get("kind") == "human"
+        and (KEPT in waiting or not (waits.card(row) or waiting.get("codes")))
+    )
 
 
 async def busy(session: AsyncSession, row: WorkTask, *, spoken: bool = False) -> bool:
-    """现在不能另叫它一轮：暂停了，等额度、等节点，在等人批准、授权、补充（见 `_on_a_person`），
-    正在跑，或已经交付。"""
-    kind = (row.waiting_on or {}).get("kind")
+    """现在不能另叫它一轮：见 `on_hold`，在等人批准、补充，正在跑，或已经交付。有人开了口
+    （`spoken`）的，在等补充也照常叫。"""
     return (
         row.status not in ("in_progress", "waiting")
-        or progress.is_paused(row)
+        or on_hold(row)
         or service.holds(row)
-        or (row.status == "waiting" and kind in ("retry", "feishu_grant"))
-        or _on_a_person(row, spoken=spoken)
+        or (not spoken and _wants_words(row))
         or await _running(session, row)
     )
 

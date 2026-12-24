@@ -78,6 +78,8 @@ _RESULT_MIN = 300
 # 跟着这一轮一起交的、别人在子任务上说的话（见 `results.say`），和平台告诉它的动静（见 `news`），
 # 那一轮被停掉时还回去。
 SAID_KEY = "work_said"
+# 说明已经交出去了：暂停、取消、换人时先收走，这一轮过一会儿才真的停下；停下时不再收一遍。
+TAKEN_KEY = "work_note_taken"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
 _CARRIED = (
@@ -128,6 +130,19 @@ def join(*texts: str) -> str:
 def results_in(text: str) -> list[str]:
     """说明里带着哪几件子任务的结果。"""
     return list(dict.fromkeys(found[1] for found in _RESULT.finditer(text)))
+
+
+def without_results(text: str) -> str:
+    """去掉说明里子任务的结果，只留一句：结果另外交一次。"""
+    return _RESULT.sub(lambda found: f"（{found[1]} 的结果另附）", text)
+
+
+def taken(turn: Task) -> bool:
+    return bool((turn.payload or {}).get(TAKEN_KEY))
+
+
+def take(turn: Task) -> None:
+    turn.payload = {**(turn.payload or {}), TAKEN_KEY: True}
 
 
 def fit(text: str, limit: int) -> str:
@@ -472,6 +487,9 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
         if not withdrawn:
             return
         kept = [item for item in kept if item.get("turn") != turn.id]
+    elif taken(turn):
+        return  # 留过，已经交给继续推进的那一轮；这一轮到这时才停下
+    take(turn)
     if withdrawn:
         note = str((turn.payload or {}).get(OTHERS_KEY) or "")
     else:

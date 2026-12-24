@@ -21,10 +21,18 @@ WAIT_ATTEMPTS = 40
 
 
 async def lock_turns(session: AsyncSession, code: str) -> None:
-    """先锁这件事没做完的几轮，调用方再锁任务：和一轮收尾同一个顺序，不会互相等。"""
+    """先锁这件事、下面各层子任务没做完的几轮（取消会一路停下去，见 cascade），调用方再锁任务：
+    和一轮收尾同一个顺序，不会互相等。"""
+    tree = select(WorkTask.id, WorkTask.code).where(WorkTask.code == code).cte(recursive=True)
+    below = select(WorkTask.id, WorkTask.code).join(tree, WorkTask.parent_id == tree.c.id)
+    tree = tree.union_all(below)
+    codes = list(await session.scalars(select(tree.c.code)))
     await session.execute(
         select(Task.id)
-        .where(Task.session_key == work_session_key(code), Task.status.in_(tasks.OPEN))
+        .where(
+            Task.session_key.in_([work_session_key(one) for one in codes]),
+            Task.status.in_(tasks.OPEN),
+        )
         .order_by(Task.id)
         .with_for_update(key_share=True)
     )

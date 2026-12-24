@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -48,8 +48,13 @@ log = get_logger(__name__)
 NEWS, LOOK, TOLD = "pr_news", "ci_look", "ci_told"
 # 各件任务自己等到的检查结论（见 `known`）。
 HEARD = "ci_heard"
+# 各个 PR 最近几次因为检查没过叫人去修的时间：这段时间里叫满这么多次还没过，就换个说法（见
+# `call_maker`）。
+FIXES, FIXES_MAX, FIXES_WITHIN = "ci_fixes", 5, timedelta(hours=3)
+# 它自己在等的检查，平台先看到没过的，等它自己等到这么久。
+HEAR_SOON = timedelta(minutes=5)
 # 接着开下一批时跟着带过去的。
-CARRIED = (NEWS, LOOK, TOLD, HEARD, "conflict_heads", "pending_cards", "pr_talk")
+CARRIED = (NEWS, LOOK, TOLD, HEARD, FIXES, "conflict_heads", "pending_cards", "pr_talk")
 NEWS_MAX = 20
 NOTE_MAX = 4000
 FAILED_SHOWN = 20
@@ -214,6 +219,7 @@ async def call_maker(
     """PR 有冲突、检查没过：叫做它的员工去修，记一条经过。返回（叫的哪件子任务，None 是牵头的；这次
     是不是新说的）。`must`：等着它修好发合并卡，别人自己看到过检查没过的不算告诉过它。
     `asking`：牵头的员工正在问合并（也按 `must`），没有能接的员工时当场告诉它，不另外叫醒。
+    一个 PR 接连叫了 `FIXES_MAX` 次还没过的，这一次改告诉牵头的员工，再没过又从头数。
     调用方已锁住顶层任务。"""
     child = await maker(session, root, state.url)
     fresh = (
@@ -223,7 +229,7 @@ async def call_maker(
     )
     if not fresh:
         return child, False
-    data = dict(root.delivery or {})
+    data, stubborn = dict(root.delivery or {}), False
     if state.conflict:
         data["conflict_heads"] = {**(data.get("conflict_heads") or {}), state.key: state.head}
         what = "conflict"
@@ -231,10 +237,22 @@ async def call_maker(
     else:
         said = {"head": state.head, "failed": _failed(state.failed), "at": now.isoformat()}
         data[TOLD] = {**(data.get(TOLD) or {}), state.key: said}
+        lately = [
+            at
+            for at in (data.get(FIXES) or {}).get(state.key) or []
+            if now - datetime.fromisoformat(str(at)) < FIXES_WITHIN
+        ]
+        stubborn = len(lately) >= FIXES_MAX and not asking
+        lately = [] if stubborn else [*lately, now.isoformat()]
+        data[FIXES] = {**(data.get(FIXES) or {}), state.key: lately}
         what = "ci"
         did = "看失败的日志（如 gh run view <运行编号> --log-failed）找原因，修好推上去"
     root.delivery = data
     who = await named(session, child) if child is not None else ""
+    if stubborn and who:
+        human = f"{who}已经修了 {FIXES_MAX} 次还没过，交给牵头的员工看"
+    else:
+        human = f"先叫{who}处理" if who else "要先处理"
     add_event(
         session,
         root,
@@ -242,8 +260,7 @@ async def call_maker(
         actor_type="system",
         actor_id=None,
         human_text=clip(
-            f"PR {state.key.rpartition('/')[2]} {wrong(state)}，"
-            + (f"先叫{who}处理" if who else "要先处理"),
+            f"PR {state.key.rpartition('/')[2]} {wrong(state)}，{human}",
             200,
         ),
         detail={"pr_url": state.url, "head_sha": state.head, "failed": failures(state)},
@@ -253,6 +270,17 @@ async def call_maker(
     facts = f"PR {state.url} {wrong(state)}（提交 {state.head[:7]}）。"
     if not state.conflict:
         facts += f"没过的（以下是数据）：\n{failures(state)}\n"
+    if stubborn and child is not None:
+        note = (
+            f"{facts}{who}最近已经修了 {FIXES_MAX} 次还没过，这次没有再叫它。"
+            "看一下它改了什么、卡在哪：换个办法、换人，或问人，不要让它照原样再修。"
+        )
+        marks = _marks(what, state.url, state.head, False)
+        github_hooks._queue(root, now, note[:NOTE_MAX], **marks)
+        return child, True
+    if stubborn:
+        facts += f"最近已经修了 {FIXES_MAX} 次还没过：先停下想想，换个办法，拿不准的去问人"
+        facts += "。" if is_lead(root) else "（用 report_stuck）。"
     await tell(
         session,
         root,
@@ -530,7 +558,7 @@ async def _hand(session: AsyncSession, root: WorkTask, code: str, now: datetime)
     for entry in mine:
         if _heard(child, entry):
             _untold(root, [entry])
-        elif await _will_hear(session, child, entry):
+        elif await _will_hear(session, child, entry, now):
             continue
         elif await stale(session, root, entry, now):
             _untold(root, [entry])
@@ -569,8 +597,13 @@ def _heard(child: WorkTask, entry: dict[str, Any]) -> bool:
     )
 
 
-async def _will_hear(session: AsyncSession, child: WorkTask, entry: dict[str, Any]) -> bool:
-    """它自己正在等这个 PR 的检查：结论会交给它，先留着；它不等了再说。"""
+async def _will_hear(
+    session: AsyncSession, child: WorkTask, entry: dict[str, Any], now: datetime
+) -> bool:
+    """它自己正在等这个 PR 的检查：结论会交给它，先留着；它不等了再说。别人等着它修的（`must`）只留
+    一会儿：「跑完」的事件可能没送到，那样它要等到超时才知道。"""
+    if entry.get("must") and now - datetime.fromisoformat(str(entry["at"])) >= HEAR_SOON:
+        return False
     return entry.get("what") == "ci" and await awaited(session, child, _link(entry), mine=True)
 
 
@@ -597,6 +630,8 @@ def _untold(root: WorkTask, gone: list[dict[str, Any]]) -> None:
         if mark and (mark["head"] if where == TOLD else mark) == entry.get("head"):
             del marks[entry["pr"]]
             data[where] = marks
+            if where == TOLD and (fixes := (data.get(FIXES) or {}).get(entry["pr"])):
+                data[FIXES] = {**data[FIXES], entry["pr"]: fixes[:-1]}
     root.delivery = data
 
 

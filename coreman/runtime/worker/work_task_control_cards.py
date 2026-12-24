@@ -23,6 +23,7 @@ from coreman.core.work_tasks import (
     progress,
     service,
     sources,
+    stop,
     turns,
     waits,
 )
@@ -142,6 +143,9 @@ async def handle(
         return "ignored"
     if verb == "pause":
         await _lock_turns(session, int(raw))
+    elif verb == sources.CHOICE_DROP:
+        code = await session.scalar(select(WorkTask.code).where(WorkTask.id == int(raw)))
+        await stop.lock_turns(session, code or "")
     row = await session.get(WorkTask, int(raw), with_for_update=True, populate_existing=True)
     user = await clicker(session, inbound)
     if row is None or user is None or row.chat_id != inbound.chat_id:

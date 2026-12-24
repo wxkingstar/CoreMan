@@ -602,11 +602,7 @@ async def test_other_reviews_still_get_a_card(db_session, monkeypatch, reviews):
     assert out.get("code") and "skipped" not in out, out
 
 
-async def test_an_earlier_approval_is_known_from_events_without_a_token(db_session, monkeypatch):
-    s = await _lead(db_session, monkeypatch)
-    hub = _hub(monkeypatch)
-    hub.cfg = github_hooks.Config()
-    await _bob_on_github(s)
+async def _approved_in_events(s) -> None:
     pr = {"number": 7, "head": {"sha": HEAD}, "state": "open", "html_url": PR}
     await _event(s.db, "pull_request", {"action": "synchronize", "pull_request": pr})
     review = {"state": "approved", "commit_id": HEAD, "user": {"login": "bob-gh"}}
@@ -615,6 +611,14 @@ async def test_an_earlier_approval_is_known_from_events_without_a_token(db_sessi
         "pull_request_review",
         {"action": "submitted", "review": review, "pull_request": {"number": 7, "html_url": PR}},
     )
+
+
+async def test_an_earlier_approval_is_known_from_events_without_a_token(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    hub.cfg = github_hooks.Config()
+    await _bob_on_github(s)
+    await _approved_in_events(s)
     out = await _ask(s)
     assert out["skipped"] == "approved", out
 
@@ -710,3 +714,122 @@ async def test_the_card_sent_later_also_honours_an_approval(db_session, monkeypa
     await tick(s, hub, 5 * MINUTE)
     (card,) = await _questions(s)
     assert card.assignee_user_id == s.bob.id and card.status != "todo"
+
+
+async def _said(s, body: str, login: str = "bob-gh", at: datetime | None = None) -> None:
+    comment = {
+        "id": 31,
+        "body": body,
+        "user": {"login": login, "type": "User"},
+        "created_at": (at or utcnow()).isoformat(),
+        "html_url": f"{PR}#issuecomment-31",
+    }
+    issue = {"number": 7, "html_url": PR, "pull_request": {"html_url": PR}}
+    await _event(s.db, "issue_comment", {"action": "created", "issue": issue, "comment": comment})
+
+
+@pytest.mark.parametrize("told", [False, True])
+@pytest.mark.parametrize("token", [True, False])
+async def test_his_later_words_on_the_pr_outweigh_the_approval(
+    db_session, monkeypatch, token, told
+):
+    """他批准之后又说「先别合」：不管这句话交给员工了没有，都不能照批准直接合并，发卡请他点。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await maker(s)
+    await _bob_on_github(s)
+    if token:
+        hub.reviews = [_review()]
+    else:
+        hub.cfg = github_hooks.Config()
+        await _approved_in_events(s)
+    await _said(s, "先别合，等财务确认了再说", at=utcnow() + timedelta(seconds=5))
+    hub.comments[7] = [
+        {"user": {"login": "bob-gh"}, "created_at": utcnow().isoformat(), "body": "先别合"}
+    ]
+    await tick(s, hub, 2 * MINUTE if told else timedelta(0))
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out
+
+
+@pytest.mark.parametrize("why", ["review", "others_unread", "unreadable"])
+async def test_what_was_said_after_the_approval_is_looked_at(db_session, monkeypatch, why):
+    """批准之后他又写了评审意见、别人的话还没人看过、评论读不到：都不当他点过。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await maker(s)
+    await _bob_on_github(s)
+    s.alice.github_login = "alice-gh"
+    await s.db.commit()
+    hub.reviews = [_review()]
+    if why == "review":
+        hub.reviews.append(_review(state="COMMENTED", at=utcnow()))
+    elif why == "others_unread":
+        await _said(s, "先别合", "alice-gh")
+        await tick(s, hub, timedelta(0))
+    else:
+        hub.comments = {}
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out
+
+
+@pytest.mark.parametrize("before", ["CHANGES_REQUESTED", "COMMENTED"])
+async def test_an_approval_after_his_own_review_counts(db_session, monkeypatch, before):
+    """他先要求修改（或只写了意见），改完又批准：以他最后的表态为准，不再问他。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review(state=before, commit=NEW_HEAD, at=utcnow() - 60 * MINUTE), _review()]
+    hub.comments[7] = [
+        {"user": {"login": "someone"}, "created_at": utcnow().isoformat(), "body": "好了吗"}
+    ]
+    out = await _ask(s)
+    assert out.get("skipped") == "approved", out
+
+
+@pytest.mark.parametrize("last", ["COMMENTED", "APPROVED"])
+async def test_someone_else_still_wanting_changes_gets_a_card(db_session, monkeypatch, last):
+    """别人要求修改、还没松口的，后来只写了意见也一样：照常发卡；他自己又批准了就不拦。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [
+        _review("someone", "CHANGES_REQUESTED", at=utcnow() - 60 * MINUTE),
+        _review("someone", last, at=utcnow() - 30 * MINUTE),
+        _review(),
+    ]
+    out = await _ask(s)
+    assert (out.get("skipped") == "approved") is (last == "APPROVED"), out
+
+
+async def test_one_of_two_prs_being_merged_does_not_drop_the_other(db_session, monkeypatch):
+    """两个 PR 一起等着发卡，其中一个他在先前的卡上点了同意、平台正在合并：登记留着，另一个的检查
+    过了照样发卡。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch, 7, 8)
+    await maker(s)
+    assert (await _call(s, "record_stage", stage="pr_open", url=PR8))["ok"]
+    accepted = [*s.row.delivery["history"], {"stage": "accepted"}]
+    s.row.delivery = {**s.row.delivery, "history": accepted}
+    await s.db.commit()
+    assert (await _ask(s)).get("code")
+    (first,) = await _questions(s)
+    hub.checks[NEW_HEAD] = [check("unit", None, 5)]
+    second = {"pr_url": PR8, "report_url": "https://files.example.com/8", "report_commit": NEW_HEAD}
+    assert (await _ask(s, more=[second]))["skipped"] == "checks"
+    await _finish_runs(s.db, s.row)
+    steps = [{"do": "merge", "card": {"pr_url": PR}}]
+    first.ask, first.status = None, "waiting"
+    first.waiting_on = {"kind": "ship", "state": "queued", "prs": [PR], "steps": steps}
+    await s.db.commit()
+    hub.checks[NEW_HEAD] = [check("unit", "success", 5)]
+    await ci(s, "success", run=5, number=8, head=NEW_HEAD)
+    await tick(s, hub, 3 * MINUTE)
+    assert s.row.delivery["pending_cards"] and len(await _questions(s)) == 1
+    # 合完了：剩下的那个照当时的参数发卡。
+    first.status, first.waiting_on, first.summary = "done", None, "合并了"
+    hub.prs[7].update(state="closed", merged=True)
+    await s.db.commit()
+    await tick(s, hub, 6 * MINUTE)
+    assert "pending_cards" not in s.row.delivery
+    assert len(await _questions(s)) == 2, await notes(s, s.row)

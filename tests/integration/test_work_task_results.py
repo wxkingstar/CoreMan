@@ -825,3 +825,15 @@ async def test_someone_else_cannot_pass_words_up(db_session, monkeypatch):
     assert WORDS not in str(s.row.delivery)
     await _ends(s, turn)
     assert WORDS not in _notes(await _turns(s.db, s.row))
+
+
+async def test_a_child_reopened_before_its_result_was_read_is_awaited_once(db_session, monkeypatch):
+    """结果还没交给它、那件又重开了：接着等就是了，等的编号里不写两遍。"""
+    s = await _ready(db_session, monkeypatch, "A", "B")
+    a, b = s.children
+    s.turn = await _runs(s)
+    await _child_done(s, a)
+    a.status, a.closed_at = "in_progress", None
+    await s.db.commit()
+    assert (await _call(s, "wait_for"))["ok"]
+    assert sorted(waits.current(s.row)["codes"]) == [a.code, b.code]

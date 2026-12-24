@@ -837,7 +837,10 @@ async def _with_kept(
     kept = (await github_hooks.with_missed(session, row, "")).strip()
     if not kept:
         return
-    patch = {"work_note": turns.join(str(turn.payload.get("work_note") or ""), kept)}
+    patch = {
+        "work_note": turns.join(str(turn.payload.get("work_note") or ""), kept),
+        **turns.said_with(turn.payload, {turns.SAID_KEY: turns.news(kept)}),
+    }
     saved = await session.get(Task, turn.id)
     if saved is not None:
         saved.payload = {**saved.payload, **patch}
@@ -1437,6 +1440,7 @@ async def _settle_turn(
         waits.drop(row, codes=await results.drop_read(session, row, run))
     stopped = log_status == "stopped"
     if stopped and (gone := await session.get(Task, chat_task_id)) is not None:
+        await session.refresh(gone, ["payload"])  # 叫停的那边可能刚把说明收走（见 `turns.taken`）
         results.put_back(row, gone)
     before_ask, before_status = row.ask, row.status
     first = next((line.strip() for line in body.splitlines() if line.strip()), "")
@@ -1490,6 +1494,8 @@ async def _settle_turn(
         if submitted is None and log_status not in ("success", "ask_user")
         else None
     )
+    # 它带着的子任务结果、别人的话、GitHub 动静没人看过（被停掉的已经放回任务上）。
+    unread = broken is not None and not stopped and results.carries(broken)
     turn = await session.get(Task, chat_task_id)
     if not kept and turn is not None and turns.continues(turn):
         # 他点完卡、填完表单后续接的一轮：先前留着的就是在等这个，以这一轮为准。
@@ -1647,9 +1653,9 @@ async def _settle_turn(
             return await _parked(
                 session, row, run, before_ask, before_status, failure, now, base_url
             )
-        if last is not None and not (stopped and await _unseen(session, row)):
-            # 被人停掉、又还有没看过的：不照留着的办，不然刚停下又得叫一轮去看；停下等人，留着的
-            # 等下一轮再定。
+        if last is not None and not (unread or (stopped and await _unseen(session, row))):
+            # 还有没看过的（这一轮带着却没跑成，或被人停掉后放回来了）：不照留着的办，停下等人，
+            # 留着的等看过的那一轮再定。
             return await replay(last, broken=broken)
     form = (
         await wakeups.open_form(session, chat_task_id)
@@ -1695,8 +1701,8 @@ async def _settle_turn(
         # 同样拦）。
         waited = left.get("codes") or []
         finished = all(code not in waited for code in await flow.unfinished(session, row))
-    # 能重来的原因、只是次数用完了：记着这一轮，人叫它接着做时说明一起带上。
-    redoable = broke and error_code in (*wakeups.RETRYABLE, RATE_LIMITED_CODE)
+    # 能重来的原因、只是次数用完了，或带着没看过的：记着这一轮，人叫它接着做时说明一起带上。
+    redoable = unread or (broke and error_code in (*wakeups.RETRYABLE, RATE_LIMITED_CODE))
     # 它在回复里问了要人确认的：照常去问，在等的先收着（见下面 confirm 那一支）。
     asks = row.tracked and "确认" in body and approval.asks_in(body)
     if (

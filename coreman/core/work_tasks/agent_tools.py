@@ -53,6 +53,7 @@ from coreman.core.work_tasks import (
     live_check,
     merge_ready,
     merge_review,
+    pr_talk,
     progress,
     repo_card,
     results,
@@ -2158,10 +2159,9 @@ async def _not_handed_back(
 ) -> list[str]:
     """子任务里，这一轮跑着时有了结果、还没交回它的：留在等的里面，这一轮结束平台就交回
     （见 flow.resume_parent）。牵头的只算存着、这一轮它自己又没读过的（见 results）。"""
-    if results.leads(row):
-        return await results.unread(session, row)
-    still = {c.code for c in pending}
-    return [c for c in waits.current(row).get("codes") or [] if c not in still]
+    leads, still = results.leads(row), {c.code for c in pending}
+    codes = await results.unread(session, row) if leads else waits.current(row).get("codes") or []
+    return [c for c in codes if c not in still]
 
 
 def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
@@ -3048,8 +3048,11 @@ async def invoke(
                     if exc.status == 422:
                         raise Invalid(exc.message) from None
                     raise
+                root = await delivery.root_of(session, row)
+                if args.get("stage") == "pr_open":
+                    await pr_talk.earlier(session, root, str(args.get("url") or "").strip())
                 await progress.refresh(session, row, base_url=base_url)
-                await group_manage.sync_name(session, await delivery.root_of(session, row), cipher)
+                await group_manage.sync_name(session, root, cipher)
                 return staged
             if name in ("restart_task", "cancel_task", "resolve_task"):
                 if name == "restart_task":

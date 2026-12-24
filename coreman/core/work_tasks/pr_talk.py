@@ -30,6 +30,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskRun,
 )
+from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import github_hooks, one_by_one, pr_news, ship
 from coreman.core.work_tasks.service import add_event, clip, name_of
 from coreman.core.work_tasks.ship_steps import parse_time
@@ -42,6 +43,9 @@ SHOWN, TEXT_MAX = 20, 400
 EVENTS_MAX = 50
 # 两边的钟差一点、GitHub 的时间只到秒。
 SLACK = timedelta(seconds=10)
+NO_TASK = "ignored: no task"
+# 登记 PR 时往回看这么久：开了 PR 到登记通常就几分钟，更早的多半早处理过了。
+EARLIER = timedelta(hours=2)
 MEMBERS = ("OWNER", "MEMBER", "COLLABORATOR")
 STATES = {"changes_requested": "要求修改", "commented": "评审意见"}
 UNSEEN = "（里面如果有行内意见，平台没读到，自己去 PR 上看）"
@@ -68,18 +72,41 @@ async def heard(session: AsyncSession, ev: GithubWebhookEvent) -> str:
                 actor_type="system",
                 actor_id=None,
                 human_text=clip(f"{login}（不是成员）在 PR #{number} 上留言：{url}", 200),
-                detail={"pr_url": url},
+                detail={"pr_url": url, "outsider": True},
             )
             continue
-        data, key = dict(root.delivery or {}), f"{ev.repo}#{number}"
-        talk = dict(data.get(TALK) or {})
-        mark = talk.get(key) or {"at": ev.received_at.isoformat(), "events": []}
-        talk[key] = {**mark, "events": [*mark["events"], ev.id][-EVENTS_MAX:]}
-        root.delivery = {**data, TALK: talk}
+        _note(root, f"{ev.repo}#{number}", ev)
         noted += 1
     if not ours:
         return "ignored: not a member"
-    return f"said: {noted} task(s)" if noted else "ignored: no task"
+    return f"said: {noted} task(s)" if noted else NO_TASK
+
+
+def _note(root: WorkTask, key: str, ev: GithubWebhookEvent) -> None:
+    data = dict(root.delivery or {})
+    talk = dict(data.get(TALK) or {})
+    mark = talk.get(key) or {"at": ev.received_at.isoformat(), "events": []}
+    talk[key] = {**mark, "events": [*mark["events"], ev.id][-EVENTS_MAX:]}
+    root.delivery = {**data, TALK: talk}
+
+
+async def earlier(session: AsyncSession, root: WorkTask, url: str) -> None:
+    """刚把 PR 记到任务上：登记之前收到、当时对不上任务的评论、评审意见，补记上。"""
+    repo, number = github_hooks.parse_pr(url) or ("", 0)
+    found = await session.scalars(
+        select(GithubWebhookEvent)
+        .where(
+            GithubWebhookEvent.event.in_(("issue_comment", "pull_request_review")),
+            GithubWebhookEvent.repo == repo,
+            GithubWebhookEvent.pr_numbers.contains([number]),
+            GithubWebhookEvent.outcome == NO_TASK,
+            GithubWebhookEvent.received_at >= utcnow() - EARLIER,
+        )
+        .order_by(GithubWebhookEvent.id)
+    )
+    for ev in found:
+        _note(root, f"{repo}#{number}", ev)
+        ev.outcome = "said: 1 task(s)"  # 又登记一遍时不再补
 
 
 def robot(login: str, kind: Any) -> bool:
