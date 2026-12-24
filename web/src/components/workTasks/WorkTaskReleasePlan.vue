@@ -11,15 +11,16 @@ const props = defineProps<{ plan: WorkTaskReleasePlan; besides?: boolean }>()
 const { t } = useI18n()
 const unknown = computed(() => props.plan.error || props.plan.unknown)
 const groups = computed(() => {
-  const { count = 0, others_count: others = 0, rolled_back_count: back = 0, prs, rolled_back: removed } = props.plan
+  const { count = 0, others_count: others = 0, rolled_back_count: back = 0, rolled_back_commits: gone, prs, rolled_back: removed } = props.plan
   const found = []
+  if (gone) found.push({ head: t('workTasks.releasePlanGone', { n: gone }), prs: [] })
   if (back) {
     const key = count || others ? 'workTasks.releasePlanMissing' : 'workTasks.releasePlanRollback'
     found.push({ head: t(key, { n: back }), prs: removed ?? [] })
   }
   if (count) {
     found.push({ head: t(props.besides ? 'workTasks.mergePlanPrs' : 'workTasks.releasePlanPrs', { n: count }), prs: prs ?? [] })
-  } else if (!back && !others) {
+  } else if (!back && !others && !gone) {
     found.push({ head: t(props.besides ? 'workTasks.mergePlanNone' : 'workTasks.releasePlanNone'), prs: [] })
   }
   return found

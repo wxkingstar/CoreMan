@@ -219,6 +219,7 @@ async def _exchange(
     name: str | None = None,
     arguments: dict[str, Any] | None = None,
     approved: dict[str, Any] | None = None,
+    extra: dict[str, str] | None = None,
     http: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     client = http or make_http(url)
@@ -264,7 +265,7 @@ async def _exchange(
             verify_tool(listing, approved)
         response = await client.post(
             url,
-            headers=headers,
+            headers={**headers, **(extra or {})},
             json={
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -295,10 +296,11 @@ async def call_tool(
     *,
     http: httpx.AsyncClient | None = None,
     approved: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> ToolResult:
-    """调一次工具。指定审核规则时，在同一上游会话中复查清单。"""
+    """调一次工具。指定审核规则时，在同一上游会话中复查清单。`headers` 只随这次工具调用发。"""
     reply = await _exchange(
-        url, token, name=name, arguments=arguments, http=http, approved=approved
+        url, token, name=name, arguments=arguments, http=http, approved=approved, extra=headers
     )
     if "error" in reply:
         error = reply["error"] or {}
