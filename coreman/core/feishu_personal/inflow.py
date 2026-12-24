@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import feishu_open
 from coreman.core.bus import outbox
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import FeishuAuthWait, FeishuPersonalGrant, InboundEvent, Task
@@ -104,7 +105,7 @@ def link_card(url: str, purpose: str, level: str, *, group: bool = False) -> dic
             "tag": "button",
             "type": "primary",
             "text": {"tag": "plain_text", "content": "一键授权"},
-            "behaviors": [{"type": "open_url", "default_url": url}],
+            "behaviors": [{"type": "open_url", "default_url": feishu_open.webpage(url)}],
         },
     )
 
@@ -392,7 +393,7 @@ async def _update(
                 "tag": "button",
                 "type": "primary",
                 "text": {"tag": "plain_text", "content": "前往飞书授权"},
-                "behaviors": [{"type": "open_url", "default_url": url}],
+                "behaviors": [{"type": "open_url", "default_url": feishu_open.webpage(url)}],
             }
         )
     await outbox.add(

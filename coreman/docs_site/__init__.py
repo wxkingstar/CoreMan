@@ -57,6 +57,11 @@ PAGES: tuple[Page, ...] = (
         "业务系统用调用方签名、以员工身份给飞书 AI 员工下任务：图片、写回确认、额度排队、示例。",
     ),
     Page(
+        "business-system-work-tasks",
+        "业务系统给人建任务",
+        "业务系统用调用方签名给负责的人建 CoreMan 任务、查做到哪了：字段、状态、身份限制与示例。",
+    ),
+    Page(
         "business-system-contract",
         "业务系统 OpenAPI 接入规范",
         "业务系统按这份 OpenAPI 契约提供描述，AI 员工即可按需发现和调用其操作。",
