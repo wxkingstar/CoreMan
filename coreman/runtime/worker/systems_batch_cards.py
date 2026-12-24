@@ -14,7 +14,6 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import writes
@@ -23,7 +22,14 @@ from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task, Us
 from coreman.core.systems_catalog import batch, confirm
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker.context import TaskContext
-from coreman.runtime.worker.systems_write_cards import _answerer, _clicker, _context, _update, taken
+from coreman.runtime.worker.systems_write_cards import (
+    _answerer,
+    _clicker,
+    _context,
+    _update,
+    staged_by,
+    taken,
+)
 
 
 async def handle(
@@ -52,7 +58,6 @@ async def handle(
         return "ignored"
     if (
         origin is None
-        or origin.bot_id != bot.id
         or ctx.task.kind != "card_action"
         or ctx.task.status not in tasks.ACTIVE
         or ctx.task.cancel_requested_at
@@ -61,17 +66,12 @@ async def handle(
         or inbound.bot_id != bot.id
     ):
         return "ignored"
-    state = await session.scalar(
-        select(InteractionState)
-        .where(
-            InteractionState.id == state_id,
-            InteractionState.kind == batch.KIND,
-            InteractionState.bot_id == bot.id,
-        )
-        .with_for_update()
-    )
-    staged = state.state if state else {}
-    if state is None or staged.get("origin_task_id") != origin.id or not staged.get("sent"):
+    found = await staged_by(session, bot, origin, state_id, batch.KIND)
+    if found is None:
+        return "ignored"
+    state, owner = found
+    staged = state.state
+    if staged.get("origin_task_id") != origin.id or not staged.get("sent"):
         return "ignored"
     clicked = await _clicker(session, origin, inbound, str(staged.get("chat_type")), ctx.cipher)
     group = await writes.group_origin(session, origin)
@@ -158,7 +158,12 @@ async def handle(
         state.state = {**staged, "user_id": str(who[0])}
     await session.commit()
     user = await session.get(User, who[0])
-    pctx = await _context(session, ctx, bot, origin, user) if user is not None else None
+    # 用暂存这一批的员工的授权；卡是调度员代发的也一样。
+    pctx = (
+        await _context(session, ctx, owner, origin, user)
+        if user is not None and owner.enabled
+        else None
+    )
     reason = "无法以你的身份调用业务系统"
     if pctx is not None:
         try:
@@ -172,7 +177,9 @@ async def handle(
     if locked is None or locked.status != "submitted" or "chunk" in locked.state:
         return "expired"
     if reason:
-        await _update(session, bot, inbound, f"已不能执行（{reason}），整批都没有执行。")
+        # 群里的摘要卡不写原因：里面可能带着请求的内容，由 AI 员工对他说。
+        shown = "" if staged.get("brief") else f"（{reason}）"
+        await _update(session, bot, inbound, f"已不能执行{shown}，整批都没有执行。")
         await batch.resume(
             session,
             origin,

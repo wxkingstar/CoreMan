@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import allowed_to_use
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.bus import tasks as bus
+from coreman.core.chat.identity import resolve_speaker
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
@@ -54,6 +55,7 @@ from coreman.core.work_tasks.service import (
     click_only,
     drive,
     holds,
+    may_push,
     name_of,
     not_started,
     start_refusal,
@@ -1036,13 +1038,19 @@ async def record(
                     # 代表人锁定（开发类任务群固定技术负责人）、说话的不都是负责人：只是讨论汇总。
                     discussion = list(dict.fromkeys(str(uid) for uid in heard if uid))
                     direct = False
+                # 换代表人之前判断：换了之后他当然「能管」这件事。
+                root = await session.get(WorkTask, target.root_id) if target.root_id else None
+                pushes = requester is not None and may_push(target, root, requester)
                 if discussion is None and requester_id is not None and drive(target, requester_id):
                     session.add(
                         WorkTaskEvent(
                             work_task_id=target.id,
                             kind="comment",
                             human_text=f"{requester_name}补充，之后以{requester_name}的身份做",
-                            agent_detail=detail,
+                            # 没有权限推进这件事的人补的话：不能借它写业务系统。
+                            agent_detail=detail
+                            if pushes
+                            else {**detail, "borrowed_by": str(requester_id)},
                             **actor,
                         )
                     )
@@ -1424,6 +1432,9 @@ async def hand_off(
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
         return
+    # 这一轮以说话的人的身份做（回合里按 requester_pid 认人）：任务也记在他名下，不记发起人，
+    # 不然补充的人和发起人不是同一个时，确认卡这类「只认这一轮是谁」的核对都对不上。
+    speaker = await resolve_speaker(session, platform="feishu", platform_user_id=requester_pid)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
     # 在等人批准时也一样：批准卡仍有效，点了才交回它做。
@@ -1439,7 +1450,7 @@ async def hand_off(
         bus.NewTask(
             bot_id=bot.id,
             kind="chat",
-            user_id=row.requester_user_id,
+            user_id=speaker.user_id or row.requester_user_id,
             inbound_event_id=event_id,
             session_key=work_session_key(row.code),
             dedupe_key=f"work:{row.id}:{event_id}" + (f":{dedupe}" if dedupe else ""),

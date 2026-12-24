@@ -146,6 +146,17 @@ def can_manage(row: WorkTask, user: User) -> bool:
     }
 
 
+def may_push(row: WorkTask, root: WorkTask | None, user: User) -> bool:
+    """他原本就能推进这件事：能管它或整件事的人，或合并之前能拍板的需求、技术负责人。
+
+    别人补充的话照样交给 AI 员工、以他的身份做，但不能借这件事写业务系统
+    （见 systems_catalog/work_writes）。
+    """
+    return can_manage(row, user) or (
+        root is not None and (can_manage(root, user) or str(user.id) in gate.deciders(root))
+    )
+
+
 def _manage(row: WorkTask, user: User) -> None:
     if row.origin_ref:
         # 镜像的账本记录（API 任务、求助）：在原处处理，这里只能看、评论、关注。

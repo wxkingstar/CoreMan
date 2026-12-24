@@ -592,19 +592,28 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) ->
     交不回去（例如没私聊过它）：话照样记下，任务仍等人，页面提示怎么叫它接着做。
     返回交回了没有。
     """
+    root = await session.get(WorkTask, row.root_id) if row.root_id else None
     try:
-        await _hand_back(session, row, user, note)
+        await _hand_back(session, row, user, note, borrowed=not service.may_push(row, root, user))
     except WorkTaskError:
         return False
     return True
 
 
 async def _hand_back(
-    session: AsyncSession, row: WorkTask, user: User, note: str, *, approved: bool = False
+    session: AsyncSession,
+    row: WorkTask,
+    user: User,
+    note: str,
+    *,
+    approved: bool = False,
+    borrowed: bool = False,
 ) -> None:
     """`resume` 的本体，交不回去时抛 `WorkTaskError`。
 
     `approved`：他点了「同意，交给 AI 做」：这一轮一定以他的身份做，代表人锁定时也一样。
+    `borrowed`：他没有权限推进这件事，只是补了话：记在经过里，写业务系统时据此拦下
+    （见 systems_catalog/work_writes.refused）。
     """
     # 牵头的调度员这一轮正在做或刚排上：能管这件事的人补的话排在那一轮后面交给它，
     # 和群里的补充一样，不等它这一轮停下来。
@@ -635,7 +644,11 @@ async def _hand_back(
                 row,
                 bot=bot,
                 trigger="approved" if approved else "comment",
-                triggered_by={"user_id": str(user.id), "name": name_of(user)},
+                triggered_by={
+                    "user_id": str(user.id),
+                    "name": name_of(user),
+                    **({"borrowed_by": str(user.id)} if borrowed else {}),
+                },
                 note=note,
                 silent=row.requester_bot_id is not None,
                 wake=wake,

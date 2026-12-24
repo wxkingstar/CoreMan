@@ -747,6 +747,10 @@ async def drive_follow_up(session: AsyncSession, ctx: TaskContext, intake: Intak
     code = code_of(intake.session_key)
     row = await session.scalar(select(WorkTask).where(WorkTask.code == code)) if code else None
     speaker = intake.speaker.user_id
+    user = await session.get(User, speaker) if speaker is not None else None
+    root = await session.get(WorkTask, row.root_id) if row is not None and row.root_id else None
+    # 换代表人之前判断：换了之后他当然「能管」这件事。
+    pushes = row is not None and user is not None and service.may_push(row, root, user)
     if (
         row is None
         or "work_task_id" in ctx.task.payload
@@ -765,6 +769,7 @@ async def drive_follow_up(session: AsyncSession, ctx: TaskContext, intake: Intak
             actor_type="human",
             actor_id=str(speaker),
             human_text=f"{name}接着找{intake.bot.name}，之后以{name}的身份做",
+            agent_detail={} if pushes else {"borrowed_by": str(speaker)},
             chat_task_id=ctx.task.id,
         )
     )
@@ -1595,15 +1600,20 @@ async def _wait_for_write_card(
 ) -> str:
     """停在等某人点业务系统写操作的确认卡：点了（或取消）平台交回它接着做。
 
-    写明卡发在哪：子任务没有自己的群时卡私聊发给他（他和执行员工的私聊），不在任务群里；
-    不写的话调度员只会说「请在确认卡上点确认」，他在群里找不到（T-5131）。"""
+    写明卡会发到哪：子任务没有自己的群时卡私聊发给他（他和执行员工的私聊），不在任务群里；
+    不写的话调度员只会说「请在确认卡上点确认」，他在群里找不到。卡在这一轮收尾之后才发，
+    这里不能写成「已发给他」；没送到时 `work_writes.undelivered` 另外记原因。"""
     user = await session.get(User, confirmer)
     where = await systems_confirm.awaiting_where(session, chat_task_id)
     if where == "single":
         me = await session.get(Bot, bot_id)
-        place = f"，卡私聊发给了他（在他和{me.name if me else '执行员工'}的私聊里，不在群里）"
+        place = f"，卡会私聊发给他（在他和{me.name if me else '执行员工'}的私聊里，不在群里）"
     elif where == "group":
-        place = "，卡发在群里"
+        place = "，卡会发在群里"
+    elif where == "mention":
+        place = "，卡会由调度员发在任务群里 @ 他"
+    elif where == "dm":
+        place = "，卡会由调度员私聊发给他"
     else:
         place = ""
     said = f"等{name_of(user)}在确认卡上确认这一轮的写操作{place}，点了才执行"

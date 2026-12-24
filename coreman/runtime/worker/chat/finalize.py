@@ -637,6 +637,9 @@ class FinalizeStage(ChatStageBase):
             await pre.writer.complete(verdict.final_text)
             if not logged:
                 ctx.chat_logs.submit_finish(entry)
+            if ctx.task.payload.get("work_silent") and not api_silent:
+                # 子任务的一轮不出声，但它暂存的写操作要有人确认：卡照样发给以其身份做事的人。
+                await self._release_writes(ctx, pre, verdict)
             return
         if ctx.task.payload.get("origin") == "observe":
             await self._finish_observe(ctx, pre, verdict, out)

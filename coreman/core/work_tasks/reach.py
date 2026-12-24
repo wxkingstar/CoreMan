@@ -189,7 +189,7 @@ async def _settle(session: AsyncSession, item: OutboxItem, base_url: str) -> Non
     names = [str(marker.get("resent") or ""), tried.name if tried else ""]
     line = clip(f"{name_of(user)}没收到这张卡：{_reason([n for n in names if n])}")
     for row in rows:
-        await _tell(session, row, user, line, bool(marker.get("tell")), base_url)
+        await record(session, row, user, line, base_url, tell=bool(marker.get("tell")))
 
 
 def _current(row: WorkTask, marker: dict[str, Any]) -> bool:
@@ -204,14 +204,26 @@ def _reason(names: list[str]) -> str:
     return f"{them}没法私聊他，他不在应用的可用范围里"
 
 
-async def _tell(
-    session: AsyncSession, row: WorkTask, user: User, line: str, tell: bool, base_url: str
+async def record(
+    session: AsyncSession,
+    row: WorkTask,
+    user: User,
+    line: str,
+    base_url: str,
+    *,
+    tell: bool = True,
+    always: bool = False,
 ) -> None:
+    """在经过里记谁没收到、为什么，并告诉派活的人。同一件事同一个人只说一次。
+
+    `always`：写操作的确认卡没送到，那几项已经作废：每次都要记；上级 AI 等的是这件事的结果，
+    由做这件事的员工交代，不单独叫醒它。
+    """
     about = (
         WorkTaskEvent.kind == EVENT,
         WorkTaskEvent.agent_detail["user_id"].astext == str(user.id),
     )
-    if await session.scalar(
+    if not always and await session.scalar(
         select(WorkTaskEvent.id).where(WorkTaskEvent.work_task_id == row.id, *about).limit(1)
     ):
         return
@@ -241,6 +253,8 @@ async def _tell(
     if not tell:
         return
     if bot_subtask(row):
+        if always:
+            return
         await _tell_ai(session, row, line)
     else:
         await _tell_owner(session, row, user, line, base_url)

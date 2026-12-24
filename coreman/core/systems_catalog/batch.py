@@ -125,8 +125,10 @@ HINT = (
 )
 # 任务回合：卡片发到任务群或私聊，只有这一轮以其身份做事的人能点（见 `confirm.work_origin`）。
 WORK_NOTE = (
-    "这是任务回合：确认卡发到任务群（没有任务群时发到私聊），只有这一轮以其身份做事的人能点，"
-    "结果交回你接着做。任务会停在等确认，这一轮不要提交结果。"
+    "这是任务回合：这一轮在群里回复，确认卡就发到那个群，否则发到这一轮以其身份做事的人和你的"
+    "私聊；没私聊过或发不到时在任务群里 @ 他，或由调度员私聊他。只有他能点，结果交回你接着做。"
+    "卡这时还没发出，不要说「已发给他」，没送到时平台会告诉你原因。任务会停在等确认，这一轮不要"
+    "提交结果。"
 )
 
 Scalar = proxy.Scalar
@@ -334,10 +336,8 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
     if bot is None or bot.kind == "assistant":
         # 助理的内容按所有者的数据密钥封存；逐项暂存的表不在那一层里，先不开放。
         return _error("batch_unavailable", "个人助理不支持批量提交，请逐项调用 systems_call。")
-    unavailable = _error(
-        "confirmation_unavailable",
-        "批量写操作只能在提问人本人发来消息、能当场点确认卡的回合里提交。" + confirm.UNAVAILABLE,
-    )
+    only_asker = "批量写操作只能在提问人本人发来消息、能当场点确认卡的回合里提交。"
+    unavailable = _error("confirmation_unavailable", only_asker + confirm.UNAVAILABLE)
     if ctx.silent_writes:
         await proxy.record(ctx, system, args.operation_id, op, "denied")
         return _error(
@@ -352,8 +352,11 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         session, member.task_id, member.user.id, api_tasks=True, work_tasks=True
     )
     if origin is None:
+        message = await confirm.unavailable(session, member.task_id, member.user.id)
         await session.commit()
-        return unavailable
+        if message == confirm.UNAVAILABLE:
+            return unavailable
+        return _error("confirmation_unavailable", message)
     if missing := confirm.note_missing(args.note, ("title",)):
         await session.commit()
         return _error("note_required", NOTE_REQUIRED, missing=missing)
@@ -414,7 +417,6 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
             problem_count=len(problems),
             problems=problems[:ERRORS_SHOWN],
         )
-    chat_id, chat_type = origin
     now = utcnow()
     note = (
         args.note.model_dump(exclude_none=True, include={"title", "impact", "rollback"})
@@ -433,8 +435,7 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         "origin_task_id": member.task_id,
         "user_id": str(member.user.id),
         "open_id": await _asker_open_id(session, member.task_id),
-        "chat_id": chat_id,
-        "chat_type": chat_type,
+        **await confirm.staged_where(session, member.task_id, member.user.id, origin),
         "system": system.key,
         "system_name": system.name,
         "operation_id": args.operation_id,
@@ -874,7 +875,17 @@ async def card(
 ) -> dict[str, Any] | None:
     """The confirmation card with a fresh link to every staged item (valid as long as the card).
     None when the detail file could not be stored: a card showing only a sample of what it
-    confirms is not sent."""
+    confirms is not sent. In a task's group it is a summary (`work_writes.brief_card`)."""
+    if state.state.get("brief"):
+        from coreman.core.systems_catalog import work_writes
+
+        count = int(state.state["count"])
+        return work_writes.brief_card(
+            state,
+            str(state.state["system_name"]),
+            warn=state.state["risk"] in confirm.WARNINGS,
+            trial=TRIAL_ITEMS if count > TRIAL_OVER else 0,
+        )
     rows = await _rows(session, cipher, state.id)
     url = await _csv_link(
         session,
@@ -886,6 +897,16 @@ async def card(
     if url is None:
         return None
     return render(state.state, state.id, _sealed(cipher, state), url)
+
+
+async def full_text(session: AsyncSession, cipher: Cipher, state: InteractionState) -> str:
+    """Every staged item, for the page only the asker can open."""
+    head = f"{state.state['system_name']} · {state.state['method']} {state.state['path']}"
+    lines = [head]
+    for item, request in await _rows(session, cipher, state.id):
+        done = f"（{LABELS[item.status]}）" if item.status != "pending" else ""
+        lines.append(f"{item.seq}. {_preview_object(request)}{done}\n   {_canon(request)}")
+    return "\n".join(lines)
 
 
 NO_DETAIL = (
@@ -908,13 +929,17 @@ async def release(
     body = await card(session, cipher, state)
     if body is None:
         state.status = "cancelled"
+        from coreman.core.systems_catalog import work_writes
+
+        if await work_writes.give_up(session, state, "明细文件没能生成", utcnow()):
+            return False
         await outbox.add(
             session,
-            bot_id=state.bot_id,
+            bot_id=confirm.card_bot(state),
             platform="feishu",
             kind="send",
             dedupe_key=f"{confirm.card_key(KIND, state.id, 0)}:no-detail",
-            target={"chat_id": state.state["chat_id"]},
+            target=confirm._target(state.state),
             payload={
                 "card": confirm.notice_card(
                     "写操作没有执行", NO_DETAIL.format(count=state.state["count"])
@@ -1017,6 +1042,19 @@ def remaining(meta: dict[str, Any], done: int, total: int, now: datetime) -> str
     return f"预计还需约 {round(seconds / 60)} 分钟。"
 
 
+def _subtitle(meta: dict[str, Any]) -> str:
+    """The card in a task's group (`brief`) names the system only, not what is changed."""
+    name = str(meta["system_name"])
+    return confirm._plain(name if meta.get("brief") else f"{name} · {_title(meta)}")
+
+
+def _on_page(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    """Where the card in a task's group sends its asker for the items it does not list."""
+    from coreman.core.systems_catalog import work_writes
+
+    return _link(work_writes.page_url(meta), "在任务页看每一项") if meta.get("brief") else []
+
+
 def progress_card(state: InteractionState, found: Counter[str]) -> dict[str, Any]:
     meta = state.state
     total = int(meta["count"])
@@ -1039,7 +1077,7 @@ def progress_card(state: InteractionState, found: Counter[str]) -> dict[str, Any
             "title": {"tag": "plain_text", "content": f"正在执行 {total} 项操作"},
             "subtitle": {
                 "tag": "plain_text",
-                "content": confirm._plain(f"{meta['system_name']} · {_title(meta)}"),
+                "content": _subtitle(meta),
             },
         },
         "body": {"elements": elements},
@@ -1436,13 +1474,16 @@ async def notify(session: AsyncSession, state: InteractionState, tag: str, text:
     meta = state.state
     open_id = str(meta.get("open_id") or "")
     mention = f"<at id={open_id}></at> " if open_id and meta.get("chat_type") == "group" else ""
+    if meta.get("via"):
+        # 换了发卡的员工：open_id 按应用区分，用它那边的点名。
+        mention = f"{meta['mention']} " if meta.get("mention") else ""
     await outbox.add(
         session,
-        bot_id=state.bot_id,
+        bot_id=confirm.card_bot(state),
         platform="feishu",
         kind="send",
         dedupe_key=f"{confirm.card_key(KIND, state.id, 0)}:notice:{tag}",
-        target={"chat_id": meta["chat_id"]},
+        target=confirm._target(meta),
         payload={
             "card": {
                 "schema": "2.0",
@@ -1480,7 +1521,7 @@ async def pause(
         title, template = f"已试跑 {len(handled)} 项，等你确认", "orange"
         lines = [
             f"先执行了前 {len(handled)} 项：{tally(found)}。",
-            *(line(item, request) for item, request in handled),
+            *([] if meta.get("brief") else [line(item, request) for item, request in handled]),
             "",
             "请到业务系统核对这几项的实际结果，确认无误后再继续。",
         ]
@@ -1491,8 +1532,9 @@ async def pause(
         lines = [
             f"{bar(len(handled), total)}",
             f"已处理 {len(handled)} / {total}：{tally(found)}。",
-            f"最近 {FAIL_STREAK} 项都没有成功，业务系统可能出了问题。最近一项：",
-            *(line(item, request) for item, request in wrong[-1:]),
+            f"最近 {FAIL_STREAK} 项都没有成功，业务系统可能出了问题。"
+            + ("" if meta.get("brief") else "最近一项："),
+            *([] if meta.get("brief") else [line(item, request) for item, request in wrong[-1:]]),
         ]
         told = f"批量操作连续 {FAIL_STREAK} 项没有成功，已暂停，请在卡片上选择继续或停止。"
     minutes = int(PAUSE_TTL.total_seconds() // 60)
@@ -1504,12 +1546,13 @@ async def pause(
             "title": {"tag": "plain_text", "content": title},
             "subtitle": {
                 "tag": "plain_text",
-                "content": confirm._plain(f"{meta['system_name']} · {_title(meta)}"),
+                "content": _subtitle(meta),
             },
         },
         "body": {
             "elements": [
                 {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}},
+                *_on_page(meta),
                 _decide(int(meta["origin_task_id"]), locked.id, found["pending"]),
             ]
         },
@@ -1741,15 +1784,24 @@ async def finish(
         else ""
         for item, _ in rows
     }
-    url = await _csv_link(
-        session,
-        f"{meta['operation_id']}-结果.csv",
-        RESULT_HEADER,
-        [
-            [*_detail(item.seq, request), LABELS[item.status], item.status_code, briefs[item.seq]]
-            for item, request in rows
-        ],
-        expires_at=None,
+    url = (
+        None
+        if meta.get("brief")
+        else await _csv_link(
+            session,
+            f"{meta['operation_id']}-结果.csv",
+            RESULT_HEADER,
+            [
+                [
+                    *_detail(item.seq, request),
+                    LABELS[item.status],
+                    item.status_code,
+                    briefs[item.seq],
+                ]
+                for item, request in rows
+            ],
+            expires_at=None,
+        )
     )
     failed = [
         (item, request)
@@ -1783,13 +1835,14 @@ async def finish(
         lines.append(f"{_stopper(meta)}，剩下的没有执行。")
     if found["unknown"]:
         lines.append("结果未知的项可能已经生效，请先到业务系统核对，不要直接重做。")
-    for item, request in failed[:FAILURES_ON_CARD]:
+    shown = [] if meta.get("brief") else failed[:FAILURES_ON_CARD]
+    for item, request in shown:
         code = f"（{item.status_code}）" if item.status_code else ""
         lines.append(
             f"第 {item.seq} 项{_named(request)}：{LABELS[item.status]}{code} "
             + said(briefs[item.seq])
         )
-    if len(failed) > FAILURES_ON_CARD:
+    if len(failed) > len(shown) and shown:
         lines.append(f"…另有 {len(failed) - FAILURES_ON_CARD} 项没有成功，见结果下载")
     origin_id = int(meta["origin_task_id"])
     again: list[dict[str, Any]] = []
@@ -1822,13 +1875,14 @@ async def finish(
             },
             "subtitle": {
                 "tag": "plain_text",
-                "content": confirm._plain(f"{meta['system_name']} · {_title(meta)}"),
+                "content": _subtitle(meta),
             },
         },
         "body": {
             "elements": [
                 {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}},
                 *_link(url, "下载全部结果（CSV）"),
+                *_on_page(meta),
                 *(
                     [
                         {

@@ -34,6 +34,7 @@ const asked = vi.hoisted(() => ({
 }))
 vi.mock('@/api/workTasks', () => ({
   workTasks: {
+    writes: vi.fn().mockResolvedValue([]),
     list: vi.fn().mockResolvedValue({ items: [task, asked], counts: { todo: 2 }, needs_me: 2 }),
     get: vi.fn().mockResolvedValue({
       ...task,
