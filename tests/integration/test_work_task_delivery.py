@@ -298,6 +298,8 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         "preview_url": PREVIEW,
         "report_url": REPORT,
         "report_commit": "aaaaaaa",
+        # 没配只读令牌：卡上写明没能核对。
+        "migrations_unknown": True,
         "title": "Return intake",
         "head": "a" * 40,
         "base": "",

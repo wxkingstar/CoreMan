@@ -63,13 +63,19 @@ async def test_repo_gates_release_steps(cli, db_session):  # noqa: F811
         "--approver", "alice", "--as", "ops",
     )  # fmt: skip
     code, out, err = await cli(
-        *base, "--release", "sand=promote.yml,tag={tag},dry-run=false", "--release", "prod=prod.yml"
-    )
+        *base, "--release", "sand=promote.yml,tag={tag},dry-run=false",
+        "--release", "prod=prod.yml,migrate:run-migrations=true",
+    )  # fmt: skip
     assert code == 0, err
-    assert "sand（promote.yml） → prod（prod.yml）" in out
+    assert "sand（promote.yml） → prod（prod.yml，执行表结构改动：run-migrations=true）" in out
     steps = [
         {"env": "sand", "workflow": "promote.yml", "inputs": {"tag": "{tag}", "dry-run": "false"}},
-        {"env": "prod", "workflow": "prod.yml", "inputs": {}},
+        {
+            "env": "prod",
+            "workflow": "prod.yml",
+            "inputs": {},
+            "migrate_inputs": {"run-migrations": "true"},
+        },
     ]
     assert await db_session.scalar(select(RepoGate.releases)) == steps
     code, out, _ = await cli("repo-gates", "list", "--as", "ops")

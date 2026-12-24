@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import RepoGate, User, WorkTask
 from coreman.core.systems_catalog.service import Issuance
-from coreman.core.work_tasks import delivery, gate, live_check, merge_review, ship
+from coreman.core.work_tasks import delivery, gate, live_check, merge_review, ship, ship_scope
 from coreman.core.work_tasks.merge_review import Links, PullRequest
 
 # 一张卡上最多几项：合并卡一个 PR 一项，发布卡一个仓库一项。
@@ -157,6 +157,7 @@ async def _merges(
         if isinstance(one, BaseException) and not isinstance(one, ValueError):
             raise one
     refuse(names, [str(one) if isinstance(one, ValueError) else "" for one in got])
+    got = _held(got)
     on_card = [(one, found) for one, found in zip(got, gates, strict=True) if isinstance(one, dict)]
     into = {(ship.repo_of(card), card.get("into")) for card, _ in on_card}
     if len(into) > len({repo for repo, _ in into}):
@@ -167,6 +168,22 @@ async def _merges(
         [found for _, found in on_card],
         [f"{name}：{one}" for name, one in zip(names, got, strict=True) if isinstance(one, str)],
     )
+
+
+def _held(got: list[Any]) -> list[Any]:
+    """卡上这次先不发布的（见 `ship.hold_back`）；其中已经合并了的没有要他点的，不放上去。"""
+    cards = iter(ship.hold_back([one for one in got if isinstance(one, dict)]))
+    out: list[Any] = []
+    for one in got:
+        card = next(cards) if isinstance(one, dict) else one
+        if isinstance(card, dict) and card.get("merged") and (held := card.get("held")):
+            card = "PR 已经合并了，没放到卡上：" + (
+                f"等 {'、'.join(held['after'])} 发正式时一起发"
+                if held["why"] == "with"
+                else "卡上有表结构改动，发布另外用发布卡问"
+            )
+        out.append(card)
+    return out
 
 
 def _commits(prs: list[PullRequest | None]) -> str:
@@ -182,7 +199,7 @@ async def _merge(
         card = await merge_review.facts(ask)
         ship.attach_release(card, found)
         return card
-    card = merge_review.merged_facts(ask, merged)
+    card = await merge_review.merged_facts(ask, merged)
     ship.attach_release(card, found)
     release, done = card.get("release"), f"PR 已经合并了{_commits([merged])}"
     if release is None:
@@ -271,6 +288,24 @@ async def _releases(
     if len(lines) == len(asks):
         return {"skipped": "released" if live else "deployed", "next": "\n".join(lines)}
     on_card = [(ask, found) for ask, found, hit in zip(asks, gates, hits, strict=True) if not hit]
+    if after := [str(ask["repo"]) for ask, _ in on_card if ask.get("next_env")]:
+        # 同合并卡：别的仓库还在发前面的环境，一步就到正式环境的不跟着上线。
+        early = [ask for ask, _ in on_card if ask.get("last") and not ask.get("before")]
+        lines += [
+            f"{ask['repo']}：没放到卡上，它只有正式环境，等 {'、'.join(after)} 发正式时一起发"
+            for ask in early
+        ]
+        on_card = [(ask, found) for ask, found in on_card if ask not in early]
+    elif top is not None:
+        on = {ship.repo_of(ask) for ask, _ in on_card}
+        lines += [
+            f"{card['repo']}：之前先只合并了、等着一起发正式，这张卡没带上：要一起发的，"
+            f"取消这张，把它加进 more 排在最后（release_repo={card['repo_url']}、"
+            f"release_env={card['env']}）"
+            for card in await ship.waits(session, top)
+            if ship.repo_of(card) not in on
+        ]
+    await asyncio.gather(*(ship.note_broken(top, ask) for ask, _ in on_card))
     return RepoCard("release", [ask for ask, _ in on_card], [found for _, found in on_card], lines)
 
 
@@ -279,12 +314,14 @@ async def _releases(
 
 async def list_changes(
     session: AsyncSession,
+    top: WorkTask | None,
     card: RepoCard,
     person: User,
     bot_id: uuid.UUID | None,
     issuance: Issuance | None,
 ) -> str:
-    """在卡上列出这次会一起上线哪些别人的改动，他点同意前看得到；返回告诉调度员的一句。
+    """在卡上列出这次会一起上线哪些别人的改动、哪几个带表结构改动，他点同意前看得到；返回告诉调度员
+    的一句。
 
     发布卡每个仓库都列；合并卡只列合并完直接上线的（后面还有环境的，到发布卡上再列）。同一个仓库有
     几个 PR 的只列一次，写在第一个下面。
@@ -300,11 +337,19 @@ async def list_changes(
     plans = await ship.release_plans(session, list(going.values()), person, bot_id, issuance)
     notes = []
     for (repo, release), plan in zip(going.items(), plans, strict=True):
-        if plan is None:
-            continue
-        release["plan"] = _besides(plan, repo, card.cards) if merging else plan
+        held = ship.stopped(top, release)
+        if held.get("prs") and not ship_scope.listed(plan):
+            # 平台现在查不到，上次停下来就是因为这几个：照样写上，不然他还是没看过。
+            plan = {"prs": held["prs"], "count": len(held["prs"]), "incomplete": True}
+        if plan is not None:
+            release["plan"] = _besides(plan, repo, card.cards) if merging else plan
+        # 合并卡自己的 PR 带表结构改动的不会接着发布：这里只看一起上线的别人的。
+        mine = set() if merging or top is None else ship.own_prs(top, repo)
+        known = set(held.get("tables") or [])
+        await ship_scope.note_schema(release, release.get("plan"), mine, known)
         name = f"{release['repo']}：" if len(card.cards) > 1 else ""
-        notes.append(name + _note(release["plan"], merging))
+        said = [_note(release["plan"], merging) if plan is not None else "", _more(release)]
+        notes += [name + one for one in said if one]
     return "；".join(notes)
 
 
@@ -328,3 +373,21 @@ def _note(plan: dict[str, Any], merging: bool) -> str:
     if gone := plan.get("rolled_back_commits"):
         note += f"；会撤下线上已有的 {gone} 个提交（查不到对应的 PR），卡上已标明"
     return note
+
+
+def _more(release: dict[str, Any]) -> str:
+    """发布时要留意的，也告诉调度员：带表结构改动、主干构建没过。"""
+    said = []
+    if prs := (release.get("schema") or {}).get("prs"):
+        names = "、".join(f"#{pr['number']}" for pr in prs)
+        said.append(
+            f"卡上写明了 {names} 带表结构改动，"
+            + (
+                "他点同意后发布时一起执行"
+                if release.get("migrate")
+                else f"平台发布时不会执行：先派人在 {release['env']} 执行好，再请他点"
+            )
+        )
+    if broken := release.get("broken"):
+        said.append(f"卡上写明了{broken['note']}")
+    return "；".join(said)

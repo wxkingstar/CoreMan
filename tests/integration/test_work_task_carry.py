@@ -12,6 +12,7 @@ from coreman.core.db.models import RepoGate, WorkTask, WorkTaskEvent
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.work_tasks import (
     agent_tools,
+    cards,
     carry,
     delivery,
     flow,
@@ -19,6 +20,7 @@ from coreman.core.work_tasks import (
     merge_review,
     service,
     ship,
+    ship_scope,
 )
 from tests.fakes.github import HEAD, TAG
 from tests.integration.test_work_task_delivery import PR
@@ -58,11 +60,19 @@ SYNCED = {
 }
 CHANGED = {**SYNCED, f"main...{NEXT}": _compare([_patch("app/x.py", "+fix differently")])}
 # 合并主干时在同一个文件上解决了冲突：评审员要复审，人不用再看。
+BASES = "1" * 40, "2" * 40
 RESOLVED = {
     f"{HEAD}...{NEXT}": _compare([_patch("app/x.py", "+both")]),
-    f"main...{HEAD}": {**_compare([CODE]), "commits": [{"sha": HEAD, "parents": [{}]}]},
+    # 同步进来的主干也改了它。
+    "{}...{}".format(*BASES): _compare([_patch("app/x.py", "+main")]),
+    f"main...{HEAD}": {
+        **_compare([CODE]),
+        "merge_base_commit": {"sha": BASES[0]},
+        "commits": [{"sha": HEAD, "parents": [{}]}],
+    },
     f"main...{NEXT}": {
         **_compare([_patch("app/x.py", "+both")]),
+        "merge_base_commit": {"sha": BASES[1]},
         "commits": [{"sha": HEAD, "parents": [{}]}, {"sha": NEXT, "parents": [{}, {}]}],
     },
 }
@@ -153,7 +163,7 @@ async def test_conflict_resolved_is_merged_without_asking_again(
     assert await agent_tools._asked(db_session, case.row.id, lead=True) == 0
     history = case.row.delivery["history"]
     assert history[-1]["stage"] == "merge_approved" and history[-1]["approver"] == "bob"
-    assert "之后只同步了主干、解决了冲突" in history[-1]["note"] and history[-1]["head"] == NEXT
+    assert "解决了冲突（改到 app/x.py）" in history[-1]["note"] and history[-1]["head"] == NEXT
     assert history[-2]["stage"] == "accepted" and history[-2]["heads"] == {"o/r#7": NEXT}
 
     await case.tick()
@@ -161,6 +171,8 @@ async def test_conflict_resolved_is_merged_without_asking_again(
     case.github.finish(42)
     await case.tick(10)
     assert question.status == "done" and case.row.delivery["stage"] == "released"
+    # 他没看过解决冲突改了什么：结果里写明改到了哪几个文件。
+    assert "沿用上次的同意，之后解决冲突改到了 app/x.py" in await case.note()
 
 
 async def test_merge_only_stays_merge_only(db_session, monkeypatch: pytest.MonkeyPatch):
@@ -183,11 +195,15 @@ async def test_changed_code_needs_a_new_look(db_session, monkeypatch: pytest.Mon
     await _fake_github(monkeypatch, CHANGED)
     out, _ = await _again(case, REPORTED)
     assert out["error"] == "invalid_arguments" and "按当前提交复验" in out["message"]
-    assert "改了非测试文件（app/x.py）" in out["message"] and "/compare/" in out["message"]
+    assert "改了 app/x.py" in out["message"] and "/compare/" in out["message"]
 
     await _bind(case, NEXT)
     out, question = await _again(case, REPORTED)
     assert "skipped" not in out and question is not None and question.ask is not None
+    # 新卡上写明他上次同意之后变了哪几个文件。
+    assert question.ask["merge"]["changed"] == "改了 app/x.py"
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "**上次同意之后**：改了 app/x.py" in shown
 
 
 @pytest.mark.parametrize("why", ["recheck", "said no", "cancelled", "old", "removed", "used up"])
@@ -477,10 +493,16 @@ FULL = {"pr_url": PR, "head": HEAD, "base": "main"}
     ],
 )
 async def test_what_counts_as_the_same_merge(
-    monkeypatch: pytest.MonkeyPatch, before: dict[str, Any], after: dict[str, Any], since: str
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    since: str,
 ):
     await _fake_github(monkeypatch, SYNCED)
-    assert await carry._same_change(before, after) == since
+    given = carry.Given(1, "T-1-Q1", None, "ship_ok", before, [])  # type: ignore[arg-type]
+    row = WorkTask(delivery={"merges": MERGES})
+    assert await carry._same_change(db_session, row, given, dict(after)) == since
 
 
 MERGES = {"o/r": {"sha": "c" * 40, "pr_url": PR}}
@@ -517,41 +539,59 @@ PLAN_ONE, PLAN_TWO = _plan(1), _plan(1, 2)
         ([], {"tag": TAG, "merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, False),
     ],
 )
-def test_what_counts_as_the_same_release(
-    on_merge_card: list[str], before: dict[str, Any], after: dict[str, Any], same: bool
+async def test_what_counts_as_the_same_release(
+    db_session, on_merge_card: list[str], before: dict[str, Any], after: dict[str, Any], same: bool
 ):
     given = carry.Given(1, "T-1-Q1", None, "release_ok", before, on_merge_card)  # type: ignore[arg-type]
     row = WorkTask(delivery={"merges": MERGES})
-    assert carry._same_release(row, "o/r", given, after) is same
+    assert await carry._same_release(db_session, row, "o/r", given, dict(after)) is same
 
 
 @pytest.mark.parametrize(
     ("before", "after", "same"),
     [
-        (None, _plan(1), True),
-        ({"error": "超时"}, _plan(1), True),
+        (None, _plan(1), False),
+        ({"error": "超时"}, _plan(1), False),
         (_plan(1, 2), _plan(1, 2), True),
         (_plan(1, 2), _plan(2), True),
-        (_plan(1), _plan(1, 2), False),
-        (_plan(1), {"error": "超时"}, False),
-        (_plan(1), _plan(1, count=3), False),
-        # 看不出是哪个 PR 的提交也算；没列全的不能算没变多。
-        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234")), True),
-        (_plan(1), _plan(1, **_others("abc1234")), False),
-        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234", "def5678")), False),
-        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234", total=40)), False),
-        (_plan(1), _plan(1, incomplete=True), False),
+        # 多出来的是那件任务里只同意了合并的；没有任务记过的照样沿用，写进结果。
+        (_plan(2), _plan(1, 2), False),
+        (_plan(1), _plan(1, 2), True),
+        # 这次查不到、没列全的不拦，结果里写明没能核对。
+        (_plan(1), {"error": "超时"}, True),
+        (_plan(1), _plan(1, count=3), True),
+        (_plan(1), _plan(1, **_others("abc1234")), True),
         # 他同意之后线上又更新了，现在发会变成回滚。
         (_plan(1), _plan(rolled_back=[{"number": 2}], rolled_back_count=1), False),
         (None, _plan(rolled_back_commits=2), False),
     ],
 )
-def test_release_with_more_changes_needs_a_new_look(before, after, same: bool):
-    """一起上线的改动比他同意时多了、或这次查不到：重新请他看。"""
+async def test_release_with_more_changes_needs_a_new_look(db_session, before, after, same: bool):
+    """一起上线的改动比他同意时多了：和触发发布之前同一条规则。发到前面的环境的都沿用。"""
+    db_session.add(
+        WorkTask(
+            code="T-1",
+            title="t",
+            goal_kind="development",
+            status="in_progress",
+            delivery={
+                "history": [
+                    {"stage": "accepted", "heads": {"o/r#1": HEAD}},
+                    {"stage": "merged", "url": "https://github.com/o/r/pull/1"},
+                ]
+            },
+        )
+    )
+    await db_session.flush()
     old = {"tag": TAG, "plan": before}
-    given = carry.Given(1, "T-1-Q1", None, "release_ok", old, "")  # type: ignore[arg-type]
+    given = carry.Given(1, "T-1-Q1", None, "release_ok", old, [])  # type: ignore[arg-type]
     row = WorkTask(delivery={})
-    assert carry._same_release(row, "o/r", given, {"tag": TAG, "plan": after}) is same
+    for last in (True, False):
+        card = {"tag": TAG, "plan": after, "last": last}
+        kept = await carry._same_release(db_session, row, "o/r", given, card)
+        assert kept is (same or (not last and not ship.rolls_back(after)))
+        # 沿用的，之后拿去比的是他那次看过的，多带的才写得进结果。
+        assert not kept or card["seen"] == ship_scope.seen(before)
 
 
 # ---- 验收 ----

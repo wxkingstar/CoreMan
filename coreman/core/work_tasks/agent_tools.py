@@ -370,10 +370,13 @@ DESCRIPTIONS = {
         f"{merge_review.LIGHT_FILES_MAX} 个文件或碰了迁移、依赖、CI 与部署、鉴权、配置就拒绝，"
         "合格的卡上直接展示 diff，他点同意同时算需求方验收；他选「改走完整流程」就按完整流程走。"
         "问发布时填 release_repo（GitHub 仓库链接）、release_env（要发的环境）、可选 release_tag"
-        "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」）。"
+        "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」，发到登记的最后一个环境是"
+        "「同意上线（正式环境）」）。"
         "人点同意后平台以他的身份去合并、发布，做完把结果和接下来做什么交回你。仓库登记了"
         "发布步骤的：合并卡点一次同意，就从合并做到发完第一个环境（等构建、跟发布、核对线上"
-        "版本都由平台做）；后面每个环境再问一次，release_env 填登记的环境名，不填 release_tag。"
+        "版本都由平台做）；PR 带表结构改动的只合并，发布另外问；一张卡里有的仓库后面还有环境、"
+        "有的一步就到正式环境的，后者先只合并，发正式时再一起问。"
+        "后面每个环境再问一次，release_env 填登记的环境名，不填 release_tag。"
         "线上出了问题要退回旧版本时，用 release_tag 写要退回的那个版本：不是那里现在跑着的就发卡，"
         "每次都请他重新点。"
         f"几个 PR 一起问合并（几个仓库的，或同一个仓库的几个修复）、几个仓库一起问发布的，"
@@ -384,8 +387,9 @@ DESCRIPTIONS = {
         "有一个没成就停下交回你，处理好照原样重新问。"
         "放行人不一样、放不到一张卡里的，平台会告诉你怎么分开问。"
         "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段；"
-        "他三天内同意过、之后没有要他再看的变化（合并：只同步主干、解决冲突、改测试和文档；"
-        "发布：还是同一个版本），也不发卡，平台沿用那次同意接着做。都返回 skipped 和下一步"
+        "他三天内同意过、之后没有要他再看的变化（合并：只同步主干、只在冲突的文件里解决冲突、"
+        "改测试和文档；发布：还是同一个版本，也没多带要他先看过的改动），也不发卡，"
+        "平台沿用那次同意接着做。都返回 skipped 和下一步"
         "（照 next 做）；几个里只有一部分不用问的，其余的照常发卡，left_out 写明哪些没放上去。"
         "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
@@ -1517,7 +1521,9 @@ async def ask_human(
         await _check_room(session, row, person=True, counted=not uncounted)
     # 他看的就是这几个 PR 现在这一版：点了通过，验收算在这些提交上。
     seen = await _to_accept(session, row, args.get("prs")) if accepting else {}
-    changes = await repo_card.list_changes(session, card, person, me.id, issuance) if card else ""
+    changes = (
+        await repo_card.list_changes(session, top, card, person, me.id, issuance) if card else ""
+    )
     # 写进问题里的样子：{"merge": …} 或 {"release": …}。
     asking = {card.action: merge_review.together(card.cards)} if card else {}
     child = _child(
@@ -1543,7 +1549,7 @@ async def ask_human(
         child.ask["options"] = (
             ship.merge_options(asking["merge"])
             if card.action == "merge"
-            else [dict(ship.RELEASE_APPROVE)]
+            else ship.release_options(asking["release"])
         )
         child.ask.update(asking)
     elif accepting:
@@ -1573,12 +1579,12 @@ async def ask_human(
     if not notice:
         child.ask["options"].append(dict(FORWARD))
     left_out = {"left_out": "\n".join(card.left_out)} if card and card.left_out else {}
-    if (
-        card
-        and top is not None
-        and args.get("recheck") is not True
-        and (given := await carry.find(session, top, child.ask))
-    ):
+    given = None
+    if card and top is not None and args.get("recheck") is not True:
+        # 沿用不了的，卡上写明上次同意之后变了什么（`changed`）。
+        given, asking = await carry.find(session, top, child.ask)
+        child.ask = {**child.ask, **asking}
+    if given is not None and top is not None:
         # 他同意过、之后没有要他再看的变化：不发卡，平台接着做。
         add_event(
             session,
