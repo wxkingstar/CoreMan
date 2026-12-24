@@ -1100,6 +1100,23 @@ async def test_pausing_the_goal_stops_the_platform_too(db_session, monkeypatch: 
     assert question.status == "done" and case.row.delivery["stage"] == "released"
 
 
+async def test_github_news_does_not_let_a_paused_merge_through(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """点了同意、接着暂停：来了 GitHub 动静也还是暂停，平台不合并、不触发发布。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await _pause(case, True)
+    news = {"at": case.at.isoformat(), "note": f"PR {PR} 现在和默认分支冲突了"}
+    case.row.delivery = {**(case.row.delivery or {}), "github_wake": [news]}
+    await case.db.commit()
+
+    await github_hooks.tick(case.db, case.at, github_hooks.Config())
+    await case.db.commit()
+    await case.tick()
+    assert case.github.writes == [] and "任务暂停了" in question.waiting_on["human_text"]
+
+
 async def test_second_card_for_the_same_release_is_not_done_twice(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
