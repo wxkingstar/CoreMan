@@ -98,6 +98,76 @@ func SanitizeEnvVarsInLog(body string) string {
 	return out.String()
 }
 
+// SanitizeProviderConfigInLog redacts the secrets carried in a turn's
+// provider_config object before a request body reaches the log. Only api_key
+// and extra_headers are secret; the rest (protocol, model_id, ...) stays
+// useful for debugging. If the object cannot be parsed it is replaced whole so
+// a malformed body can never leak a key.
+func SanitizeProviderConfigInLog(body string) string {
+	const key = `"provider_config"`
+	var out strings.Builder
+	rest := body
+	for {
+		idx := strings.Index(rest, key)
+		if idx < 0 {
+			break
+		}
+		j := idx + len(key)
+		for j < len(rest) && isJSONSpace(rest[j]) {
+			j++
+		}
+		if j >= len(rest) || rest[j] != ':' {
+			out.WriteString(rest[:idx+len(key)])
+			rest = rest[idx+len(key):]
+			continue
+		}
+		j++
+		for j < len(rest) && isJSONSpace(rest[j]) {
+			j++
+		}
+		if j >= len(rest) || rest[j] != '{' {
+			out.WriteString(rest[:idx+len(key)])
+			rest = rest[idx+len(key):]
+			continue
+		}
+		end := scanJSONObjectEnd(rest, j)
+		out.WriteString(rest[:idx])
+		out.WriteString(key)
+		out.WriteString(":")
+		out.WriteString(sanitizeProviderConfigObject(rest[j:end]))
+		rest = rest[end:]
+	}
+	if out.Len() == 0 {
+		return body
+	}
+	out.WriteString(rest)
+	return out.String()
+}
+
+func sanitizeProviderConfigObject(raw string) string {
+	const fallback = `{"api_key":"[REDACTED]","extra_headers":"[REDACTED]"}`
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		return fallback
+	}
+	redacted := false
+	for key := range fields {
+		switch strings.ToLower(key) {
+		case "api_key", "apikey", "extra_headers", "extraheaders":
+			fields[key] = json.RawMessage(`"[REDACTED]"`)
+			redacted = true
+		}
+	}
+	if !redacted {
+		return raw
+	}
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return fallback
+	}
+	return string(data)
+}
+
 func isJSONSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }

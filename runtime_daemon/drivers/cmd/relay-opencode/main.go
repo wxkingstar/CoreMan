@@ -95,6 +95,15 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
+	if req.ProviderConfig != nil {
+		cleanup, err := setupOpencodeProvider(&req)
+		if err != nil {
+			openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		defer cleanup()
+	}
+
 	model := req.Model
 	if model == "" {
 		model = defaultModel
@@ -127,7 +136,9 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ensureSeatCredential()
+	if req.ProviderConfig == nil {
+		ensureSeatCredential()
+	}
 	bound := bindings.Get(req.SessionID)
 	if bound != "" {
 		importCarried(filepath.Join(sessionStore.AbsDir(), req.SessionID), req.WorkingDir, bound)
@@ -277,6 +288,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"system_mcp_v1":           true,
 			"resume_fallback_v1":      true,
 			"session_fork_v1":         true,
+			// Per-turn external provider_config via the loopback proxy.
+			"custom_provider_v1": true,
 		},
 	})
 }

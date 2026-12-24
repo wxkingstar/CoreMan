@@ -108,6 +108,7 @@ DRIVER_CAPABILITIES = {
         "system_mcp_v1",
         "session_fork_v1",
         "tool_trace_v1",
+        "custom_provider_v1",
     ),
     "codex": (
         "feishu_personal_tools_v1",
@@ -119,6 +120,7 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "custom_provider_v1",
     ),
     "opencode": (
         "feishu_personal_tools_v1",
@@ -130,6 +132,7 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "custom_provider_v1",
     ),
     "antigravity": (
         "feishu_personal_tools_v1",
@@ -209,6 +212,23 @@ def redact_proxy_url(url: str) -> str:
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[1]
     return scheme + sep + netloc + slash + path
+
+
+def redact_provider_config(data: dict) -> dict:
+    """A log-safe copy of a chat request: provider_config secrets are masked.
+
+    The daemon only forwards provider_config to the Go driver (never logs request
+    bodies), but any future diagnostic log must go through this helper so a real
+    API key or custom auth header can never reach the node log.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("provider_config"), dict):
+        return data
+    config = dict(data["provider_config"])
+    if "api_key" in config:
+        config["api_key"] = "[REDACTED]"
+    if "extra_headers" in config:
+        config["extra_headers"] = "[REDACTED]"
+    return {**data, "provider_config": config}
 
 
 # 运行时控制类环境变量黑名单，与 coreman/core/bots/env_policy.py 逐项一致（守护进程是独立包，
@@ -1590,6 +1610,10 @@ class Daemon:
         log_path = self.data_dir / (provider + ".log")
         rotate_copytruncate(log_path)
         env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
+        if self.trust_file:
+            # The Go loopback provider proxy and CLI children inherit the
+            # node's merged trust chain (system roots + private ca_file).
+            env["SSL_CERT_FILE"] = str(self.trust_file)
         # The driver appends to this file for its whole life. A pipe would kill it with
         # SIGPIPE before it reaps its CLI process groups if the daemon died first, so the
         # rotator copy-truncates the O_APPEND file on a timer instead.
@@ -1876,6 +1900,11 @@ class Daemon:
         if len(raw) > 64 * 1024 * 1024:
             raise ValueError("请求过大")
         data = json.loads(raw) if raw else {}
+        if data.get("provider_config") is not None:
+            if path != "/v1/chat/completions" or not isinstance(data["provider_config"], dict):
+                raise ValueError("provider_config 无效")
+            if provider == "antigravity":
+                raise ValueError("该实例不支持自定义模型供应商")
         if self.assistant_only:
             refused = assistant_only_refusal(
                 method, path, data, Path(self.config["workspace_root"])
