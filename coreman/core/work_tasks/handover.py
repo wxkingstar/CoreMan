@@ -333,3 +333,27 @@ async def tell_holder(
             **reach.mark([parent], parent.assignee_user_id),
         },
     )
+
+
+async def tell_news(
+    session: AsyncSession, row: WorkTask, said: str, key: str, base_url: str
+) -> None:
+    """由人负责的事上出了要有人处理的情况，没有 AI 员工可叫：私聊告诉他。同一个 `key` 只说一次。"""
+    if not base_url or row.assignee_bot_id is not None or row.assignee_user_id is None:
+        return
+    bot = await cards.sender(session, row, to=row.assignee_user_id)
+    pid = await feishu_user_id(session, row.assignee_user_id)
+    if bot is None or not pid:
+        return
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{row.id}:news:{key}",
+        target={"user_id": pid},
+        payload={
+            "card": cards.result_card(row, said, base_url),
+            **reach.mark([row], row.assignee_user_id),
+        },
+    )

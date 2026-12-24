@@ -1125,8 +1125,10 @@ async def answer(
         who += f"（代{name_of(await session.get(User, asked))}答）" if asked else "（代答）"
     line = f"{who}：{label}" + (f"，{text}" if text else "")
     kind = ask["kind"]
-    if holds(row) and (row.waiting_on or {}).get("kind") == "paused":
+    paused = row.status == "waiting" and (row.waiting_on or {}).get("kind") == "paused"
+    if paused and (holds(row) or (row.assignee_bot_id is None and option != DONE)):
         # 暂停中不推进，回答不生效：问题留着、写明怎么办。换一个新编号，卡片重画。
+        # 由人负责的那件一样，别的回答会改掉状态、等于解除了暂停；他说做完了的照常收尾。
         row.ask = {
             **ask,
             "id": uuid.uuid4().hex,

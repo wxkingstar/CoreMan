@@ -10,14 +10,27 @@ from coreman.core.work_tasks import execute, github_hooks, progress, service, sh
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 
-async def resume(session: AsyncSession, row: WorkTask, user: User, bot: Bot, *, where: str) -> None:
-    """清掉暂停、排一轮让执行员工接着做，暂停期间 GitHub 上的动静一起交给它。
+async def pause_held(session: AsyncSession, row: WorkTask, user: User, reason: str) -> None:
+    """整件事由人负责、下面还有 AI 员工在做或平台在合并发布的：停下的是下面那些。他手上的卡不动，
+    原来的状态记着，继续时还原。"""
+    row.waiting_on = {
+        "kind": "paused",
+        "human_text": f"{name_of(user)}暂停了",
+        "held": {"status": row.status, "waiting_on": row.waiting_on},
+    }
+    row.status = "waiting"
+    add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="human",
+        actor_id=str(user.id),
+        human_text=f"{name_of(user)}在群里叫调度员暂停了这件事",
+        detail={"paused": True, "reason": reason},
+    )
 
-    调用方已锁住这一行，核对过它暂停着、这个人能管。`where` 是在哪点的，写给员工看。
-    排不上时抛 `WorkTaskError`，任务照旧暂停。
-    """
-    paused, before = row.waiting_on, row.delivery
-    row.waiting_on = None
+
+def _goes_on(session: AsyncSession, row: WorkTask, user: User) -> None:
     add_event(
         session,
         row,
@@ -27,6 +40,24 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, bot: Bot, *, 
         human_text=f"{name_of(user)}让这件事继续推进",
         detail={"paused": False},
     )
+
+
+def resume_held(session: AsyncSession, row: WorkTask, user: User) -> None:
+    """由人负责的那件继续（见 `pause_held`）：没有员工要叫醒，平台自己接着做下面的。"""
+    was = (row.waiting_on or {}).get("held") or {}
+    row.status, row.waiting_on = was.get("status") or "in_progress", was.get("waiting_on")
+    _goes_on(session, row, user)
+
+
+async def resume(session: AsyncSession, row: WorkTask, user: User, bot: Bot, *, where: str) -> None:
+    """清掉暂停、排一轮让执行员工接着做，暂停期间 GitHub 上的动静一起交给它。
+
+    调用方已锁住这一行，核对过它暂停着、这个人能管。`where` 是在哪点的，写给员工看。
+    排不上时抛 `WorkTaskError`，任务照旧暂停。
+    """
+    paused, before = row.waiting_on, row.delivery
+    row.waiting_on = None
+    _goes_on(session, row, user)
     if service.holds(row):
         # 暂停前在等人批准：那张卡仍有效，接着等他，点了才交回员工，暂停期间 GitHub 上的
         # 动静也到那时一起交。

@@ -191,7 +191,6 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         and service.can_manage(row, viewer),
         # 人暂停了：能管这件事的人在任务页上也能点「继续推进」（见 execute.drive_start）。
         "can_resume": viewer is not None
-        and row.assignee_bot_id is not None
         and progress.is_paused(row)
         and service.can_manage(row, viewer),
         "related_codes": list(row.related_codes or []),

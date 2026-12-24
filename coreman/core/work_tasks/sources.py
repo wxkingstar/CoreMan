@@ -469,27 +469,32 @@ async def tick(session: AsyncSession, now: datetime, cipher: Cipher, base_url: s
         )
     )
     bots: dict[uuid.UUID, Bot | None] = {}
+    probed: list[tuple[WorkTaskMessage, WorkTask, Probe | None]] = []
+    # 先全部读完再动库：读飞书慢，攥着锁等会让人点按钮、员工调工具都卡住。
     for row, root in due:
         if row.bot_id not in bots:
             bots[row.bot_id] = await session.get(Bot, row.bot_id)
         bot = bots[row.bot_id]
-        if bot is None or bot.platform != "feishu":
-            row.checked_at = now
-            continue
-        seen = await probe(bot, cipher, row.message_id)
+        seen = None
+        if bot is not None and bot.platform == "feishu":
+            seen = await probe(bot, cipher, row.message_id)
+        probed.append((row, root, seen))
+    for row, root, seen in probed:
         row.checked_at = now
         if seen is None:
             continue
+        gone = seen.deleted
+        if not gone:
+            row.alive_at = now
+            if not (seen.updated and substantively_changed(row.content, seen)):
+                continue
         # 去飞书读的时候人可能点了暂停、取消：锁住重读，别拿之前读到的状态盖掉。
         await session.refresh(root, with_for_update=True)
-        if seen.deleted:
+        if gone:
             await recalled(session, root, row, now, base_url)
-            changed += 1
         else:
-            row.alive_at = now
-            if seen.updated and substantively_changed(row.content, seen):
-                await edited(session, root, row, seen.text, base_url)
-                changed += 1
+            await edited(session, root, row, seen.text, base_url)
+        changed += 1
     waiting = list(
         await session.execute(
             select(WorkTaskMessage, WorkTask)

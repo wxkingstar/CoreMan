@@ -300,9 +300,10 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
     开不了工时抛 `WorkTaskError`（例如他没私聊过这位员工、结果没处回报），任务原样不动。
     """
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
-    if bot is None:
+    paused = progress.is_paused(row)
+    if bot is None and not (paused and row.assignee_bot_id is None):
         raise WorkTaskError(409, f"{row.code} 没有派给 AI 员工")
-    if progress.is_paused(row):
+    if paused:
         # control 引用本模块。
         from coreman.core.work_tasks import control
 
@@ -310,8 +311,12 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
             raise WorkTaskError(
                 403, f"{row.code} 暂停着，只有发起人、代表人、验收人或管理员能让它继续"
             )
-        await control.resume(session, row, user, bot, where="任务页")
+        if bot is None:
+            control.resume_held(session, row, user)
+        else:
+            await control.resume(session, row, user, bot, where="任务页")
         return
+    assert bot is not None
     refusal = service.start_refusal(row, user, bot)
     if refusal is not None:
         raise WorkTaskError(403, refusal)
@@ -671,6 +676,8 @@ async def _hand_back(
     if github_hooks.kept(row):
         # 暂停过、继续后一直在等他答复：暂停期间 GitHub 上的动静和这一轮一起交。
         note += github_hooks.take_wakes(row)
+    elif trying:
+        note += github_hooks.take_wakes(row, "由人负责期间")
     try:
         async with session.begin_nested():
             await start(

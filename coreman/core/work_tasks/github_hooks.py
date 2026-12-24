@@ -14,6 +14,7 @@
 - 发布 workflow 跑完（名字按 GITHUB_DEPLOY_WORKFLOWS 认环境）：记发布结果，叫牵头的员工。
 
 人暂停了的事照常记，不叫牵头的员工：要说的话攒着，和继续的那一轮一起交给它（见 `take_wakes`）。
+整件事转交给人负责的一样攒着，交回 AI 员工时一起交；PR 冲突了要有人处理，另外私聊告诉他。
 认不出的仓库、PR 一律忽略。查 PR 状态、检查明细、失败原因要 `WORK_TASK_GITHUB_TOKEN`；没配时
 只用事件本身的内容（冲突检查不做）。
 """
@@ -44,6 +45,7 @@ from coreman.core.work_tasks import (
     delivery,
     execute,
     flow,
+    handover,
     merge_review,
     patrol,
     pr_watch,
@@ -331,13 +333,21 @@ def _queue(root: WorkTask, now: datetime, note: str) -> None:
         *(data.get("github_wake") or []),
         {"at": now.isoformat(), "note": clip(note, 1000)},
     ]
-    # 冲突只说一次，暂停又可能很久：暂停期间的都留着。
-    data["github_wake"] = wakes if progress.is_paused(root) else wakes[-WAKES_MAX:]
+    # 冲突只说一次，暂停、由人负责又可能很久：这期间的都留着。
+    data["github_wake"] = wakes if _saves(root) else wakes[-WAKES_MAX:]
     root.delivery = data
 
 
-def take_wakes(root: WorkTask) -> str:
-    """暂停之后继续：取走攒着的话，返回接在继续那一轮的说明后面的一段，不再单独叫一轮。
+def _saves(root: WorkTask) -> bool:
+    """这时说了也没有 AI 员工听：人暂停着，由人负责着，或刚交回它、还没开工。话都留着。"""
+    return progress.is_paused(root) or (
+        root.status in WORK_TASK_OPEN and (root.assignee_bot_id is None or root.status == "todo")
+    )
+
+
+def take_wakes(root: WorkTask, during: str = "暂停期间") -> str:
+    """暂停之后继续、由人负责的交回 AI 员工：取走攒着的话，返回接在那一轮的说明后面的一段，不再
+    单独叫一轮。
 
     没有攒着的返回空串。调用方已锁住这一行；那一轮没排成的，要把 `delivery` 改回去。
     """
@@ -347,7 +357,7 @@ def take_wakes(root: WorkTask) -> str:
         return ""
     root.delivery = data
     notes = "\n\n".join(str(wake.get("note") or "") for wake in wakes)
-    return f"\n\n暂停期间 GitHub 上有这些动静（按先后，可能又变了，先看现在的状态）：\n\n{notes}"
+    return f"\n\n{during} GitHub 上有这些动静（按先后，可能又变了，先看现在的状态）：\n\n{notes}"
 
 
 def keep_wakes(root: WorkTask) -> None:
@@ -1116,7 +1126,7 @@ async def _events(
 
 
 async def _mergeable(
-    session: AsyncSession, now: datetime, cfg: Config, client: httpx.AsyncClient
+    session: AsyncSession, now: datetime, cfg: Config, client: httpx.AsyncClient, base_url: str
 ) -> int:
     if not cfg.token:
         return 0
@@ -1184,6 +1194,9 @@ async def _mergeable(
                 "把默认分支合进来、解决冲突并重新验证，再问合并。"
                 "PR 没有新提交之前不再提醒这个冲突。",
             )
+            if not progress.is_paused(row):
+                said = f"PR {url} 和默认分支冲突了，要先解决冲突才能合并"
+                await handover.tell_news(session, row, said, f"conflict:{key}:{head}", base_url)
             found += 1
             continue
         if pr.get("mergeable") and key in told:
@@ -1205,8 +1218,8 @@ async def _lead_wakes(session: AsyncSession) -> int:
     )
     woke = 0
     for row in rows:
-        if progress.is_paused(row) or (holds(row) and kept(row)):
-            # 人暂停了，或继续后还在等人批准：话留着，和之后那一轮一起交。
+        if _saves(row) or (holds(row) and kept(row)):
+            # 人暂停了、在人手上，或继续后还在等人批准：话留着，和之后那一轮一起交。
             continue
         data = dict(row.delivery or {})
         notes = [str(n.get("note") or "") for n in data.get("github_wake") or []]
@@ -1226,13 +1239,14 @@ async def tick(
     now: datetime,
     cfg: Config,
     http: httpx.AsyncClient | None = None,
+    base_url: str = "",
 ) -> int:
     """处理新收到的事件、检查等 CI 的任务、冲突检查、叫醒牵头员工。返回叫醒和记下的件数。"""
     client = http or httpx.AsyncClient(timeout=TIMEOUT)
     try:
         await _events(session, now, cfg, client)
         count = await _ci_waits(session, now, cfg, client)
-        count += await _mergeable(session, now, cfg, client)
+        count += await _mergeable(session, now, cfg, client, base_url)
         count += await _lead_wakes(session)
     finally:
         if http is None:

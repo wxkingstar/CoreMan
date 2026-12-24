@@ -28,6 +28,7 @@ from coreman.core.work_tasks import (
     due,
     execute,
     flow,
+    handover,
     patrol,
     progress,
     service,
@@ -572,6 +573,51 @@ async def test_a_pause_while_reading_the_source_message_is_kept(
     assert await _turns(db_session, row) == []
 
 
+@pytest.mark.parametrize("first", ["alive", "recalled", "edited"])
+async def test_reading_the_source_messages_does_not_hold_the_task(
+    db_session, db_engine, monkeypatch: pytest.MonkeyPatch, first: str
+):
+    """逐条去飞书核对时不攥着整件事的锁：读第二条的时候，人点的暂停照样写得进去。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _finish_runs(db_session, row)
+    row.status, row.waiting_on = "in_progress", None
+    await _recalled(db_session, row, lead, "alive")
+    db_session.add(
+        WorkTaskMessage(
+            work_task_id=row.id,
+            bot_id=lead.id,
+            chat_id="oc-1",
+            message_id="om_second",
+            content="再加一列",
+            alive_at=utcnow(),
+            state="alive",
+        )
+    )
+    await db_session.commit()
+    row_id = row.id
+    read: list[str] = []
+
+    async def probe(bot: Any, cipher: Any, message_id: str) -> sources.Probe:
+        async with make_session_factory(db_engine)() as other:
+            free = select(WorkTask.id).where(WorkTask.id == row_id).with_for_update(nowait=True)
+            assert await other.scalar(free) == row_id
+        read.append(message_id)
+        if len(read) == 1 and first == "recalled":
+            return sources.Probe(True, False, "")
+        if len(read) == 1 and first == "edited":
+            return sources.Probe(False, True, "导出删掉两列")
+        return sources.Probe(False, False, "")
+
+    monkeypatch.setattr(sources, "probe", probe)
+    assert await sources.tick(db_session, utcnow(), None, BASE) == int(first != "alive")
+    assert len(read) == 2
+    if first == "alive":
+        # 没撤回、没改过的不用锁整件事。
+        async with make_session_factory(db_engine)() as other:
+            free = select(WorkTask.id).where(WorkTask.id == row_id).with_for_update(nowait=True)
+            assert await other.scalar(free) == row_id
+
+
 async def test_reassigning_does_not_let_the_platform_ship_a_paused_goal(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -724,13 +770,74 @@ async def test_pausing_by_words_without_a_card_says_nothing_about_one(
 
 
 async def test_work_in_a_persons_hands_is_not_paused(db_session, monkeypatch: pytest.MonkeyPatch):
-    """事情在人手上：没有员工可停，停了也没有「继续推进」可点，照实说。"""
+    """事情在人手上、下面也没有员工在做：没有可停的，照实说。"""
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     await service.assign(db_session, row, alice, service.Assignee("human", bob.id))
     await db_session.commit()
     line = await _stop(db_session, row, alice, "pause")
     assert "在人手上" in line and "已暂停" not in line
     assert not progress.is_paused(row)
+
+
+async def _in_his_hands(case: Case) -> WorkTask:
+    """点过同意、平台正在做的合并留着继续，整件事转给了 bob。返回那张合并卡。"""
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    to = service.Assignee("human", case.bob.id)
+    await handover.hand_over(
+        case.db, case.row, case.alice, to, mode="whole", children="keep", base_url=BASE
+    )
+    await case.db.commit()
+    return question
+
+
+@pytest.mark.parametrize("where", ["card", "page"])
+async def test_pausing_what_a_person_holds_stops_the_shipping_below(
+    db_session, monkeypatch: pytest.MonkeyPatch, where: str
+):
+    """整件事在人手上，平台还在合并、发布：叫暂停就真的停下，继续之后接着做，他手上的卡原样还在。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await _in_his_hands(case)
+    row = case.row
+    if where == "page":
+        row.status = "todo"
+    before = (row.status, row.waiting_on, dict(row.ask))
+    line = await _stop(db_session, row, case.alice, "pause")
+    assert "已暂停" in line and "不合并、不发布" in line and progress.is_paused(row)
+    case.github.pushes = [_push()]
+    await case.tick()
+    assert not case.github.pr["merged"] and ship.progress.shipping(question)
+    # 他在自己的卡上写别的，不会顺带解除暂停。
+    await service.answer(
+        db_session, row, case.bob, ask_id=row.ask["id"], option="decline", text="不归我管"
+    )
+    await db_session.commit()
+    assert progress.is_paused(row) and "继续推进" in row.ask["noted"]
+    assert view.task_out(row, {}, case.alice)["can_resume"] is True
+    if where == "card":
+        shown = await progress.render(db_session, row, BASE)
+        assert "继续推进" in str(shown.card)
+        out = await _click(db_session, case.lead, CIPHER, row, "alice", "resume")
+        assert out == "work_task_resumed"
+    else:
+        await execute.drive_start(db_session, row, case.alice)
+        await db_session.commit()
+    assert (row.status, row.waiting_on) == before[:2] and row.ask["kind"] == before[2]["kind"]
+    assert row.assignee_user_id == case.bob.id and await _turns(db_session, row) == []
+    await case.tick(20)
+    assert case.github.pr["merged"]
+
+
+async def test_he_can_still_finish_what_is_paused(db_session, monkeypatch: pytest.MonkeyPatch):
+    case = await _case(db_session, monkeypatch, [SAND])
+    await _in_his_hands(case)
+    row = case.row
+    # 进展卡上没有给他手上的事画「暂停」；旧卡上点了也不认。
+    out = await _click(db_session, case.lead, CIPHER, row, "alice", "pause")
+    assert out == "not_allowed" and not progress.is_paused(row)
+    await _stop(db_session, row, case.alice, "pause")
+    await service.answer(db_session, row, case.bob, ask_id=row.ask["id"], option="done")
+    await db_session.commit()
+    assert row.status in ("done", "review")
 
 
 async def test_terminating_says_what_already_shipped(db_session, monkeypatch: pytest.MonkeyPatch):

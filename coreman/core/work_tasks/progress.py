@@ -596,7 +596,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     if paused:
         note = await pause_note(session, root)
         elements.append({"tag": "markdown", "content": f"**已暂停**：{note}"})
-    if root.status in ("todo", "in_progress", "waiting") and root.assignee_bot_id is not None:
+    # 由人负责的那件没有「暂停」（他自己在做），叫调度员暂停过的要能在这里继续。
+    if root.status in ("todo", "in_progress", "waiting") and (root.assignee_bot_id or paused):
         verb, label = ("resume", "继续推进") if paused else ("pause", "暂停")
         elements.append(
             {

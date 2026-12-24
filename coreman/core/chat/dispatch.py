@@ -1382,7 +1382,7 @@ async def stop(
     的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。
     """
     from coreman.core.chat import background_runs
-    from coreman.core.work_tasks import progress, ship
+    from coreman.core.work_tasks import cascade, control, progress, ship
     from coreman.core.work_tasks.service import add_event
     from coreman.core.work_tasks.service import now as task_now
 
@@ -1400,8 +1400,16 @@ async def stop(
             await progress.refresh(session, row, base_url=base_url)
         return f"{link} 已经暂停了，要接着做请在进展卡或任务页上点「继续推进」"
     if mode == "pause" and row.assignee_bot_id is None:
-        # 停了也没有「继续推进」可点：那个按钮是叫 AI 员工接着做的。
-        return f"{link} 现在在人手上，没有 AI 员工在做，不用暂停；不做了可以说终止"
+        # 他自己在做的不归平台停；下面留着继续的 AI 员工、点过同意的合并发布要停得下来。
+        below = await cascade.open_descendants(session, row)
+        if not any(progress.shipping(c) or c.assignee_bot_id for c in below):
+            return f"{link} 现在在人手上，没有 AI 员工在做，不用暂停；不做了可以说终止"
+        await control.pause_held(session, row, user, reason)
+        await progress.refresh(session, row, base_url=base_url)
+        return (
+            f"{link} 已暂停：{await progress.pause_note(session, row)}。"
+            "这件事在人手上，他自己做的不受影响；要接着做请在进展卡或任务页上点「继续推进」"
+        )
     rows = [row]
     if mode == "cancel":
         rows += list(
