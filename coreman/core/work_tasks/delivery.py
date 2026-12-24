@@ -124,10 +124,10 @@ def accepted(root: WorkTask) -> bool:
     return any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or [])
 
 
-def _covered(root: WorkTask, pr_url: str) -> tuple[dict[str, Any], str] | None:
-    """管到这个 PR 的最近一次需求方验收（或免验收），和验收时它的提交（空 = 当时没读到）。"""
+def _passes(root: WorkTask, pr_url: str) -> list[tuple[dict[str, Any], str]]:
+    """管到这个 PR 的需求方验收（或免验收）和验收时它的提交（空 = 当时没读到），最近的在前。"""
     key, opened = merge_review.pr_key(pr_url), ""
-    found = None
+    found: list[tuple[dict[str, Any], str]] = []
     for entry in (root.delivery or {}).get("history") or []:
         if entry.get("stage") == "pr_open":
             opened = merge_review.pr_key(str(entry.get("url") or ""))
@@ -139,12 +139,20 @@ def _covered(root: WorkTask, pr_url: str) -> tuple[dict[str, Any], str] | None:
             head = str(entry.get("head") or "")
             heads = {(opened if head else "") or key: head}
         if key in heads:
-            found = entry, str(heads[key] or "")
+            found.insert(0, (entry, str(heads[key] or "")))
     return found
 
 
 def _same_commit(before: str, head: str) -> bool:
     return head.startswith(before) or before.startswith(head)
+
+
+def _covered(root: WorkTask, pr_url: str, head: str) -> tuple[dict[str, Any], str] | None:
+    """这个 PR 的提交 `head` 按哪次验收算：验的正是它的那一次，没有就是最近的一次。他手上有新旧两张
+    卡、后点旧的那张时，最近的一次不是最新的那一版。"""
+    found = _passes(root, pr_url)
+    exact = (one for one in found if one[1] and _same_commit(one[1], head))
+    return next(exact, found[0] if found else None)
 
 
 WAIVE = (
@@ -161,7 +169,7 @@ def _missing(root: WorkTask, pr_url: str, head: str) -> str:
         )
     if not head:
         return ""
-    found = _covered(root, pr_url)
+    found = _covered(root, pr_url, head)
     if found is None:
         return (
             "需求方验收还没有记到这个 PR：用 ask_human 带 acceptance=true（prs 写它）发一张验收卡，"
@@ -204,21 +212,37 @@ async def carry_acceptance(session: AsyncSession, root: WorkTask, merge: dict[st
     `merge` 是合并卡上的内容（见 `merge_review.facts`）。
     """
     pr_url, head = str(merge["pr_url"]), str(merge.get("head") or "")
-    found = _covered(root, pr_url)
+    found = _covered(root, pr_url, head)
     if root.goal_kind != "development" or found is None or not head:
         return ""
-    last, before = found
-    if _same_commit(before, head):
+    if _same_commit(found[1], head):
         return ""
-    moved = await merge_review.delta(
-        pr_url, before, head, base=str(merge.get("base") or ""), people=True
-    )
-    if not moved.ok:
-        return f"验收之后{moved.note}，对比 {moved.compare_url}"
+    base, changed = str(merge.get("base") or ""), ""
+    for last, before in _passes(root, pr_url):
+        if not before:
+            continue
+        moved = await merge_review.delta(pr_url, before, head, base=base, people=True)
+        if moved.ok:
+            await _carry(session, root, last, pr_url, before, head, moved.note)
+            return ""
+        changed = changed or f"验收之后{moved.note}，对比 {moved.compare_url}"
+    return changed
+
+
+async def _carry(
+    session: AsyncSession,
+    root: WorkTask,
+    last: dict[str, Any],
+    pr_url: str,
+    before: str,
+    head: str,
+    since: str,
+) -> None:
+    """把提交 `before` 的那次验收 `last` 记到 `head` 上；`since` 是之后有什么变化。"""
     entry: dict[str, Any] = {
         **{key: last[key] for key in ("approver_id", "approver", "waived") if key in last},
         **_accepted_at(pr_url, head),
-        "note": f"沿用提交 {before[:7]} 的验收，之后{moved.note}",
+        "note": f"沿用提交 {before[:7]} 的验收，之后{since}",
     }
     # 平台自己合并、发布时也在改这一列：锁住重读再写。阶段不往回改。
     await session.refresh(root, attribute_names=["delivery"], with_for_update=True)
@@ -231,10 +255,9 @@ async def carry_acceptance(session: AsyncSession, root: WorkTask, merge: dict[st
         kind="stage",
         actor_type="system",
         actor_id=None,
-        human_text=f"需求方验收沿用到提交 {head[:7]}：之后{moved.note}",
+        human_text=f"需求方验收沿用到提交 {head[:7]}：之后{since}",
         detail=entry,
     )
-    return ""
 
 
 LIGHT_NOTE = "轻量通道：技术负责人看过 diff 同意，代替需求方验收"
@@ -715,28 +738,32 @@ def pending_release(root: WorkTask) -> list[str] | None:
     return [repo for repo, i in merged.items() if i > live]
 
 
-def unmerged(root: WorkTask) -> dict[str, Any]:
-    """开着没合并的 PR，写成下一批的阶段记录：各自最近一次验收一起带过去，接着算数。"""
+def open_prs(root: WorkTask) -> dict[str, dict[str, Any]]:
+    """开过、没记过合并也没看到关掉的 PR：记号 → 记它的那条。"""
     data = root.delivery or {}
     gone = {merge_review.pr_key(url) for _, url in _merges(root)}
     if data.get("pr_closed"):
         gone.add(merge_review.pr_key(str(data.get("pr_url") or "")))
-    opened = {
+    return {
         key: entry
         for entry in data.get("history") or []
         if entry.get("stage") == "pr_open"
         and (key := merge_review.pr_key(str(entry.get("url") or "")))
         and key not in gone
     }
+
+
+def unmerged(root: WorkTask) -> dict[str, Any]:
+    """开着没合并的 PR，写成下一批的阶段记录：各自的验收一起带过去，接着算数。"""
+    opened = open_prs(root)
     if not opened:
         return {}
     passed: dict[int, dict[str, Any]] = {}
     for key, entry in opened.items():
-        if found := _covered(root, str(entry["url"])):
-            seen, head = found
+        for seen, head in _passes(root, str(entry["url"])):
             passed.setdefault(id(seen), {**seen, "heads": {}})["heads"][key] = head
     history = sorted([*opened.values(), *passed.values()], key=lambda entry: str(entry["at"]))
-    url = str(data.get("pr_url") or "")
+    url = str((root.delivery or {}).get("pr_url") or "")
     if merge_review.pr_key(url) not in opened:
         url = str(list(opened.values())[-1]["url"])
     return {"stage": history[-1]["stage"], "history": history, "pr_url": url}

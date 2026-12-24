@@ -110,9 +110,8 @@ async def offline(session: AsyncSession, root: WorkTask) -> list[str] | None:
     return unsure
 
 
-async def _still_open(root: WorkTask, repo: str) -> list[str]:
-    """这件事在这个仓库里还开着没合并的 PR；读不到的当作不是。"""
-    urls = ship.other_prs(root, repo)
+async def _still_open(urls: list[str]) -> list[str]:
+    """其中还开着没合并的 PR；读不到的当作不是。"""
     prs = await asyncio.gather(*(merge_review.read(url) for url in urls))
     return [url for url, pr in zip(urls, prs, strict=True) if pr is not None and pr.state == "open"]
 
@@ -122,13 +121,15 @@ async def note_online(
 ) -> tuple[list[str], bool]:
     """这些环境已经包含这次的改动、不用再发：返回给调度员的话（一个仓库一句）、记没记「已上线」。
 
-    登记的后面还有环境要发的，只写接着做什么；发到最后一个环境、这件事里别的仓库都上线了、同一个
-    仓库也没有还开着的 PR 才记。
+    登记的后面还有环境要发的，只写接着做什么；发到最后一个环境、这件事里别的仓库都上线了、也没有
+    还开着的 PR 才记。
     """
     there = [(card, hit) for card, hit in seen if not card.get("next_env")]
-    live = {gate.normalize(str(card["repo_url"])): None for card, _ in there}
-    unfinished = [url for repo in live for url in await _still_open(root, repo)]
-    unfinished += await ship.left(session, root, set(live)) if there else []
+    live = {gate.normalize(str(card["repo_url"])) for card, _ in there}
+    unfinished: list[str] = []
+    if there:
+        unfinished = await _still_open(await ship.others(session, root, live))
+        unfinished += await ship.left(session, root, live)
     lines = []
     for card, hit in seen:
         env, where = str(card["env"]), f"（{hit.url}）" if hit.url else ""

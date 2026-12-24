@@ -313,7 +313,8 @@ DESCRIPTIONS = {
         "同一阶段的步骤在任务页上排在一起。"
         f"限制：任务链最多 {MAX_DEPTH} 层，"
         f"每个任务同时在做的 AI 子任务最多 {MAX_OPEN_CHILDREN} 个，"
-        f"在等人的任务和问题另算、也最多 {MAX_OPEN_CHILDREN} 个；"
+        f"在等人的任务和问题另算、也最多 {MAX_OPEN_CHILDREN} 个"
+        "（验收、合并、发布、讨论结论的卡不占）；"
         "不能派给自己或链上已有的 AI 员工。"
     ),
     "record_stage": (
@@ -994,17 +995,28 @@ async def _target_bot(
     return bot
 
 
-async def _check_room(session: AsyncSession, row: WorkTask, *, person: bool) -> None:
-    """再拆一件放不放得下。`person`：这一件是问人、派给人的。
+async def _check_room(
+    session: AsyncSession, row: WorkTask, *, person: bool, counted: bool = True
+) -> None:
+    """再拆一件放不放得下。`person`：这一件是问人、派给人的；`counted`：占不占等人的名额。
 
-    AI 员工在做的和在等人的分开数：等人的再久也不占 AI 员工的名额，别的步骤照常派得出去。"""
+    AI 员工在做的和在等人的分开数：等人的再久也不占 AI 员工的名额，别的步骤照常派得出去。
+    必经的流程（见 UNCOUNTED）不占名额，满了也照样问：几张验收卡没人答，不能挡住别的改动合并。"""
     if row.depth + 1 > MAX_DEPTH:
         raise WorkTaskError(409, f"任务链最多 {MAX_DEPTH} 层，这里不能再往下拆")
     children = await session.scalars(
         select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
     )
     if person:
-        if sum(1 for child in children if child.assignee_user_id) >= MAX_OPEN_CHILDREN:
+        asked = [
+            child
+            for child in children
+            if child.assignee_user_id
+            # 点过同意、平台正在合并或发布的，不是在等人。
+            and not progress.shipping(child)
+            and not any(key in (child.ask or {}) for key in UNCOUNTED)
+        ]
+        if counted and len(asked) >= MAX_OPEN_CHILDREN:
             raise WorkTaskError(
                 409, f"同时在等人的问题和任务最多 {MAX_OPEN_CHILDREN} 个：先做不用等人的"
             )
@@ -1499,7 +1511,7 @@ async def ask_human(
         except ValueError as exc:
             raise Invalid(str(exc)) from None
     if not notice:
-        await _check_room(session, row, person=True)
+        await _check_room(session, row, person=True, counted=not uncounted)
     # 他看的就是这几个 PR 现在这一版：点了通过，验收算在这些提交上。
     seen = await _to_accept(session, row, args.get("prs")) if accepting else {}
     changes = await repo_card.list_changes(session, card, person, me.id, issuance) if card else ""
@@ -2557,7 +2569,7 @@ async def propose_plan(
     before = dict(child.ask) if child is not None and child.ask else None
     version = int((before or {}).get("version") or 0) + 1
     if child is None:
-        await _check_room(session, row, person=True)
+        await _check_room(session, row, person=True, counted=False)
         child = _child(row, me, title=f"问：{PLAN_QUESTION}", summary="", brief="")
         child.assignee_user_id, child.start_mode = tech.id, "manual"
         number = await session.scalar(

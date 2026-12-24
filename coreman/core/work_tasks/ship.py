@@ -813,7 +813,7 @@ class _Job:
     may_fill: bool
     # 这个仓库最后合并的提交：等构建、核对线上版本用。
     sha: str
-    # 这件事在这个仓库开过的其他 PR；还开着的是哪些在发布成功后填进 `still_open`。
+    # 这件事里别的没合并的 PR（见 `others`）；还开着的是哪些在发布成功后填进 `still_open`。
     others: list[str] = field(default_factory=list)
     still_open: list[str] = field(default_factory=list)
     # 只在这次认领里有效的记号：刚写下「正在触发」（mcp，断了再来的进程没有它，就不会重复发布）、
@@ -998,7 +998,8 @@ async def _load(
     who = name_of(user) if user is not None else "点同意的人"
     found = await github_person.tokens(session, issuance.cipher, user_id, row.requester_bot_id)
     root = await delivery.root_of(session, row)
-    repo = repo_of(waiting["steps"][0]["card"])
+    step = waiting["steps"][0]
+    repo = repo_of(step["card"])
     job = _Job(
         factory=factory,
         issuance=issuance,
@@ -1015,7 +1016,7 @@ async def _load(
             ((waiting.get("merged") or {}).get(repo) or {}).get("sha")
             or delivery.merge_sha(root, repo)
         ),
-        others=other_prs(root, repo),
+        others=await others(session, root, {repo}) if step["do"] == "release" else [],
         fresh=fresh,
     )
     if progress.is_paused(root):
@@ -1681,7 +1682,7 @@ async def _merged(
     known = any(
         h.get("stage") == "merged" and _same_pr(h, job.card) for h in data.get("history") or []
     )
-    if not known and data.get("stage") in ("pr_open", "testing", "merge_approved", "merged"):
+    if not known:
         delivery.record_system(
             session,
             root,
@@ -1812,7 +1813,7 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
         # 发布途中这个仓库又合并了别的 PR，这次没带上：写明是哪个。
         last = ((root.delivery or {}).get("merges") or {})[repo]
         rest[rest.index(repo)] = str(last["pr_url"])
-    unfinished = [*waiting["still_open"], *rest]
+    unfinished = [*dict.fromkeys(waiting["still_open"]), *rest]
     waiting["next"] = _next(waiting["sent"], unfinished, bool(job.step.get("name")))
     live = verified and card.get("workflow") and not card.get("next_env") and not unfinished
     if live and development:
@@ -1822,18 +1823,12 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
         await group_manage.sync_name(session, root)
 
 
-def other_prs(root: WorkTask, repo: str) -> list[str]:
-    """这件事在这个仓库开过的 PR，除了最后合并的那个。"""
-    data = root.delivery or {}
-    last = str(((data.get("merges") or {}).get(repo) or {}).get("pr_url") or "")
-    urls = [
-        str(h.get("url") or "") for h in data.get("history") or [] if h.get("stage") == "pr_open"
-    ]
-    return [
-        url
-        for url in dict.fromkeys(urls)
-        if gate.normalize(url) == repo and not merge_review.same_pr(url, last)
-    ]
+async def others(session: AsyncSession, root: WorkTask, live: set[str]) -> list[str]:
+    """合并过的都上线了的仓库里（`live` 是刚刚上线的），这件事还没记过合并的 PR：还开着的话，这件事
+    就没有都上线。别的仓库本来就没完（见 `left`），不用看它的 PR。"""
+    waiting = await left(session, root, live)
+    urls = [str(entry["url"]) for entry in delivery.open_prs(root).values()]
+    return [url for url in urls if gate.normalize(url) not in waiting]
 
 
 async def left(session: AsyncSession, root: WorkTask, live: set[str]) -> list[str]:
