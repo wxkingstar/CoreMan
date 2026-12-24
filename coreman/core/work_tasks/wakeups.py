@@ -6,7 +6,8 @@
 - 连接运行时出错、被中断、节点满载、到了一轮的总时限：同样停在「等额度」这一类，一分钟后在
   同一个会话里接着做；每件事一小时最多自动接着做两次，再出错照旧停下等人。
 - 员工所在的运行节点连不上（没有心跳）：停在「等额度」这一类（`reason == "offline"`），不算次数；
-  节点恢复、或员工换到别的节点后自动接着做，满 6 小时还没有就停下等人。
+  节点恢复、或员工换到别的节点后自动接着做，满 6 小时还没有就停下等人。节点断开满 10 分钟，平台替
+  员工换一台（见 failover.py）。
 - 缺命令：照旧停下等人，另记下是哪台节点、当时的版本；节点升级后（6 小时内）自动接着做一次。
 - 向人要凭证：停在等他填写凭证（`waiting_on.credential`）；他在表单或「我的凭证」里存了、
   换了这些凭证，就以他的身份接着做。
@@ -875,10 +876,30 @@ def _back(node: RuntimeNode, since: datetime) -> bool:
     return beat is not None and aware_utc(beat) > since + timedelta(minutes=1)
 
 
+async def _being_moved(session: AsyncSession, bot_id: uuid.UUID | None) -> bool:
+    """因为节点断了给他排的切换作业还没做完（见 failover.py）。"""
+    from coreman.core.bots.auto_switch import NODE_OFFLINE_TRIGGER
+
+    found = await session.scalar(
+        select(Task.id)
+        .where(
+            Task.bot_id == bot_id,
+            Task.kind == "relay_switch",
+            Task.status.in_(tasks.OPEN),
+            Task.payload["auto"]["trigger"].astext == NODE_OFFLINE_TRIGGER,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def _on_offline(
     session: AsyncSession, row: WorkTask, node: RuntimeNode | None, now: datetime, base_url: str
 ) -> bool:
-    """停在等节点的：节点恢复、或员工换到了别的节点就接着做，返回接着做了没有。"""
+    """停在等节点的：节点恢复、或员工换到了别的节点就接着做，返回接着做了没有。正在给他换的等
+    换完：换到一半原节点恢复了，照样会换过去。"""
+    if await _being_moved(session, row.assignee_bot_id):
+        return False
     waiting = row.waiting_on or {}
     try:
         since = datetime.fromisoformat(str(waiting.get("at")))
@@ -898,7 +919,7 @@ async def _on_offline(
         session,
         row,
         trigger="runtime",
-        note=f"{head}，平台自动接着做。" + NOTE_CONTINUE,
+        note=f"{head}，平台自动接着做。{NOTE_CONTINUE}",
         detail={"reason": OFFLINE, "node_id": str(node.id) if node else None},
         quiet=await _interrupted_quietly(session, row),
     ):

@@ -839,7 +839,8 @@ class OpenStage(ChatStageBase):
 
             ctx.turn_notes.append(STOPPED_PREVIOUS_NOTE)
         if bot.workspace_env_note:
-            # 上一次换运行时没带过来的依赖目录：换过来之后每个会话的第一轮说一次，让它自己重装。
+            # 上一次换运行时没带过来的（依赖目录，或者整份文件）：换过来之后每个会话的第一轮说一次，
+            # 让它自己补上。
             from coreman.core.bots import workspace_env
 
             env_note = await workspace_env.take_note(

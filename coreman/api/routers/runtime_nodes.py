@@ -30,6 +30,7 @@ from coreman.core import session_links
 from coreman.core.assistants import access_log
 from coreman.core.assistants.kinds import BOT_HELP_KIND
 from coreman.core.audit import record_audit
+from coreman.core.bots import stale_copies
 from coreman.core.db.models import (
     AssistantRetiredDir,
     Bot,
@@ -41,6 +42,7 @@ from coreman.core.db.models import (
     RuntimeNode,
     Team,
     User,
+    WorkspaceCopy,
 )
 from coreman.core.i18n.messages import msg
 from coreman.core.relay import accounts
@@ -459,6 +461,10 @@ async def patch_node(
     return {"code": 0, "data": None}
 
 
+def _names(names: list[str]) -> str:
+    return "、".join(names[:5]) + (f" 等 {len(names)} 个" if len(names) > 5 else "")
+
+
 @router.delete("/{node_id}")
 async def delete_node(
     node_id: uuid.UUID,
@@ -490,8 +496,7 @@ async def delete_node(
         )
     )
     if bots:
-        shown = "、".join(bots[:5]) + (f" 等 {len(bots)} 个" if len(bots) > 5 else "")
-        raise ApiError(409, 409, f"仍有 AI 员工使用该运行时：{shown}。请先为它们切换运行时")
+        raise ApiError(409, 409, f"仍有 AI 员工使用该运行时：{_names(bots)}。请先为它们切换运行时")
     # 删实例会连带删掉待删目录的登记，节点上的助理目录就再也没人删了。
     pending_dirs = await session.scalar(
         select(AssistantRetiredDir.id)
@@ -500,6 +505,26 @@ async def delete_node(
     )
     if pending_dirs is not None:
         raise ApiError(409, 409, "还有助理的工作目录等待删除")
+    # 员工没带走文件的目录也靠登记护着：登记没了，这台机器重新装上之后会被当成一般的旧目录盖掉。
+    left = list(
+        await session.scalars(
+            select(Bot.name)
+            .join(WorkspaceCopy, WorkspaceCopy.bot_id == Bot.id)
+            .where(
+                WorkspaceCopy.relay_server_id.in_(relay_ids),
+                WorkspaceCopy.error_code == stale_copies.UNCOPIED,
+            )
+            .distinct()
+            .order_by(Bot.name)
+        )
+    )
+    if left:
+        raise ApiError(
+            409,
+            409,
+            f"还有 AI 员工没把文件从这台带走，没推送的改动可能只在这里：{_names(left)}。"
+            "请管理员先到「工作目录占用与旧副本」里确认清理，或者用「使用已有目录」把他换回来",
+        )
     cancelled = await session.scalars(
         update(RuntimeCall)
         .where(RuntimeCall.node_id == node_id, RuntimeCall.status.not_in(TERMINAL))

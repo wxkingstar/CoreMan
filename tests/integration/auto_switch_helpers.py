@@ -50,9 +50,9 @@ async def other_relay(
     **values: Any,
 ) -> RelayServer:
     """另一台在线节点（或给定节点）上的实例；`used` 是 5 小时、7 天两个窗口的用量，None 表示
-    没有任何额度数据。"""
+    没有任何额度数据。节点一个月前就注册了：不是员工现在那台重新安装出来的。"""
     if node is None:
-        node = await add_node(session, name=name)
+        node = await add_node(session, name=name, created_at=NOW - timedelta(days=30))
         await bring_online(session, node, capabilities or {provider: backend()})
     relay = RelayServer(
         runtime_node_id=node.id, name=f"{name}/{provider}", model_provider=provider, **values

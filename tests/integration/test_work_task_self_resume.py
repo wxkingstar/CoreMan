@@ -387,7 +387,8 @@ async def test_a_node_that_is_down_is_waited_for_and_resumed(db_session, code):
     await db_session.commit()
     (queued,) = await _queued(db_session, row)
     assert queued.payload["work_trigger"] == "runtime"
-    assert "节点现在恢复了" in queued.payload["work_note"]
+    note = queued.payload["work_note"]
+    assert "节点现在恢复了" in note and "git fetch" not in note
     # 等节点不占「一小时自动接着做两次」的次数。
     counted = await wakeups._parked(db_session, row, ("relay", "runtime"), now - timedelta(hours=1))
     assert counted == 0

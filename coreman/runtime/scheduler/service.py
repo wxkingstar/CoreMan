@@ -62,6 +62,8 @@ WORK_TASKS_SECONDS = 30
 # （要本人在发布服务那边再确认的，每次调用会等他几十秒，别人的不能排在后面）。
 WORK_TASK_SHIP_SECONDS = 5.0
 WORK_TASK_SHIP_PARALLEL = 4
+# 运行节点断了，给有任务在等它的员工换一台：多久看一次。
+WORK_TASK_FAILOVER_SECONDS = 60.0
 # 个人助理的开通与停用：多久推进一次（授权完成后最多这么久就开通好）。
 ASSISTANT_LIFECYCLE_SECONDS = 5.0
 # 个人助理盯消息：多久认领一次到期的助理（每位助理自己的轮询间隔是 60 秒起）。
@@ -167,6 +169,7 @@ class SchedulerService(Service):
                     (f"scheduler-work-task-ship-{n}", self._work_task_ship_loop())
                     for n in range(WORK_TASK_SHIP_PARALLEL)
                 ),
+                ("scheduler-work-task-failover", self._work_task_failover_loop()),
             )
         ]
         self.ready = True
@@ -541,6 +544,23 @@ class SchedulerService(Service):
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
                 self._log.warning("work_task_ship_failed", **failure_fields(exc))
             await self._sleep(WORK_TASK_SHIP_SECONDS)
+
+    async def _work_task_failover_loop(self) -> None:
+        """运行节点断了：给有任务在等它的员工换一台接着做。"""
+        from coreman.core.work_tasks import failover
+
+        watch = failover.Watch()
+        while not self._stop.is_set():
+            try:
+                if self.is_leader:
+                    moved = await failover.tick(
+                        self._factory, self._store, self._cipher, watch, datetime.now(UTC)
+                    )
+                    if moved:
+                        self._log.info("work_task_failover", moved=moved)
+            except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
+                self._log.warning("work_task_failover_tick_failed", **failure_fields(exc))
+            await self._sleep(WORK_TASK_FAILOVER_SECONDS)
 
     async def _relay_health_loop(self) -> None:
         from coreman.core.observability.relay_health import tick

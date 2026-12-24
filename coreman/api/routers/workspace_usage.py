@@ -7,7 +7,7 @@
 - `GET /api/admin/bots/{bot_id}/workspace/usage`：员工管理员看当前目录的占用、换机提醒和这位员工
   留在各节点上的旧副本。
 - `GET /api/admin/workspace-usage`、`/api/admin/workspace-copies`：平台管理员看全部员工的占用、
-  全部旧副本；节点报上来的旧副本要在这里确认才会按期限瘦身、删除。
+  全部旧副本；待确认的旧副本要在这里确认才会按期限瘦身、删除。
 """
 
 from __future__ import annotations
@@ -208,10 +208,12 @@ async def confirm_copy(
     user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """确认节点报上来的一份旧副本可以清理（或改已登记的离开时间）。"""
+    """确认一份待确认的旧副本可以清理（或改已登记的离开时间）。"""
     row = await copy_row(session, identity)
     now = utcnow()
-    left = body.left_at or row.left_at or now
+    # 没带走文件的从确认这一刻算：里面可能有要找回来的改动，不能一确认就到期。
+    since = None if row.error_code == stale_copies.UNCOPIED else row.left_at
+    left = body.left_at or since or now
     if left > now:
         raise ApiError(422, 422, "离开时间不能在将来")
     relay = await session.get(RelayServer, row.relay_server_id)
@@ -239,7 +241,8 @@ async def drop_copy(
     user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """撤掉一条登记：目录原样留在节点上，平台不再清理它（节点下次上报时会重新列为待确认）。"""
+    """撤掉一条登记：目录原样留在节点上，平台不再清理它，也不再护着它（员工把文件复制换过来时会
+    盖掉）。节点下次上报时会重新列为待确认。"""
     row = await copy_row(session, identity)
     await record_audit(
         session,

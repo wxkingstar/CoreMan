@@ -211,6 +211,7 @@ async def test_events_filter_by_until_and_trigger(
     assert await outcomes(trigger="pre_turn") == ["failed"]
     assert await outcomes(trigger="limit_hit") == ["observed"]
     assert await outcomes(trigger="manual_evacuate") == []
+    assert await outcomes(trigger="node_offline") == []
     assert (await client.get(URL, params={"trigger": "nope"})).status_code == 422
 
 

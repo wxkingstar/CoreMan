@@ -540,6 +540,16 @@ def test_note_is_bound_to_the_instance_and_directory_it_was_written_for():
     assert bound_note(None, relay_id=RELAY, directory="/srv/demo-bot", now=_now()) is None
 
 
+def test_note_says_when_the_files_did_not_come_along():
+    from coreman.core.bots.workspace_env import NOT_COPIED, bound_note, current_note, note_text
+
+    note = bound_note(NOT_COPIED, relay_id=RELAY, directory="/srv/demo-bot", now=_now())
+    assert current_note(_noted_bot(note), _now()) == note
+    text = note_text(note)
+    # 不是「依赖没带过来」那一句：整份文件都是旧的，要从已经推送的分支接着做。
+    assert "没有把文件带过来" in text and "git fetch" in text and "重装" not in text
+
+
 def test_note_counts_only_while_the_employee_is_still_where_it_was_written():
     from datetime import timedelta
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +35,7 @@ from coreman.core.bots.relay_policy import (
 from coreman.core.bots.workspace import reserve_workspace
 from coreman.core.bots.workspace_transfer import (
     WorkspaceMode,
+    planned_path,
     prepare_switch,
     target_path,
 )
@@ -53,6 +54,15 @@ from coreman.core.relay.models import (
     relay_default_model,
 )
 from coreman.core.timeutils import utcnow
+
+if TYPE_CHECKING:
+    from coreman.core.bots.workspace_restore import Place
+
+LEFT_BEHIND_MESSAGE = (
+    "他上次从这个目录换走时没有把文件带过去，没推送的改动可能只在那里，复制过去会盖掉。"
+    "要接着用它请选「使用已有目录」；确定不要了，先到「留在各节点上的旧副本」里确认清理，"
+    "或者换一个目标目录"
+)
 
 
 class SwitchError(Exception):
@@ -134,6 +144,17 @@ async def validate_switch(
         )
     ):
         raise SwitchError(422, "自动切换不去仅管理员可见或别的团队的运行时")
+    if workspace_mode == "copy" and is_moving(bot, target, target_directory):
+        from coreman.core.bots import stale_copies
+
+        left = await stale_copies.uncopied(session, bot)
+        if left:
+            try:
+                directory = await planned_path(session, bot, target, target_directory)
+            except ApiError as exc:
+                raise SwitchError(exc.status_code, exc.message) from exc
+            if stale_copies.covering(left, target.runtime_node_id, directory):
+                raise SwitchError(409, LEFT_BEHIND_MESSAGE)
     catalog = await load_catalog(session)
     if not same_relay:
         try:
@@ -307,6 +328,7 @@ async def switch_relay(
     automatic: bool = False,
     presync: bool = False,
     allow_rebind: bool = True,
+    place: Place | None = None,
 ) -> SwitchResult:
     """把机器人换到 `target` 上（可同时指定模型），成功返回换前换后的快照。
 
@@ -323,6 +345,8 @@ async def switch_relay(
     员工之后再看一遍；任何一条不成立就照下面原来的流程换。`allow_rebind=False`（迁出节点的作业）
     时不走这条路，也不为它去连节点：只改绑定会把手上的轮次、后台任务和没接过来的会话留在原节点
     上，迁出要的是换完之后原节点上不再有这位员工的东西。
+
+    `place`：原节点断了、接着用目标上他现成的一份目录时给，见 `prepare_switch`。
     """
     ready = None
     if allow_rebind and await _may_target(
@@ -412,6 +436,7 @@ async def switch_relay(
                     # 取锁之前的现场确认说过「目标看得到同一份目录」（ready）却没能只改绑定的：
                     # 目录是同一份，没有东西可预同步。
                     presync=presync and ready is None,
+                    place=place,
                 )
         except ApiError as exc:
             raise SwitchError(exc.status_code, exc.message) from exc
@@ -455,6 +480,14 @@ async def switch_relay(
         bot.workspace_env_note = workspace_env.bound_note(
             notes["env"], relay_id=target.id, directory=target_directory, now=utcnow()
         )
+    elif workspace_mode == "existing" and not reused and old_relay_id is not None:
+        # 没有复制文件：他得知道这份目录不是刚才那份，哪些东西没跟过来。
+        bot.workspace_env_note = workspace_env.bound_note(
+            workspace_env.NOT_COPIED,
+            relay_id=target.id,
+            directory=target_directory,
+            now=utcnow(),
+        )
     if is_assistant(bot) and old_relay_id is not None and not reused:
         from coreman.core.assistants import retired_dirs
 
@@ -465,18 +498,17 @@ async def switch_relay(
     if not is_assistant(bot) and not reused:
         from coreman.core.bots import stale_copies
 
-        # 换到的目录不再是旧副本；「复制当前文件」换走的，原目录里的内容都已经带到了新目录，
-        # 登记成旧副本到期瘦身、删除。「使用已有目录」没有复制，原目录原样留着、不登记。
-        await stale_copies.arrived(session, relay=target, working_dir=target_directory)
+        # 换到的目录不再是旧副本；原目录登记成旧副本：「复制当前文件」的内容都已经带到了新目录，
+        # 到期瘦身、删除；「使用已有目录」的没有复制，等管理员确认。
         old_relay = await session.get(RelayServer, old_relay_id) if old_relay_id else None
-        if old_relay is not None and workspace_mode == "copy":
-            await stale_copies.register(
-                session,
-                bot_id=bot.id,
-                relay=old_relay,
-                working_dir=old_directory,
-                now=utcnow(),
-            )
+        await stale_copies.moved(
+            session,
+            bot,
+            old_relay,
+            old_directory,
+            copied=workspace_mode == "copy",
+            now=utcnow(),
+        )
     if bot.effort_level:
         # 自动换来的模型不支持 xhigh / max 时降到它支持的最高档，否则下发给 relay 的就是非法档位。
         bot.effort_level = fit_effort(new_model, bot.effort_level, catalog)

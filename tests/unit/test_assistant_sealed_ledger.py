@@ -226,6 +226,9 @@ COLUMN_REFERENCES = {
     "coreman/core/work_tasks/group_create.py": 1,
     # 调度员代切运行时待确认数：同上，按明文键 user_id 计数（只有调度员有这个工具）
     "coreman/core/work_tasks/runtime_switch.py": 1,
+    # 因为节点断了给他排的切换作业做完没有：按明文载荷键 auto.trigger 筛 relay_switch 作业；
+    # 个人助理不接任务
+    "coreman/core/work_tasks/wakeups.py": 1,
     # 成员本机写操作改发飞书：按明文键 route、fallback_refused 筛选（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_tower.py": 2,
     # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工；

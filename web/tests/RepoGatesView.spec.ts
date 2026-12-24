@@ -96,6 +96,13 @@ describe('RepoGatesView', () => {
     wrapper.unmount()
   })
 
+  it('shows the version placeholder literally in every language', () => {
+    for (const locale of ['zh', 'en', 'ja'] as const) {
+      expect(i18n.global.t('repoGates.releasesHint', {}, { locale })).toContain('tag={tag},dry-run=false')
+      expect(i18n.global.t('repoGates.releaseInputs', {}, { locale })).toContain('tag={tag}')
+    }
+  })
+
   it('refuses to save without an approver', async () => {
     const wrapper = mount(RepoGatesView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
     await flushPromises()

@@ -30,8 +30,8 @@ COPY_SOURCES = ("switch", "manual", "node")
 class WorkspaceCopy(Base):
     """员工换到别的节点之后留在原节点上的那份工作目录（见 coreman/core/bots/stale_copies.py）。
 
-    `stage`：`full` 原样留着、到期瘦身；`slim` 已瘦身、到期删除；`found` 是节点自己报上来的、
-    平台没有它的换走记录，等管理员确认之后才处理。删除之后这条记录跟着删。
+    `stage`：`full` 原样留着、到期瘦身；`slim` 已瘦身、到期删除；`found` 等管理员确认之后才处理
+    （节点自己报上来的、换走时没有把文件带过去的……）。删除之后这条记录跟着删。
     """
 
     __tablename__ = "workspace_copies"
@@ -49,7 +49,7 @@ class WorkspaceCopy(Base):
     )
     working_dir: Mapped[str] = mapped_column(Text)
     stage: Mapped[str] = mapped_column(Text, server_default=text("'full'"))
-    # switch：复制换走成功时平台登记的；manual：管理员登记的；node：节点报上来的。
+    # switch：换走时平台登记的；manual：管理员登记的；node：节点报上来的。
     source: Mapped[str] = mapped_column(Text, server_default=text("'switch'"))
     # 员工离开这份目录的时刻；瘦身与删除的期限从它算起。
     left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
