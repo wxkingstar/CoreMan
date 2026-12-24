@@ -27,6 +27,7 @@ from coreman.core.db.models import (
     OutboxItem,
     PlatformApp,
     RelayServer,
+    RuntimeNode,
     SystemCall,
     SystemCatalog,
     Team,
@@ -527,6 +528,28 @@ async def test_falls_back_to_codex_when_claude_is_over_quota(db_engine: AsyncEng
 
     assert report["status"] == "ok" and report["provider"] == "codex"
     assert {call["provider"] for call in model.calls} == {"codex"}
+
+
+async def test_pick_skips_subscription_models_when_node_login_required(
+    db_engine: AsyncEngine,
+) -> None:
+    await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    async with factory() as session:
+        lead = await session.scalar(select(Bot).where(Bot.bot_key == "lead"))
+        assert lead is not None and lead.relay_server_id is not None
+        relay = await session.get(RelayServer, lead.relay_server_id)
+        assert relay is not None and relay.runtime_node_id is not None
+        node = await session.get(RuntimeNode, relay.runtime_node_id)
+        assert node is not None
+        node.capabilities = {
+            "claude": {"installed": True, "login": "required"},
+            "codex": {"installed": True, "login": "required"},
+        }
+        await session.commit()
+        picked, reason = await rounds.pick(session, lead, {}, datetime.now(UTC))
+    assert picked is None
+    assert "没有可用模型" in reason
 
 
 async def test_skips_without_touching_progress_when_no_backend_has_quota(

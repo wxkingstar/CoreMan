@@ -29,6 +29,7 @@ from coreman.core.relay.custom_providers import (
     binding_summary,
     load_binding_by_id,
     load_bindings_for_relay,
+    sync_external_only_health,
     validate_binding_target,
 )
 
@@ -133,6 +134,7 @@ async def create_binding(
     binding.provider = provider
     session.add(binding)
     await session.flush()
+    await sync_external_only_health(session, [relay])
     after = {
         "relay_server_id": str(relay.id),
         "provider_id": str(provider.id),
@@ -203,6 +205,7 @@ async def update_binding(
     binding.is_active = is_active
     binding.provider = provider
     await session.flush()
+    await sync_external_only_health(session, [relay])
     after = {
         "protocol": binding.protocol,
         "allowed_models": list(binding.allowed_models or []),
@@ -244,6 +247,8 @@ async def delete_binding(
         "is_active": binding.is_active,
     }
     await session.delete(binding)
+    await session.flush()
+    await sync_external_only_health(session, [relay])
     await record_audit(
         session,
         action="relay.provider_binding.delete",

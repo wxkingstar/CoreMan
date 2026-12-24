@@ -518,6 +518,18 @@ class CronRunHandler:
                         prompt += "\n\n" + result.prompt_appendix
                 run.prompt = prompt
                 tag = identity_tag(ctx.cipher, session_id)
+                from coreman.core.relay.custom_providers import (
+                    CustomProviderError,
+                    resolve_provider_config,
+                )
+
+                try:
+                    provider_config = await resolve_provider_config(
+                        session, relay, bot.model, ctx.cipher
+                    )
+                except CustomProviderError as exc:
+                    # 外部供应商不可用（未绑定/已停用/旧节点）时绝不静默回退到订阅账号。
+                    raise CronStreamError("external_provider_unavailable", str(exc)) from exc
                 request = ChatRequest(
                     model=bot.model,
                     backend=backend,
@@ -528,6 +540,7 @@ class CronRunHandler:
                     worktree=bot.dev_mode,
                     user_content=sanitize_user_input(prompt),
                     turn_context=build_turn_context(tag=tag, speaker=speaker, notes=ctx.turn_notes),
+                    provider_config=provider_config,
                     system_prompt=build_system_prompt(
                         segments=await load_segments(ctx.settings_store),
                         backend=backend,
