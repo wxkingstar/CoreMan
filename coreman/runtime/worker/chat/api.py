@@ -375,6 +375,7 @@ async def resolve_turn_model(
     )
     from coreman.core.bots.relay_policy import backend_unavailable_reason
     from coreman.core.db.models import RuntimeNode
+    from coreman.core.relay.custom_providers import load_bindings, load_bindings_for_relay
     from coreman.core.relay.models import effective_models, fit_effort, load_catalog
 
     api_task_id = parse_client_session_key(session_key)
@@ -387,14 +388,21 @@ async def resolve_turn_model(
     target_relay = relay
     fell_back = False
     catalog = await load_catalog(session)
+    node = (
+        await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
+        if relay.runtime_node_id
+        else None
+    )
+    relay_bindings = await load_bindings_for_relay(session, relay.id)
     if row.model_fallback:
         chosen = bot.model
-    elif requested == bot.model or requested in effective_models(relay, catalog):
+    elif requested == bot.model or requested in effective_models(
+        relay, catalog, relay_bindings, node=node
+    ):
         chosen = requested
     else:
         sibling = None
         if relay.runtime_node_id is not None:
-            node = await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
             siblings = list(
                 await session.scalars(
                     select(RelayServer)
@@ -406,12 +414,15 @@ async def resolve_turn_model(
                     .order_by(RelayServer.name)
                 )
             )
+            bindings_map = await load_bindings(session, {cand.id for cand in siblings})
             sibling = next(
                 (
                     cand
                     for cand in siblings
-                    if requested in effective_models(cand, catalog)
-                    and backend_unavailable_reason(cand, node) is None
+                    if requested
+                    in effective_models(cand, catalog, bindings_map.get(cand.id, []), node=node)
+                    and backend_unavailable_reason(cand, node, bindings_map.get(cand.id, []))
+                    is None
                     and cand.health_status != "auth_fail"
                 ),
                 None,
@@ -431,7 +442,12 @@ async def resolve_turn_model(
     effort = bot.effort_level
     if effort is not None and chosen != bot.model:
         provider_catalog = [r for r in catalog if r.provider == target_relay.model_provider]
-        effort = fit_effort(chosen, effort, provider_catalog)
+        target_bindings = (
+            relay_bindings
+            if target_relay.id == relay.id
+            else await load_bindings_for_relay(session, target_relay.id)
+        )
+        effort = fit_effort(chosen, effort, provider_catalog, target_bindings)
     return target_relay, chosen, effort
 
 

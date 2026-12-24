@@ -10,7 +10,15 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots.auto_switch import card_target, mode, plan_switch
-from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Team, User
+from coreman.core.db.models import (
+    Bot,
+    ModelProvider,
+    RelayProviderBinding,
+    RelayServer,
+    RuntimeNode,
+    Team,
+    User,
+)
 from coreman.core.relay import node_links
 from tests.fakes.runtime_node import add_node
 from tests.integration.auto_switch_helpers import (
@@ -1023,3 +1031,89 @@ async def test_rebind_mark_needs_another_node_a_shared_directory_and_a_plain_emp
     monkeypatch.setattr(rebind, "is_assistant", lambda _bot: True)
     plan = await plan_switch(db_session, bot, datetime.now(UTC))
     assert plan and all(not c.rebind for c in plan) and reads == []
+
+
+async def _external_only_relay(session: AsyncSession, *, name: str = "ext-only") -> RelayServer:
+    """只暴露外部付费模型的实例（关闭订阅模型，并绑定一个外部供应商）。"""
+    relay = await other_relay(
+        session,
+        name,
+        "claude",
+        allow_subscription_models=False,
+        used=(1, 1),
+        capabilities={"claude": backend(custom_provider_v1=True)},
+    )
+    provider = ModelProvider(
+        slug=f"gw-{uuid.uuid4().hex[:6]}",
+        display_name="GW",
+        endpoints={"anthropic": "https://gw.example.com"},
+        api_key_enc="enc",
+        models=[
+            {
+                "id": "ext-model",
+                "display_name": "Ext",
+                "supports_xhigh": False,
+                "supports_max": False,
+            }
+        ],
+        is_active=True,
+    )
+    session.add(provider)
+    await session.flush()
+    binding = RelayProviderBinding(
+        relay_server_id=relay.id,
+        provider_id=provider.id,
+        protocol="anthropic",
+        allowed_models=["ext-model"],
+        is_active=True,
+    )
+    binding.provider = provider
+    session.add(binding)
+    await session.flush()
+    return relay
+
+
+async def test_subscription_auto_switch_never_targets_external_paid_relay(
+    db_session: AsyncSession,
+) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    await home(
+        db_session,
+        bot,
+        claude=backend(seat("default", "a@example.com", active=True), seat(S1, "b@example.com")),
+        codex=backend(),
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    normal = await other_relay(db_session, "normal", "claude")
+    external = await _external_only_relay(db_session)
+    from coreman.core.relay.models import default_model, load_catalog
+
+    bot.model = default_model("claude", await load_catalog(db_session))
+    await db_session.commit()
+    now = datetime.now(UTC)
+
+    # 订阅模型限流切换只去仍有订阅模型的实例，不切到外部付费实例。
+    plan = await plan_switch(db_session, bot, now)
+    relay_targets = {c.relay_id for c in plan if c.kind == "relay"}
+    assert normal.id in relay_targets
+    assert external.id not in relay_targets
+
+    bot.auto_switch = "same_model"
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, now)
+    assert external.id not in {c.relay_id for c in plan if c.kind == "relay"}
+
+    # 自动化切换的校验同样不会把订阅模型改写成 ext/ 模型。
+    from coreman.core.bots.switch_relay import SwitchError, validate_switch
+
+    actor = await db_session.get(User, bot.created_by)
+    with pytest.raises(SwitchError):
+        await validate_switch(
+            db_session,
+            bot=bot,
+            target=external,
+            model=None,
+            actor=actor,
+            member_ids=set(),
+            unattended=True,
+        )
