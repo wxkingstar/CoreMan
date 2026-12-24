@@ -193,6 +193,12 @@ def aside(left: dict[str, Any], waiting: dict[str, Any]) -> dict[str, Any]:
     return {**waiting, KEPT: rest} if rest else waiting
 
 
+def stop_for(row: WorkTask, waiting: dict[str, Any]) -> None:
+    """停下等人点确认卡、填表单（`waiting`）：在等的先收着（见 `aside`），登记过的审批也留着。"""
+    asked = approval(row)
+    row.waiting_on = aside(current(row), {**waiting, APPROVAL: asked} if asked else waiting)
+
+
 def drop(
     row: WorkTask,
     *,

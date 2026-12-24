@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import func, select
@@ -35,6 +36,7 @@ from coreman.core.work_tasks import (
     progress,
     results,
     service,
+    stand_in,
     turns,
     waits,
 )
@@ -49,6 +51,8 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # 恢复或升级、人存好了凭证），见 wakeups。feishu：人点了「以你的身份操作飞书文档」的卡片（同意、
 # 不同意或过期），见 feishu_access。approved：人点了「同意，交给 AI 做」（见 approval）。
 # batch：上一批交付了，没做完的和新报的接着开下一批（见 batches）。
+# edited：人在任务页改了要求、传了附件（见 people）；expired：该他点的卡、该他填的表单过期了，
+# 没人处理（见 expiry）。
 # 不出声的复查（见 start 的 `quiet`）：排的那一轮记在 payload 上，收尾时据此决定要不要补一句。
 QUIET_KEY = "work_quiet"
 TRIGGERS = (
@@ -72,6 +76,8 @@ TRIGGERS = (
     "approval",
     "feishu",
     "batch",
+    "edited",
+    "expired",
 )
 # 不需要「待领取」状态就能开工的触发方式。
 _RESTART = (
@@ -85,6 +91,8 @@ _RESTART = (
     "retry",
     "runtime",
     "approval",
+    "edited",
+    "expired",
 )
 # 这几种是人开口（或存好了凭证）叫它接着做：开口的正是手里那张卡问的人，就当他答了。
 _SPOKEN = ("chat", "web", "comment", "credential")
@@ -104,6 +112,7 @@ async def start(
     as_user: User | None = None,
     wake: bool = False,
     said: list[dict[str, Any]] | None = None,
+    run_after: datetime | None = None,
 ) -> None:
     """排一轮执行员工的对话。`silent`：子任务这样没人在看的一轮，回复不发到任何会话。
 
@@ -124,6 +133,8 @@ async def start(
     表示说明本身就是。
 
     `said`：说明里有谁在子任务上说的话（见 `turns.SAID_KEY`）。
+
+    `run_after`：到这时才开始（还等着他把话说全，见 people）。
 
     回复发到哪：不出声的一轮不发；调度员交来的任务回到原群；其余发到代表人和它的私聊。
     代表人还没和它私聊过时也不出声：结果记在任务上，要他验收、回答时平台照常发卡片给他，
@@ -230,6 +241,7 @@ async def start(
         said=said,
         silent=silent,
         quiet=quiet,
+        run_after=run_after,
     )
     event_id = (
         None
@@ -283,6 +295,8 @@ async def start(
         "approval": f"{bot.name}复查审批结果",
         "handoff": f"转交给{bot.name}",
         "batch": f"接着上一批，{bot.name}开始这一批",
+        "edited": f"{who}在任务页改了要求或传了附件，{bot.name}接着做",
+        "expired": f"发出去的卡片或表单过期了，{bot.name}接着做",
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None and trigger != "approved":
         line += f"，以{name_of(as_user)}的身份做"
@@ -314,6 +328,7 @@ async def start(
             inbound_event_id=event_id,
             session_key=work_session_key(row.code),
             dedupe_key=f"work:{row.id}:{event_id}",
+            run_after=run_after,
             payload={
                 "work_task_id": row.id,
                 "work_note": note,
@@ -654,7 +669,9 @@ async def answer(
         # 退回重做是人工触发：以退回的人的身份做。改在保存点外面、失败时自己改回：保存点回滚
         # 会让改过的行过期，下面记失败时再读它就要重新加载。
         before = row.principal_user_id
-        service.drive(row, user.id)
+        instead = await stand_in.needed(session, row, bot, user)
+        if not instead:
+            service.drive(row, user.id)
         try:
             async with session.begin_nested():
                 await start(
@@ -663,7 +680,7 @@ async def answer(
                     bot=bot,
                     trigger=trigger,
                     triggered_by={"user_id": str(user.id), "name": name_of(user)},
-                    note=note,
+                    note=note + instead,
                 )
         except WorkTaskError as exc:
             # 交不回去（例如代表人没私聊过它）：退回照样生效，改成等人叫它开工。
@@ -723,11 +740,24 @@ def busy_lead(row: WorkTask) -> bool:
     )
 
 
+def busy(row: WorkTask) -> bool:
+    """执行员工（牵头的也算）这一轮正在做或刚排上，没有暂停、没有在等人批准。"""
+    return (
+        row.assignee_bot_id is not None
+        and not service.holds(row)
+        and not progress.is_paused(row)
+        and (
+            row.status == "in_progress"
+            or (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "queue")
+        )
+    )
+
+
 async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) -> bool:
     """AI 员工卡住了等人：人处理好、补了话（评论、回答卡片），交回它接着做，以这个人的身份做。
 
-    它在等子任务时，能管这件事的人补的话也交回它（任务照旧等子任务，等不等由它定）；牵头的
-    调度员正在做或刚排上时也一样，排在那一轮后面。
+    它在等子任务时，能管这件事的人补的话也交回它（任务照旧等子任务，等不等由它定）；这一轮
+    正在做或刚排上时也一样，排在那一轮后面，一结束就接着做。
     交不回去（例如没私聊过它）：话照样记下，任务仍等人，页面提示怎么叫它接着做。
     返回交回了没有。
     """
@@ -755,16 +785,16 @@ async def _hand_back(
     """
     from coreman.core.work_tasks import github_hooks  # 它引用本模块
 
-    # 牵头的调度员这一轮正在做或刚排上：能管这件事的人补的话排在那一轮后面交给它，
-    # 和群里的补充一样，不等它这一轮停下来。
-    busy = (busy_lead(row) and service.can_manage(row, user)) or (
+    # 这一轮正在做或刚排上：能管这件事的人补的话排在那一轮后面交给它，和群里的补充一样，
+    # 不等它停下来。
+    working = (busy(row) and service.can_manage(row, user)) or (
         answered
         and not service.wakeable(row, user)
         and row.status in ("in_progress", "waiting")
         and not progress.is_paused(row)
     )
     if row.assignee_bot_id is None or not (
-        service.wakeable(row, user) or busy or (approved and service.not_started(row))
+        service.wakeable(row, user) or working or (approved and service.not_started(row))
     ):
         raise WorkTaskError(409, "任务现在不在等人")
     bot = await session.get(Bot, row.assignee_bot_id)
@@ -772,13 +802,17 @@ async def _hand_back(
         raise WorkTaskError(409, "AI 员工不存在")
     if service.waiting_for_children(row):
         note = await waiting_note(session, row, f"{name_of(user)}补充：{note}")
-    elif busy:
+    elif working:
         note = (
             note if answered else f"{name_of(user)}在任务页补充：{note}"
         ) + "\n（你上一轮正在做或刚排上时补的，那一轮看不到这句；按它调整接下来的安排。）"
+    silent = row.requester_bot_id is not None
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id, row.delivery
-    service.drive(row, user.id)
+    instead = await stand_in.needed(session, row, bot, user) if answered and not approved else ""
+    if not instead:
+        service.drive(row, user.id)
+    note += instead
     if github_hooks.kept(row):
         # 暂停过、继续后一直在等他答复：暂停期间 GitHub 上的动静和这一轮一起交。
         note += github_hooks.take_wakes(row)
@@ -791,7 +825,7 @@ async def _hand_back(
                 trigger="approved" if approved else "comment",
                 triggered_by={"user_id": str(user.id), "name": name_of(user)},
                 note=note,
-                silent=row.requester_bot_id is not None,
+                silent=silent,
                 wake=True,  # 能不能叫上面已经核对过
                 as_user=user if approved and row.principal_user_id != user.id else None,
             )
@@ -832,9 +866,13 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
         return False
     note = await waiting_note(session, parent, results.words(parent, user_id))
     # 能管上级任务的人才换成以他的身份做；否则仍以上级的代表人身份，话照样带过去。
+    # 他起不来这一轮的也一样（见 stand_in）。
     before = parent.principal_user_id
     if service.can_manage(parent, user):
-        service.drive(parent, user.id)
+        if instead := await stand_in.needed(session, parent, bot, user):
+            note += instead
+        else:
+            service.drive(parent, user.id)
     try:
         async with session.begin_nested():
             said = results.told(parent, user_id)

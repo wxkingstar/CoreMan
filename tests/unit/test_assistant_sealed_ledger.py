@@ -162,6 +162,8 @@ ENTITY_SELECTS = {
     "coreman/core/work_tasks/turns.py": 4,
     # 新来的说明并进任务会话里排着的一轮：读并改载荷里的说明（个人助理不接任务，载荷不封存）
     "coreman/core/work_tasks/folding.py": 1,
+    # 一轮收尾时排在它后面的那一轮：把先前定下来的写进说明（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/people.py": 1,
     # 自动切换记录页的排队中切换：取还没结束的 relay_switch 作业读载荷里的 auto；只列普通
     # 员工（Bot.kind == standard），个人助理的载荷不在其中
     "coreman/api/routers/auto_switch.py": 1,
@@ -205,6 +207,11 @@ COLUMN_REFERENCES = {
     "coreman/core/bus/tasks.py": 5,
     "coreman/core/work_tasks/turns.py": 1,  # 明文键 work_original：只有任务会话的一轮才有
     "coreman/core/work_tasks/folding.py": 1,  # 明文键 work_task_id：只有任务会话的一轮才有
+    # 明文键 work_triggered_by / work_trigger / work_redo：只有任务会话的一轮才有
+    "coreman/core/work_tasks/people.py": 4,
+    # 过期没点的卡：任务会话里发的（个人助理不接任务，不封存），按 user_id / undelivered 取；
+    # 已发出的卡只取明文键 _feishu_message_id
+    "coreman/core/work_tasks/expiry.py": 3,
     "coreman/core/chat/busy_choice.py": 1,  # 明文键 platform_user_id
     "coreman/core/chat/quiet_notice.py": 1,  # 明文键 platform_user_id
     # 后台阶段的观察任务、排队消息：明文键 run_id / background_hold；个人助理不进后台阶段

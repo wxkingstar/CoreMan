@@ -972,22 +972,25 @@ async def open_form(session: AsyncSession, chat_task_id: int) -> CredentialReque
     return found
 
 
-async def wait_for_form(session: AsyncSession, row: WorkTask, form: CredentialRequest) -> str:
-    """这一轮发了凭证表单就结束了：停下等他填，填了（或在「我的凭证」里存了）自动接着做。"""
+async def form_wait(session: AsyncSession, form: CredentialRequest) -> dict[str, Any]:
+    """停在等他填这张凭证表单，写成 `waiting_on`。"""
     user = await session.get(User, form.user_id)
     keys = sorted(str(f.get("key")) for f in form.fields)
     text = f"等{name_of(user)}填写凭证（{'、'.join(keys)}）"
-    row.waiting_on = waits.aside(
-        waits.current(row),
-        {
-            "kind": "human",
-            "user_id": str(form.user_id),
-            "human_text": text[: service.STUCK_TEXT_MAX],
-            "credential": {"user_id": str(form.user_id), "bot_id": str(form.bot_id), "keys": keys},
-        },
-    )
+    return {
+        "kind": "human",
+        "user_id": str(form.user_id),
+        "human_text": text[: service.STUCK_TEXT_MAX],
+        "credential": {"user_id": str(form.user_id), "bot_id": str(form.bot_id), "keys": keys},
+    }
+
+
+async def wait_for_form(session: AsyncSession, row: WorkTask, form: CredentialRequest) -> str:
+    """这一轮发了凭证表单就结束了：停下等他填，填了（或在「我的凭证」里存了）自动接着做。"""
+    waiting = await form_wait(session, form)
+    waits.stop_for(row, waiting)
     row.status, row.ask, row.closed_at = "waiting", None, None
-    return text
+    return str(waiting["human_text"])
 
 
 def _wants(row: WorkTask, user_id: uuid.UUID, keys: set[str]) -> bool:

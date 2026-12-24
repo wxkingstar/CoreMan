@@ -103,13 +103,16 @@ def told(row: WorkTask, user_id: uuid.UUID) -> list[dict[str, Any]]:
     return [item for item in said if item["user_id"] == str(user_id)]
 
 
-def put_back(row: WorkTask, turn: Task) -> None:
-    """带着这些的那一轮被人停掉了，不会重来：子任务的结果、不是他自己说的话放回来，下一轮再带。"""
+def put_back(row: WorkTask, turn: Task, *, own: bool = False) -> None:
+    """带着这些的那一轮被人停掉了，不会重来：子任务的结果、不是他自己说的话放回来，下一轮再带。
+    `own`：不是他停的（换了员工、取消了），他自己说的也放回来。"""
     payload = turn.payload or {}
     for code in turns.results_in(str(payload.get("work_note") or "")):
         store(row, code)
-    back = [i for i in payload.get(turns.SAID_KEY) or [] if i["user_id"] != str(turn.user_id)]
-    _write(row, WORDS, [*back, *_said(row)])
+    said = payload.get(turns.SAID_KEY) or []
+    stored = _said(row)
+    back = [i for i in said if i not in stored and (own or i["user_id"] != str(turn.user_id))]
+    _write(row, WORDS, [*back, *stored])
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:

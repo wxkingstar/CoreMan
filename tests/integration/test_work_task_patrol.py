@@ -250,7 +250,9 @@ async def test_restart_and_cancel_a_stalled_child(db_session, monkeypatch: pytes
     )
     assert again["ok"], again
     turns = list(
-        await db_session.scalars(select(Task).where(Task.session_key == f"work:{child.code}"))
+        await db_session.scalars(
+            select(Task).where(Task.session_key == f"work:{child.code}").order_by(Task.id)
+        )
     )
     assert turns[-1].payload.get("work_trigger") == "patrol"
 

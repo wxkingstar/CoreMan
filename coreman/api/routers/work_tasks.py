@@ -35,7 +35,16 @@ from coreman.core.logging import get_logger
 from coreman.core.object_store import MAX_SIZE
 from coreman.core.s3_store import S3ObjectStore
 from coreman.core.wecom.media import mime_for
-from coreman.core.work_tasks import attachments, execute, flow, markdown, progress, service
+from coreman.core.work_tasks import (
+    attachments,
+    execute,
+    flow,
+    markdown,
+    people,
+    progress,
+    service,
+    stop,
+)
 from coreman.core.work_tasks import view as task_view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError
 
@@ -476,12 +485,17 @@ async def _act(
     user: User,
     code: str,
     op: Callable[[WorkTask], Awaitable[Any]],
+    *,
+    stops: bool = False,
 ) -> dict[str, Any]:
     """改一个任务：锁行、执行、同步飞书卡片（问题变了收旧发新，完成取消通知相关的人）。
 
-    `op` 返回字符串时是「选了现在开工但没开成」的原因，随结果带回页面。
+    `op` 返回字符串时是「选了现在开工但没开成」的原因，随结果带回页面。`stops`：会停掉在跑的
+    一轮，先锁它（见 stop）。
     """
     _active(user)
+    if stops:
+        await stop.lock_turns(session, code)
     row = await _load(session, code, lock=True)
     before_ask, before_status = row.ask, row.status
     try:
@@ -553,7 +567,7 @@ async def assign_work_task(
         )
         return await execute.start_now(session, row, user) if body.start else ""
 
-    return await _act(request, session, user, code, op)
+    return await _act(request, session, user, code, op, stops=True)
 
 
 @router.post("/{code}/start")
@@ -611,8 +625,10 @@ async def comment_work_task(
         await service.comment(session, row, user, body.text)
         # AI 员工停下来等人（卡住、等确认）时，补的话直接交回它接着做：补话的人是触发人，
         # 以他的身份做（谁叫开工就以谁的身份做）。在等子任务时，能管这件事的人补的话也交回它。
+        # 员工在自己这一轮里用他登录过的命令行写的进展，不把自己再叫起来。
         text = body.text.strip()
-        if not await execute.resume(session, row, user, text):
+        own = not on_page(request) and await people.by_itself(session, [row], user)
+        if own or not await execute.resume(session, row, user, text):
             # 被等的子任务上，代表人、验收人或接手的人补的话：交回在等它的调度员。
             await execute.tell_parent(session, row, user, text)
 
@@ -641,7 +657,12 @@ async def cancel_work_task(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     return await _act(
-        request, session, user, code, lambda row: service.cancel(session, row, user, body.text)
+        request,
+        session,
+        user,
+        code,
+        lambda row: service.cancel(session, row, user, body.text),
+        stops=True,
     )
 
 
@@ -653,9 +674,11 @@ async def reopen_work_task(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    return await _act(
-        request, session, user, code, lambda row: service.reopen(session, row, user, body.text)
-    )
+    async def op(row: WorkTask) -> str:
+        await service.reopen(session, row, user, body.text)
+        return await people.reopened(session, row, user, body.text)
+
+    return await _act(request, session, user, code, op)
 
 
 @router.patch("/{code}")
@@ -666,13 +689,12 @@ async def update_work_task(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    return await _act(
-        request,
-        session,
-        user,
-        code,
-        lambda row: service.update(session, row, user, fields=body.model_dump(exclude_unset=True)),
-    )
+    async def op(row: WorkTask) -> None:
+        was = people.stated(row)
+        await service.update(session, row, user, fields=body.model_dump(exclude_unset=True))
+        await people.edited(session, row, user, was, on_page=on_page(request))
+
+    return await _act(request, session, user, code, op)
 
 
 @router.post("/{code}/watch")
@@ -798,6 +820,7 @@ async def upload_attachment(
             raise ApiError(413, 413, f"单个文件不能超过 {MAX_SIZE // 1024 // 1024}MB")
         parts.append(chunk)
     name = file.filename or "file"
+    had = {item.id for item in await attachments.listed(session, root.id)}
     try:
         row = await attachments.add(
             session,
@@ -812,5 +835,17 @@ async def upload_attachment(
         )
     except WorkTaskError as exc:
         raise _fail(exc) from exc
+    root_id, added = root.id, attachments.brief(row)
+    new = row.id not in had  # 同样内容的传过了，不用再叫一遍
     await session.commit()
-    return {"code": 0, "data": attachments.brief(row)}
+    if new:
+        await people.attached(
+            session,
+            root_id,
+            code,
+            user,
+            added["filename"],
+            base_url=request.app.state.settings.public_base_url,
+            on_page=on_page(request),
+        )
+    return {"code": 0, "data": added}

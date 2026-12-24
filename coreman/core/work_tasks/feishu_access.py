@@ -49,7 +49,7 @@ from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call, bounded
 from coreman.core.feishu_personal.tools import TOOLS
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import delivery, waits
+from coreman.core.work_tasks import delivery, later, progress, waits
 from coreman.core.work_tasks.service import add_event, clip, name_of
 
 CARD_EVENT = "work_feishu_grant"
@@ -406,6 +406,10 @@ async def wake(
 
     row = await session.get(WorkTask, grant.work_task_id, with_for_update=True)
     if row is None:
+        return False
+    if progress.is_paused(row):
+        # 暂停着：结果先记下，点了继续那一轮一起交。
+        later.keep(row, f"{TRIGGER}:{grant.id}", note)
         return False
     waiting = row.waiting_on or {}
     if (

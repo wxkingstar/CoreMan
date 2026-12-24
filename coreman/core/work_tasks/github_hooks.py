@@ -523,7 +523,7 @@ async def _missed(
     都试过了的留到下次因为别的原因开工时一起交（见 `with_missed`），并告诉负责的人。"""
     data = dict(row.delivery or {})
     wakes = [dict(wake) for wake in data.get("github_wake") or []]
-    first, told = not any("tries" in w for w in wakes), any(_spent(w) for w in wakes)
+    first, told = not any(w.get("tries") for w in wakes), any(_spent(w) for w in wakes)
     for wake in wakes:
         if not _wake_due(wake, now):
             continue

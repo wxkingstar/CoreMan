@@ -541,16 +541,20 @@ class SchedulerService(Service):
 
     async def _work_task_wakeups_loop(self) -> None:
         """外部条件解开了（额度恢复、中断后重试、审批有结果、运行节点恢复或升级）：接着做。
+        发出去的卡片、表单过期了没人处理的，也在这里交回员工。
 
         别处（审批回调、换了账号）只把时间提前，靠这里接着做，所以隔得短。
         """
-        from coreman.core.work_tasks import wakeups
+        from coreman.core.work_tasks import expiry, wakeups
 
         base_url = get_settings().public_base_url
         while not self._stop.is_set():
             if self.is_leader:
                 await self._work_task_step(
                     "wakeups", lambda session, now: wakeups.tick(session, now, base_url)
+                )
+                await self._work_task_step(
+                    "expiry", lambda session, now: expiry.tick(session, now, base_url)
                 )
             await self._sleep(WORK_TASK_WAKE_SECONDS)
 

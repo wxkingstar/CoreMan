@@ -64,6 +64,9 @@ RETAINED_KINDS = ("systems_batch",)
 # bot, never sent again once expired.
 MEMBER_KIND = "member_write"
 RESEND = "resend"
+# Set on an expired batch of a work task once the AI employee was told: it decides whether to submit
+# the writes again, so the old card can no longer be sent again (see `work_tasks.expiry`).
+HANDED_BACK = "handed_back"
 SWEEP_BATCH = 50
 MAX_ITEMS = 50
 MAX_VALUE = 500
@@ -985,7 +988,13 @@ def lapsed(state: InteractionState, now: datetime) -> bool:
 def resendable(state: InteractionState, now: datetime) -> bool:
     """An expired card can be sent again with the same staged content (within `KEEP`)."""
     until = keep_until(state)
-    return state.kind != MEMBER_KIND and lapsed(state, now) and until is not None and now < until
+    return (
+        state.kind != MEMBER_KIND
+        and not state.state.get(HANDED_BACK)
+        and lapsed(state, now)
+        and until is not None
+        and now < until
+    )
 
 
 def expired_card(ref: str, state: InteractionState, *, again: bool) -> dict[str, Any]:
@@ -995,6 +1004,8 @@ def expired_card(ref: str, state: InteractionState, *, again: bool) -> dict[str,
         " 24 小时，点「重新发起」用同一份内容发一张新卡，确认时平台照样先复查再执行。"
         "只有发起人本人能点。"
         if again
+        else "这张确认卡已过期，没有执行。已告诉 AI 员工，还需要做的话它会重新发一张。"
+        if state.state.get(HANDED_BACK)
         else "这张确认卡已过期，没有执行。如果还要做，请回到发起的地方重新提交。"
         if state.kind == MEMBER_KIND
         else "这张确认卡已过期，没有执行，也已超过重新发起的期限（第一次发卡后 24 小时）。"
@@ -1096,8 +1107,9 @@ async def expire(
         message_id=message_id,
     )
     until = keep_until(state)
+    held = again or bool(state.state.get(HANDED_BACK))
     state.status = "expired"
-    state.expires_at = until if again and until is not None else now
+    state.expires_at = until if held and until is not None else now
 
 
 async def resend(

@@ -2,13 +2,17 @@
 
 只并以同一个人的身份、照常动手的一轮；两个人说的话不并在一起，有人等答复的不并进不出声的一轮，
 点了同意才排的那一轮（批准只对那件事有效）和不出声的审批复查不并。正被认领的锁不到，照旧另排。
+
+等着他把话说全的一轮（改了要求、传了附件，见 people）排在 `GATHER` 以后：同一个人接着改的并进去、
+再等一会儿；新来的是别的事就不等了，不能让它挡在前面。
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
@@ -23,6 +27,13 @@ OMITTED = "（更早的 {} 条平台消息太长，省略了；要看用 get_tas
 # 这几种不并进别的一轮：退回重做、批准、复查审批各有各的开头和收尾。
 _ALONE = ("approved", "approval", "rerun", "remark", "handoff", "batch", "subtask")
 _QUIET = "work_quiet"
+# 接连改几处、传几个文件时合成一轮：最后一次之后再等这么久才开始，从第一次（`SINCE`）算起不超过
+# GATHER_MAX。
+GATHER = timedelta(seconds=30)
+GATHER_MAX = timedelta(minutes=2)
+SINCE = "since"
+# 那一轮里有他传的附件：接着传的也交给那一件（见 people）。
+FILES = "files"
 
 
 def render(parts: list[dict[str, Any]]) -> str:
@@ -64,27 +75,8 @@ def _parts(turn: Task) -> list[dict[str, Any]]:
     return [{"said": said, "text": note}] if note else []
 
 
-async def fold(
-    session: AsyncSession,
-    row: WorkTask,
-    *,
-    actor: User,
-    platform_user_id: str,
-    trigger: str,
-    triggered_by: dict[str, Any],
-    note: str,
-    told: dict[str, Any],
-    said: list[dict[str, Any]],
-    silent: bool,
-    quiet: bool,
-    priority: int = 0,
-) -> bool:
-    """把新来的一轮并进排着的，返回并进去没有。`told`：`turns.with_left_over` 给的载荷键；`said`：
-    里面有谁在子任务上说的话（见 `turns.SAID_KEY`）。"""
-    speaker = str(triggered_by.get("user_id") or "") or None
-    if trigger in _ALONE or quiet or not note:
-        return False
-    waiting = await session.scalars(
+def _queued(row: WorkTask) -> Select[tuple[Task]]:
+    return (
         select(Task)
         .where(
             Task.bot_id == row.assignee_bot_id,
@@ -99,7 +91,39 @@ async def fold(
         .with_for_update(key_share=True, skip_locked=True)
         .execution_options(populate_existing=True)
     )
-    for turn in waiting:
+
+
+async def hurry(session: AsyncSession, row: WorkTask) -> None:
+    """有别的事要交给它了：等着他把话说全的那一轮不再等，同一个会话里它不开始后面的也开始不了。"""
+    for turn in await session.scalars(_queued(row).where(Task.run_after > func.now())):
+        turn.run_after = now()
+
+
+async def fold(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    actor: User,
+    platform_user_id: str,
+    trigger: str,
+    triggered_by: dict[str, Any],
+    note: str,
+    told: dict[str, Any],
+    said: list[dict[str, Any]],
+    silent: bool,
+    quiet: bool,
+    priority: int = 0,
+    run_after: datetime | None = None,
+) -> bool:
+    """把新来的一轮并进排着的，返回并进去没有。`told`：`turns.with_left_over` 给的载荷键；`said`：
+    里面有谁在子任务上说的话（见 `turns.SAID_KEY`）；`run_after`：还等着他把话说全，到这时才开始。
+    """
+    if run_after is None:
+        await hurry(session, row)
+    speaker = str(triggered_by.get("user_id") or "") or None
+    if trigger in _ALONE or quiet or not note:
+        return False
+    for turn in await session.scalars(_queued(row)):
         payload = turn.payload or {}
         earlier = _speaker(payload)
         if (
@@ -127,6 +151,7 @@ async def fold(
         if speaker and earlier is None:
             # 之后再来别人的话时，看得出这一轮里已经有他说的。
             by |= {k: v for k, v in triggered_by.items() if k in ("user_id", "name")}
+        by |= {k: v for k, v in triggered_by.items() if k == FILES}
         if trigger != payload.get("work_trigger"):
             # 这一轮不再只是巡检叫的那一轮（见 worker 收尾时要不要追问）。
             by["joined"] = list(dict.fromkeys([*(by.get("joined") or []), trigger]))
@@ -139,6 +164,24 @@ async def fold(
             **turns.said_with(payload, {turns.SAID_KEY: said}),
         }
         turn.priority = max(turn.priority, priority)
-        turn.run_after = min(turn.run_after, now())
+        if run_after is None or turn.run_after <= now():
+            turn.run_after = min(turn.run_after, now())
+        else:
+            since = datetime.fromisoformat(by.get(SINCE) or triggered_by[SINCE])
+            turn.run_after = min(run_after, since + GATHER_MAX)
         return True
     return False
+
+
+def head(turn: Task, text: str) -> None:
+    """平台要先交代的一段写在 `turn`（排着的一轮）说明的最前面，说明太长也不省；那一轮又断了、带起它
+    的消息撤回了，这段都还在。"""
+    payload = turn.payload or {}
+    parts = [{"said": True, "text": text}, *_parts(turn)]
+    others = turns.join(text, str(payload.get(turns.OTHERS_KEY) or ""))
+    out = {"work_note": render(parts), PARTS_KEY: parts}
+    out[turns.OTHERS_KEY] = turns.fit(others, turns.NOTE_LIMIT)
+    if turns.ORIGINAL_KEY in payload or payload.get("work_trigger") in turns.RESUMED:
+        own = str(payload.get(turns.ORIGINAL_KEY) or "")
+        out[turns.ORIGINAL_KEY] = turns.fit(turns.join(text, own), turns.NOTE_LIMIT)
+    turn.payload = {**payload, **out}
