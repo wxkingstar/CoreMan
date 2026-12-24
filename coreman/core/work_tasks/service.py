@@ -705,12 +705,16 @@ async def assign(
     by = f"{via}（{name_of(user)}）" if via else name_of(user)
     _manage(row, user)
     _open(row)
+    from coreman.core.work_tasks import stop  # 它引用本模块
+
+    stop.refuse_shipping(row)
     note = _require(note, "交接说明", BRIEF_MAX, required=False)
     before = await assignee_name(session, row)
     if target.kind == "bot":
         bot = await usable_bot(session, target.id, user.id)
         if row.assignee_bot_id == bot.id:
             raise WorkTaskError(409, f"任务已经在「{bot.name}」手上")
+        await stop.stop_turns(session, row, f"{row.code} 改派给了{bot.name}")
         row.assignee_bot_id, row.assignee_user_id = bot.id, None
         row.principal_user_id = user.id
         row.start_mode, row.claimed_at = "manual", None
@@ -724,6 +728,7 @@ async def assign(
         person = await active_user(session, target.id)
         if row.assignee_user_id == person.id:
             raise WorkTaskError(409, f"任务已经在{name_of(person)}手上")
+        await stop.stop_turns(session, row, f"{row.code} 转交给了{name_of(person)}")
         row.assignee_user_id, row.assignee_bot_id = person.id, None
         row.claimed_at, row.waiting_on, row.closed_at = None, None, None
         if review_required is not None:
@@ -1068,6 +1073,10 @@ async def cancel(session: AsyncSession, row: WorkTask, user: User, reason: str) 
     _manage(row, user)
     _open(row)
     reason = _require(reason, "取消原因", REASON_MAX)
+    from coreman.core.work_tasks import stop  # 它引用本模块
+
+    stop.refuse_shipping(row)
+    await stop.stop_turns(session, row, f"{row.code} 已取消")
     row.status, row.ask, row.waiting_on, row.closed_at = "cancelled", None, None, now()
     human_event(
         session, row, user, "cancelled", f"{name_of(user)}取消：{reason}", {"reason": reason}
@@ -1082,6 +1091,8 @@ async def reopen(session: AsyncSession, row: WorkTask, user: User, reason: str =
         raise WorkTaskError(409, f"{row.code} 没做完的接着在 {following} 里做：要改什么写到那件里")
     reason = _require(reason, "重开原因", REASON_MAX, required=False)
     row.closed_at, row.ask, row.waiting_on = None, None, None
+    # 上次催过的不算：重开后快到期、过期了照样提醒。
+    row.due_reminded_at, row.overdue_notified_at = None, None
     if row.assignee_bot_id:
         row.status, row.claimed_at = "todo", None
     elif row.assignee_user_id:

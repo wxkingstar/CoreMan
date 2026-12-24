@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from coreman.core.db.models import (
     InboundEvent,
     StoredObject,
+    Task,
+    UserIdentity,
     WorkTask,
     WorkTaskAttachment,
     WorkTaskEvent,
@@ -208,6 +210,22 @@ async def test_task_page_uploads_lists_and_downloads(
         )
     )
     assert "加了附件：报价.pdf" in texts
+
+
+async def test_an_uploaded_file_is_told_to_the_agent_once(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await login_as(client, db_session, display_name="alice")
+    db_session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
+    row = await _task(db_session, principal_user_id=alice.id, claimed_at=datetime.now(UTC))
+    path = f"/api/admin/work-tasks/{row.code}/attachments"
+    files = {"file": ("报价.pdf", b"%PDF quote", "application/pdf")}
+    for _ in range(2):  # 同样的内容再传一次：没有新东西，不再说一遍
+        sent = await client.post(path, files=files)
+        assert sent.status_code == 200, sent.text
+    turn = (await db_session.scalars(select(Task))).one()
+    assert turn.session_key == f"work:{row.code}" and turn.payload["work_trigger"] == "edited"
+    assert turn.payload["work_note"].count("报价.pdf") == 1
 
 
 async def test_attachments_are_kept_90_days_after_the_task_closes(

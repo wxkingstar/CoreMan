@@ -60,10 +60,12 @@ from coreman.core.work_tasks import (
     group_manage,
     merge_review,
     patrol,
+    people,
     progress,
     recover,
     service,
     ship,
+    stop,
     turns,
     waits,
     wakeups,
@@ -250,6 +252,10 @@ async def resolve(
         or (row.status in ("review", "done") and tasks.REDO_KEY in ctx.task.payload)
     ):
         await tasks.finish(session, ctx.task.id, status="cancelled", error_code="work_inactive")
+        return None
+    if await stop.still_stopping(session, ctx.task) and await tasks.defer(
+        session, ctx.task.id, seconds=stop.WAIT_SECONDS
+    ):
         return None
     pid = str(ctx.task.payload.get("platform_user_id") or event.sender_platform_user_id or "")
     speaker = await resolve_speaker(session, platform="feishu", platform_user_id=pid)
@@ -639,19 +645,21 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "approval",
             "approved",
             batches.TRIGGER,
+            people.TRIGGER,
+            "expired",
         ):
             lines.append(extra)
         elif discussing(ctx):
             lines.append(f"这一批群里的讨论：\n{extra}")
             # propose_plan 的 reporter 填这里的 id：谁报的问题问谁。
-            people = [
+            speakers = [
                 f"{name_of(user)}（{user.id}）"
                 for raw in ctx.task.payload.get("work_speakers") or []
                 if (user := await _user(session, raw)) is not None
             ]
-            if people:
+            if speakers:
                 lines.append(
-                    "这一批说话的人（propose_plan 的 reporter 填这里的 id）：" + "、".join(people)
+                    "这一批说话的人（propose_plan 的 reporter 填这里的 id）：" + "、".join(speakers)
                 )
         elif acting_as(ctx) is not None and ctx.task.payload.get("work_readonly"):
             # 讨论汇总里有人报的问题，只读排查（见 agent_tools.propose_plan 的 readonly）。
@@ -1439,6 +1447,8 @@ async def _settle_turn(
         _approval_unsent(session, wanted)
         if broken is not None:
             await spare(broken)
+        elif (row.waiting_on or {}).get("kind") == "queue":
+            await _more_to_do(session, row, chat_task_id, submitted, first)
         if run is not None:
             run.status = "failed" if broken is not None else "waiting"
             run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now
@@ -1748,12 +1758,12 @@ async def _settle_turn(
     elif reported is not None:
         detail = reported.agent_detail or {}
         handler = await _user(session, detail.get("handler"))
-        people = [await _user(session, i) for i in detail.get("candidates") or []]
+        listed = [await _user(session, i) for i in detail.get("candidates") or []]
         service.stuck(
             row,
             str(detail.get("reason") or ""),
             handler=handler,
-            candidates=[p for p in people if p is not None],
+            candidates=[p for p in listed if p is not None],
             choices=[str(c) for c in detail.get("choices") or []],
             human_only=str(detail.get("human_only") or ""),
         )
@@ -1810,6 +1820,30 @@ async def _settle_turn(
     if following is not None:
         await batches.start(session, following, base_url=base_url)
     return await state_line(session, row)
+
+
+async def _more_to_do(
+    session: AsyncSession,
+    row: WorkTask,
+    chat_task_id: int,
+    submitted: WorkTaskEvent | None,
+    first: str,
+) -> None:
+    """这一轮跑着时后面又排了一轮：这一轮交付的、发出去等人点的，都带给那一轮（见 people）。"""
+    done = f"{row.code} 完成"
+    result = ""
+    if submitted is not None:
+        detail = submitted.agent_detail or {}
+        # 写了还缺什么的不算交付。
+        result = "" if detail.get("missing") else str(detail.get("result") or "")
+    elif first.startswith(done):
+        result = first[len(done) :].lstrip("：: ")
+    asked = ""
+    if await systems_confirm.awaiting(session, chat_task_id) is not None:
+        asked = "写操作确认卡"
+    elif await wakeups.open_form(session, chat_task_id) is not None:
+        asked = "凭证表单"
+    await people.ended_with_more(session, row, chat_task_id, result=result, asked=asked)
 
 
 async def _wait_for_write_card(

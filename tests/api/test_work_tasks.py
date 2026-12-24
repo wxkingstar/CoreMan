@@ -780,3 +780,78 @@ async def test_a_dispatched_task_waiting_on_a_person_can_be_handed_back(
     queued = await db_session.scalar(select(Task))
     assert queued.payload["work_trigger"] == "comment"
     assert queued.payload["work_note"] == "再查未匹配的邮件"
+
+
+async def _with_agent(client: httpx.AsyncClient, db_session: AsyncSession):
+    """alice 已经叫 AI 员工开工的一件事，第一轮还排着。"""
+    bot = await _feishu_bot(db_session)
+    alice = await login_as(client, db_session, display_name="alice")
+    db_session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
+    await db_session.commit()
+    made = await client.post(
+        "/api/admin/work-tasks",
+        json={
+            "title": "查上周退货率",
+            "brief": "只看上周",
+            "assignee": {"type": "bot", "id": str(bot.id)},
+            "start": True,
+        },
+    )
+    data = made.json()["data"]
+    assert data["status"] == "waiting", made.text
+    return bot, data["code"]
+
+
+async def _turns(db_session: AsyncSession) -> list[Task]:
+    query = select(Task).order_by(Task.id).execution_options(populate_existing=True)
+    return list(await db_session.scalars(query))
+
+
+async def test_changing_what_is_asked_for_reaches_the_agent_as_one_turn(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, code = await _with_agent(client, db_session)
+    path = f"/api/admin/work-tasks/{code}"
+    assert (await client.patch(path, json={"priority": "high"})).status_code == 200
+    assert len(await _turns(db_session)) == 1  # 优先级不影响怎么做，不叫它
+
+    changed = await client.patch(path, json={"brief": "上周和上上周都要"})
+    assert changed.status_code == 200, changed.text
+    assert (await client.patch(path, json={"title": "查两周退货率"})).status_code == 200
+    first, second = await _turns(db_session)
+    assert second.session_key == first.session_key and second.run_after > first.run_after
+    assert second.payload["work_trigger"] == "edited"
+    note = second.payload["work_note"]
+    assert "只看上周" in note and "上周和上上周都要" in note and "查两周退货率" in note
+
+
+async def test_reopening_puts_the_agent_back_to_work_with_the_reason(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, code = await _with_agent(client, db_session)
+    path = f"/api/admin/work-tasks/{code}"
+    cancelled = await client.post(f"{path}/cancel", json={"text": "先不做了"})
+    assert cancelled.status_code == 200, cancelled.text
+    (stopped,) = await _turns(db_session)
+    assert stopped.status == "cancelled" or stopped.cancel_requested_at is not None
+
+    again = await client.post(f"{path}/reopen", json={"text": "还是要做，口径换成签收单"})
+    data = again.json()["data"]
+    assert data["status"] == "waiting" and "start_error" not in data
+    turn = (await _turns(db_session))[-1]
+    assert turn.id != stopped.id and "口径换成签收单" in turn.payload["work_note"]
+
+
+async def test_handing_it_to_someone_else_stops_the_queued_turn(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, code = await _with_agent(client, db_session)
+    bob = await _member(db_session, "bob")
+    await db_session.commit()
+    handed = await client.post(
+        f"/api/admin/work-tasks/{code}/assign",
+        json={"assignee": {"type": "human", "id": str(bob.id)}},
+    )
+    assert handed.status_code == 200, handed.text
+    (stopped,) = await _turns(db_session)
+    assert stopped.status == "cancelled" or stopped.cancel_requested_at is not None

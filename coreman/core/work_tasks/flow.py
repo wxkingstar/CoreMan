@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, cascade, execute, progress, turns, waits
+from coreman.core.work_tasks import cards, cascade, execute, progress, stand_in, turns, waits
 from coreman.core.work_tasks.service import (
     PLAN_BRIEF_PREFIX,
     WorkTaskError,
@@ -229,6 +229,15 @@ async def _answerer(
     return user if user is not None and user.status == "active" else None
 
 
+async def _as_answerer(
+    session: AsyncSession, parent: WorkTask, bot: Bot, children: list[WorkTask]
+) -> tuple[User | None, str]:
+    """以答复人的身份交回；他起不来这一轮就以代表人的身份交回，后一项是写进说明的话。"""
+    user = await _answerer(session, parent, children)
+    instead = await stand_in.needed(session, parent, bot, user) if user is not None else ""
+    return (None if instead else user), instead
+
+
 async def resume_parent(
     session: AsyncSession, parent_id: int, *, base_url: str, child: WorkTask | None = None
 ) -> None:
@@ -276,7 +285,7 @@ async def resume_parent(
     if held:
         note += "\n\n" + await _held_note(session, held)
     _handed(parent, [c.code for c in children])
-    as_user = await _answerer(session, parent, children)
+    as_user, instead = await _as_answerer(session, parent, bot, children)
     try:
         async with session.begin_nested():
             await execute.start(
@@ -285,7 +294,7 @@ async def resume_parent(
                 bot=bot,
                 trigger="resume",
                 triggered_by={"children": [c.code for c in children]},
-                note=note,
+                note=note + instead,
                 as_user=as_user,
                 # 从群里发起的事：接着做的这一轮不往群里发消息，群里看那张进展卡（见 progress）。
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
@@ -358,7 +367,7 @@ async def _hand_back_unwaited(
         + await _child_result(session, child)
         + f"\n\n{after}"
     )[:NOTE_LIMIT]
-    as_user = await _answerer(session, parent, [child])
+    as_user, instead = await _as_answerer(session, parent, bot, [child])
     try:
         async with session.begin_nested():
             await execute.start(
@@ -367,7 +376,7 @@ async def _hand_back_unwaited(
                 bot=bot,
                 trigger="resume",
                 triggered_by={"children": [child.code]},
-                note=note,
+                note=note + instead,
                 as_user=as_user,
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
