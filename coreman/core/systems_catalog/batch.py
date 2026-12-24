@@ -1830,7 +1830,8 @@ async def finish(
         quiet = not this_round["ok"] and not halted and not stopped
     lines.append(f"共 {total} 项：{tally(found)}。")
     if halted:
-        lines.append(f"中途停下：{halted}。剩下的没有执行。")
+        # 群里的摘要卡不写原因：里面可能带着请求的内容，由 AI 员工对他说。
+        lines.append(f"中途停下{'' if meta.get('brief') else f'：{halted}'}。剩下的没有执行。")
     elif stopped:
         lines.append(f"{_stopper(meta)}，剩下的没有执行。")
     if found["unknown"]:

@@ -1220,6 +1220,11 @@ async def sweep(session: AsyncSession, now: datetime) -> int:
                 )
             await session.delete(state)
             continue
+        if until is None and state.status == "open" and state.kind in (KIND, "systems_batch"):
+            from coreman.core.systems_catalog import work_writes
+
+            if not sealed.is_locked(state) and await work_writes.never_sent(session, state, now):
+                continue
         if sealed.is_locked(state) or until is None or now >= until:
             # 没发出过（那一轮没正常结束）、过了保留期、内容读不出来：清掉。卡片还停在能操作的
             # 样子时先改成不能重发。
@@ -1248,11 +1253,14 @@ UNDELIVERED = (
 UNDELIVERED_KINDS = (KIND, "cloud_write", "systems_batch", MEMBER_KIND, "browser_file")
 
 
+OUT_OF_SCOPE = "发卡的员工没法私聊他，他不在应用的可用范围里"
+
+
 def _undelivered_reason(error: str) -> str:
     if "too large" in error.lower():
         return "内容超过了飞书卡片的大小上限"
     if "230013" in error:
-        return "发卡的员工没法私聊他，他不在应用的可用范围里"
+        return OUT_OF_SCOPE
     return "飞书没有接收这条消息"
 
 

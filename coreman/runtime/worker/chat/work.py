@@ -59,6 +59,7 @@ from coreman.core.work_tasks import (
     merge_review,
     patrol,
     progress,
+    reach,
     service,
     ship,
     wakeups,
@@ -96,6 +97,8 @@ HISTORY_KINDS = (
     "approve_other",
     "approve_self",
     approval.UNSENT,
+    # 卡没送到人手里（确认卡没送到的，那几项写操作已经作废）：它停着时没叫它，下一轮要看得到。
+    reach.EVENT,
 )
 # 没用工具、只写了「待确认」的：卡上的背景放这一轮回复的前多少字。
 CONFIRM_CONTEXT_MAX = 1200
@@ -747,10 +750,6 @@ async def drive_follow_up(session: AsyncSession, ctx: TaskContext, intake: Intak
     code = code_of(intake.session_key)
     row = await session.scalar(select(WorkTask).where(WorkTask.code == code)) if code else None
     speaker = intake.speaker.user_id
-    user = await session.get(User, speaker) if speaker is not None else None
-    root = await session.get(WorkTask, row.root_id) if row is not None and row.root_id else None
-    # 换代表人之前判断：换了之后他当然「能管」这件事。
-    pushes = row is not None and user is not None and service.may_push(row, root, user)
     if (
         row is None
         or "work_task_id" in ctx.task.payload
@@ -758,8 +757,11 @@ async def drive_follow_up(session: AsyncSession, ctx: TaskContext, intake: Intak
         or row.status in ("shadow", "cancelled")
         or speaker is None
         or speaker == principal_of(row)
-        or not service.drive(row, speaker)
     ):
+        return
+    user = await session.get(User, speaker)
+    borrowed = await service.borrows(session, row, user) if user is not None else {}
+    if not service.drive(row, speaker):
         return
     name = intake.speaker.display_name or "说话的人"
     session.add(
@@ -769,7 +771,7 @@ async def drive_follow_up(session: AsyncSession, ctx: TaskContext, intake: Intak
             actor_type="human",
             actor_id=str(speaker),
             human_text=f"{name}接着找{intake.bot.name}，之后以{name}的身份做",
-            agent_detail={} if pushes else {"borrowed_by": str(speaker)},
+            agent_detail=borrowed,
             chat_task_id=ctx.task.id,
         )
     )

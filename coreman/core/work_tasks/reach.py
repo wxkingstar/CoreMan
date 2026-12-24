@@ -34,6 +34,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
 )
 from coreman.core.logging import failure_fields, get_logger
+from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks.service import (
     WorkTaskError,
     add_event,
@@ -54,7 +55,13 @@ NOT_VISIBLE = "Feishu 230013"
 # 只看最近的：再早的事情多半已经过去了，翻出来重发反而打扰。
 WINDOW = timedelta(days=3)
 BATCH = 50
+# 给他发卡先用谁，只看这几天的成败：发成功的出站记录只留 7 天，看得更早会只剩失败的那一半。
+RECENT = timedelta(days=7)
 log = get_logger(__name__)
+
+
+class _Busy(Exception):
+    """上级 AI 这一轮还没停，说了它也听不到：等它停下来再说。"""
 
 
 def mark(
@@ -78,7 +85,11 @@ def _invisible() -> Any:
 
 async def unreached(session: AsyncSession, bot_id: uuid.UUID, pid: str) -> bool:
     """这个员工最近一次私聊他，是不是因为对他不可见没发出去（之后又发成过的不算）。"""
-    to_him = (OutboxItem.bot_id == bot_id, OutboxItem.target["user_id"].astext == pid)
+    to_him = (
+        OutboxItem.bot_id == bot_id,
+        OutboxItem.target["user_id"].astext == pid,
+        OutboxItem.created_at >= utcnow() - RECENT,
+    )
     failed = await session.scalar(
         select(func.max(OutboxItem.id)).where(*to_him, OutboxItem.status == "failed", _invisible())
     )
@@ -146,14 +157,18 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
             .with_for_update(skip_locked=True)
         )
     )
+    done = 0
     for item in items:
         item_id = item.id
         try:
             async with session.begin_nested():
                 await _settle(session, item, base_url)
+            done += 1
+        except _Busy:
+            continue
         except Exception as exc:  # noqa: BLE001 一张出错不拖累别的；下一轮再来
             log.warning("work_task_card_unreached_failed", item_id=item_id, **failure_fields(exc))
-    return len(items)
+    return done
 
 
 async def _settle(session: AsyncSession, item: OutboxItem, base_url: str) -> None:
@@ -214,7 +229,8 @@ async def record(
     tell: bool = True,
     always: bool = False,
 ) -> None:
-    """在经过里记谁没收到、为什么，并告诉派活的人。同一件事同一个人只说一次。
+    """在经过里记谁没收到、为什么，并告诉派活的人。同一件事同一个人只说一次：提出人按整件事算
+    （连同子任务），上级 AI 按它派出去的每一件算——不说它就一直等一个不会来的回答。
 
     `always`：写操作的确认卡没送到，那几项已经作废：每次都要记；上级 AI 等的是这件事的结果，
     由做这件事的员工交代，不单独叫醒它。
@@ -223,24 +239,24 @@ async def record(
         WorkTaskEvent.kind == EVENT,
         WorkTaskEvent.agent_detail["user_id"].astext == str(user.id),
     )
-    if not always and await session.scalar(
+    seen = await session.scalar(
         select(WorkTaskEvent.id).where(WorkTaskEvent.work_task_id == row.id, *about).limit(1)
-    ):
-        return
-    # 同一件事（连同它的子任务）只告诉派活的人一次。
-    family = select(WorkTask.id).where(
-        or_(WorkTask.id == (row.root_id or row.id), WorkTask.root_id == (row.root_id or row.id))
     )
+    whom = "ai" if bot_subtask(row) else "owner"
+    top = row.root_id or row.id
+    family = select(WorkTask.id).where(or_(WorkTask.id == top, WorkTask.root_id == top))
     told = await session.scalar(
         select(WorkTaskEvent.id)
         .where(
-            WorkTaskEvent.work_task_id.in_(family),
+            WorkTaskEvent.work_task_id.in_(family if whom == "owner" else [row.id]),
             *about,
-            WorkTaskEvent.agent_detail["told"].astext == "true",
+            WorkTaskEvent.agent_detail["told"].astext == whom,
         )
         .limit(1)
     )
-    tell = tell and told is None
+    tell = tell and told is None and not (always and whom == "ai")
+    if seen is not None and not tell and not always:
+        return
     add_event(
         session,
         row,
@@ -248,13 +264,11 @@ async def record(
         actor_type="system",
         actor_id=None,
         human_text=line,
-        detail={"user_id": str(user.id), "told": tell},
+        detail={"user_id": str(user.id), "told": whom if tell else ""},
     )
     if not tell:
         return
-    if bot_subtask(row):
-        if always:
-            return
+    if whom == "ai":
         await _tell_ai(session, row, line)
     else:
         await _tell_owner(session, row, user, line, base_url)
@@ -286,15 +300,23 @@ async def _tell_owner(
 
 
 async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> None:
-    """AI 员工派出去的：交回在等它的上级 AI，由它换人或另想办法。暂停、结束的不叫醒。"""
+    """AI 员工派出去的：交回在等它的上级 AI，由它换人或另想办法。
+
+    它暂停着、自己有卡在等人（叫醒会冲掉那张卡）、或交不回去时不叫醒，只记进它的经过，
+    下一轮看得到。"""
     from coreman.core.work_tasks import execute, progress
 
     parent = await session.get(WorkTask, row.parent_id, with_for_update=True)
     root = await session.get(WorkTask, row.root_id) if row.root_id else parent
     if parent is None or parent.assignee_bot_id is None or parent.status not in WORK_TASK_OPEN:
         return
-    if progress.is_paused(parent) or (root is not None and progress.is_paused(root)):
-        return
+    paused = progress.is_paused(parent) or (root is not None and progress.is_paused(root))
+    if (
+        not paused
+        and not execute.busy_lead(parent)
+        and (parent.status == "in_progress" or (parent.waiting_on or {}).get("kind") == "queue")
+    ):
+        raise _Busy
     bot = await session.get(Bot, parent.assignee_bot_id)
     if bot is None:
         return
@@ -304,25 +326,28 @@ async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> None:
         "他看不到这件事，也不会回答，不要当作已经通知到他。能换人就换个合适的人；只能是他的，"
         "请提出人转告他，或请管理员把他加进应用的可用范围。"
     )
-    try:
-        async with session.begin_nested():
-            await execute.start(
-                session,
-                parent,
-                bot=bot,
-                trigger="child_comment",
-                triggered_by={"child": row.code},
-                note=note,
-                silent=parent.requester_bot_id is not None or progress.group_root(parent),
-                wake=True,
-            )
-    except WorkTaskError as exc:
-        add_event(
-            session,
-            parent,
-            kind="resume_failed",
-            actor_type="system",
-            actor_id=None,
-            human_text=f"{row.code}：{line}",
-            detail={"reason": exc.message, "note": note},
-        )
+    if not paused and not parent.ask:
+        try:
+            async with session.begin_nested():
+                await execute.start(
+                    session,
+                    parent,
+                    bot=bot,
+                    trigger="child_comment",
+                    triggered_by={"child": row.code},
+                    note=note,
+                    silent=parent.requester_bot_id is not None or progress.group_root(parent),
+                    wake=True,
+                )
+            return
+        except WorkTaskError as exc:
+            log.info("work_task_card_unreached_not_woken", code=parent.code, reason=exc.message)
+    add_event(
+        session,
+        parent,
+        kind=EVENT,
+        actor_type="system",
+        actor_id=None,
+        human_text=f"{row.code}：{line}",
+        detail={"note": note},
+    )

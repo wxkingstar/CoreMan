@@ -67,9 +67,9 @@ async def refused(
     from coreman.core.work_tasks import gate
     from coreman.core.work_tasks.service import MANAGER_ROLES
 
-    if payload.get("work_trigger") in ("resume", "approved") and str(user_id) == str(
-        (payload.get("work_triggered_by") or {}).get("act_as")
-    ):
+    by = payload.get("work_triggered_by") or {}
+    approved = by.get("user_id") if payload.get("work_trigger") == "approved" else None
+    if str(user_id) in (by.get("act_as"), approved):
         # 平台问了他、他答了或点了同意，这一轮才以他的身份做：答的时候已经核对过。
         return False
     root = await _root(session, row)
@@ -377,6 +377,12 @@ async def give_up(
     state.status = "cancelled"
     state.expires_at = confirm.keep_until(state) or now
     count, name = state.state.get("count"), name_of(user)
+    if (row.waiting_on or {}).get("write_card"):
+        # 不再等那张卡：暂停着不叫它的，等它接着推时看到的也是真实情况。
+        row.waiting_on = {
+            **(row.waiting_on or {}),
+            "human_text": f"写操作的确认卡没送到{name}，没有执行",
+        }
     await reach.record(
         session,
         row,
@@ -395,11 +401,30 @@ async def give_up(
         return True
     note = (
         f"写操作的确认卡没有送到{name}：{reason}。这 {count} 个写操作没有执行，以后也不会执行，"
-        "不要说已经发给他了，也不要说已经完成。如实说明这个原因；要接着做，先让他能收到（他私聊你"
-        "一句话，或请管理员把他加进应用的可用范围），再重新提交。"
+        "不要说已经发给他了，也不要说已经完成。如实说明这个原因；"
+    ) + (
+        "要接着做，先让他能收到（他私聊你一句话，或请管理员把他加进应用的可用范围），再重新提交。"
+        if reason == confirm.OUT_OF_SCOPE
+        else "要接着做就重新提交，内容太多的分几次。"
     )
     await confirm.resume(session, origin, state, note)
     return True
+
+
+async def never_sent(session: AsyncSession, state: InteractionState, now: datetime) -> bool:
+    """那一轮收尾时进程没了、或发卡出错：卡一直没发出，任务却停在等这张卡。按没送到处理。"""
+    found = await _origin(session, state)
+    if found is None or not (found[1].waiting_on or {}).get("write_card"):
+        return False
+    waiting_since = await session.scalar(
+        select(WorkTaskEvent.chat_task_id)
+        .where(WorkTaskEvent.work_task_id == found[1].id, WorkTaskEvent.kind == "need_confirm")
+        .order_by(WorkTaskEvent.id.desc())
+        .limit(1)
+    )
+    if waiting_since != found[0].id:
+        return False
+    return await give_up(session, state, "平台中途出错，卡没有发出", now, found=found)
 
 
 async def full_text(

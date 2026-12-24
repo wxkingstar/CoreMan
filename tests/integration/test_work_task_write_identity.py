@@ -11,7 +11,7 @@ from coreman.core.chat import dispatch
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import InboundEvent, Task, WorkTask
 from coreman.core.systems_catalog import work_writes
-from coreman.core.work_tasks import execute
+from coreman.core.work_tasks import execute, tools
 from coreman.runtime.worker.chat import work
 from tests.integration.test_group_dispatch import (
     CHAT,
@@ -143,3 +143,44 @@ async def test_principals_from_before_this_are_left_alone(db_session):
     row.principal_user_id = bob.id
     await db_session.commit()
     assert not await work_writes.refused(db_session, row, bob.id, {"work_trigger": "comment"})
+
+
+@pytest.mark.parametrize("way", ["page", "chat"])
+@pytest.mark.parametrize("begun", [True, False])
+async def test_telling_it_to_carry_on_is_no_way_around_it(db_session, way: str, begun: bool):
+    """做到一半在任务页点「开工」、或在私聊里叫它接着做，和补一句话一样。还没开工的谁都能叫
+    （原来的规则），以他的身份做。"""
+    _, helper, _, bob, row = await _row(db_session)
+    if begun:
+        row.status, row.claimed_at = "waiting", row.created_at
+        row.waiting_on = {"kind": "human", "human_text": "等补充"}
+    else:
+        row.status, row.start_mode = "todo", "manual"
+    await db_session.commit()
+    if way == "page":
+        await execute.drive_start(db_session, row, bob)
+    else:
+        cap = tools.Capability(0, helper.id, bob.id, "chat")
+        out = await tools.start_task(db_session, helper, cap, {"codes": [row.code]})
+        assert out["results"][0]["started"], out
+    await db_session.commit()
+    task = await db_session.scalar(select(Task).where(Task.kind == "chat").order_by(Task.id.desc()))
+    assert task.user_id == bob.id
+    assert await work_writes.refused(db_session, row, bob.id, task.payload) is begun
+
+
+async def test_the_round_he_approved_may_write_even_if_he_only_commented_before(db_session):
+    """先补过话、后来平台请他批准、他点了同意：那一轮以他的身份做，能写。"""
+    _, helper, _, bob, row = await _row(db_session)
+    row.status, row.claimed_at = "waiting", row.created_at
+    row.waiting_on = {"kind": "human", "user_id": str(bob.id), "human_text": "等 bob"}
+    await db_session.commit()
+    assert await execute.resume(db_session, row, bob, "顺便改一下")
+    row.status, row.waiting_on = "waiting", {"kind": "human", "human_text": "等批准"}
+    await execute._hand_back(db_session, row, bob, "同意了", approved=True)
+    await db_session.commit()
+    task = await db_session.scalar(select(Task).where(Task.kind == "chat").order_by(Task.id.desc()))
+    assert task.payload["work_trigger"] == "approved" and task.user_id == bob.id
+    assert not await work_writes.refused(db_session, row, bob.id, task.payload)
+    # 只管那一轮：平台之后自己接着排的，仍按他只是补过话算。
+    assert await work_writes.refused(db_session, row, bob.id, {"work_trigger": "patrol"})

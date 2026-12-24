@@ -23,13 +23,15 @@ from coreman.core.db.models import (
 from coreman.core.db.session import make_session_factory
 from coreman.core.platforms.feishu import FeishuError
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, due, reach, service, waiting_digest
+from coreman.core.work_tasks import cards, due, progress, reach, service, waiting_digest
 from coreman.runtime.gateway_feishu.transport import FeishuTransport
 from coreman.runtime.worker.card_actions import CardActionHandler
+from coreman.runtime.worker.chat import work
 from tests.integration.test_feishu_transport import FakeAPI, seed
 from tests.integration.test_work_task_cards import BASE, _click, _person
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_waiting_digest import TEN, _ask
+from tests.integration.test_work_task_waiting_digest import _click as _park
 from tests.integration.worker_helpers import build_ctx, seed_bot
 
 BLIND = "Feishu 230013: Bot has NO availability to this user."
@@ -334,3 +336,93 @@ async def test_the_morning_digest_falls_back_too(db_session, monkeypatch: pytest
     await _fail(db_session, again)
     await _tick(db_session)
     assert len(await _events(db_session, question)) == 1
+
+
+async def test_parking_from_the_resent_digest_still_works(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """汇总卡由别的员工代发：点「先放着」照样认得是哪位调度员牵头的事，不会说「没有在等你的了」。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    question = await _ask(db_session, row, lead, turn, alice)
+    other = await _dispatcher(db_session, "小通")
+    out, _ = await _park(db_session, other, cipher, "alice", question.id)
+    assert out == "work_task_paused"
+    await db_session.refresh(row)
+    assert progress.is_paused(row)
+
+
+async def _unseen(db_session, monkeypatch, *questions: str):
+    """牵头的调度员私聊问了 carol，卡都没送到。返回 (上级任务, 问题们, 之后新排的回合)。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    asked = [await _ask(db_session, row, lead, turn, carol, q) for q in questions]
+    row.chat_id, row.ask = None, None
+    row.status, row.waiting_on = "waiting", {"kind": "task", "codes": [q.code for q in asked]}
+    for one in asked:
+        await cards.sync(
+            db_session, one, before_ask=None, before_status="", actor_id=None, base_url=BASE
+        )
+    await db_session.commit()
+    for item in await _sends(db_session, "carol"):
+        await _fail(db_session, item)
+    before = set(await db_session.scalars(select(Task.id)))
+
+    async def woken() -> list[Task]:
+        found = await db_session.scalars(select(Task).where(Task.kind == "chat"))
+        return [t for t in found if t.id not in before]
+
+    return row, asked, woken
+
+
+async def test_the_ai_hears_about_every_question_he_never_got(db_session, monkeypatch):
+    """每一件都要说：不说它就一直等一个不会来的回答。"""
+    row, (first, second), woken = await _unseen(db_session, monkeypatch, "问一", "问二")
+    await _tick(db_session)
+    await _tick(db_session)
+    notes = " ".join(t.payload["work_note"] for t in await woken())
+    assert first.code in notes and second.code in notes
+    lines = [e.human_text for e in await _events(db_session, row, "claimed")]
+    assert not [one for one in lines if one.startswith("在子任务上")]
+
+
+async def test_a_busy_ai_is_told_once_its_round_ends(db_session, monkeypatch):
+    """问完人那一轮常常还没停，卡就被拒收了：等它停下来再说，不能丢。"""
+    row, (question,), woken = await _unseen(db_session, monkeypatch, "问一")
+    # 不是牵头的调度员：正在做的时候不能另排一轮。
+    waiting, row.dispatcher_bot_id, row.status = row.waiting_on, None, "in_progress"
+    row.waiting_on = None
+    await db_session.commit()
+    assert await _tick(db_session) == 0
+    await db_session.refresh(row)
+    await db_session.refresh(question)
+    assert await woken() == [] and not await _events(db_session, question)
+    row.status, row.waiting_on = "waiting", waiting
+    await db_session.commit()
+    assert await _tick(db_session) == 1
+    assert len(await woken()) == 1 and len(await _events(db_session, question)) == 1
+
+
+@pytest.mark.parametrize("held", ["paused", "asking"])
+async def test_a_held_parent_only_gets_a_line_in_its_story(db_session, monkeypatch, held: str):
+    """暂停着的不叫醒；自己有卡在等人批准的也不叫醒，不能把那张卡冲掉。下一轮从经过里看得到。"""
+    row, (question,), woken = await _unseen(db_session, monkeypatch, "问一")
+    if held == "paused":
+        row.waiting_on = {"kind": "paused", "human_text": "先停一停"}
+    else:
+        row.ask = {"id": "a1", "kind": "confirm", "question": "可以合并吗", "options": []}
+    await db_session.commit()
+    ask = row.ask
+    assert await _tick(db_session) == 1
+    await db_session.refresh(row)
+    assert await woken() == [] and row.ask == ask
+    history = await work._history(db_session, row)
+    assert history is not None and "carol没收到这张卡" in history and question.code in history
+
+
+async def test_only_recent_failures_decide_who_sends(db_session):
+    """发成功的记录只留几天，失败的留得更久：老的失败不再算数，不然早就恢复了也一直绕开它。"""
+    bot, _, _, bob, row = await _asked(db_session)
+    (first,) = await _sends(db_session, "bob")
+    first.created_at = utcnow() - timedelta(days=8)
+    await _fail(db_session, first)
+    assert (await cards.sender(db_session, row, to=bob.id)).id == bot.id

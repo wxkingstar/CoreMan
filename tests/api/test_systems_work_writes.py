@@ -31,6 +31,7 @@ from coreman.core.systems_catalog import confirm, proxy, work_writes
 from coreman.core.timeutils import utcnow
 from coreman.core.wecom.messages import InboundMessage, Sender
 from coreman.runtime.gateway_feishu import reply_buttons
+from coreman.runtime.worker.chat import work
 from coreman.runtime.worker.systems_write_cards import staged_by
 from tests.api import test_systems_write_confirm as single
 from tests.api.conftest import _attach_session
@@ -310,6 +311,16 @@ async def test_a_batch_in_the_group_shows_no_detail_and_runs(
     update = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
     assert update is not None and update.bot_id == lead.id
     assert "批量" not in json.dumps(update.payload["card"]["header"], ensure_ascii=False)
+    # 中途停下的原因可能带着请求的内容：群里不写，只交回 AI 员工。
+    state = await state_of(db_session)
+    async with app.state.session_factory() as session:
+        note = await systems_batch.finish(
+            session, app.state.cipher, state, "SKU-1 不能改", chunk=int(state.state["chunk"])
+        )
+        await session.commit()
+    assert note is not None and "SKU-1 不能改" in note
+    shown = await last_update(db_session)
+    assert "中途停下" in shown and "SKU-1" not in shown
 
 
 # ---- 没送到 ------------------------------------------------------------------------------
@@ -398,9 +409,55 @@ async def test_a_paused_task_is_not_woken_by_an_undelivered_card(
     await release(app, task)
     root.waiting_on = {"kind": "paused", "human_text": "先停一停"}
     await _fail(db_session, await _card(db_session))
+    row.status = "waiting"
+    row.waiting_on = {"kind": "human", "write_card": True, "human_text": "等 Reader 确认"}
+    await db_session.commit()
     assert await _sweep(app) == 1
     assert await resumed(db_session) == []
     assert "没收到写操作的确认卡" in (await _said(db_session, row))[-1]
+    # 不再写着等一张不存在的卡；接着推的那一轮从经过里看得到。
+    fresh = await db_session.get(WorkTask, row.id, populate_existing=True)
+    assert fresh is not None and "没送到Reader" in fresh.waiting_on["human_text"]
+    assert "没收到写操作的确认卡" in str(await work._history(db_session, fresh))
+
+
+@pytest.mark.parametrize("ours", [True, False])
+async def test_a_card_that_was_never_sent_does_not_leave_the_task_waiting(
+    client, app, db_session, fake, ours: bool
+) -> None:
+    """那一轮收尾时进程没了：卡没发出，任务停在等它。到期清理时说清楚、交回 AI 员工重新提交。
+    任务已经在等别的一轮的卡（`ours` 为假）时照旧只清掉。"""
+    _, _, user, task, _, row = await _work(db_session, app)
+    await stage(client, app, task, user, draft("SKU-1"))
+    row.status = "waiting"
+    row.waiting_on = {"kind": "human", "write_card": True, "human_text": "等 Reader 确认"}
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=row.id,
+            kind="need_confirm",
+            actor_type="bot",
+            actor_id=str(task.bot_id),
+            chat_task_id=task.id if ours else None,
+        )
+    )
+    state = await batch(db_session)
+    state.expires_at = utcnow() - timedelta(minutes=1)
+    await db_session.commit()
+    async with app.state.session_factory() as session:
+        await confirm.sweep(session, utcnow())
+        await session.commit()
+    found = await resumed(db_session)
+    assert len(found) == int(ours)
+    if ours:
+        told = found[0].payload[confirm.RESULT_KEY]
+        assert "卡没有发出" in told and "重新提交" in told and "可用范围" not in told
+        assert "没收到写操作的确认卡" in (await _said(db_session, row))[-1]
+    # 内容照旧清掉，不会再处理第二遍。
+    async with app.state.session_factory() as session:
+        await confirm.sweep(session, utcnow() + timedelta(minutes=1))
+        await session.commit()
+    assert await db_session.scalar(select(InteractionState.id)) is None
+    assert len(await resumed(db_session)) == int(ours)
 
 
 async def test_with_nowhere_to_send_the_write_is_refused_with_the_reason(
