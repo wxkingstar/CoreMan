@@ -1611,9 +1611,10 @@ class Daemon:
         rotate_copytruncate(log_path)
         env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
         if self.trust_file:
-            # The Go loopback provider proxy and CLI children inherit the
-            # node's merged trust chain (system roots + private ca_file).
-            env["SSL_CERT_FILE"] = str(self.trust_file)
+            # The Go loopback provider proxy reads the node's merged trust
+            # chain (system roots + private ca_file) from this driver-only
+            # variable; cleanEnv strips it before spawning CLI children.
+            env["COREMAN_CA_FILE"] = str(self.trust_file)
         # The driver appends to this file for its whole life. A pipe would kill it with
         # SIGPIPE before it reaps its CLI process groups if the daemon died first, so the
         # rotator copy-truncates the O_APPEND file on a timer instead.
@@ -1850,6 +1851,10 @@ class Daemon:
                         agent.start_schedules()
                 if provider in self.agents:
                     self.agents[provider].model = (cap["models"] or [""])[0]
+            if self.assistant_only:
+                # Personal-assistant sandboxes must never receive external
+                # provider credentials or report the capability.
+                cap["custom_provider_v1"] = False
             if self.seats.active(provider) != metadata_seat:
                 for key in ("plan_type", "account_verified"):
                     cap.pop(key, None)
@@ -1900,9 +1905,11 @@ class Daemon:
         if len(raw) > 64 * 1024 * 1024:
             raise ValueError("请求过大")
         data = json.loads(raw) if raw else {}
-        if data.get("provider_config") is not None:
+        if isinstance(data, dict) and data.get("provider_config") is not None:
             if path != "/v1/chat/completions" or not isinstance(data["provider_config"], dict):
                 raise ValueError("provider_config 无效")
+            if self.assistant_only or data.get("sandbox") is True:
+                raise ValueError("个人助理沙箱不支持自定义模型供应商")
             if provider == "antigravity":
                 raise ValueError("该实例不支持自定义模型供应商")
         if self.assistant_only:
