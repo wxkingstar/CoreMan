@@ -231,6 +231,7 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
             "run_attempt": run.get("run_attempt"),
             "trigger": run.get("event"),
             "display_title": run.get("display_title"),
+            "path": run.get("path"),
         }
     elif event == "check_suite":
         suite = payload.get("check_suite") or {}
@@ -388,17 +389,24 @@ def _take(root: WorkTask, lead: str) -> str:
     if not wakes:
         return ""
     root.delivery = data
+    if awaited := _awaited(wakes):
+        waits.drop(root, events=awaited)
     said, news = _stopped(wakes)
     if news:
         said.append(f"{lead}（按先后，可能又变了，先看现在的状态）：\n\n{_notes(news)}")
     return "".join(f"\n\n{each}" for each in said)
 
 
+def _awaited(wakes: list[dict[str, Any]]) -> list[str]:
+    """暂停期间等到了的（带 `await`，见 awaits）：交给它了才算等到，那时再摘掉。"""
+    return [str(wake["await"]) for wake in wakes if wake.get("await")]
+
+
 def _stopped(wakes: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]]]:
-    """分开两种：暂停时停下的那几轮原来的说明（带 `turn`，见 `turns.keep`），和 GitHub 上的事。
-    说明里有人说的话、子任务的结果，只在这里有，不跟着后者省略。"""
-    said = [str(wake.get("note") or "") for wake in wakes if wake.get("turn")]
-    return said, [wake for wake in wakes if not wake.get("turn")]
+    """分开两种：暂停时停下的那几轮原来的说明（带 `turn`，见 `turns.keep`）、等到了的事（带
+    `await`），和 GitHub 上的事。说明里有人说的话、子任务的结果，只在这里有，不跟着后者省略。"""
+    said = [w for w in wakes if w.get("turn") or w.get("await")]
+    return [str(w.get("note") or "") for w in said], [w for w in wakes if w not in said]
 
 
 def _told(wakes: list[dict[str, Any]]) -> str:
@@ -1735,7 +1743,8 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
             await _missed(session, row, now, str(reason), cfg)
             return 0
         data = dict(row.delivery or {})
-        data.pop("github_wake", None)
+        if awaited := _awaited(data.pop("github_wake", None) or []):
+            waits.drop(row, events=awaited)
         row.delivery = data
         return int(reason is None)
 
@@ -1748,14 +1757,18 @@ async def tick(
     cfg: Config,
     http: httpx.AsyncClient | None = None,
 ) -> int:
-    """处理新收到的事件、检查等 CI 的任务、冲突检查、叫醒牵头员工。返回叫醒和记下的件数。
+    """处理新收到的事件、检查等 CI 和等别的事（见 awaits）的任务、冲突检查、叫醒牵头员工。
+    返回叫醒和记下的件数。
 
     每条事件、每件任务处理完各自提交，`session` 里不要带着没提交的改动进来。
     """
+    from coreman.core.work_tasks import awaits  # 它引用本模块
+
     client = http or httpx.AsyncClient(timeout=TIMEOUT)
     try:
         handled = await _events(session, now, cfg, client)
         count = await _ci_waits(session, now, cfg, client)
+        count += await awaits.tick(session, now, cfg, client)
         count += await _mergeable(session, now, cfg, client)
         count += await _lead_wakes(session, now, cfg)
     finally:

@@ -51,7 +51,8 @@ async def _state(session: AsyncSession, row: WorkTask) -> str:
         text = str(waiting.get("human_text") or "等人处理")
         return f"🟡 {name_of(user)}：{text}" if user else f"🟡 {text}"
     if row.status == "waiting" and waiting.get("kind") == "task":
-        return "⏳ " + (await _children(session, row) or "在等拆出去的几件事")
+        others = str(waiting.get("human_text") or "") if waiting.get("events") else ""
+        return "⏳ " + (await _children(session, row) or others or "在等拆出去的几件事")
     if row.status == "review":
         return "🟡 等验收"
     if row.status == "todo":

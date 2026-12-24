@@ -288,8 +288,8 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
 
     pending = [c for c in children if not settled(c)]
     if not pending:
-        if wake_at is not None and not codes:
-            # 只定了到点叫醒、没在等子任务：到点再叫。
+        if (wake_at is not None or waiting.get("events")) and not codes:
+            # 只定了到点叫醒、在等别的事发生，没在等子任务：到点、发生了再叫。
             return None
         if now - last < IDLE_AFTER:
             return None

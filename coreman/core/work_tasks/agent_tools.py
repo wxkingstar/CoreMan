@@ -37,6 +37,7 @@ from coreman.core.work_tasks import (
     aftercare,
     approval,
     attachments,
+    awaits,
     batches,
     cards,
     carry,
@@ -208,6 +209,9 @@ Waiting (wait_for):
 - Waiting for CI on a pull request: if you have the wait_for_ci tool, push, call it with the PR
   link and end the turn instead of `gh run watch` or `gh pr checks --watch`; the platform gives
   you another turn with the result. This replaces waiting for CI within the turn.
+- Waiting for something you do not control (another pull request to merge, someone else's task to
+  finish, a release to reach an environment): pass it in events. Do not come back every few minutes
+  to look.
 
 Ending a turn: do exactly one of these.
 - Done: submit_result with result, output, digest, and artifacts for anything people should open.
@@ -456,6 +460,11 @@ DESCRIPTIONS = {
         "写 wake_at（带时区，如 2026-12-04T18:30:00+08:00，7 天以内），到点平台叫醒你，"
         "没有在等的子任务时也可以只写它。等的时候能管这件事的人补的话、在子任务上补的话"
         "也会交回你，等不等由你定。"
+        "要等不归你管的事，写 events（员工、牵头都能用），每项写一样："
+        "pr_merged 填 PR 链接（合并或关掉都叫你）；task_done 填别的任务的编号，不是你的子任务"
+        "（完成、取消、停下来等人都算）；deployed 填 repo、environment 和 contains_pr（PR 链接）或 "
+        "version（发上去了、没发成都叫你）。已经发生的当场写在返回的 happened 里；"
+        "没写 events 时原来等的照旧，再写是加上，写 [] 是都不等了；24 小时没动静也叫你一次。"
     ),
     "wait_for_ci": (
         "等 GitHub 上一个 PR 的 CI：pr_url 填 PR 链接。推完提交后调用，然后结束这一轮，"
@@ -788,6 +797,29 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "wake_at": _STR,
             "drop_ci": {"type": "boolean"},
             "drop_card": {"type": "boolean"},
+            "events": {
+                "type": "array",
+                "maxItems": awaits.EVENTS_MAX,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "pr_merged": _STR,
+                        "task_done": _STR,
+                        "deployed": {
+                            "type": "object",
+                            "properties": {
+                                "repo": _STR,
+                                "environment": _STR,
+                                "contains_pr": _STR,
+                                "version": _STR,
+                            },
+                            "required": ["repo", "environment"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
         },
         "additionalProperties": False,
     },
@@ -2010,6 +2042,30 @@ async def handoff_task(
 
 
 async def wait_for(
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any] | None = None,
+    *,
+    actor_id: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    if (raw := (args or {}).get("events")) is None:
+        return await _wait_for(session, row, me, args)
+    try:
+        found = await awaits.register(session, row, raw, bot=me, actor_id=actor_id, now=task_now())
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
+    waits.put_events(row, found.waiting)
+    out = await _wait_for(session, row, me, args)
+    if found.happened and out.get("error") == "nothing_to_wait":
+        out = {"ok": True, "next": "没有别的在等：照 happened 里的结果接着做，不用结束这一轮"}
+    elif found.happened:
+        out["next"] = f"happened 里的已经发生了，先照它接着做；{out['next']}"
+    told = {"happened": found.happened, "notice": found.notices}
+    return {**out, **{key: value for key, value in told.items() if value}}
+
+
+async def _wait_for(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     children = list(
@@ -2992,7 +3048,8 @@ async def invoke(
             if name in GROUP_TOOLS:
                 return await _manage(session, row, me, name, args, cipher)
             if name == "wait_for":
-                waited = await wait_for(session, row, me, args)
+                actor_id = turn.user_id if turn is not None else None
+                waited = await wait_for(session, row, me, args, actor_id=actor_id)
                 await _withdrawn(session, row, card, base_url)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited

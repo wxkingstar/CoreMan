@@ -1275,6 +1275,12 @@ def restartable(row: WorkTask) -> bool:
     )
 
 
+def readable(row: WorkTask, bot: Bot, actor_id: uuid.UUID | None) -> bool:
+    """AI 员工能不能读这件任务：自己接的、自己发起的随时能读；这一轮有人叫它（`actor_id`）时都能读，
+    成员在任务页上本来就看得到所有任务。"""
+    return bot.id in (row.assignee_bot_id, row.requester_bot_id) or actor_id is not None
+
+
 # 在等别人在审批系统里审批：平台定时叫执行员工复查（见 wakeups）。
 APPROVAL = "approval"
 

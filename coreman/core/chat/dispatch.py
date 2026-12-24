@@ -351,7 +351,9 @@ LEAD_POLICY = (
     "- 有一件事在等人（答复、真机验证、开权限）时，不依赖它的步骤照常派出去、照常推进："
     "wait_for 等它的同时把别的做了，不要让整件事停着。\n"
     "- 要到某个时间再接着做的（额度几点恢复、说好几点再叫某位员工），wait_for 时写 wake_at；"
-    "只在回复里说「几点再叫」不会有人叫你。\n"
+    "只在回复里说「几点再叫」不会有人叫你。"
+    "等的是别的 PR 合并、别的任务有结果、某个环境发布的，写 events，发生了平台叫你，"
+    "不要估个时间自己回来看。\n"
     "- 结果回来时对照验收标准看证据（产出链接、检查结果、员工的原话）；不达标的写清差在哪，"
     "再派一件子任务，不要自己补。\n"
     "- 卡住了要想办法往前推：AI 员工停了就 restart_task 叫它接着做，心跳断了、"
@@ -1452,11 +1454,13 @@ async def hand_off(
     note, told = turns.with_left_over(note + kept, left, others=kept)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
-    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等人处理的，这一轮没有另作
-    # 安排就接着等（见 waits）。
+    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等别的事、等人处理的，这一轮
+    # 没有另作安排就接着等（见 waits）。
     if holds(row):
         wait_on_ask(row)
-    elif not (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"):
+    elif waits.only_events(row) or not (
+        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"
+    ):
         waits.queue(row, bot.name)
     if row.claimed_at is None:
         row.claimed_at = row.updated_at
