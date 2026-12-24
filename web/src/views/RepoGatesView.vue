@@ -6,7 +6,7 @@ import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'elem
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { repoGates as api } from '@/api/admin'
-import type { RepoGateIn, RepoGateKind, RepoGateOut } from '@/api/types'
+import type { RepoGateKind, RepoGateOut, RepoRelease } from '@/api/types'
 import { formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
@@ -40,25 +40,53 @@ const dialogVisible = ref(false)
 /** 正在改的仓库；新登记时为空，仓库名可填。 */
 const editingRepo = ref<string | null>(null)
 const formRef = ref<FormInstance>()
-const form = reactive<RepoGateIn & { repo: string }>({ repo: '', kind: 'external', approvers: [], note: '' })
+/** 表单里一个环境的发布步骤；输入写成一行 `名称=值,名称=值`。 */
+interface ReleaseRow { env: string; workflow: string; inputs: string }
+interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[] }
+const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [] })
+const form = reactive<GateForm>(blank())
 /** 已登记的放行人交给选择器，已选项才显示得出名字。 */
 const initialApprovers = ref<{ id: string; display_name: string; login_name: string | null }[]>([])
+
+/** 表单里的一行拆成接口要的样子；写法不对返回 null。 */
+function toRelease(row: ReleaseRow): RepoRelease | null {
+  const env = row.env.trim()
+  const workflow = row.workflow.trim()
+  const pairs = row.inputs.split(',').filter((part) => part.trim()).map((part) => {
+    const at = part.indexOf('=')
+    return [part.slice(0, at).trim(), part.slice(at + 1).trim()] as const
+  })
+  if (!env || !/\.ya?ml$/.test(workflow) || pairs.some(([key, value]) => !key || !value)) return null
+  return { env, workflow, inputs: Object.fromEntries(pairs) }
+}
+
+function toRow(release: RepoRelease): ReleaseRow {
+  const inputs = Object.entries(release.inputs ?? {}).map(([key, value]) => `${key}=${value}`).join(',')
+  return { env: release.env, workflow: release.workflow, inputs }
+}
 
 const formRules = computed<FormRules>(() => ({
   repo: [{ required: true, message: t('repoGates.repoRequired'), trigger: 'blur' }],
   approvers: [{ type: 'array', required: true, min: 1, message: t('repoGates.approversRequired'), trigger: 'change' }],
+  releases: [{
+    validator: (_rule, rows: ReleaseRow[], done) => done(rows.every(toRelease) ? undefined : new Error(t('repoGates.releaseInvalid'))),
+    trigger: 'blur',
+  }],
 }))
 
 function openCreate(): void {
   editingRepo.value = null
-  Object.assign(form, { repo: '', kind: 'external', approvers: [], note: '' })
+  Object.assign(form, blank())
   initialApprovers.value = []
   dialogVisible.value = true
 }
 
 function openEdit(row: RepoGateOut): void {
   editingRepo.value = row.repo
-  Object.assign(form, { repo: row.repo, kind: row.kind, approvers: row.approvers.map((u) => u.id), note: row.note })
+  Object.assign(form, {
+    repo: row.repo, kind: row.kind, approvers: row.approvers.map((u) => u.id), note: row.note,
+    releases: (row.releases ?? []).map(toRow),
+  })
   initialApprovers.value = row.approvers.map((u) => ({ id: u.id, display_name: u.name || u.id, login_name: null }))
   dialogVisible.value = true
 }
@@ -72,7 +100,10 @@ async function submit(): Promise<void> {
   saving.value = true
   try {
     // 贴的是链接时去掉站点前缀再放进路径；大小写、.git、PR 链接由后端归一。
-    await api.save(form.repo.trim().replace(/^https:\/\/github\.com\//, ''), { kind: form.kind, approvers: form.approvers, note: form.note })
+    await api.save(form.repo.trim().replace(/^https:\/\/github\.com\//, ''), {
+      kind: form.kind, approvers: form.approvers, note: form.note,
+      releases: form.releases.map(toRelease).filter((item) => item !== null),
+    })
     ElMessage.success(t('common.saved'))
     dialogVisible.value = false
     await load()
@@ -169,6 +200,14 @@ defineExpose({ form, load })
               （{{ t('repoGates.inactive') }}）
             </template>
           </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column
+        :label="t('repoGates.releases')"
+        min-width="150"
+      >
+        <template #default="{ row }: { row: RepoGateOut }">
+          {{ (row.releases ?? []).map((item) => item.env).join(' → ') || '—' }}
         </template>
       </el-table-column>
       <el-table-column
@@ -270,6 +309,52 @@ defineExpose({ form, load })
           </div>
         </el-form-item>
         <el-form-item
+          v-if="form.repo.trim() !== '*'"
+          :label="t('repoGates.releases')"
+          prop="releases"
+          data-test="form-releases"
+        >
+          <div
+            v-for="(item, index) in form.releases"
+            :key="index"
+            class="release"
+          >
+            <el-input
+              v-model="item.env"
+              :placeholder="t('repoGates.releaseEnv')"
+              class="env"
+            />
+            <el-input
+              v-model="item.workflow"
+              :placeholder="t('repoGates.releaseWorkflow')"
+            />
+            <el-input
+              v-model="item.inputs"
+              :placeholder="t('repoGates.releaseInputs')"
+            />
+            <el-button
+              link
+              type="danger"
+              :data-test="'remove-release-' + index"
+              @click="form.releases.splice(index, 1)"
+            >
+              {{ t('common.delete') }}
+            </el-button>
+          </div>
+          <el-button
+            v-if="form.releases.length < 5"
+            link
+            type="primary"
+            data-test="add-release"
+            @click="form.releases.push({ env: '', workflow: '', inputs: '' })"
+          >
+            {{ t('repoGates.releaseAdd') }}
+          </el-button>
+          <div class="hint">
+            {{ t('repoGates.releasesHint') }}
+          </div>
+        </el-form-item>
+        <el-form-item
           :label="t('repoGates.note')"
           prop="note"
           data-test="form-note"
@@ -302,4 +387,6 @@ defineExpose({ form, load })
 .chip { margin: 2px 6px 2px 0; }
 /* el-form-item__content 是 flex，width: 100% 让提示文案整行落到控件下面。 */
 .hint { width: 100%; color: var(--el-text-color-secondary); font-size: 12px; }
+.release { display: flex; gap: 8px; width: 100%; margin-bottom: 8px; }
+.release .env { flex: 0 0 96px; }
 </style>

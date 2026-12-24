@@ -27,10 +27,7 @@ def _tracked(root: WorkTask | None) -> bool:
 
 
 def _merged(session: AsyncSession, root: WorkTask, url: str, sha: str, note: str) -> None:
-    data = dict(root.delivery or {})
-    if sha:
-        data["merge_sha"] = sha
-    root.delivery = data
+    delivery.set_merge(root, url, sha)
     if not _reached(root, "merged"):
         delivery.record_system(session, root, "merged", url=url, note=note)
 
@@ -51,20 +48,12 @@ async def merged(session: AsyncSession, top: WorkTask | None, pr_url: str) -> di
     }
 
 
-def _recorded(data: dict[str, Any], env: str, repo: str, sha: str) -> tuple[str, str] | None:
-    """平台收到过这个环境发布成功的通知，且那次发布包含的正是这次合并（同仓库、同一个合并提交）。
-
-    一件事会先后跟好几个 PR（如先买家网站、后运营后台），deployments 里留着前一个 PR 的发布：
-    不核对仓库和合并提交，会把买家网站的正式发布当成运营后台这次修复已上线。
-    只认写了 repo、merge_sha 的记录（看得出发的版本才写）；旧记录不认，交给 `_latest` 去
-    GitHub 核对：旧记录把手动触发发布的 head_sha 当成了发布版本，不可信。
-    """
-    for entry in reversed(data.get("deployments") or []):
-        if entry.get("env") != env or entry.get("conclusion") != "success":
-            continue
-        if entry.get("repo") == repo and entry.get("merge_sha") == sha:
-            return str(entry.get("url") or ""), str(entry.get("sha") or "")[:12]
-    return None
+def _recorded(root: WorkTask, repo: str, env: str, sha: str) -> tuple[str, str] | None:
+    """平台记过这个环境的成功发布，且包含这次合并；旧记录没写包含哪次合并的不认，交给 `_latest`。"""
+    entry = delivery.deployed(root, repo, env, sha)
+    if entry is None:
+        return None
+    return str(entry.get("url") or ""), str(entry.get("sha") or "")[:12]
 
 
 async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
@@ -91,7 +80,8 @@ async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
 async def released(
     session: AsyncSession, top: WorkTask | None, release: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """要发的环境已经包含这件事合并的提交：不发发布卡，记「已上线」，返回给调度员的话。"""
+    """要发的环境已经包含这件事合并的提交：不发发布卡，返回给调度员的话。
+    仓库登记的后面还有环境要发时只告诉他接着做什么，发到最后一个才记「已上线」。"""
     if top is None or not _tracked(top):
         return None
     data = top.delivery or {}
@@ -99,17 +89,24 @@ async def released(
     pr_url = str(data.get("pr_url") or "")
     if gate.normalize(pr_url) != repo:
         return None
-    sha = str(data.get("merge_sha") or "")
+    sha = delivery.merge_sha(top, repo)
     if not sha:
         pr = await merge_review.read(pr_url)
         sha = pr.merge_commit if pr is not None else ""
     if not sha:
         return None
     env = str(release["env"])
-    hit = _recorded(data, env, repo, sha) or await _latest(repo, env, sha)
+    hit = _recorded(top, repo, env, sha) or await _latest(repo, env, sha)
     if hit is None:
         return None
     url, version = hit
+    where = f"（{url}）" if url else ""
+    if release.get("next_env"):
+        return {
+            "skipped": "deployed",
+            "next": f"{env} 环境已经包含这次的改动{where}，没有发发布卡："
+            f"派评审员在 {env} 环境回归，过了用 release_env={release['next_env']} 的发布卡问",
+        }
     note = f"发发布卡前平台核对：{env} 线上已包含这次合并的提交，没有发卡"
     _merged(session, top, pr_url, sha, "发发布卡前平台核对：PR 已经合并")
     after = dict(top.delivery or {})
@@ -119,7 +116,6 @@ async def released(
         after["version"] = version
     top.delivery = after
     delivery.record_system(session, top, "released", url=url, note=note)
-    where = f"（{url}）" if url else ""
     return {
         "skipped": "released",
         "next": f"{env} 线上已经包含这次的改动{where}，没有发发布卡，平台已记「已上线」。"

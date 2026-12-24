@@ -383,6 +383,12 @@ def _open_button(label: str, url: str, primary: bool) -> dict[str, Any]:
     }
 
 
+def _ship_note(line: str) -> dict[str, Any]:
+    """仓库登记了发布步骤的合并卡、发布卡：点同意之后平台接着做什么，写在按钮上面。"""
+    text = f"点同意后平台以你的身份{line}"
+    return {"tag": "markdown", "content": f"<font color='grey'>{text}</font>"}
+
+
 def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     """合并卡上要人先看的：PR（平台读到的标题和提交）、这个分支的测试环境和评审报告。"""
     title = merge.get("title") or "PR"
@@ -405,7 +411,15 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
         elements.append(
             {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
         )
-    return elements
+    return elements + _then_release(merge)
+
+
+def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
+    if into := merge.get("into"):
+        text = f"<font color='grey'>合进 `{into}`，不是主干：合并后不会上线</font>"
+        return [{"tag": "markdown", "content": text}]
+    release = merge.get("release")
+    return [_ship_note(f"合并，构建好就发布到 `{release['env']}`")] if release else []
 
 
 def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
@@ -413,7 +427,7 @@ def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
     files = len(merge.get("files") or [])
     summary = (
         f"<font color='grey'>轻量通道：改了 {merge.get('lines', 0)} 行、{files} 个文件，"
-        "diff 由平台从 GitHub 读取；同意即算验收并合并</font>"
+        "diff 由平台从 GitHub 读取；同意同时算验收</font>"
     )
     # diff 里的 ``` 会提前结束代码块，换成形近字符。
     patch = str(merge.get("patch") or "").replace("```", "ˋˋˋ")
@@ -425,6 +439,7 @@ def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
         {"tag": "markdown", "content": summary},
         {"tag": "markdown", "content": f"```diff\n{patch}\n```"},
         _side_by_side(buttons),
+        *_then_release(merge),
     ]
 
 
@@ -440,6 +455,8 @@ def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
         elements.append({"tag": "markdown", "content": plan_text(release["plan"])})
     if release.get("report_url"):
         elements.append(_side_by_side([_open_button("看测试报告", release["report_url"], False)]))
+    if release.get("workflow"):
+        elements.append(_ship_note("发布，跟到发布完成"))
     return elements
 
 
@@ -474,13 +491,17 @@ def plan_text(plan: dict[str, Any]) -> str:
     if plan.get("online") and plan.get("target"):
         span = f"（线上 `{plan['online']}` → `{plan['target']}`）"
     lines: list[str] = []
+    gone = plan.get("rolled_back_commits")
+    if gone:
+        lines.append(f"**注意：会撤下线上已有的 {gone} 个提交**{span}，查不到对应的 PR")
     if plan.get("rolled_back_count"):
         lines.append(f"**注意：这是回滚**{span}，会撤下 {plan['rolled_back_count']} 个 PR：")
         lines += _pr_lines(plan.get("rolled_back") or [], int(plan["rolled_back_count"]))
     elif plan.get("same") or not plan.get("count"):
-        lines.append(f"**一起上线的 PR**：没有，要发的版本和线上一样{span}")
+        if not gone:
+            lines.append(f"**一起上线的 PR**：没有，要发的版本和线上一样{span}")
     else:
-        lines.append(f"**这次会一起上线 {plan['count']} 个 PR**{span}：")
+        lines.append(f"**这次会一起上线 {plan['count']} 个 PR**{'' if gone else span}：")
         lines += _pr_lines(plan.get("prs") or [], int(plan["count"]))
     if plan.get("unrecorded"):
         lines.append("<font color='grey'>线上之后还有没留发布记录的运行，实际线上可能更新</font>")

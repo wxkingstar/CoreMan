@@ -8,6 +8,10 @@ const { ROW } = vi.hoisted(() => ({
   ROW: {
     repo: 'example-org/web-app', kind: 'external', note: '主站',
     approvers: [{ id: 'u2', name: '乙', active: true }, { id: 'u1', name: '甲', active: false }],
+    releases: [
+      { env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}' } },
+      { env: 'prod', workflow: 'promote.yml', inputs: { tag: '{tag}', 'to-prod': 'true' } },
+    ],
     updated_by: 'me', updated_at: '2026-12-09T00:00:00Z',
   },
 }))
@@ -25,7 +29,8 @@ import { repoGates } from '@/api/admin'
 import { i18n } from '@/i18n'
 import RepoGatesView from '@/views/RepoGatesView.vue'
 
-type Form = { repo: string; kind: string; approvers: string[]; note: string }
+type ReleaseRow = { env: string; workflow: string; inputs: string }
+type Form = { repo: string; kind: string; approvers: string[]; note: string; releases: ReleaseRow[] }
 
 /** 弹窗 teleport 到 body；点最新挂上去的那一个保存按钮。 */
 async function clickSave() {
@@ -50,6 +55,7 @@ describe('RepoGatesView', () => {
     expect(text.indexOf('1. 乙')).toBeGreaterThanOrEqual(0)
     expect(text.indexOf('2. 甲')).toBeGreaterThan(text.indexOf('1. 乙'))
     expect(text).toContain(i18n.global.t('repoGates.inactive'))
+    expect(text).toContain('sand → prod')
     wrapper.unmount()
   })
 
@@ -62,7 +68,31 @@ describe('RepoGatesView', () => {
     Object.assign(vm.form, { repo: ' example-org/admin-console ', kind: 'internal', approvers: ['u3', 'u1'], note: '后台' })
     await flushPromises()
     await clickSave()
-    expect(repoGates.save).toHaveBeenCalledWith('example-org/admin-console', { kind: 'internal', approvers: ['u3', 'u1'], note: '后台' })
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/admin-console', { kind: 'internal', approvers: ['u3', 'u1'], note: '后台', releases: [] })
+    wrapper.unmount()
+  })
+
+  it('registers release steps and refuses incomplete ones', async () => {
+    const wrapper = mount(RepoGatesView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-test="create-repo-gate"]').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: Form }
+    Object.assign(vm.form, { repo: 'example-org/web-app', approvers: ['u1'] })
+    const adds = document.querySelectorAll<HTMLButtonElement>('[data-test="add-release"]')
+    adds[adds.length - 1]!.click()
+    await flushPromises()
+    Object.assign(vm.form.releases[0]!, { env: 'sand', workflow: 'promote' })
+    await flushPromises()
+    await clickSave()
+    expect(repoGates.save).not.toHaveBeenCalled()
+    Object.assign(vm.form.releases[0]!, { workflow: ' promote.yml ', inputs: 'tag={tag}, dry-run=false' })
+    await flushPromises()
+    await clickSave()
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', {
+      kind: 'external', approvers: ['u1'], note: '',
+      releases: [{ env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}', 'dry-run': 'false' } }],
+    })
     wrapper.unmount()
   })
 
@@ -89,7 +119,7 @@ describe('RepoGatesView', () => {
     vm.form.kind = 'internal'
     await flushPromises()
     await clickSave()
-    expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', { kind: 'internal', approvers: ['u2', 'u1'], note: '主站' })
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', { kind: 'internal', approvers: ['u2', 'u1'], note: '主站', releases: ROW.releases })
     wrapper.unmount()
   })
 })

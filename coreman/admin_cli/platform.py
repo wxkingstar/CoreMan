@@ -1927,6 +1927,14 @@ def register_repo_gates(sub: Any) -> None:
         help="放行人（登录名、邮箱、姓名或 id），可重复；先后就是询问的顺序",
     )
     p.add_argument("--note", default="", help="备注")
+    p.add_argument(
+        "--release",
+        action="append",
+        metavar="环境=流程文件[,输入=值…]",
+        help="点同意后平台自己发布：发到这个环境跑哪个 workflow 文件，可重复，先后就是发布的先后；"
+        "输入的值里 {tag} 是要发的版本。例 sand=promote.yml,tag={tag}。不写保持原来登记的",
+    )
+    p.add_argument("--no-releases", action="store_true", help="清掉登记的发布步骤")
     leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
 
 
@@ -1941,6 +1949,23 @@ def repo_gate_approvers(row: dict[str, Any]) -> str:
     )
 
 
+def repo_release(raw: str) -> dict[str, Any]:
+    """`环境=流程文件[,输入=值…]` 拆成接口要的样子；写法不对原因写明。"""
+    pairs = [part.partition("=") for part in raw.split(",")]
+    if any(not eq or not key.strip() or not value.strip() for key, eq, value in pairs):
+        raise CliError(f"--release 要写成 环境=流程文件[,输入=值…]：{raw}")
+    (env, _, workflow), *inputs = pairs
+    return {
+        "env": env.strip(),
+        "workflow": workflow.strip(),
+        "inputs": {key.strip(): value.strip() for key, _, value in inputs},
+    }
+
+
+def repo_gate_releases(row: dict[str, Any]) -> str:
+    return " → ".join(f"{r['env']}（{r['workflow']}）" for r in row.get("releases") or [])
+
+
 async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
     rows = await c.get(REPO_GATES)
     if args.json:
@@ -1952,6 +1977,7 @@ async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("仓库", "repo"),
                 ("类型", "kind"),
                 ("放行人", repo_gate_approvers),
+                ("发布步骤", repo_gate_releases),
                 ("备注", "note"),
                 ("更新时间", "updated_at"),
             ],
@@ -1960,13 +1986,20 @@ async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
 
 
 async def repo_gates_set(c: AdminClient, args: argparse.Namespace) -> int:
+    if args.release and args.no_releases:
+        raise CliError("--release 和 --no-releases 不能一起用")
+    releases = [repo_release(raw) for raw in args.release or []]
     approvers = [(await c.user(ref))["id"] for ref in args.approver]
-    body = {"kind": args.kind, "approvers": approvers, "note": args.note}
+    body: dict[str, Any] = {"kind": args.kind, "approvers": approvers, "note": args.note}
+    if releases or args.no_releases:
+        body["releases"] = releases
     data = await c.request("PUT", repo_gate_path(args.repo), body=body)
     if args.json:
         output.dump(data)
     else:
         print(f"已登记 {data['repo']}（{data['kind']}），放行人：{repo_gate_approvers(data)}")
+        if steps := repo_gate_releases(data):
+            print(f"点同意后平台发布：{steps}")
     return 0
 
 

@@ -60,8 +60,15 @@ const planHead = computed(() => {
   const p = plan.value
   if (!p) return ''
   if (p.rolled_back_count) return t('workTasks.releasePlanRollback', { n: p.rolled_back_count })
-  if (p.same || !p.count) return t('workTasks.releasePlanNone')
+  if (p.same || !p.count) return p.rolled_back_commits ? '' : t('workTasks.releasePlanNone')
   return t('workTasks.releasePlanPrs', { n: p.count })
+})
+// 仓库登记了发布步骤：点同意之后平台接着做什么；不是合进主干的写明不会上线。
+const shipNote = computed(() => {
+  const { merge, release } = props.ask
+  if (merge?.into) return t('workTasks.mergeInto', { branch: merge.into })
+  if (merge?.release) return t('workTasks.shipMerge', { env: merge.release.env })
+  return release?.workflow ? t('workTasks.shipRelease') : ''
 })
 
 // 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示。
@@ -224,6 +231,11 @@ async function submit(option: string): Promise<void> {
         >{{ t('workTasks.mergeLight', { lines: ask.merge.lines ?? 0, files: ask.merge.files?.length ?? 0 }) }}</span>
         <pre class="task-ask-diff">{{ ask.merge.patch }}</pre>
       </template>
+      <span
+        v-if="shipNote"
+        class="muted task-ask-ship"
+        data-test="ask-ship-note"
+      >{{ shipNote }}</span>
     </div>
     <div
       v-else-if="ask.release"
@@ -254,7 +266,8 @@ async function submit(option: string): Promise<void> {
           class="muted"
         >{{ t('workTasks.releasePlanUnknown', { reason: plan.error || plan.unknown }) }}</span>
         <template v-else>
-          <strong>{{ planHead }}</strong>
+          <strong v-if="plan.rolled_back_commits">{{ t('workTasks.releasePlanGone', { n: plan.rolled_back_commits }) }}</strong>
+          <strong v-if="planHead">{{ planHead }}</strong>
           <span
             v-if="plan.online && plan.target"
             class="muted"
@@ -283,6 +296,11 @@ async function submit(option: string): Promise<void> {
           >{{ t('workTasks.releasePlanUnrecorded') }}</span>
         </template>
       </div>
+      <span
+        v-if="shipNote"
+        class="muted task-ask-ship"
+        data-test="ask-ship-note"
+      >{{ shipNote }}</span>
     </div>
     <div
       v-else-if="contextLines.length"
@@ -444,6 +462,7 @@ async function submit(option: string): Promise<void> {
 .task-ask-proposal dd { margin: 0; overflow-wrap: anywhere; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
+.task-ask-ship { flex-basis: 100%; }
 .task-ask-plan { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
 .task-ask-plan ul { margin: 0; padding-left: 18px; }
 .task-ask-diff { flex-basis: 100%; margin: 4px 0 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; background: var(--el-fill-color-light, #f5f7fa); border-radius: 4px; white-space: pre; }

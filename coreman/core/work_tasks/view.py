@@ -346,6 +346,8 @@ def _step_note(child: WorkTask, kind: str, asked: list[str], names: dict[str, st
     who = names.get(str(child.assignee_user_id or child.assignee_bot_id or ""), "")
     if kind in ("done", "cancelled"):
         return child.summary if kind == "done" else ""
+    if progress.shipping(child):
+        return str((child.waiting_on or {}).get("human_text") or "平台正在处理")
     if kind == "running":
         return service.current_line(child, names) if child.status == "todo" else ""
     if progress.is_question(child):
@@ -423,9 +425,13 @@ async def overview(
             "stalled": stalled.get(child.id) if kind == "running" else None,
         }
         if question:
-            # 待答的问题画在「要人定的」里，答过的在「定过的事」里；只有不用答了的留在这张清单上。
+            # 待答的问题画在「要人定的」里，答过的在「定过的事」里；这张清单上只留不用答了的，
+            # 和点过同意、平台正在合并或发布的。
             if kind == "cancelled":
                 finished.append(item)
+            elif progress.shipping(child):
+                waiting_human = waiting_human or kind == "waiting_human"
+                doing.append(item)
             continue
         if kind == "cancelled":
             finished.append(item)
