@@ -571,3 +571,14 @@ it('does not show provider binding management to non-managers', async () => {
   expect(wrapper.find('[data-test="provider-bindings"]').exists()).toBe(false)
   wrapper.unmount()
 })
+// 降级/旧节点没有声明 custom_provider_v1：即使还留着绑定，也不能当成外部模型可用。
+it('does not mark a runtime without custom_provider_v1 as external-model available', async () => {
+  const binding = { id: 'b1', provider_id: 'p1', provider_slug: 'deepseek', provider_display_name: 'DeepSeek', provider_active: true, protocol: 'anthropic', allowed_models: ['deepseek-chat'], effective_models: ['claude/ext/deepseek/deepseek-chat'], is_active: true }
+  const backend = { id: 'relay1', name: 'n1/claude', model_provider: 'claude', health_status: 'unknown', effective_models: ['claude/ext/deepseek/deepseek-chat'], provider_bindings: [binding], bot_count: 0, unavailable_reason: null, is_active: true }
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ id: 'node1', name: 'Legacy AI', team_id: null, team_name: null, visibility: 'all', can_manage: true, online: true, is_active: true, draining: false,
+    capabilities: { claude: { installed: true, version: 'v1', login: 'required' } }, backends: [backend] }] as never)
+  const wrapper = mountPage('platform_admin'); await flushPromises()
+  expect(wrapper.text()).toContain(i18n.global.t('runtimeNodes.login.required'))
+  expect(wrapper.text()).not.toContain(i18n.global.t('runtimeBindings.externalOnly'))
+  wrapper.unmount()
+})

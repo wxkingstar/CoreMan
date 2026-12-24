@@ -31,6 +31,15 @@ describe('pickDefaultRelay', () => {
     expect(pickDefaultRelay([relay('ag-unknown', 'antigravity', { health_status: 'unknown' }), relay('cl', 'claude')])?.id).toBe('cl')
     expect(pickDefaultRelay([rows[1], rows[2], rows[3]])).toBeNull()
   })
+
+  it('never picks down or timeout runtimes even when they have a valid external provider binding', () => {
+    const binding = { id: 'b1', provider_id: 'p1', provider_slug: 'deepseek', provider_display_name: 'DeepSeek', provider_active: true, protocol: 'openai_chat', allowed_models: ['deepseek-chat'], effective_models: ['claude/ext/deepseek/deepseek-chat'], is_active: true }
+    const down = relay('cl-down', 'claude', { health_status: 'down', provider_bindings: [binding] })
+    const timeout = relay('cl-timeout', 'claude', { health_status: 'timeout', provider_bindings: [binding] })
+    expect(pickDefaultRelay([down, timeout])).toBeNull()
+    const authFail = relay('cl-auth-fail', 'claude', { health_status: 'auth_fail', provider_bindings: [binding] })
+    expect(pickDefaultRelay([down, authFail])?.id).toBe('cl-auth-fail')
+  })
 })
 
 describe('botKeyFromName', () => {

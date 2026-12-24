@@ -241,7 +241,7 @@ function capabilityState(node: RuntimeNode, provider: string) {
   if (!cap?.installed) return t('runtimeNodes.notInstalled')
   if (!node.online) return t('runtimeNodes.offline')
   if (cap.login === 'ready' && authFailed(node, provider)) return t('runtimeNodes.login.failed')
-  if (cap.login !== 'ready' && hasValidProviderBinding(backendOf(node, provider))) {
+  if (cap.login !== 'ready' && cap.custom_provider_v1 === true && hasValidProviderBinding(backendOf(node, provider))) {
     return t('runtimeBindings.externalOnly')
   }
   return t(`runtimeNodes.login.${cap.login}`)
@@ -263,7 +263,8 @@ function authFailed(node: RuntimeNode, provider: string) {
 function externalOnly(node: RuntimeNode, provider: string) {
   const cap = node.capabilities[provider]
   const backend = backendOf(node, provider)
-  return !!cap?.installed && node.online && !!backend && cap.login !== 'ready' && hasValidProviderBinding(backend)
+  return !!cap?.installed && cap.custom_provider_v1 === true && node.online && !!backend
+    && cap.login !== 'ready' && hasValidProviderBinding(backend)
 }
 /** 版本号只留数字部分：列头已标明是哪个 CLI，「2.1.310 (Claude Code)」「codex-cli 0.164.0」不用再重复。 */
 function shortVersion(version?: string | null) {

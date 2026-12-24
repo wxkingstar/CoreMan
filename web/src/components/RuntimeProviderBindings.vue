@@ -102,6 +102,10 @@ const protocolOptions = computed<ProviderProtocol[]>(() => selectedProvider.valu
   : [])
 const modelOptions = computed(() => selectedProvider.value?.models ?? [])
 const canSave = computed(() => !!form.provider_id && !!form.protocol && form.allowed_models.length > 0 && !saving.value)
+const boundProviderIds = computed(() => new Set(bindings.value.map(binding => binding.provider_id)))
+function isProviderDisabled(providerId: string) {
+  return !form.id && boundProviderIds.value.has(providerId)
+}
 
 function onProviderChange() {
   const provider = selectedProvider.value
@@ -206,7 +210,8 @@ async function removeBinding(binding: ProviderBindingSummary) {
 defineExpose({
   bindings, allowSubscription, blockedReason, canEditBindings, backendUnsupported, assistantUnsupported,
   dialogVisible, form, providerOptions, selectedProvider, protocolOptions, modelOptions, canSave,
-  onProviderChange, openCreate, openEdit, saveBinding, removeBinding, toggleSubscription, bindingStatus,
+  boundProviderIds, isProviderDisabled, onProviderChange, openCreate, openEdit, saveBinding, removeBinding,
+  toggleSubscription, bindingStatus,
 })
 </script>
 
@@ -360,6 +365,7 @@ defineExpose({
               :key="provider.id"
               :label="`${provider.display_name} (${provider.slug})`"
               :value="provider.id"
+              :disabled="isProviderDisabled(provider.id)"
             />
           </el-select>
           <p

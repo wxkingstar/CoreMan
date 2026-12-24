@@ -26,6 +26,7 @@ import { relays } from '@/api/admin'
 import type { ModelProviderOut } from '@/api/types'
 import { i18n } from '@/i18n'
 import ModelProvidersView from '@/views/ModelProvidersView.vue'
+import EnvVarsEditor from '@/components/EnvVarsEditor.vue'
 import { VERSION_CONFLICT_CODE } from '@/utils/errors'
 
 const t = i18n.global.t
@@ -128,9 +129,14 @@ describe('ModelProvidersView', () => {
       openCreate: () => void; addModel: () => void; submitForm: () => Promise<void>
     }
     vm.openCreate()
+    await flushPromises()
     vm.form.slug = 'newapi'
     vm.form.display_name = 'New API'
     vm.form.api_key = 'sk-new'
+    const editor = wrapper.findComponent(EnvVarsEditor)
+    expect(editor.exists()).toBe(true)
+    editor.vm.$emit('invalid', '请求头格式不正确')
+    expect(error).toHaveBeenCalledWith('请求头格式不正确')
     await vm.submitForm()
     expect(modelProviders.create).not.toHaveBeenCalled()
     expect(error).toHaveBeenCalledWith(t('modelProviders.form.endpointsRequired'))
