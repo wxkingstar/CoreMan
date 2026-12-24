@@ -241,6 +241,16 @@ class IntakeStage(ChatStageBase):
                     session, ctx.task.id, status="cancelled", error_code="relay_unavailable"
                 )
                 return None
+            problem = await self._external_provider_problem(session, ctx, relay, intake.model)
+            if problem is not None:
+                ctx.log.warning("external_model_unavailable", relay_id=str(relay.id), error=problem)
+                await tasks.finish(
+                    session,
+                    ctx.task.id,
+                    status="cancelled",
+                    error_code="external_provider_unavailable",
+                )
+                return None
             return intake, relay, parts
         if await self._announced(session, ctx, intake):
             return None
@@ -285,7 +295,46 @@ class IntakeStage(ChatStageBase):
                 )
             )
             return None
+        problem = await self._external_provider_problem(session, ctx, relay, intake.model)
+        if problem is not None:
+            ctx.log.warning("external_model_unavailable", relay_id=str(relay.id), error=problem)
+            await reply_once(
+                session,
+                ctx,
+                reply_context=inbound.reply_context,
+                text=msg("external_model_unavailable", ctx.locale),
+            )
+            await tasks.finish(
+                session,
+                ctx.task.id,
+                status="failed",
+                error_code="external_provider_unavailable",
+            )
+            ctx.chat_logs.submit(
+                log_entry(
+                    ctx,
+                    intake,
+                    status="error",
+                    error_code="external_provider_unavailable",
+                    error_message=problem,
+                )
+            )
+            return None
         return intake, relay, parts
+
+    async def _external_provider_problem(
+        self, session: AsyncSession, ctx: TaskContext, relay: RelayServer, model: str
+    ) -> str | None:
+        """外部模型在当前实例不可用（未绑定/已停用/旧节点）时返回原因；订阅模型返回 None。"""
+        from coreman.core.relay.custom_providers import CustomProviderError, resolve_provider_config
+
+        if not getattr(relay, "model_provider", None):
+            return None
+        try:
+            await resolve_provider_config(session, relay, model, ctx.cipher)
+        except CustomProviderError as exc:
+            return str(exc)
+        return None
 
     async def _observe_intake(
         self,
@@ -311,6 +360,11 @@ class IntakeStage(ChatStageBase):
             reason = "observe_not_allowed"
         elif intake.relay is None or not intake.relay.is_active:
             reason = "relay_unavailable"
+        elif (
+            await self._external_provider_problem(session, ctx, intake.relay, intake.model)
+            is not None
+        ):
+            reason = "external_provider_unavailable"
         if reason is not None:
             await tasks.finish(session, ctx.task.id, status="cancelled", error_code=reason)
             return None

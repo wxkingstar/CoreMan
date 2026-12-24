@@ -1,0 +1,601 @@
+"""外部模型供应商管理 API、实例绑定、心跳与对话下发配置的集成测试。"""
+
+from __future__ import annotations
+
+import json
+import uuid
+
+import httpx
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.db.models import (
+    AuditLog,
+    ModelProvider,
+    RelayProviderBinding,
+    RelayServer,
+    RuntimeNode,
+)
+from coreman.core.relay import custom_providers
+from coreman.core.relay.client import ChatRequest
+from coreman.core.relay.custom_providers import (
+    ExternalProviderUnavailable,
+    decrypt_api_key,
+    load_bindings_for_relay,
+    resolve_provider_config,
+)
+from tests.api.conftest import login_as
+from tests.api.test_runtime_nodes import enrollment
+from tests.fakes.runtime_node import add_node, add_node_relay
+
+BASE = "/api/admin/model-providers"
+
+
+def provider_payload(slug: str = "gw") -> dict:
+    return {
+        "slug": slug,
+        "display_name": "测试网关",
+        "endpoints": {
+            "anthropic": "https://gw.example.com/anthropic",
+            "openai_responses": "https://gw.example.com/v1",
+            "openai_chat": "https://gw.example.com/v1",
+        },
+        "api_key": "sk-secret-123456",
+        "extra_headers": {"X-Tenant": "tenant-a"},
+        "models": [
+            {
+                "id": "claude-sonnet-4-6",
+                "display_name": "Sonnet 4.6",
+                "supports_xhigh": False,
+                "supports_max": True,
+            },
+            {
+                "id": "claude-opus-4-6",
+                "display_name": "Opus 4.6",
+                "supports_xhigh": False,
+                "supports_max": True,
+            },
+            {
+                "id": "gpt-5.4",
+                "display_name": "GPT 5.4",
+                "supports_xhigh": True,
+                "supports_max": False,
+            },
+        ],
+    }
+
+
+async def _create_provider(client: httpx.AsyncClient, slug: str = "gw") -> dict:
+    response = await client.post(BASE, json=provider_payload(slug))
+    assert response.status_code == 201, response.text
+    return response.json()["data"]
+
+
+async def _custom_relay(
+    session: AsyncSession,
+    provider: str = "claude",
+    *,
+    login: str = "ready",
+    custom_provider_v1: bool = True,
+    assistant_pool: bool = False,
+    extra_caps: dict | None = None,
+) -> tuple[RuntimeNode, RelayServer]:
+    cap = {"installed": True, "login": login}
+    if custom_provider_v1:
+        cap["custom_provider_v1"] = True
+    if extra_caps:
+        cap.update(extra_caps)
+    node = await add_node(
+        session,
+        name=f"node-{provider}-{uuid.uuid4().hex[:4]}",
+        capabilities={provider: cap},
+    )
+    if provider == "claude":
+        # 默认节点夹具只带 claude/codex；补上 codex 以免影响其他断言。
+        node.capabilities = {**node.capabilities, "codex": {"installed": True, "login": "ready"}}
+    relay = await add_node_relay(
+        session, node=node, provider=provider, assistant_pool=assistant_pool
+    )
+    await session.commit()
+    return node, relay
+
+
+async def test_provider_crud_masks_secrets_and_audits(
+    client: httpx.AsyncClient, db_session: AsyncSession, app
+) -> None:
+    await login_as(client, db_session, role="member")
+    assert (await client.get(BASE)).status_code == 403
+    assert (await client.post(BASE, json=provider_payload())).status_code == 403
+
+    await login_as(client, db_session, role="ai_committee")
+    created = await _create_provider(client)
+    raw_created = json.dumps(created, ensure_ascii=False)
+    assert "api_key" not in created
+    assert created["api_key_masked"] == "sk••••56"
+    assert "sk-secret-123456" not in raw_created
+    assert created["extra_headers"] == {"X-Tenant": "te••••-a"}
+    assert "tenant-a" not in raw_created
+    assert created["version"] == 1
+
+    # 列表也绝不返回明文密钥。
+    listed = await client.get(BASE)
+    assert listed.status_code == 200
+    assert "sk-secret-123456" not in listed.text
+    assert "tenant-a" not in listed.text
+    assert [row["slug"] for row in listed.json()["data"]] == ["gw"]
+
+    # 更新显示名而不改密钥：密文保持不变。
+    row = await db_session.scalar(select(ModelProvider).where(ModelProvider.slug == "gw"))
+    assert row is not None
+    old_key_enc = row.api_key_enc
+    patched = await client.patch(f"{BASE}/{row.id}", json={"display_name": "新名字"})
+    assert patched.status_code == 200, patched.text
+    await db_session.refresh(row)
+    assert row.display_name == "新名字" and row.api_key_enc == old_key_enc
+
+    # 传入脱敏值表示未修改；传入新明文才轮换。
+    masked = await client.patch(f"{BASE}/{row.id}", json={"api_key": created["api_key_masked"]})
+    assert masked.status_code == 200, masked.text
+    await db_session.refresh(row)
+    assert decrypt_api_key(app.state.cipher, row.api_key_enc) == "sk-secret-123456"
+    rotated = await client.patch(f"{BASE}/{row.id}", json={"api_key": "sk-new-key-999999"})
+    assert rotated.status_code == 200, rotated.text
+    await db_session.refresh(row)
+    assert decrypt_api_key(app.state.cipher, row.api_key_enc) == "sk-new-key-999999"
+    assert "sk-new-key-999999" not in rotated.text
+
+    # extra_headers 脱敏值保留旧值，null 清空。
+    kept = await client.patch(f"{BASE}/{row.id}", json={"extra_headers": {"X-Tenant": "te••••-a"}})
+    assert kept.status_code == 200, kept.text
+    await db_session.refresh(row)
+    assert row.extra_headers_enc is not None
+    cleared = await client.patch(f"{BASE}/{row.id}", json={"extra_headers": None})
+    assert cleared.status_code == 200, cleared.text
+    await db_session.refresh(row)
+    assert row.extra_headers_enc is None and cleared.json()["data"]["has_extra_headers"] is False
+
+    # slug 冲突 409；改名后列表按新 slug。
+    second = await _create_provider(client, "gw2")
+    conflict = await client.patch(f"{BASE}/{row.id}", json={"slug": "gw2"})
+    assert conflict.status_code == 409, conflict.text
+
+    # 有绑定时不能删除供应商或改 slug。
+    _, relay = await _custom_relay(db_session)
+    binding = await client.post(
+        f"/api/admin/relay-servers/{relay.id}/provider-bindings",
+        json={"provider_id": created["id"], "allowed_models": ["claude-sonnet-4-6"]},
+    )
+    assert binding.status_code == 201, binding.text
+    assert (await client.delete(f"{BASE}/{row.id}")).status_code == 409
+    assert (await client.delete(f"{BASE}/{second['id']}")).status_code == 200
+
+    # 审计日志存在且密钥字段全部脱敏。
+    actions = set((await db_session.scalars(select(AuditLog.action))).all())
+    assert {"model_provider.create", "model_provider.update", "model_provider.delete"} <= actions
+    logs = (await db_session.scalars(select(AuditLog))).all()
+    serialized = json.dumps([log.diff for log in logs], ensure_ascii=False, default=str)
+    assert "sk-secret-123456" not in serialized and "sk-new-key-999999" not in serialized
+    assert "tenant-a" not in serialized
+
+
+async def test_provider_validation_errors(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    bad_cases = [
+        {"slug": "Bad Slug"},
+        {"endpoints": {"anthropic": "ftp://gw.example.com"}},
+        {"endpoints": {"unknown": "https://gw.example.com"}},
+        {"api_key": "sk••••56"},
+        {"extra_headers": {"X-Tenant": "te••••-a"}},
+        {"models": [{"id": "m1"}, {"id": "m1"}]},
+    ]
+    for patch in bad_cases:
+        body = {**provider_payload(), **patch}
+        response = await client.post(BASE, json=body)
+        assert response.status_code == 422, (patch, response.text)
+    await _create_provider(client)
+    assert (await client.post(BASE, json=provider_payload())).status_code == 409
+
+
+async def test_provider_connectivity_probe(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    provider = await _create_provider(client)
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"id": "ok"})
+
+    monkeypatch.setattr(
+        custom_providers,
+        "_http_client",
+        lambda timeout=10.0: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    result = await client.post(
+        f"{BASE}/{provider['id']}/test",
+        json={"protocol": "anthropic", "model_id": "claude-sonnet-4-6"},
+    )
+    assert result.status_code == 200, result.text
+    data = result.json()["data"]
+    assert data["ok"] is True and data["status_code"] == 200
+    assert captured["url"] == "https://gw.example.com/anthropic/v1/messages"
+    assert captured["headers"]["x-api-key"] == "sk-secret-123456"
+    assert captured["headers"]["x-tenant"] == "tenant-a"
+    assert captured["body"]["model"] == "claude-sonnet-4-6"
+    assert "sk-secret-123456" not in result.text
+    assert await db_session.scalar(
+        select(AuditLog.id).where(AuditLog.action == "model_provider.test").limit(1)
+    )
+
+    # 上游报错时返回 ok=false，并抹掉响应体里可能回显的密钥。
+    def failing(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text="bad key sk-secret-123456")
+
+    monkeypatch.setattr(
+        custom_providers,
+        "_http_client",
+        lambda timeout=10.0: httpx.AsyncClient(transport=httpx.MockTransport(failing)),
+    )
+    failed = await client.post(f"{BASE}/{provider['id']}/test", json={"protocol": "openai_chat"})
+    assert failed.status_code == 200, failed.text
+    failed_data = failed.json()["data"]
+    assert failed_data["ok"] is False and failed_data["status_code"] == 401
+    assert "sk-secret-123456" not in failed_data["message"] and "***" in failed_data["message"]
+
+    bad = await client.post(
+        f"{BASE}/{provider['id']}/test",
+        json={"protocol": "anthropic", "model_id": "not-registered"},
+    )
+    assert bad.status_code == 422, bad.text
+
+
+async def test_bindings_crud_relay_view_and_subscription_switch(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    provider = await _create_provider(client)
+    _, relay = await _custom_relay(db_session)
+    base = f"/api/admin/relay-servers/{relay.id}/provider-bindings"
+
+    # 非管理员不能管理绑定。
+    await login_as(client, db_session, role="member")
+    assert (await client.get(base)).status_code == 403
+    await login_as(client, db_session, role="platform_admin")
+
+    created = await client.post(
+        base,
+        json={
+            "provider_id": provider["id"],
+            "allowed_models": ["claude-sonnet-4-6"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    binding = created.json()["data"]
+    assert binding["protocol"] == "anthropic"
+    assert binding["provider_slug"] == "gw"
+    assert binding["effective_models"] == ["claude/ext/gw/claude-sonnet-4-6"]
+    assert binding["is_active"] is True
+    assert "sk-secret" not in created.text
+
+    duplicate = await client.post(
+        base,
+        json={"provider_id": provider["id"], "allowed_models": ["claude-opus-4-6"]},
+    )
+    assert duplicate.status_code == 409
+
+    # 实例列表同步返回绑定摘要、有效模型与默认模型。
+    items = (await client.get("/api/admin/relay-servers")).json()["data"]["items"]
+    item = next(x for x in items if x["id"] == str(relay.id))
+    assert item["allow_subscription_models"] is True
+    assert "claude/ext/gw/claude-sonnet-4-6" in item["effective_models"]
+    assert item["default_model"] == "claude-opus-5-6"
+    assert item["provider_bindings"][0]["provider_slug"] == "gw"
+    assert item["provider_bindings"][0]["effective_models"] == ["claude/ext/gw/claude-sonnet-4-6"]
+    models = (await client.get(f"/api/admin/relay-servers/{relay.id}/models")).json()["data"]
+    assert models["allow_subscription_models"] is True
+    assert "claude/ext/gw/claude-sonnet-4-6" in models["models"]
+
+    # 更新放行模型与启停。
+    patched = await client.patch(
+        f"{base}/{binding['id']}",
+        json={"allowed_models": ["claude-opus-4-6"], "is_active": False},
+    )
+    assert patched.status_code == 200, patched.text
+    updated = patched.json()["data"]
+    assert updated["allowed_models"] == ["claude-opus-4-6"]
+    assert updated["effective_models"] == []
+    assert updated["is_active"] is False
+
+    # 关闭订阅模型开关后只暴露启用的外部模型；再启用绑定，默认模型落到外部模型。
+    toggled = await client.put(
+        f"/api/admin/relay-servers/{relay.id}/subscription-models",
+        json={"allow_subscription_models": False},
+    )
+    assert toggled.status_code == 200, toggled.text
+    assert toggled.json()["data"]["allow_subscription_models"] is False
+    await client.patch(f"{base}/{binding['id']}", json={"is_active": True})
+    item = next(
+        x
+        for x in (await client.get("/api/admin/relay-servers")).json()["data"]["items"]
+        if x["id"] == str(relay.id)
+    )
+    assert item["effective_models"] == ["claude/ext/gw/claude-opus-4-6"]
+    assert item["default_model"] == "claude/ext/gw/claude-opus-4-6"
+
+    deleted = await client.delete(f"{base}/{binding['id']}")
+    assert deleted.status_code == 200, deleted.text
+    assert (await client.get(base)).json()["data"] == []
+    assert await db_session.scalar(
+        select(AuditLog.id).where(AuditLog.action == "relay.provider_binding.create").limit(1)
+    )
+    assert await db_session.scalar(
+        select(AuditLog.id).where(AuditLog.action == "relay.subscription_models.update").limit(1)
+    )
+
+
+async def test_binding_compatibility_and_prohibitions(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    provider = await _create_provider(client)
+    _, claude_relay = await _custom_relay(db_session, "claude")
+    claude_base = f"/api/admin/relay-servers/{claude_relay.id}/provider-bindings"
+
+    # claude 只支持 anthropic。
+    wrong_protocol = await client.post(
+        claude_base,
+        json={
+            "provider_id": provider["id"],
+            "protocol": "openai_chat",
+            "allowed_models": ["claude-sonnet-4-6"],
+        },
+    )
+    assert wrong_protocol.status_code == 422, wrong_protocol.text
+    unknown_model = await client.post(
+        claude_base,
+        json={"provider_id": provider["id"], "allowed_models": ["not-logged"]},
+    )
+    assert unknown_model.status_code == 422
+    empty_models = await client.post(
+        claude_base, json={"provider_id": provider["id"], "allowed_models": []}
+    )
+    assert empty_models.status_code == 422
+
+    # codex 默认选 openai_responses，可显式选 openai_chat，不能选 anthropic。
+    _, codex_relay = await _custom_relay(db_session, "codex")
+    codex_base = f"/api/admin/relay-servers/{codex_relay.id}/provider-bindings"
+    codex = await client.post(
+        codex_base,
+        json={"provider_id": provider["id"], "allowed_models": ["gpt-5.4"]},
+    )
+    assert codex.status_code == 201, codex.text
+    assert codex.json()["data"]["protocol"] == "openai_responses"
+    codex_bad = await client.post(
+        codex_base,
+        json={
+            "provider_id": provider["id"],
+            "protocol": "anthropic",
+            "allowed_models": ["gpt-5.4"],
+        },
+    )
+    assert codex_bad.status_code == 409  # 已绑定，先删除再试协议
+    await client.delete(f"{codex_base}/{codex.json()['data']['id']}")
+    codex_anthropic = await client.post(
+        codex_base,
+        json={
+            "provider_id": provider["id"],
+            "protocol": "anthropic",
+            "allowed_models": ["gpt-5.4"],
+        },
+    )
+    assert codex_anthropic.status_code == 422
+    codex_chat = await client.post(
+        codex_base,
+        json={
+            "provider_id": provider["id"],
+            "protocol": "openai_chat",
+            "allowed_models": ["gpt-5.4"],
+        },
+    )
+    assert codex_chat.status_code == 201 and codex_chat.json()["data"]["protocol"] == "openai_chat"
+
+    # opencode 三种协议都支持，默认 openai_chat，可切换 anthropic。
+    _, opencode_relay = await _custom_relay(db_session, "opencode")
+    opencode_base = f"/api/admin/relay-servers/{opencode_relay.id}/provider-bindings"
+    opencode = await client.post(
+        opencode_base,
+        json={"provider_id": provider["id"], "allowed_models": ["gpt-5.4"]},
+    )
+    assert opencode.status_code == 201, opencode.text
+    assert opencode.json()["data"]["protocol"] == "openai_chat"
+    switched = await client.patch(
+        f"{opencode_base}/{opencode.json()['data']['id']}",
+        json={"protocol": "anthropic"},
+    )
+    assert switched.status_code == 200 and switched.json()["data"]["protocol"] == "anthropic"
+
+    # antigravity 明确禁止。
+    _, antigravity_relay = await _custom_relay(db_session, "antigravity")
+    antigravity = await client.post(
+        f"/api/admin/relay-servers/{antigravity_relay.id}/provider-bindings",
+        json={"provider_id": provider["id"], "allowed_models": ["gpt-5.4"]},
+    )
+    assert antigravity.status_code == 422
+
+    # 个人助理池 / 助理专用节点禁止绑定。
+    _, pool_relay = await _custom_relay(db_session, "claude", assistant_pool=True)
+    pooled = await client.post(
+        f"/api/admin/relay-servers/{pool_relay.id}/provider-bindings",
+        json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
+    )
+    assert pooled.status_code == 422
+    _, sandbox_relay = await _custom_relay(
+        db_session, "claude", extra_caps={"assistant_sandbox_v1": True}
+    )
+    sandboxed = await client.post(
+        f"/api/admin/relay-servers/{sandbox_relay.id}/provider-bindings",
+        json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
+    )
+    assert sandboxed.status_code == 422
+
+    # 旧节点未声明 custom_provider_v1 时拒绝绑定。
+    _, old_relay = await _custom_relay(db_session, "claude", custom_provider_v1=False)
+    old = await client.post(
+        f"/api/admin/relay-servers/{old_relay.id}/provider-bindings",
+        json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
+    )
+    assert old.status_code == 422, old.text
+
+
+async def test_heartbeat_pure_external_node_is_not_auth_fail_and_keeps_bindings(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, body, headers = await enrollment(client, db_session)
+    node_id = uuid.UUID(body["node_id"])
+    beat = {
+        "version": "test",
+        "service_status": "foreground",
+        "claude": {"installed": True, "login": "required", "custom_provider_v1": True},
+        "codex": {},
+    }
+    heartbeat = await client.post("/api/runtime/heartbeat", headers=headers, json=beat)
+    assert heartbeat.status_code == 200, heartbeat.text
+    relay = await db_session.scalar(
+        select(RelayServer).where(
+            RelayServer.runtime_node_id == node_id, RelayServer.model_provider == "claude"
+        )
+    )
+    assert relay is not None
+    await db_session.refresh(relay)
+    assert relay.health_status == "auth_fail"
+
+    provider = await _create_provider(client)
+    created = await client.post(
+        f"/api/admin/relay-servers/{relay.id}/provider-bindings",
+        json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
+    )
+    assert created.status_code == 201, created.text
+    binding_id = created.json()["data"]["id"]
+
+    # 再次心跳：不再标 auth_fail，且绑定表不被心跳覆写。
+    heartbeat = await client.post("/api/runtime/heartbeat", headers=headers, json=beat)
+    assert heartbeat.status_code == 200, heartbeat.text
+    relay = await db_session.get(RelayServer, relay.id, populate_existing=True)
+    assert relay.health_status != "auth_fail"
+    bindings = await load_bindings_for_relay(db_session, relay.id)
+    assert [str(b.id) for b in bindings] == [binding_id]
+    assert bindings[0].allowed_models == ["claude-sonnet-4-6"]
+    assert bindings[0].protocol == "anthropic"
+
+    item = next(
+        x
+        for x in (await client.get("/api/admin/relay-servers")).json()["data"]["items"]
+        if x["id"] == str(relay.id)
+    )
+    assert item["unavailable_reason"] is None
+    # 未登录订阅时仅暴露外部模型，不暴露订阅模型。
+    assert item["effective_models"] == ["claude/ext/gw/claude-sonnet-4-6"]
+    assert item["default_model"] == "claude/ext/gw/claude-sonnet-4-6"
+    assert "claude-opus-5-6" not in item["effective_models"]
+
+    # 降级回旧节点（不再声明 custom_provider_v1）后不再放行外部模型，恢复 auth_fail。
+    old_beat = {
+        **beat,
+        "claude": {"installed": True, "login": "required"},
+    }
+    heartbeat = await client.post("/api/runtime/heartbeat", headers=headers, json=old_beat)
+    assert heartbeat.status_code == 200, heartbeat.text
+    relay = await db_session.get(RelayServer, relay.id, populate_existing=True)
+    assert relay.health_status == "auth_fail"
+    item = next(
+        x
+        for x in (await client.get("/api/admin/relay-servers")).json()["data"]["items"]
+        if x["id"] == str(relay.id)
+    )
+    assert item["effective_models"] == []
+    assert item["unavailable_reason"] == "login_required"
+
+
+async def test_resolve_provider_config_and_to_body(
+    client: httpx.AsyncClient, db_session: AsyncSession, app
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    provider = await _create_provider(client)
+    _, relay = await _custom_relay(db_session)
+    created = await client.post(
+        f"/api/admin/relay-servers/{relay.id}/provider-bindings",
+        json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
+    )
+    assert created.status_code == 201, created.text
+    binding_id = created.json()["data"]["id"]
+    model = "claude/ext/gw/claude-sonnet-4-6"
+
+    config = await resolve_provider_config(db_session, relay, model, app.state.cipher)
+    assert config == {
+        "slug": "gw",
+        "protocol": "anthropic",
+        "base_url": "https://gw.example.com/anthropic",
+        "api_key": "sk-secret-123456",
+        "model_id": "claude-sonnet-4-6",
+        "extra_headers": {"X-Tenant": "tenant-a"},
+    }
+    request = ChatRequest(
+        model=model,
+        system_prompt="s",
+        user_content="u",
+        working_dir="/w",
+        session_id="sid",
+        backend="claude",
+        provider_config=config,
+    )
+    body = request.to_body()
+    assert body["model"] == model
+    assert body["provider_config"] == config
+    # 订阅模型不解析供应商配置。
+    assert (
+        await resolve_provider_config(db_session, relay, "claude-sonnet-5-6", app.state.cipher)
+        is None
+    )
+
+    # 绑定停用/供应商停用/删除时拒绝。
+    await client.patch(
+        f"/api/admin/relay-servers/{relay.id}/provider-bindings/{binding_id}",
+        json={"is_active": False},
+    )
+    with pytest.raises(ExternalProviderUnavailable):
+        await resolve_provider_config(db_session, relay, model, app.state.cipher)
+    await client.patch(
+        f"/api/admin/relay-servers/{relay.id}/provider-bindings/{binding_id}",
+        json={"is_active": True},
+    )
+    await client.patch(f"{BASE}/{provider['id']}", json={"is_active": False})
+    with pytest.raises(ExternalProviderUnavailable):
+        await resolve_provider_config(db_session, relay, model, app.state.cipher)
+    await client.patch(f"{BASE}/{provider['id']}", json={"is_active": True})
+    # 旧节点（能力降级）派发 ext/ 模型时拒绝，不静默回退订阅。
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {"installed": True, "login": "ready"},
+    }
+    await db_session.commit()
+    with pytest.raises(ExternalProviderUnavailable):
+        await resolve_provider_config(db_session, relay, model, app.state.cipher)
+
+    # 模型不在放行白名单时拒绝。
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {"installed": True, "login": "ready", "custom_provider_v1": True},
+    }
+    await db_session.commit()
+    with pytest.raises(ExternalProviderUnavailable):
+        await resolve_provider_config(
+            db_session, relay, "claude/ext/gw/claude-opus-4-6", app.state.cipher
+        )
+    assert await db_session.scalar(select(func.count()).select_from(RelayProviderBinding)) == 1
