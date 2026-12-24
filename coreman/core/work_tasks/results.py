@@ -17,13 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import is_lead, work_session_key
 from coreman.core.db.models import Task, User, WorkTask, WorkTaskEvent, WorkTaskRun
-from coreman.core.work_tasks import progress, service, turns, waits
+from coreman.core.work_tasks import later, progress, service, turns, waits
 from coreman.core.work_tasks.service import KEPT, name_of
 
 UNSEEN = "unseen_children"
 WORDS = "unseen_words"
 KEYS = (UNSEEN, WORDS)
 WORD_MAX = 4000
+STOPPED = "带着下面这些的那一轮没做完就被停掉了（可能又变了，先看现在的状态）：\n"
 # 它这一轮用工具读过的子任务，记在那一轮的运行记录上：编号 → 读的时候那件事最新一条经过。
 _READ = "read"
 # 不改变结果的经过：之后多了这些，仍算是同一个结果。没列的一律当成有新结果：多交一次只是啰嗦，
@@ -104,14 +105,16 @@ def told(row: WorkTask, user_id: uuid.UUID) -> list[dict[str, Any]]:
 
 
 def put_back(row: WorkTask, turn: Task, *, own: bool = False) -> None:
-    """带着这些的那一轮被人停掉了，不会重来：子任务的结果、不是他自己说的话放回来，下一轮再带。
-    `own`：不是他停的（换了员工、取消了），他自己说的也放回来。"""
+    """带着这些的那一轮被人停掉了，不会重来：子任务的结果、不是他自己说的话、平台告诉它的动静放回来，
+    下一轮再带。`own`：不是他停的（换了员工、取消了），他自己说的也放回来。"""
     payload = turn.payload or {}
     for code in turns.results_in(str(payload.get("work_note") or "")):
         store(row, code)
-    said = payload.get(turns.SAID_KEY) or []
-    stored = _said(row)
-    back = [i for i in said if i not in stored and (own or i["user_id"] != str(turn.user_id))]
+    said, stored = payload.get(turns.SAID_KEY) or [], _said(row)
+    if news := turns.join(*(str(item["news"]) for item in said if "news" in item)):
+        later.keep(row, f"stopped:{turn.id}", f"{STOPPED}{news}")
+    words = [item for item in said if "news" not in item and item not in stored]
+    back = [item for item in words if own or item["user_id"] != str(turn.user_id)]
     _write(row, WORDS, [*back, *stored])
 
 

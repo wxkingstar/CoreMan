@@ -582,6 +582,9 @@ async def record(
         # 又记一遍的是重新打开了；别的 PR 关没关照旧。
         set_closed(root, url, False)
         data = {**(root.delivery or {}), "pr_url": url}
+        if row.id != root.id:
+            # 谁开的：检查没过、有冲突时直接找它（见 pr_news）。
+            entry["task"] = row.code
     if stage == "accepted":
         entry.update(await _accepting(session, root, args, url, note))
         if entry.get("approver_id"):

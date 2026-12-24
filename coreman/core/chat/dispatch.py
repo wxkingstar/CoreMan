@@ -232,6 +232,8 @@ LEAD_POLICY = (
     "6. 问合并：验收过后让开发员工把 PR 从草稿转为正式（这时 GitHub 跑一次全量 CI），"
     "检查过了再用 ask_human 问技术负责人，带上 pr_url、preview_url（直达这次功能的预览，"
     "或 test 环境的分支部署）、report_url 和 report_commit（照填报告对应的那个提交）。"
+    "检查没过、有冲突或还在跑时平台先不发卡：没过的已叫员工去修，变绿后平台自动发卡，"
+    "不用再问，结束这一轮。"
     "这时已经验过的几个 PR（几个仓库的，或同一个仓库的几个修复）用一张卡问完，不要一个 PR 一张："
     "其余的写在 more 里，按上线的先后排（被依赖的在前，例如先接口后页面）。"
     "一处改动跨了几个仓库的，等各仓库都到了这一步再一起问；互不相干的几个修复不用互相等，"
@@ -1477,6 +1479,7 @@ async def hand_off(
                 "work_task_id": row.id,
                 "work_note": note,
                 **told,
+                **turns.said_with({turns.SAID_KEY: turns.news(kept)}),
                 "work_trigger": "dispatch",
                 "bot_key": bot.bot_key,
                 "platform_user_id": requester_pid,

@@ -191,7 +191,7 @@ async def handle(
         before = row.delivery
         failed = waits.keep(row, {"kind": "paused", "human_text": "没能继续，请再点一次"})
         note = f"{name_of(user)}在进展卡上点了「继续推进」：看一下各件事的状态，接着往下推。"
-        note += github_hooks.take_wakes(row)
+        kept = github_hooks.take_wakes(row)
         try:
             async with session.begin_nested():
                 await execute.start(
@@ -200,8 +200,9 @@ async def handle(
                     bot=worker,
                     trigger="patrol",
                     triggered_by={"resumed_by": str(user.id)},
-                    note=note,
+                    note=note + kept,
                     silent=row.requester_bot_id is not None or progress.group_root(row),
+                    said=turns.news(kept),
                 )
         except WorkTaskError:
             row.waiting_on, row.delivery = failed, before

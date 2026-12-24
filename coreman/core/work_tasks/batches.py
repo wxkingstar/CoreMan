@@ -41,6 +41,7 @@ from coreman.core.work_tasks import (
     flow,
     group_manage,
     merge_review,
+    pr_news,
     progress,
     results,
 )
@@ -178,7 +179,7 @@ async def open_next(session: AsyncSession, old: WorkTask, text: str) -> WorkTask
         .values(status="expired")
     )
     data = {**(old.delivery or {}), "next": new.code}
-    for key in ("github_wake", *results.KEYS):
+    for key in ("github_wake", *results.KEYS, *pr_news.CARRIED):
         if left := data.pop(key, None):
             new.delivery = {**(new.delivery or {}), key: left}
     old.delivery = data

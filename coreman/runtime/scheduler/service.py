@@ -529,14 +529,23 @@ class SchedulerService(Service):
 
         没收 webhook 时也跑：轮询（pr_watch）看到的合并、关掉由它叫醒。
         """
+        from coreman.core.systems_catalog.service import Issuance
         from coreman.core.work_tasks import github_hooks
+
+        async def step(session: AsyncSession, now: datetime) -> int:
+            settings = get_settings()
+            # 自动发合并卡时，向发布服务查会一起上线的改动要用（见 merge_ready）。
+            issuance = Issuance(
+                cipher=self._cipher,
+                issuer=str(await self._store.get("jwt_issuer", default="coreman")),
+                external_key=settings.external_jwt_key,
+                providers=settings.business_token_providers,
+            )
+            return await github_hooks.tick(session, now, github_hooks.config(), issuance=issuance)
 
         while not self._stop.is_set():
             if self.is_leader:
-                await self._work_task_step(
-                    "github_hooks",
-                    lambda session, now: github_hooks.tick(session, now, github_hooks.config()),
-                )
+                await self._work_task_step("github_hooks", step)
             await self._sleep(WORK_TASK_WAKE_SECONDS)
 
     async def _work_task_wakeups_loop(self) -> None:

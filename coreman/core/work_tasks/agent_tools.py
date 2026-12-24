@@ -43,6 +43,7 @@ from coreman.core.work_tasks import (
     carry,
     cascade,
     delivery,
+    early_approval,
     execute,
     feishu_access,
     gate,
@@ -50,6 +51,7 @@ from coreman.core.work_tasks import (
     group_create,
     group_manage,
     live_check,
+    merge_ready,
     merge_review,
     progress,
     repo_card,
@@ -393,6 +395,10 @@ DESCRIPTIONS = {
         "他三天内同意过、之后没有要他再看的变化（合并：只同步主干、解决冲突、改测试和文档；"
         "发布：还是同一个版本），也不发卡，平台沿用那次同意接着做。都返回 skipped 和下一步"
         "（照 next 做）；几个里只有一部分不用问的，其余的照常发卡，left_out 写明哪些没放上去。"
+        "问合并前平台还会看检查和冲突：有冲突、有没过的（发布类的、目标分支上同样没过的不算），"
+        "或还在跑，先不发卡，返回 skipped=checks——平台已叫做它的员工去修，变绿后按这次的参数"
+        "自动发卡，你结束这一轮就行；读不到 GitHub 的照常发卡，checks 写明没核对到什么。"
+        "能放行的人本人已经在 GitHub 上批准了当前提交的，当作他同意合并（只合并），不再发卡。"
         "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，"
@@ -451,7 +457,7 @@ DESCRIPTIONS = {
         "等子任务和问题的结果：调用后结束这一轮，有一件有结果平台就交回你，能推的先推，"
         "其余的接着等。要齐了再汇总才写 wake_on=all：做完了的等齐再交，"
         "失败、卡住、取消、要人确认的，或有人说了话，照样马上叫你。"
-        "正在用 wait_for_ci 等的 CI 照旧一起等，不要了写 drop_ci=true；"
+        "正在用 wait_for_ci 等的 CI、等检查过了自动发的合并卡照旧一起等，不要了写 drop_ci=true；"
         "以前定的 wake_at 以这次写的为准，没写就是不要了；你手里还没人答的卡照样有效，"
         "不用他答了写 drop_card=true 收回。"
         "什么都没在等、也没写 wake_at 时会失败，这时直接交付。"
@@ -473,6 +479,8 @@ DESCRIPTIONS = {
         "可以对几个 PR 各调一次，哪个先跑完先交回哪个，其余接着等；还没结果的子任务、"
         "定好的 wake_at 也一起等，哪个先到先交回你，剩下的不用再调一次。"
         "PR 又推了新提交，自动改等新提交的；有冲突、仓库没触发检查，几分钟内告诉你。"
+        "没调它的，检查没过、和目标分支冲突、别人在 PR 上评论或要求修改时，平台也会叫做这个 PR 的"
+        "员工来处理。"
     ),
     "wait_for_approval": (
         f"等别人在审批系统里审批（权限申请、发布门禁、变更单这类）：what ≤{LINE_MAX} 字写在等谁"
@@ -1549,7 +1557,11 @@ async def ask_human(
         tech = str(((top.owners or {}).get("tech") or {}).get("id") or "")
         if tech and tech != str(person.id):
             raise Invalid("轻量通道的 diff 卡要问技术负责人（to_user_id 填他）")
+    checked: dict[str, Any] = {}
     if card and card.action == "merge" and top is not None:
+        checked = await merge_ready.hold(session, row, top, me, card, args)
+        if checked.get("skipped"):
+            return checked
         try:
             await repo_card.check_acceptance(session, top, card, person)
         except ValueError as exc:
@@ -1614,6 +1626,7 @@ async def ask_human(
     if not notice:
         child.ask["options"].append(dict(FORWARD))
     left_out = {"left_out": "\n".join(card.left_out)} if card and card.left_out else {}
+    left_out |= checked
     if (
         card
         and top is not None
@@ -1633,6 +1646,9 @@ async def ask_human(
             detail={"child": child.code, "context": context},
         )
         return {**await carry.proceed(session, child, top, child.ask, given), **left_out}
+    if card and card.action == "merge" and top is not None and args.get("recheck") is not True:
+        if approved := await early_approval.take(session, row, top, child, question):
+            return {**approved, **left_out}
     who = name_of(person)
     asked, told = f"{me.name}问{who}：{question}", f"问{who}（{child.code}）：{question}"
     if accepting:
@@ -2086,6 +2102,7 @@ async def _wait_for(
         row.ask, row.waiting_on = None, waits.shape({**left, "kind": None}) or None
     if (args or {}).get("drop_ci"):
         waits.drop(row, prs=[str(ci.get("pr_url")) for ci in waits.cis(waits.current(row))])
+        await merge_ready.forget(session, row)
     ready = await _not_handed_back(session, row, pending)
     left = waits.current(row)
     if not pending and not ready and wake_at is None:

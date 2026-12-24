@@ -132,7 +132,7 @@ async def start(
     `original`：说明里除了平台写的开头，这一轮真正要办的事（见 `turns.ORIGINAL_KEY`）；不传
     表示说明本身就是。
 
-    `said`：说明里有谁在子任务上说的话（见 `turns.SAID_KEY`）。
+    `said`：说明里有谁在子任务上说的话、哪些是平台告诉它的动静（见 `turns.SAID_KEY`）。
 
     `run_after`：到这时才开始（还等着他把话说全，见 people）。
 
@@ -188,6 +188,7 @@ async def start(
         # GitHub 的动静之前没能叫起它、一直留着的，和这一轮一起交；这一轮又断了也不能丢。
         missed = await github_hooks.with_missed(session, row, "")
         note += missed
+        said = [*(said or []), *turns.news(missed)]
         if missed and trigger in turns.RESUMED:
             original = turns.join(original or "", missed.strip())
     left = ""
@@ -813,9 +814,9 @@ async def _hand_back(
     if not instead:
         service.drive(row, user.id)
     note += instead
-    if github_hooks.kept(row):
-        # 暂停过、继续后一直在等他答复：暂停期间 GitHub 上的动静和这一轮一起交。
-        note += github_hooks.take_wakes(row)
+    # 暂停过、继续后一直在等他答复：暂停期间 GitHub 上的动静和这一轮一起交。
+    kept = github_hooks.take_wakes(row) if github_hooks.kept(row) else ""
+    note += kept
     try:
         async with session.begin_nested():
             await start(
@@ -828,6 +829,7 @@ async def _hand_back(
                 silent=silent,
                 wake=True,  # 能不能叫上面已经核对过
                 as_user=user if approved and row.principal_user_id != user.id else None,
+                said=turns.news(kept),
             )
     except WorkTaskError:
         row.principal_user_id, row.delivery = before

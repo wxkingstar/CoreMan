@@ -38,6 +38,8 @@ PARTS = ("codes", "wake_on", "wake_at", "ci", "ci_more", "events")
 # 不然已经交出去的说明等摆回来时又会再交一遍。
 _TURNS = "turns"
 APPROVAL = "approval"
+# 平台替人合并完、交回牵头的员工时跟着说的一句。
+AFTER_MERGE = "要等测试环境发布完再验证的，用 wait_for 的 events 登记 deployed，不要隔一会儿来看"
 
 
 def card(row: WorkTask) -> bool:

@@ -75,7 +75,8 @@ MORE_LEAD = "这一轮开始前又来了这些："
 RESULT_END = "（以上是 {} 的结果）"
 _RESULT = re.compile(r"^### (T-\d+) .*?^（以上是 \1 的结果）$", re.S | re.M)
 _RESULT_MIN = 300
-# 跟着这一轮一起交的、别人在子任务上说的话（见 `results.say`），那一轮被停掉时还回去。
+# 跟着这一轮一起交的、别人在子任务上说的话（见 `results.say`），和平台告诉它的动静（见 `news`），
+# 那一轮被停掉时还回去。
 SAID_KEY = "work_said"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
@@ -290,6 +291,11 @@ def folded(row: WorkTask, later: Task, note: str, original: str | None) -> dict[
         both = join(_passed_on(row, str(own or "")), note if original is None else original)
         out[ORIGINAL_KEY] = fit(both, NOTE_LIMIT)
     return out
+
+
+def news(text: str) -> list[dict[str, Any]]:
+    """说明里平台告诉它的动静（PR 上的评论、检查、发布、等到了的事）：只说一次，另记一份。"""
+    return [{"news": text.strip()}] if text.strip() else []
 
 
 def said_with(*payloads: dict[str, Any]) -> dict[str, Any]:

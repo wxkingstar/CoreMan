@@ -60,6 +60,7 @@ from coreman.core.work_tasks import (
     progress,
     ship_proof,
     ship_steps,
+    waits,
 )
 from coreman.core.work_tasks.github_person import Person, Refused, Unavailable
 from coreman.core.work_tasks.service import (
@@ -2094,6 +2095,7 @@ async def _finish(
     short = _brief(waiting) if ok and many else (lines[-1] if lines else line)
     if not ok and waiting.get("landed"):
         short = f"{'、'.join(waiting['landed']) + ' ' if many else ''}已合并，{short}"
+    waiting = {"next": waits.AFTER_MERGE, **waiting}
     following = waiting.get("next") if ok else _after_failure(waiting, step, result.detail)
     row.status, row.closed_at, row.waiting_on = "done", now(), None
     row.summary = clip(f"{row.summary}；{short}" if row.summary else short, SUMMARY_MAX)
