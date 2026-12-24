@@ -41,6 +41,7 @@ from tests.integration.test_work_task_ship import (
     _fake_github,
 )
 from tests.integration.test_work_task_ship_github import (
+    DECLINED,
     ISSUANCE,
     NO_GRANT,
     PROD,
@@ -454,6 +455,36 @@ async def test_without_his_token_the_gateway_merges_each(
     await case.tick(20)
     assert case.gateway.calls == [{"repo": "r", "number": 7}, {"repo": "web", "number": 7}]
     assert question.status == "done" and web.pr["merged"]
+
+
+async def test_declining_one_of_them_needs_a_new_card_for_the_rest(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """几个仓库分别要他在发布服务那边确认：拒绝了第二个，后面的都不做，剩下的重新发卡请他点。"""
+    case, web = await _repos(
+        db_session, monkeypatch, [SAND], token=None, reply=DECLINED, kind="internal"
+    )
+
+    async def call(url, token, name, arguments, *, http=None):
+        case.gateway.calls.append(arguments)
+        if arguments["repo"] == "web":
+            return DECLINED
+        case.github._merge()
+        return mcp_client.ToolResult(True, "merged")
+
+    monkeypatch.setattr(mcp_client, "call_tool", call)
+    question = await case.approve(BOTH, "ship_ok")
+    await case.tick()
+    assert case.gateway.calls == [{"repo": "r", "number": 7}, {"repo": "web", "number": 7}]
+    assert question.status == "done" and not web.pr["merged"]
+    assert "r 已合并，web：bob在发布服务那边拒绝了，没有合并" in question.summary
+    note = await case.note()
+    assert "再把这几个仓库照原样问一次（同样的 pr_url、more）：这次要发卡请他重新点" in note
+
+    out = await _tool(case, BOTH)
+    assert "skipped" not in out, out
+    card = (await _question(case, out)).ask["merge"]
+    assert card["merged"] and [item["pr_url"] for item in card["more"]] == [WEB]
 
 
 @pytest.mark.parametrize("web_kind", ["internal", "external"])
