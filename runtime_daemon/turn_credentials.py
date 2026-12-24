@@ -8,8 +8,10 @@
 - Codex：`auth.json` 只取 `CODEX_TOP_FIELDS` 与 `tokens` 里 `CODEX_TOKEN_FIELDS` 列出的字段，
   `refresh_token` 留一个空串（CLI 要求这个字段在），`last_refresh` 改成现在，免得 CLI 以为该
   刷新了；没有 `tokens`、只有 API Key 的文件只带那一个键。
-访问令牌剩余有效期不足 `MARGIN_SECONDS` 时不起这一轮（`credential_expiring`）：刷新留给沙箱外
-的驱动（节点自己的周期模型探测；助理专用实例上没有普通轮次），由它照常写回节点的登录文件。
+访问令牌剩余有效期不足 `MARGIN_SECONDS`（Claude 是 `CLAUDE_MARGIN_SECONDS`）时不起这一轮
+（`credential_expiring`）：刷新留给沙箱外的驱动（节点自己的模型探测；助理专用实例上没有普通轮次），
+由它照常写回节点的登录文件。Claude 的轮次遇到快到期会当场做一次探测再读一遍登录文件
+（见 `assistant_turns.AssistantTurns._credential`）。
 节点用环境变量登录（API Key、长效令牌）时只把那一个变量带进去。
 
 不在名单里的字段，包括将来 CLI 新增的，一律不进文件。
@@ -36,6 +38,9 @@ from pathlib import Path
 
 # 访问令牌至少还要有这么久才起一轮（秒）。长于一轮的常见时长，短于令牌的常见寿命。
 MARGIN_SECONDS = 30 * 60
+# Claude CLI 只在访问令牌剩不到约 5 分钟时才刷新，早于这个时候探测多少次都换不来新令牌。门槛
+# 不能比它高，否则中间那段时间既不能开工又刷新不了（令牌 8 小时一换，每次都要白等）。
+CLAUDE_MARGIN_SECONDS = 5 * 60
 # 节点用环境变量登录时，带进沙箱的那一个变量（按顺序取第一个有值的）。
 # 副本里允许出现的字段；名单之外的一律丢弃。
 CLAUDE_OAUTH_FIELDS = ("accessToken", "expiresAt", "scopes", "subscriptionType", "rateLimitTier")
@@ -106,7 +111,7 @@ def claude(config_dir: Path, env: Mapping[str, str], now: float | None = None) -
     expires = _finite(oauth.get("expiresAt"))
     if expires is None:
         raise Unavailable("credential_unreadable")
-    if expires / 1000 - (time.time() if now is None else now) < MARGIN_SECONDS:
+    if expires / 1000 - (time.time() if now is None else now) < CLAUDE_MARGIN_SECONDS:
         raise Unavailable("credential_expiring")
     narrowed = {k: oauth[k] for k in CLAUDE_OAUTH_FIELDS if k in oauth}
     return Credential(content=json.dumps({"claudeAiOauth": narrowed}).encode())
