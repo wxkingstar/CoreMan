@@ -114,6 +114,8 @@ ENTITY_SELECTS = {
     "coreman/core/systems_catalog/work_writes.py": 1,
     # 没送到的任务卡：只取失败的出站项里平台写的明文记号；个人助理不接任务
     "coreman/core/work_tasks/reach.py": 1,
+    # 验收卡原地更新：取发出去的那张卡的消息编号（下划线开头的明文键）；个人助理不接任务
+    "coreman/core/work_tasks/review_pass.py": 1,
     # 首次授权与上传确认去重，session.scalar 只读状态。
     "coreman/core/feishu_personal/browser_files.py": 1,
     # 成员本机写操作走 Tower：决定是 session.scalar；改发飞书取整行（公共机器人不是个人助理，
@@ -224,8 +226,8 @@ COLUMN_REFERENCES = {
     "coreman/core/reminders.py": 1,  # 明文键 user_id
     # 确认卡过期时找到发出去的那张卡：只按下划线开头的明文键（消息编号）取值
     "coreman/core/systems_catalog/confirm.py": 1,
-    # 任务页看写操作全文：按暂存批次的明文键 work_code、user_id 筛；个人助理不接任务
-    "coreman/core/systems_catalog/work_writes.py": 2,
+    # 任务页看写操作全文：按暂存批次的明文键 work_code 筛；个人助理不接任务
+    "coreman/core/systems_catalog/work_writes.py": 1,
     # 没送到的任务卡：按出站项里平台写的明文记号筛；个人助理不接任务
     "coreman/core/work_tasks/reach.py": 2,
     # 成员本机写操作待确认数：按明文键 user_id 计数（成员的确认单不属于个人助理）

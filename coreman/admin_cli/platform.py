@@ -1380,6 +1380,13 @@ def register_tasks(sub: Any) -> None:
         "code", help="任务编号"
     )
 
+    leaf(
+        ops,
+        "start-follow-ups",
+        "交付后安排给 AI 员工、还没开工的一起开工（同结果卡上的「全部开工」）",
+        tasks_start_follow_ups,
+    ).add_argument("code", help="交付了的那件任务的编号")
+
     p = leaf(
         ops,
         "answer",
@@ -1753,6 +1760,10 @@ async def tasks_assign(c: AdminClient, args: argparse.Namespace) -> int:
 
 async def tasks_start(c: AdminClient, args: argparse.Namespace) -> int:
     return echo(args, await c.request("POST", f"{TASKS}/{args.code}/start", body={}))
+
+
+async def tasks_start_follow_ups(c: AdminClient, args: argparse.Namespace) -> int:
+    return echo(args, await c.request("POST", f"{TASKS}/{args.code}/start-follow-ups"))
 
 
 async def tasks_answer(c: AdminClient, args: argparse.Namespace) -> int:

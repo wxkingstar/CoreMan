@@ -805,6 +805,7 @@ coreman tasks assign T-12 sales_bot [--note 交接说明] [--review on|off] [--s
 coreman tasks assign T-12 bob [--mode card] [--card T-12-Q1]   # AI 员工牵头的事：只换个人点这张卡，AI 继续牵头
 coreman tasks assign T-12 bob --mode whole [--children stop|keep]  # 整件事由他负责，AI 停下
 coreman tasks start T-12                            # 叫任务上的 AI 员工开工或接着做，以你的身份做（同任务页的「开工」）
+coreman tasks start-follow-ups T-12                 # 交付后安排给 AI 员工、还没开工的一起开工（同结果卡上的「全部开工」）
 
 # --start：交给 AI 员工时马上开工。开不了（例如你还没私聊过它，结果没处回报）时任务照样建好、派好，原因写到标准错误。
 
