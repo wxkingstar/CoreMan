@@ -597,14 +597,14 @@ async def test_reading_the_source_messages_does_not_hold_the_task(
     row_id = row.id
     read: list[str] = []
 
-    async def probe(bot: Any, cipher: Any, message_id: str) -> sources.Probe:
+    async def probe(bot: Any, cipher: Any, message_id: str, clients: Any) -> sources.Probe:
         async with make_session_factory(db_engine)() as other:
             free = select(WorkTask.id).where(WorkTask.id == row_id).with_for_update(nowait=True)
             assert await other.scalar(free) == row_id
         read.append(message_id)
-        if len(read) == 1 and first == "recalled":
+        if message_id != "om_second" and first == "recalled":
             return sources.Probe(True, False, "")
-        if len(read) == 1 and first == "edited":
+        if message_id != "om_second" and first == "edited":
             return sources.Probe(False, True, "导出删掉两列")
         return sources.Probe(False, False, "")
 

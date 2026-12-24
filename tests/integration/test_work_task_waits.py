@@ -25,6 +25,7 @@ from coreman.core.db.session import make_session_factory
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     agent_tools,
+    control,
     execute,
     flow,
     github_hooks,
@@ -423,9 +424,12 @@ async def test_a_question_asked_while_waiting_reaches_the_person(db_session, mon
     if paused:
         row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": "暂停了"})
         assert await _tick(s) == 0 and dispatch.is_paused(row)
-        await execute.start(s.db, row, bot=s.staff, trigger="patrol", triggered_by={})
-        await _runs_a_turn(s, "在等他点。")
+        # 继续推进：那张批准卡还有效，接着等他答，不另排一轮。
+        await control.resume(s.db, row, s.alice, s.staff, where="进展卡")
+        await s.db.commit()
+        assert await _turns(s.db, row) == []
         assert row.ask["kind"] == "approve" and row.waiting_on["kind"] == "human"
+        assert await _tick(s) == 0
     approver = await s.db.get(User, uuid.UUID(row.ask["to_user_id"]))
     await execute.answer(
         s.db,
