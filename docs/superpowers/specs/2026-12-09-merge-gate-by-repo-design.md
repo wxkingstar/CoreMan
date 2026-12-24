@@ -161,7 +161,15 @@ ask_human(pr_url | release_repo)
 
 - 修的是别人报的问题，验收卡（`ask_human` 带 `acceptance=true`）问报的那个人，他点通过就记 `accepted`；手动记
   `accepted` 时，验收卡问过的人和两位负责人一样算数。没发过验收卡的人仍然不算。
-- 几个人各验一张的，还有没答的就不能问合并。
+- 同一个 PR 请了几个人各验一张的，还有没答的就不能问它的合并；别的 PR 不用等（2026-12-24 起，验收按 PR
+  分开算）。
 - 群里的合并卡、发布卡，放行名单里任何一位都点得动；以前网关只放行被问的人和代表人。
 
-见 [2026-12-01-dispatcher-drives-to-done-design.md](2026-12-01-dispatcher-drives-to-done-design.md) 的「少停下来等人」。
+## 补充（2026-12-24）：需求负责人可以登记几位
+
+上面说的「需求负责人」指登记的任何一位（`gate.requirement_owners`）：他们说的话都直接交给调度员，谁都能
+答合并前的问题、点验收；`internal` 仓库的合并卡问其中排在前面、又在放行名单里的那位。没写问谁的验收卡、
+讨论结论的确认卡先问主的那位。
+
+见 [2026-12-01-dispatcher-drives-to-done-design.md](2026-12-01-dispatcher-drives-to-done-design.md) 的「少停下来等人」
+「几个人一直在报问题的群」。
