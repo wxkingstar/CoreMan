@@ -606,6 +606,8 @@ async def _hand_back(
 
     `approved`：他点了「同意，交给 AI 做」：这一轮一定以他的身份做，代表人锁定时也一样。
     """
+    from coreman.core.work_tasks import github_hooks  # 它引用本模块
+
     # 牵头的调度员这一轮正在做或刚排上：能管这件事的人补的话排在那一轮后面交给它，
     # 和群里的补充一样，不等它这一轮停下来。
     busy = busy_lead(row) and service.can_manage(row, user)
@@ -626,8 +628,11 @@ async def _hand_back(
         )
     wake = wake or busy
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
-    before = row.principal_user_id
+    before = row.principal_user_id, row.delivery
     service.drive(row, user.id)
+    if github_hooks.kept(row):
+        # 暂停过、继续后一直在等他答复：暂停期间 GitHub 上的动静和这一轮一起交。
+        note += github_hooks.take_wakes(row)
     try:
         async with session.begin_nested():
             await start(
@@ -642,7 +647,7 @@ async def _hand_back(
                 as_user=user if approved and row.principal_user_id != user.id else None,
             )
     except WorkTaskError:
-        row.principal_user_id = before
+        row.principal_user_id, row.delivery = before
         raise
 
 

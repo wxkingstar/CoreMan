@@ -315,7 +315,7 @@ async def review(
     session: AsyncSession, root: WorkTask, row: WorkTaskMessage, base_url: str
 ) -> None:
     """撤回 `RESEND_WAIT` 之后：重发了就按新内容接着做，没重发就问发起人还做不做。"""
-    from coreman.core.work_tasks import progress
+    from coreman.core.work_tasks import github_hooks, progress
 
     if not _root_open(root) or not progress.is_paused(root):
         # 这期间已经有人点了继续、取消，或事情结束了：以人的处理为准。
@@ -344,7 +344,9 @@ async def review(
             human_text=clip(f"撤回后重发，按新内容接着做：{new}", 200),
             detail={"recalled": row.message_id, "resent": [e.platform_msg_id for e in found]},
         )
-        await hand_back(session, root, found[-1].id, note)
+        # 这件事是没锁着读出来的：取攒着的话之前锁住重读。
+        await session.refresh(root, attribute_names=["delivery"], with_for_update=True)
+        await hand_back(session, root, found[-1].id, note + github_hooks.take_wakes(root))
         await progress.refresh(session, root, base_url=base_url)
         return
     row.state = "asked"

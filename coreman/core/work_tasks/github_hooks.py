@@ -13,6 +13,7 @@
   一张卡问几个 PR 的不算，要在卡上点。
 - 发布 workflow 跑完（名字按 GITHUB_DEPLOY_WORKFLOWS 认环境）：记发布结果，叫牵头的员工。
 
+人暂停了的事照常记，不叫牵头的员工：要说的话攒着，和继续的那一轮一起交给它（见 `take_wakes`）。
 认不出的仓库、PR 一律忽略。查 PR 状态、检查明细、失败原因要 `WORK_TASK_GITHUB_TOKEN`；没配时
 只用事件本身的内容（冲突检查不做）。
 """
@@ -50,7 +51,7 @@ from coreman.core.work_tasks import (
     ship,
     ship_steps,
 )
-from coreman.core.work_tasks.service import WorkTaskError, add_event, ask_to, clip
+from coreman.core.work_tasks.service import WorkTaskError, add_event, ask_to, clip, holds
 
 log = get_logger(__name__)
 
@@ -326,11 +327,41 @@ async def _repo_roots(session: AsyncSession, repo: str, *, merged: bool = False)
 def _queue(root: WorkTask, now: datetime, note: str) -> None:
     """记一句要告诉牵头员工的话：它这一轮没在跑时一并叫醒它（见 `_lead_wakes`）。"""
     data = dict(root.delivery or {})
-    data["github_wake"] = [
+    wakes = [
         *(data.get("github_wake") or []),
         {"at": now.isoformat(), "note": clip(note, 1000)},
-    ][-WAKES_MAX:]
+    ]
+    # 冲突只说一次，暂停又可能很久：暂停期间的都留着。
+    data["github_wake"] = wakes if progress.is_paused(root) else wakes[-WAKES_MAX:]
     root.delivery = data
+
+
+def take_wakes(root: WorkTask) -> str:
+    """暂停之后继续：取走攒着的话，返回接在继续那一轮的说明后面的一段，不再单独叫一轮。
+
+    没有攒着的返回空串。调用方已锁住这一行；那一轮没排成的，要把 `delivery` 改回去。
+    """
+    data = dict(root.delivery or {})
+    wakes = data.pop("github_wake", None)
+    if not wakes:
+        return ""
+    root.delivery = data
+    notes = "\n\n".join(str(wake.get("note") or "") for wake in wakes)
+    return f"\n\n暂停期间 GitHub 上有这些动静（按先后，可能又变了，先看现在的状态）：\n\n{notes}"
+
+
+def keep_wakes(root: WorkTask) -> None:
+    """继续了，但还停在等人批准：攒的话留到他答复后的那一轮再交，现在叫醒会把批准卡冲掉。"""
+    data = dict(root.delivery or {})
+    if wakes := data.get("github_wake"):
+        data["github_wake"] = [{**wake, "kept": True} for wake in wakes]
+        root.delivery = data
+
+
+def kept(root: WorkTask) -> bool:
+    """攒着的话都是 `keep_wakes` 留下来的；之后又来了新动静的不算，照常叫醒、一起交。"""
+    wakes = (root.delivery or {}).get("github_wake") or []
+    return bool(wakes) and all(wake.get("kept") for wake in wakes)
 
 
 # ---- 叫醒 --------------------------------------------------------------------------------------
@@ -1168,10 +1199,15 @@ async def _lead_wakes(session: AsyncSession) -> int:
             .where(WorkTask.parent_id.is_(None), WorkTask.delivery.has_key("github_wake"))
             .order_by(WorkTask.id)
             .with_for_update(skip_locked=True)
+            # 前面处理事件时读过的也重读：等 GitHub 回话时人可能刚点了暂停。
+            .execution_options(populate_existing=True)
         )
     )
     woke = 0
     for row in rows:
+        if progress.is_paused(row) or (holds(row) and kept(row)):
+            # 人暂停了，或继续后还在等人批准：话留着，和之后那一轮一起交。
+            continue
         data = dict(row.delivery or {})
         notes = [str(n.get("note") or "") for n in data.get("github_wake") or []]
         reason = await _wake(session, row, "\n\n".join(notes), "github") if notes else "empty"
