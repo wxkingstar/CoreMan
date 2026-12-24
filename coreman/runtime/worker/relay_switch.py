@@ -29,6 +29,7 @@ from coreman.core.chat import interactions
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import Bot, BotMember, RelayServer, Task, User
 from coreman.core.i18n.messages import msg
+from coreman.core.work_tasks import wakeups
 from coreman.runtime.worker.context import TaskContext
 
 
@@ -250,8 +251,9 @@ class RelaySwitchHandler:
                         "error": None,
                         "rebind": result.rebind,
                     }
-                # 换好了：这位员工等额度而排着的消息不用等到原定时间了。
+                # 换好了：这位员工等额度而排着的消息、停着的任务不用等到原定时间了。
                 await tasks.wake_quota_waiters(session, bot_id=bot.id)
+                await wakeups.quota_restored(session, datetime.now(UTC), bot_id=bot.id)
             if chat_id:
                 await outbox.add(
                     session,

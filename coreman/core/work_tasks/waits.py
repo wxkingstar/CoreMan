@@ -1,0 +1,162 @@
+"""一件事同时在等什么：读、存、去掉已经等到的。
+
+`waiting_on` 既写「在等什么」，也写「有一轮在排队」「暂停了」「等额度恢复」。别的事叫醒一轮时，
+原来在等的 CI（`ci`）、等的子任务（`codes`）、约好的时间（`wake_at`）、人还没答的卡（`ask`）
+并没有等到，先收在 `kept` 里：这一轮排着、跑着，或者停在暂停、额度这些地方时，平台不按它们叫醒；
+这一轮结束又没有另作安排，就原样摆回来（见 worker 的 `settle_turn`）。等到了一样就只去掉那一样。
+停下等人批准、填凭证、点写操作的确认卡时也收在 `kept` 里：他办完之前别的有了结果也不叫醒，
+那一轮说不清还在等他；他办完交回员工，再接着等。
+
+同时等几个 PR 的 CI 时，第一个仍写在 `ci`，其余写在 `ci_more`：发布期间还在跑的旧进程只认 `ci`。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from coreman.core.db.models import WorkTask
+from coreman.core.work_tasks.service import KEPT, SUMMARY_MAX, ask_to, clip
+
+WAKE_ZONE = ZoneInfo("Asia/Shanghai")
+# 停下来等人时发的卡：批准、处理、指定处理人。验收、接不接的卡不算，另排一轮就作废。
+_CARDS = ("approve", "handle", "pick")
+# 这几种 `waiting_on` 本身写的就是在等什么；其余（排队、暂停、等额度……），和停下等人时先放一边
+# 的（见 aside），在等的收在 `kept` 里。
+_WAITS = ("human", "task", "ci")
+PARTS = ("codes", "wake_on", "wake_at", "ci", "ci_more")
+# 断了还没重来的几轮（见 turns）：写在 `waiting_on` 最外面，不是在等的事，不跟着收进 `kept`，
+# 不然已经交出去的说明等摆回来时又会再交一遍。
+_TURNS = "turns"
+
+
+def card(row: WorkTask) -> bool:
+    """AI 员工手里有一张人还没答的卡：换别的事叫它起来一轮，这张卡照样能点。"""
+    ask = row.ask or {}
+    return (
+        row.assignee_bot_id is not None
+        and row.status in ("waiting", "in_progress")
+        and ask.get("kind") in _CARDS
+        and bool(ask.get("to_user_id"))
+    )
+
+
+def answered_by(row: WorkTask, user_id: Any) -> bool:
+    """卡上问的人自己开口了：当他答了，卡收回。批准卡除外，只认点击（见 service.holds）。"""
+    ask = row.ask or {}
+    return card(row) and not ask.get("holds") and str(user_id) == ask["to_user_id"]
+
+
+def cis(waiting: dict[str, Any]) -> list[dict[str, Any]]:
+    """在等哪几个 PR 的 CI。"""
+    return [dict(ci) for ci in (waiting.get("ci"), *(waiting.get("ci_more") or [])) if ci]
+
+
+def with_cis(waiting: dict[str, Any], left: list[dict[str, Any]]) -> dict[str, Any]:
+    out = {k: v for k, v in waiting.items() if k not in ("ci", "ci_more")}
+    if left:
+        out["ci"] = left[0]
+    if len(left) > 1:
+        out["ci_more"] = left[1:]
+    return out
+
+
+def text(waiting: dict[str, Any]) -> str:
+    """给人看的一句：等哪几件事、哪几个 PR 的 CI、到什么时候再看。"""
+    codes, prs = waiting.get("codes") or [], cis(waiting)
+    when = ""
+    if waiting.get("wake_at"):
+        at = datetime.fromisoformat(waiting["wake_at"]).astimezone(WAKE_ZONE)
+        when = f"{at:%m-%d %H:%M}（北京时间）"
+    if codes:
+        said = f"等 {'、'.join(codes)} 的结果" + ("和 CI" if prs else "")
+    elif prs:
+        numbers = [f"#{ci.get('number')}" for ci in prs]
+        said = f"等 PR {'、'.join(numbers)} 的 CI 结果"
+    else:
+        return f"{when}再接着做"
+    return clip(said + (f"，{when}再看" if when else ""), SUMMARY_MAX)
+
+
+def _nested(waiting: dict[str, Any]) -> bool:
+    return waiting.get("kind") not in _WAITS or KEPT in waiting
+
+
+def shape(parts: dict[str, Any]) -> dict[str, Any]:
+    """按还在等的几样写成一份 `waiting_on`；什么都不等返回空。"""
+    out = {key: parts[key] for key in PARTS if parts.get(key)}
+    if parts.get("kind") == "human":
+        return {**{k: v for k, v in parts.items() if k not in PARTS}, **out}
+    if out.get("codes") or out.get("wake_at"):
+        out = {"kind": "task", "codes": [], **out}
+    elif out.get("ci"):
+        out = {"kind": "ci", **{k: v for k, v in out.items() if k != "wake_on"}}
+    else:
+        return {}
+    return {**out, "human_text": text(out)}
+
+
+def current(row: WorkTask) -> dict[str, Any]:
+    """这件事还在等什么（不管此刻是停着、排着队、在跑还是暂停了），写成 `waiting_on` 的样子。
+
+    停下等人、但没有卡（例如等他在群里补一句）的，不算：谁叫起来一轮都由那一轮接着处理。
+    """
+    waiting = row.waiting_on or {}
+    if _nested(waiting):
+        waiting = waiting.get(KEPT) or {}
+    if not card(row):
+        return shape({k: v for k, v in waiting.items() if k != "kind"})
+    if waiting.get("kind") != "human":
+        waiting = {**waiting, "human_text": str((row.ask or {}).get("question") or "等人处理")}
+    waiting = {k: v for k, v in waiting.items() if k != _TURNS}
+    return shape({**waiting, "kind": "human", "user_id": str(ask_to(row))})
+
+
+def keep(row: WorkTask, waiting: dict[str, Any]) -> dict[str, Any]:
+    """改成 `waiting`（排队、暂停、等额度这些）时，带上还在等的。"""
+    kept = current(row)
+    return {**waiting, KEPT: kept} if kept else waiting
+
+
+def queue(row: WorkTask, name: str) -> None:
+    """排上了一轮，等 `name` 开始：没答的卡、还在等的都留着。"""
+    row.waiting_on = keep(row, {"kind": "queue", "human_text": f"排队等{name}开始"})
+    row.ask = row.ask if card(row) else None
+    row.status = "waiting"
+
+
+def beside(left: dict[str, Any], waiting: dict[str, Any]) -> dict[str, Any]:
+    """它没有另作安排、平台让它停下等人（没跑成、没交出去）：原来在等的 CI、约好的时间照旧算数。"""
+    return {**{k: v for k, v in left.items() if k in PARTS}, **waiting}
+
+
+def aside(left: dict[str, Any], waiting: dict[str, Any]) -> dict[str, Any]:
+    """停下等人批准、填凭证、点确认卡这些：在等的先收着，他办完之前不叫醒，之后照旧等。"""
+    rest = shape({k: v for k, v in left.items() if k in PARTS})
+    return {**waiting, KEPT: rest} if rest else waiting
+
+
+def drop(
+    row: WorkTask,
+    *,
+    codes: Iterable[str] = (),
+    wake_at: bool = False,
+    prs: Iterable[str] = (),
+) -> None:
+    """等到了：只去掉这几样（子任务编号、约好的时间、PR 链接），其余照旧等。"""
+    waiting = row.waiting_on or {}
+    nested = _nested(waiting)
+    parts = dict((waiting.get(KEPT) or {}) if nested else waiting)
+    gone_codes, gone_prs = set(codes), set(prs)
+    parts["codes"] = [c for c in parts.get("codes") or [] if c not in gone_codes]
+    parts = with_cis(parts, [ci for ci in cis(parts) if ci.get("pr_url") not in gone_prs])
+    if wake_at:
+        parts.pop("wake_at", None)
+    left = shape(parts)
+    if not nested:
+        row.waiting_on = left or None
+        return
+    outer = {k: v for k, v in waiting.items() if k != KEPT}
+    row.waiting_on = {**outer, KEPT: left} if left else outer or None

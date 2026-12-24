@@ -47,7 +47,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
 )
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
-from coreman.core.work_tasks import board, gate
+from coreman.core.work_tasks import board, gate, waits
 from coreman.core.work_tasks.service import (
     ask_to,
     can_manage,
@@ -1046,6 +1046,8 @@ async def record(
                             **actor,
                         )
                     )
+                if discussion is None and waits.answered_by(target, requester_id):
+                    target.ask = None  # 卡上问的就是他：他自己说话了，不用再点
                 note = plan.note
                 if is_lead(target):
                     said = (
@@ -1115,6 +1117,9 @@ async def record(
         if target is not None:
             codes.append(target.code)
             if live:
+                from coreman.core.work_tasks import turns
+
+                lost, paused = turns.parked(target), is_paused(target)
                 line = await stop(
                     session,
                     target,
@@ -1123,6 +1128,9 @@ async def record(
                     reason=plan.reason,
                     base_url=base_url,
                 )
+                if is_paused(target) and not paused:
+                    # 停下的几轮没做完，说明留到继续推进那一轮。
+                    await turns.keep_open(session, target, lost)
     elif plan.action == "status" and live:
         line = await board.text(session, chat_id, base_url, recheck=True)
     elif plan.action == "clarify" and live:
@@ -1403,6 +1411,7 @@ async def hand_off(
     act_as: tuple[str, str] | None = None,
     silent: bool = False,
     readonly: bool = False,
+    kept: str = "",
 ) -> None:
     """把任务交给执行员工：排一轮它的对话，回复挂在 `event_id` 那条群消息上。
 
@@ -1414,6 +1423,8 @@ async def hand_off(
     `readonly`：和 `act_as` 一起用：讨论汇总里有人报的问题只读排查，不出确认卡，以报告人的
     身份交回（见 `agent_tools.propose_plan`）。
 
+    `kept`：接在说明后面一起交的、暂停期间攒着的话（见 `github_hooks.take_wakes`）。
+
     `dedupe`：同一条消息要再交一次时（例如它被改过）加的区分，不然会被当成重复的同一轮。
 
     不靠飞书把调度员那条 @ 推给执行员工（机器人之间的推送要额外权限）。这一轮以发起人的
@@ -1424,14 +1435,29 @@ async def hand_off(
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
         return
+    from coreman.core.work_tasks import github_hooks, turns
+
+    plain = discussion is None and not readonly
+    if plain:
+        # 汇总讨论、只读排查的那种不接着推进这件事，不带。
+        kept = await github_hooks.with_missed(session, row, kept)
+    left = await turns.left_over(
+        session,
+        row,
+        platform_user_id=requester_pid,
+        silent=silent,
+        plain=plain,
+        spoken=True,
+    )
+    note, told = turns.with_left_over(note + kept, left, others=kept)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
-    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。
+    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等人处理的，这一轮没有另作
+    # 安排就接着等（见 waits）。
     if holds(row):
         wait_on_ask(row)
     elif not (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"):
-        row.status, row.ask = "waiting", None
-        row.waiting_on = {"kind": "queue", "human_text": f"排队等{bot.name}开始"}
+        waits.queue(row, bot.name)
     if row.claimed_at is None:
         row.claimed_at = row.updated_at
     await bus.enqueue(
@@ -1446,6 +1472,7 @@ async def hand_off(
             payload={
                 "work_task_id": row.id,
                 "work_note": note,
+                **told,
                 "work_trigger": "dispatch",
                 "bot_key": bot.bot_key,
                 "platform_user_id": requester_pid,

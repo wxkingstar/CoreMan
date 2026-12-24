@@ -107,7 +107,10 @@ async def online(root: WorkTask | None, release: dict[str, Any]) -> Online | Non
     if entry := delivery.deployed(root, repo, env, sha):
         version, tag = str(entry.get("sha") or "")[:12], str(entry.get("tag") or "")
         return Online(str(entry.get("url") or ""), version, pr_url, sha, at, tag)
-    found = await _latest(repo, env, sha)
+    try:
+        found = await _latest(repo, env, sha)
+    except github_hooks.Unreadable:
+        found = None
     return Online(*found, pr_url, sha, at) if found is not None else None
 
 
@@ -150,7 +153,8 @@ async def pinned(root: WorkTask | None, release: dict[str, Any]) -> Online | str
 
 
 async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
-    """这个环境最近一次成功的发布包含这个提交：返回 (运行记录, 版本)；不包含或查不到返回 None。"""
+    """这个环境最近一次成功的发布包含这个提交：返回 (运行记录, 版本)；不包含或查不到返回 None，
+    GitHub 没答上来抛 `github_hooks.Unreadable`。"""
     cfg = github_hooks.config()
     if not cfg.token:
         return None
