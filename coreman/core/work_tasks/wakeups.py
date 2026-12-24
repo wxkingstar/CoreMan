@@ -313,12 +313,15 @@ async def wait_approval(
         "checked_at": now.isoformat(),
         "next_at": next_at.isoformat(),
     }
+    row.waiting_on = waits.aside(
+        waits.current(row),
+        {
+            "kind": service.APPROVAL,
+            "human_text": service.clip(f"等审批：{what}", service.STUCK_TEXT_MAX),
+            "approval": state,
+        },
+    )
     row.status, row.ask, row.closed_at = "waiting", None, None
-    row.waiting_on = {
-        "kind": service.APPROVAL,
-        "human_text": service.clip(f"等审批：{what}", service.STUCK_TEXT_MAX),
-        "approval": state,
-    }
     add_event(
         session,
         row,

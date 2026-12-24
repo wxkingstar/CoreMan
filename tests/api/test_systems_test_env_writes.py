@@ -884,3 +884,36 @@ async def test_work_split_from_a_lent_task_still_confirms(client, app, db_sessio
     await db_session.commit()
     (out,) = await stage(client, app, task, carol, draft("SKU-1"))
     assert out["status"] == "pending_confirmation" and posts(fake) == []
+
+
+async def test_a_batch_that_never_ran_is_told_even_while_waiting_for_approval(
+    client, app, db_session, fake
+) -> None:
+    """在等人批准时提交的一批没开跑进程就没了：照样交回说没有执行，批准卡还在。"""
+    from datetime import timedelta
+
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    await submit(client, app, task, user, lines(line("SKU-1")))
+    row.ask = {
+        "id": "a1",
+        "kind": "approve",
+        "holds": True,
+        "question": "把旧接口删掉？",
+        "action": "把旧接口删掉",
+        "to_user_id": str(user.id),
+        "options": [],
+    }
+    service.wait_on_ask(row)
+    await db_session.commit()
+    before = dict(row.waiting_on)
+    state = await state_of(db_session)
+    state.expires_at = utcnow() - timedelta(minutes=1)
+    await db_session.commit()
+    async with app.state.session_factory() as session:
+        await confirm.sweep(session, utcnow())
+        await session.commit()
+    (told,) = await resumed(db_session)
+    assert "没有执行" in told.payload[confirm.RESULT_KEY]
+    await db_session.refresh(row)
+    assert row.ask["id"] == "a1" and row.waiting_on["human_text"] == before["human_text"]

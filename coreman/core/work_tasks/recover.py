@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.chat.background_runs import OWNER_KINDS
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
 from coreman.core.db.models import Task, WorkTask, WorkTaskEvent, WorkTaskRun
+from coreman.core.systems_catalog import work_writes
 from coreman.core.work_tasks import execute, flow, progress, service, turns, waits, wakeups
 from coreman.core.work_tasks.feishu_access import WAITING_KIND
 from coreman.core.work_tasks.service import add_event
@@ -89,6 +90,7 @@ async def lost(
     if run is not None:
         run.status = "cancelled" if dropped else "failed"
         run.outcome, run.ended_at = reason[:OUTCOME_MAX], now
+    await work_writes.never_started(session, row, turn, now)
     await session.flush()
     if closed:
         return

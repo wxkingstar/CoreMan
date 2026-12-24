@@ -46,6 +46,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.systems_catalog import confirm as systems_confirm
+from coreman.core.systems_catalog import work_writes
 from coreman.core.work_tasks import (
     aftercare,
     approval,
@@ -681,6 +682,11 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
         )
     elif not paused and (left := waits.current(row)):
         lines.append(await _still_waiting(session, row, left, _answers_card(ctx, row, intake)))
+    if not paused and await work_writes.writing(session, row):
+        lines.append(
+            "平台还在测试系统里执行你之前提交的一批写操作，做完把结果交回你："
+            "不要重复提交，这一轮也先不交付。"
+        )
     # 讨论汇总不以谁的身份做事，只读排查不动手，还在等批准：都不写批准。
     granted = (
         None
@@ -888,13 +894,25 @@ async def _still_waiting(
             "重新报卡住或交付，这张卡就收回。"
             f"他的事已经解决、活也做完了的，照常交付（第一行写「{row.code} 完成：」）。"
         )
-    if any(left.get(key) for key in waits.PARTS):
+    owed, unseen = await flow.owed(session, row), flow.unseen(row)
+    pending = waits.shape(
+        {
+            **{key: left[key] for key in waits.PARTS if key in left},
+            "codes": [c for c in left.get("codes") or [] if c not in (*owed, *unseen)],
+        }
+    )
+    if pending:
         lines.append(
-            f"平台还替你等着：{waits.text(left)}。没有等到，这一轮不重新安排也照旧等，"
+            f"平台还替你等着：{waits.text(pending)}。没有等到，这一轮不重新安排也照旧等，"
             "到了交回你；活已经做完、不用再等的照常交付。"
         )
-    if unseen := flow.unseen(row):
-        lines.append(f"其中 {'、'.join(unseen)} 已经有结果，平台随后把结果交回你，不用重派。")
+    if owed:
+        lines.append(
+            f"{'、'.join(owed)} 有了结果，还没交回你，不用重派：要交付就调用 submit_result，"
+            "平台先把结果给你看，看过再交付；这一轮不交付的，平台之后照旧交回你。"
+        )
+    if unseen:
+        lines.append(f"{'、'.join(unseen)} 已经有结果，平台随后把结果交回你，不用重派。")
     return "\n".join(lines)
 
 
@@ -1259,19 +1277,20 @@ async def _lead_continues(
     row.updated_at, row.closed_at = now, None
     left = waits.current(row)
     waiting: dict[str, Any] = {}
-    # 它停着时有了结果、还没交回它的：留在等的里面，下面马上交。不是牵头的，这一轮跑着时结束的
-    # 子任务只留在它在等的里面，没有另外记。
-    still_open = {child.code for child in children}
+    # 它停着时有了结果、还没交回它的：留在等的里面，下面马上交。不是牵头的，这一轮跑着时有了结果
+    # （做完，或停下等人）的子任务只留在它在等的里面，没有另外记。
+    unsettled = {child.code for child in children if not flow.settled(child)}
     unseen = (
         flow.unseen(row)
         if is_lead(row)
-        else [code for code in left.get("codes") or [] if code not in still_open]
+        else [code for code in left.get("codes") or [] if code not in unsettled]
     )
     codes = [*unseen, *(code for code in open_codes if code not in unseen)]
     if codes:
         waiting = {"kind": "task", "codes": codes}
         # 等的还是原来那几件，就照它原来定的：都有结果再叫，还是有一件就叫。
-        same = set(codes) <= set(left.get("codes") or [])
+        # 直接派的走到这里是它要交付、有结果没看到：有一件就先交回，不等齐。
+        same = set(codes) <= set(left.get("codes") or []) and (is_lead(row) or not unseen)
         if wake_on := left.get("wake_on") if same else "any":
             waiting["wake_on"] = wake_on
     if left.get("kind") == "human" or left.get("ci") or left.get("wake_at"):
@@ -1283,6 +1302,9 @@ async def _lead_continues(
     await session.flush()
     if unseen:
         await flow.resume_parent(session, row.id, base_url=base_url)
+    if service.holds(row):
+        # 还在等人批准：其余在等的先收着，他点之前不叫醒。
+        service.wait_on_ask(row)
     if row.status == "in_progress" and run is not None and run.trigger != patrol.KIND:
         await patrol.nudge(session, row)
     await flow.settle(
@@ -1789,6 +1811,35 @@ async def _settle_turn(
             session, row, kind="comment", actor_type="system", actor_id=None, human_text=why
         )
         return await _lead_continues(session, row, run, first, now, base_url)
+    if outcome == "done" and not batch and await work_writes.writing(session, row):
+        # 平台还在替它写测试系统：这时算完成，剩下的就不写了。接着等，写完交回它再交付。
+        said = "平台正在测试系统里执行一批写操作，做完接着做"
+        if service.holds(row):
+            # 在等人批准的仍写着等他，写完也不用改回来。
+            service.wait_on_ask(row)
+        else:
+            waiting_on = {"kind": service.WRITING, "human_text": said, "write_card": True}
+            row.waiting_on = waits.aside(waits.current(row), waiting_on)
+        row.status, row.closed_at = "waiting", None
+        row.ask = row.ask if waits.card(row) else None
+        return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
+    if outcome == "done" and not batch and (owed := await flow.owed(session, row)):
+        # 有结果它还没看到（例如合并失败）：先交回，看过再交付。
+        why = f"{'、'.join(owed)} 有了结果，它还没看到：先交回，看过再交付"
+        service.add_event(
+            session, row, kind="comment", actor_type="system", actor_id=None, human_text=why
+        )
+        return await _lead_continues(session, row, run, first, now, base_url)
+    if (
+        outcome == "done"
+        and submitted is None
+        and not first.startswith(f"{row.code} 完成")
+        and (shown := await flow.shown(session, row, chat_task_id))
+    ):
+        # 它要交付时才看到结果，看完没有再交付：不当成做完，带着结果再叫它一轮。
+        for code in shown:
+            waits.owe(row, code)
+        return await _lead_continues(session, row, run, first, now, base_url)
     text = first[:SUMMARY_LIMIT] or (error_message or log_status)[:SUMMARY_LIMIT]
     result = re.sub(rf"^{re.escape(row.code)}\s*完成[:：]\s*", "", text)
     row.updated_at = now
@@ -1963,6 +2014,9 @@ async def _settle_turn(
         actor_id=None,
         base_url=base_url,
     )
+    if outcome == "failed" and not is_lead(row):
+        # 这一轮跑着时等的子任务有了结果的：不用等人处理完，这就交回。
+        await flow.resume_parent(session, row.id, base_url=base_url)
     if following is not None:
         await batches.start(session, following, base_url=base_url)
     if card_wanted:

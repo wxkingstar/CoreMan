@@ -298,6 +298,50 @@ async def moved_on(session: AsyncSession, task_id: int) -> str:
     return "这件事已经暂停" if is_paused(row) or is_paused(root) else ""
 
 
+async def writing(session: AsyncSession, row: WorkTask) -> bool:
+    """这件事还有一批直接写测试系统的没做完。"""
+    batches = await session.scalars(
+        select(InteractionState).where(
+            InteractionState.kind == "systems_batch",
+            InteractionState.status.in_(("open", "submitted")),
+            InteractionState.state["direct"].astext == "true",
+            ~InteractionState.state.has_key("finished_at"),
+        )
+    )
+    turns = [int(state.state["origin_task_id"]) for state in batches]
+    if not turns:
+        return False
+    found = await session.scalar(
+        select(Task.id)
+        .where(Task.id.in_(turns), Task.payload["work_task_id"].astext == str(row.id))
+        .limit(1)
+    )
+    return found is not None
+
+
+async def never_started(session: AsyncSession, row: WorkTask, turn: Task, now: datetime) -> None:
+    """这一轮没收尾就断了：它提交的一批要到收尾才开跑，不会再跑了。当场作废，写进经过，重来的那
+    一轮看得到，不用等它过期。"""
+    from coreman.core.systems_catalog import confirm
+    from coreman.core.work_tasks.service import add_event
+
+    state = await confirm._batch(session, turn.bot_id, turn.id, kind="systems_batch")
+    if state is None or state.status != "open" or not state.state.get("direct"):
+        return
+    state.status = "cancelled"
+    state.expires_at = confirm.keep_until(state) or now
+    add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="system",
+        actor_id=None,
+        human_text=f"平台中途出错，刚提交的一批测试系统写操作（{state.state.get('count')} 项）"
+        "没有执行，以后也不会执行；仍要做就重新提交",
+        chat_task_id=turn.id,
+    )
+
+
 async def left_off(
     session: AsyncSession, state: InteractionState, title: str, *, done: int, rest: int
 ) -> bool:
@@ -802,8 +846,14 @@ async def give_up(
 
 async def never_sent(session: AsyncSession, state: InteractionState, now: datetime) -> bool:
     """那一轮收尾时进程没了、或发卡出错：卡一直没发出，任务却停在等这张卡。按没送到处理。"""
+    from coreman.core.work_tasks import service
+
     found = await _origin(session, state)
-    if found is None or not (found[1].waiting_on or {}).get("write_card"):
+    if found is None:
+        return False
+    if state.state.get("direct") and service.holds(found[1]):
+        return await _never_ran(session, state, found, now)
+    if not (found[1].waiting_on or {}).get("write_card"):
         return False
     if state.state.get("direct"):
         # 任务现在等的是别的（例如另一轮发给人的确认卡）：这一批过期作废就行，不去动它。
@@ -833,7 +883,9 @@ async def _never_ran(
     origin, row, _, _ = found
     state.status = "cancelled"
     state.expires_at = confirm.keep_until(state) or now
-    row.waiting_on = {**(row.waiting_on or {}), "human_text": "平台中途出错，这一批写操作没有执行"}
+    if (row.waiting_on or {}).get("kind") == "writes":
+        said = "平台中途出错，这一批写操作没有执行"
+        row.waiting_on = {**(row.waiting_on or {}), "human_text": said}
     note = (
         f"平台中途出错，这一批测试系统写操作（{state.state.get('count')} 项）没有执行，以后也不会"
         "执行。仍要做就重新提交，不用告诉人去确认。"

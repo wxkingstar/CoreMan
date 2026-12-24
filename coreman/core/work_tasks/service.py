@@ -624,13 +624,18 @@ def wait_on_ask(row: WorkTask) -> None:
     said = (
         f"等确认：{ask['action']}" if ask["kind"] == "approve" else f"等他自己做完：{ask['reason']}"
     )
+    from coreman.core.work_tasks import waits  # waits 引用本模块
+
+    left = waits.current(row)
     row.status = "waiting"
-    row.waiting_on = {
-        "kind": "human",
-        "user_id": ask["to_user_id"],
-        "human_text": clip(said, STUCK_TEXT_MAX),
-        **_kept(row),
-    }
+    row.waiting_on = waits.aside(
+        left,
+        {
+            "kind": "human",
+            "user_id": ask["to_user_id"],
+            "human_text": clip(said, STUCK_TEXT_MAX),
+        },
+    )
 
 
 def bot_subtask(row: WorkTask) -> bool:

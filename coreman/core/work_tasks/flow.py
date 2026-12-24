@@ -31,9 +31,11 @@ from coreman.core.work_tasks import (
 from coreman.core.work_tasks.service import (
     ACCEPT,
     PLAN_BRIEF_PREFIX,
+    WRITING,
     WorkTaskError,
     add_event,
     ask_to,
+    clip,
     current_line,
     holds,
     human_event,
@@ -79,6 +81,55 @@ def unseen(row: WorkTask) -> list[str]:
     （见 worker 的 `_lead_continues`）。记在 `delivery` 上：暂停期间不动 `waiting_on`。"""
     waiting = waits.current(row).get("codes") or []
     return [code for code in (row.delivery or {}).get(UNSEEN) or [] if code in waiting]
+
+
+async def owed(session: AsyncSession, row: WorkTask) -> list[str]:
+    """不是牵头的：在等的子任务里已经做完、还没把结果交回它的。"""
+    if is_lead(row) or not (codes := waits.current(row).get("codes")):
+        return []
+    done = await session.scalars(
+        select(WorkTask.code)
+        .where(WorkTask.parent_id == row.id, WorkTask.code.in_(codes), WorkTask.status == "done")
+        .order_by(WorkTask.id)
+    )
+    return list(done)
+
+
+async def show(session: AsyncSession, row: WorkTask, codes: list[str], chat_task_id: int) -> str:
+    """它要交付、有结果还没看到：当场给它看，不再等着交回。经过里记一笔，这一轮断了重来也看得到。"""
+    children = await session.scalars(
+        select(WorkTask)
+        .where(WorkTask.parent_id == row.id, WorkTask.code.in_(codes))
+        .order_by(WorkTask.id)
+    )
+    shown = list(children)
+    parts = [await _child_result(session, child) for child in shown]
+    said = "；".join(f"{child.code} 的结果：{child.summary or '—'}" for child in shown)
+    add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="system",
+        actor_id=None,
+        human_text=clip(said, 200),
+        detail={"shown": codes},
+        chat_task_id=chat_task_id,
+    )
+    _handed(row, codes)
+    return "\n\n".join(parts)[:NOTE_LIMIT]
+
+
+async def shown(session: AsyncSession, row: WorkTask, chat_task_id: int) -> list[str]:
+    """这一轮要交付时才给它看的那几件（见 show）。"""
+    found = await session.scalars(
+        select(WorkTaskEvent.agent_detail).where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.chat_task_id == chat_task_id,
+            WorkTaskEvent.kind == "comment",
+            WorkTaskEvent.agent_detail.has_key("shown"),
+        )
+    )
+    return [code for detail in found for code in (detail or {})["shown"]]
 
 
 def _handed(row: WorkTask, codes: list[str]) -> None:
@@ -296,6 +347,19 @@ async def resume_parent(
         await _hand_back_unwaited(session, parent, child)
         return
     if not awaits_children(parent):
+        from coreman.core.work_tasks import wakeups  # wakeups 引用本模块
+
+        if (
+            child is not None
+            and child.status == "done"
+            and is_lead(parent)
+            and parent.parent_id is None
+            and parent.status == "waiting"
+            and (parent.waiting_on or {}).get("kind") in (wakeups.RETRY, WRITING)
+            and child.code not in (waits.current(parent).get("codes") or [])
+        ):
+            # 问了还没说要等就断了，停在等重来：巡检不看已经答完的，先记着，下一轮结束时交。
+            waits.owe(parent, child.code)
         if (
             child is not None
             and child.code in (waits.current(parent).get("codes") or [])
@@ -376,9 +440,11 @@ def _lead_misses(parent: WorkTask, child: WorkTask) -> bool:
     return awaits_children(parent) or (
         child.status == "done"
         and parent.status == "waiting"
-        and ((parent.waiting_on or {}).get("kind") == "ci" or waits.card(parent))
+        and (
+            (parent.waiting_on or {}).get("kind") == "ci"
+            or ((parent.waiting_on or {}).get("kind") == "human" and waits.card(parent))
+        )
         and not holds(parent)
-        and not progress.is_paused(parent)
     )
 
 
@@ -399,7 +465,8 @@ async def _ship_missed(session: AsyncSession, parent: WorkTask, child: WorkTask)
         return False
     if parent.status == "in_progress" or waiting in ("queue", "task", "ci"):
         return True
-    if waits.card(parent) and not holds(parent) and not progress.is_paused(parent):
+    # 带着卡停在等重来、等额度这些地方的不算：叫起来也是白跑一轮，还占掉每天能重来的次数。
+    if waiting == "human" and waits.card(parent) and not holds(parent):
         return True
     waits.owe(parent, child.code)
     return False
