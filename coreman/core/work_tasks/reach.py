@@ -1,0 +1,314 @@
+"""任务卡片私聊发不出去、因为发卡的员工对这个人不可见：换调度员补发，再不行就说出来。
+
+飞书的应用有可用范围，执行员工、调度员的范围常常不一样：同一个人这个员工发不到，另一个能发到。
+发卡时在出站记录里带一个记号（`MARK`），网关拒收后由调度循环捡起来（`tick`）：
+
+- 用这件事牵头的调度员、没有就用默认的调度员，把同一张卡补发一次。按钮回调和之后更新卡片都按
+  发出它的员工走，不用另外处理。
+- 补发也不行：在经过里记一条谁没收到、为什么，并告诉派活的人；AI 员工派的交给它的上级 AI。
+  同一件事同一个人只说一次。
+
+只认「对他不可见」这一种原因；网络、限流照旧由出站箱自己重试。没有记号的旧记录不管。
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator, Iterable
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.api_tasks.service import feishu_user_id
+from coreman.core.assistants.records import is_assistant
+from coreman.core.bus import outbox
+from coreman.core.db.models import (
+    WORK_TASK_OPEN,
+    Bot,
+    OutboxItem,
+    Setting,
+    User,
+    WorkTask,
+    WorkTaskEvent,
+)
+from coreman.core.logging import failure_fields, get_logger
+from coreman.core.work_tasks.service import (
+    WorkTaskError,
+    add_event,
+    bot_subtask,
+    clip,
+    name_of,
+    owner_of,
+)
+
+NOTIFIER_SETTING = "work_task_notifier_bot_id"
+# 出站记录里的记号：{tasks, user_id, ask_id, tell}；补发的那条带 resent，处理过的带 done。
+MARK = "_reach"
+# 补发那条的幂等键后缀：同一张卡只补一次。
+RESENT = ":resent"
+EVENT = "card_unreached"
+# 飞书 230013：应用对这个用户不可用（不在可用范围里）。`last_error` 是 `Feishu <码>: …`。
+NOT_VISIBLE = "Feishu 230013"
+# 只看最近的：再早的事情多半已经过去了，翻出来重发反而打扰。
+WINDOW = timedelta(days=3)
+BATCH = 50
+log = get_logger(__name__)
+
+
+def mark(
+    rows: Iterable[WorkTask], user_id: uuid.UUID, *, ask_id: str = "", tell: bool = True
+) -> dict[str, Any]:
+    """发任务卡时放进出站内容里的记号。`ask_id`：这张卡问的是哪个问题，答过了就不再补发。
+    `tell`：补发也不行时要不要告诉派活的人（完成、取消这类只是知会的不用）。"""
+    return {
+        MARK: {
+            "tasks": [row.id for row in rows],
+            "user_id": str(user_id),
+            **({"ask_id": ask_id} if ask_id else {}),
+            **({"tell": True} if tell else {}),
+        }
+    }
+
+
+def _invisible() -> Any:
+    return OutboxItem.last_error.startswith(NOT_VISIBLE)
+
+
+async def unreached(session: AsyncSession, bot_id: uuid.UUID, pid: str) -> bool:
+    """这个员工最近一次私聊他，是不是因为对他不可见没发出去（之后又发成过的不算）。"""
+    to_him = (OutboxItem.bot_id == bot_id, OutboxItem.target["user_id"].astext == pid)
+    failed = await session.scalar(
+        select(func.max(OutboxItem.id)).where(*to_him, OutboxItem.status == "failed", _invisible())
+    )
+    if failed is None:
+        return False
+    since = await session.scalar(
+        select(func.count())
+        .select_from(OutboxItem)
+        .where(*to_him, OutboxItem.status == "sent", OutboxItem.id > failed)
+    )
+    return not since
+
+
+async def dispatchers(session: AsyncSession, row: WorkTask) -> AsyncIterator[Bot]:
+    """补发找谁，按先后：这件事牵头的调度员、系统设置里的任务通知员工、别的在用的调度员。"""
+    root = await session.get(WorkTask, row.root_id) if row.root_id else row
+    ids = [one.dispatcher_bot_id for one in (row, root) if one is not None]
+    setting = await session.get(Setting, NOTIFIER_SETTING)
+    if setting is not None and setting.value:
+        try:
+            ids.append(uuid.UUID(str(setting.value)))
+        except ValueError:
+            pass
+    ids += await session.scalars(
+        select(Bot.id)
+        .where(Bot.enabled, Bot.platform == "feishu", Bot.group_role == "dispatcher")
+        .order_by(Bot.created_at)
+    )
+    for bot_id in dict.fromkeys(ids):
+        bot = await session.get(Bot, bot_id) if bot_id else None
+        if bot is not None and bot.enabled and bot.platform == "feishu" and not is_assistant(bot):
+            yield bot
+
+
+async def pick(session: AsyncSession, row: WorkTask, found: list[Bot], pid: str) -> Bot:
+    """给他发卡用谁：原来的候选里第一个发得到他的，都发不到就看调度员。
+
+    谁都发不到时还用原来那个：发出去失败了，才走得到「说一声他没收到」那一步。"""
+    for bot in found:
+        if not await unreached(session, bot.id, pid):
+            return bot
+    async for bot in dispatchers(session, row):
+        if not await unreached(session, bot.id, pid):
+            return bot
+    return found[0]
+
+
+async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
+    """处理没送到的任务卡，返回处理了几张。"""
+    marker = OutboxItem.payload[MARK]
+    items = list(
+        await session.scalars(
+            select(OutboxItem)
+            .where(
+                OutboxItem.status == "failed",
+                OutboxItem.kind == "send",
+                OutboxItem.created_at >= now - WINDOW,
+                OutboxItem.payload.has_key(MARK),
+                ~marker.has_key("done"),
+                # 补发的那条不管什么原因没成，都算没送到。
+                or_(_invisible(), marker.has_key("resent")),
+            )
+            .order_by(OutboxItem.id)
+            .limit(BATCH)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    for item in items:
+        item_id = item.id
+        try:
+            async with session.begin_nested():
+                await _settle(session, item, base_url)
+        except Exception as exc:  # noqa: BLE001 一张出错不拖累别的；下一轮再来
+            log.warning("work_task_card_unreached_failed", item_id=item_id, **failure_fields(exc))
+    return len(items)
+
+
+async def _settle(session: AsyncSession, item: OutboxItem, base_url: str) -> None:
+    marker = dict(item.payload[MARK])
+    item.payload = {**item.payload, MARK: {**marker, "done": True}}
+    user = await session.get(User, uuid.UUID(str(marker["user_id"])))
+    rows = []
+    for task_id in marker["tasks"]:
+        row = await session.get(WorkTask, int(task_id), with_for_update=True)
+        if row is not None and _current(row, marker):
+            rows.append(row)
+    if user is None or not rows:
+        return
+    tried = await session.get(Bot, item.bot_id)
+    if not marker.get("resent"):
+        pid = str(item.target["user_id"])
+        async for bot in dispatchers(session, rows[0]):
+            if bot.id == item.bot_id or await unreached(session, bot.id, pid):
+                continue
+            await outbox.add(
+                session,
+                bot_id=bot.id,
+                platform="feishu",
+                kind="send",
+                dedupe_key=item.dedupe_key + RESENT,
+                target=dict(item.target),
+                payload={
+                    **{k: item.payload[k] for k in ("card", "_fallback") if k in item.payload},
+                    MARK: {**marker, "resent": tried.name if tried else ""},
+                },
+            )
+            return
+    names = [str(marker.get("resent") or ""), tried.name if tried else ""]
+    line = clip(f"{name_of(user)}没收到这张卡：{_reason([n for n in names if n])}")
+    for row in rows:
+        await _tell(session, row, user, line, bool(marker.get("tell")), base_url)
+
+
+def _current(row: WorkTask, marker: dict[str, Any]) -> bool:
+    """这张卡还有没有用：问的问题没变、事情没结束。知会完成、取消的总要发到。"""
+    if marker.get("ask_id"):
+        return bool((row.ask or {}).get("id") == marker["ask_id"])
+    return not marker.get("tell") or row.status in WORK_TASK_OPEN
+
+
+def _reason(names: list[str]) -> str:
+    them = "、".join(dict.fromkeys(names)) or "发卡的员工"
+    return f"{them}没法私聊他，他不在应用的可用范围里"
+
+
+async def _tell(
+    session: AsyncSession, row: WorkTask, user: User, line: str, tell: bool, base_url: str
+) -> None:
+    about = (
+        WorkTaskEvent.kind == EVENT,
+        WorkTaskEvent.agent_detail["user_id"].astext == str(user.id),
+    )
+    if await session.scalar(
+        select(WorkTaskEvent.id).where(WorkTaskEvent.work_task_id == row.id, *about).limit(1)
+    ):
+        return
+    # 同一件事（连同它的子任务）只告诉派活的人一次。
+    family = select(WorkTask.id).where(
+        or_(WorkTask.id == (row.root_id or row.id), WorkTask.root_id == (row.root_id or row.id))
+    )
+    told = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id.in_(family),
+            *about,
+            WorkTaskEvent.agent_detail["told"].astext == "true",
+        )
+        .limit(1)
+    )
+    tell = tell and told is None
+    add_event(
+        session,
+        row,
+        kind=EVENT,
+        actor_type="system",
+        actor_id=None,
+        human_text=line,
+        detail={"user_id": str(user.id), "told": tell},
+    )
+    if not tell:
+        return
+    if bot_subtask(row):
+        await _tell_ai(session, row, line)
+    else:
+        await _tell_owner(session, row, user, line, base_url)
+
+
+async def _tell_owner(
+    session: AsyncSession, row: WorkTask, user: User, line: str, base_url: str
+) -> None:
+    from coreman.core.work_tasks import cards
+
+    owner = await owner_of(session, row)
+    pid = await feishu_user_id(session, owner.id) if owner is not None else None
+    if owner is None or owner.id == user.id or not pid:
+        return
+    bot = await cards.sender(session, row, origin_first=True, to=owner.id)
+    if bot is None:
+        return
+    text = f"{line}。请换个人做，或请管理员把他加进这几个员工的飞书可用范围后再发一次。"
+    # 这一条不带记号：发不到就算了，不再为它补发、再告诉别人。
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{row.id}:unreached:{user.id}",
+        target={"user_id": pid},
+        payload={"card": cards.result_card(row, text, base_url)},
+    )
+
+
+async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> None:
+    """AI 员工派出去的：交回在等它的上级 AI，由它换人或另想办法。暂停、结束的不叫醒。"""
+    from coreman.core.work_tasks import execute, progress
+
+    parent = await session.get(WorkTask, row.parent_id, with_for_update=True)
+    root = await session.get(WorkTask, row.root_id) if row.root_id else parent
+    if parent is None or parent.assignee_bot_id is None or parent.status not in WORK_TASK_OPEN:
+        return
+    if progress.is_paused(parent) or (root is not None and progress.is_paused(root)):
+        return
+    bot = await session.get(Bot, parent.assignee_bot_id)
+    if bot is None:
+        return
+    asked = str((row.ask or {}).get("question") or row.title)
+    note = (
+        f"子任务 {row.code}「{row.title}」：{line}。卡上写的是：{clip(asked, 200)}\n"
+        "他看不到这件事，也不会回答，不要当作已经通知到他。能换人就换个合适的人；只能是他的，"
+        "请提出人转告他，或请管理员把他加进应用的可用范围。"
+    )
+    try:
+        async with session.begin_nested():
+            await execute.start(
+                session,
+                parent,
+                bot=bot,
+                trigger="child_comment",
+                triggered_by={"child": row.code},
+                note=note,
+                silent=parent.requester_bot_id is not None or progress.group_root(parent),
+                wake=True,
+            )
+    except WorkTaskError as exc:
+        add_event(
+            session,
+            parent,
+            kind="resume_failed",
+            actor_type="system",
+            actor_id=None,
+            human_text=f"{row.code}：{line}",
+            detail={"reason": exc.message, "note": note},
+        )

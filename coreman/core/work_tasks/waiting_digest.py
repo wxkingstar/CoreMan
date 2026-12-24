@@ -23,7 +23,7 @@ from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask
-from coreman.core.work_tasks import cards, progress
+from coreman.core.work_tasks import cards, progress, reach
 from coreman.core.work_tasks.due import _span
 from coreman.core.work_tasks.service import ask_to, can_manage, clip, parent_open
 
@@ -213,14 +213,19 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
         pid = await feishu_user_id(session, user_id)
         if bot is None or not bot.enabled or user is None or user.status != "active" or not pid:
             continue
+        # 牵头的调度员发不到他：换发得到的（见 reach）。幂等键仍按牵头的调度员算，一天一张。
+        bot = await reach.pick(session, items[0].row, [bot], pid)
         made = await outbox.add(
             session,
-            bot_id=bot_id,
+            bot_id=bot.id,
             platform="feishu",
             kind="send",
             dedupe_key=f"waiting-digest:{bot_id}:{user_id}:{slot.date().isoformat()}",
             target={"user_id": pid},
-            payload={"card": card(items, user, base_url, now)},
+            payload={
+                "card": card(items, user, base_url, now),
+                **reach.mark([item.row for item in items[:ITEMS_MAX]], user_id),
+            },
         )
         sent += 1 if made is not None else 0
     return sent
