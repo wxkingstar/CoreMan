@@ -1424,6 +1424,11 @@ async def hand_off(
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
         return
+    if discussion is None and not readonly:
+        # 汇总讨论、只读排查的那种不接着推进这件事，不带。
+        from coreman.core.work_tasks import github_hooks
+
+        note = await github_hooks.with_missed(session, row, note)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
     # 在等人批准时也一样：批准卡仍有效，点了才交回它做。

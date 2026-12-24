@@ -108,6 +108,8 @@ async def start(
     代表人还没和它私聊过时也不出声：结果记在任务上，要他验收、回答时平台照常发卡片给他，
     不用为了开工先去私聊一次。
     """
+    from coreman.core.work_tasks import github_hooks  # 它引用本模块
+
     if row.origin_ref:
         raise WorkTaskError(409, f"{row.code} 是自动记下的记录，不能领取")
     if row.assignee_bot_id != bot.id:
@@ -159,6 +161,9 @@ async def start(
             chat_id = f"work:{row.code}"
         else:
             chat_id = reached.platform_chat_id
+    if trigger != "github":
+        # GitHub 的动静之前没能叫起它、一直留着的，和这一轮一起交。
+        note = await github_hooks.with_missed(session, row, note)
     seq = int(
         await session.scalar(
             select(func.count()).select_from(WorkTaskRun).where(WorkTaskRun.work_task_id == row.id)

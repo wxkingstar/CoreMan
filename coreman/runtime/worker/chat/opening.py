@@ -380,11 +380,17 @@ class OpenStage(ChatStageBase):
                     if root is not None:
                         from coreman.core.db.models import WorkTaskMessage
 
+                        # 调度器可能同时查到这条撤回：和它一样先锁任务、再锁依据的消息，锁住再看
+                        # 是不是已经处理过了。
+                        await session.refresh(root, with_for_update=True)
                         mark = await session.scalar(
-                            select(WorkTaskMessage).where(
+                            select(WorkTaskMessage)
+                            .where(
                                 WorkTaskMessage.work_task_id == root.id,
                                 WorkTaskMessage.message_id == event.platform_msg_id,
                             )
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
                         )
                         if mark is not None and mark.state == "alive":
                             await sources.recalled(

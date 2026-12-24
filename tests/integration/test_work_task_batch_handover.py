@@ -143,7 +143,10 @@ async def test_a_pr_given_up_stays_behind(dev: Dev, told: bool):  # noqa: F811
         await dev.db.refresh(dev.row)
     await _live(dev, PR, API)
     old = await _by_batch(dev)
-    assert dev.row.delivery == {"earlier": [old.id]}
+    # 关掉的消息还没来得及告诉牵头的员工：跟着到这一批，由它转告。
+    data = dict(dev.row.delivery)
+    news = str(data.pop("github_wake", ""))
+    assert ("被关掉了" in news) is told and data == {"earlier": [old.id]}
     assert "还没合并的 PR" not in dev.row.brief
 
 
@@ -353,7 +356,7 @@ async def test_someone_merging_on_github_holds_the_batch(group: Group, told: str
         await case.db.refresh(case.row)
         await _goes_on(group)
     noted = merge_review.pr_key(WEB_9) in delivery.merged_prs(case.row)
-    assert noted == (told == "following")
+    assert noted == bool(told)
     refused = await group.use("submit_result", {**DONE, "next_batch": LEFT})
     assert refused["error"] and "还没确认上线的：o/web。" in refused["message"]
 
@@ -477,7 +480,9 @@ async def test_a_message_changed_later_reaches_the_new_batch(
     await _live(dev, PR)
     await _by_batch(dev)
 
-    async def probe(bot: Any, cipher: Any, message_id: str) -> sources.Probe | None:
+    async def probe(
+        bot: Any, cipher: Any, message_id: str, clients: Any = None
+    ) -> sources.Probe | None:
         if message_id != event.platform_msg_id:
             return None
         return sources.Probe(recalled, not recalled, "" if recalled else "导出少两列，还有合计")
