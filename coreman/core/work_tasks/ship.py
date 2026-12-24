@@ -1886,7 +1886,8 @@ async def _ask_token(
             f"{job.who}填的 GitHub 令牌没有权限，没有{word}：换一份有 repo、workflow 权限的",
             {"needs_token": True},
         )
-    bot, user = await cards.sender(session, row), await session.get(User, job.user_id)
+    user = await session.get(User, job.user_id)
+    bot = await cards.sender(session, row, to=user.id if user is not None else None)
     purpose = (
         "你存的令牌没有权限或已经失效：换一份，或在 GitHub 上给它补好权限，平台会自动再试。"
         if job.gh.armed

@@ -11,8 +11,8 @@
 
 用哪个飞书员工发：跟这件事有关的 AI 员工（执行员工、发起的员工、调度员、建它的那个私聊的员工），
 都没有时用系统设置里的「任务通知员工」（`work_task_notifier_bot_id`）。在私聊里建的事，完成、
-取消的通知先由建它的那个私聊的员工发。对方不在这个应用的可用范围内时发不出去，
-出站箱记失败，网页上照样能处理。
+取消的通知先由建它的那个私聊的员工发。对方不在这个应用的可用范围内时发不出去：由调度员补发
+一次，还不行就记进经过、告诉派活的人（见 `reach`）；之后给他发的卡先用发得到他的员工。
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import approval, delivery, gate, merge_review, progress
+from coreman.core.work_tasks import approval, delivery, gate, merge_review, progress, reach
 from coreman.core.work_tasks.service import (
     ACCEPT,
     ITEM_NOTE_MAX,
@@ -61,7 +61,7 @@ EVENT_KEY = "work_task_ask"
 # 画在群里进展卡上的问题：按钮的任务 id 是根任务的，按问题编号找到被问的那一件。
 PROGRESS_EVENT = "work_task_progress_ask"
 TEXT_FIELD = "text"
-NOTIFIER_SETTING = "work_task_notifier_bot_id"
+NOTIFIER_SETTING = reach.NOTIFIER_SETTING
 TEXT_MAX = 500
 # 问题子任务 brief 的开头，后面是问的员工写的背景全文。
 ASK_BRIEF_PREFIX = "[问题]\n"
@@ -169,10 +169,17 @@ def card_task_id(row: WorkTask) -> str:
     return f"personal:{row.id}"
 
 
-async def sender(session: AsyncSession, row: WorkTask, *, origin_first: bool = False) -> Bot | None:
+async def sender(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    origin_first: bool = False,
+    to: uuid.UUID | None = None,
+) -> Bot | None:
     """发卡片的飞书员工：和这件事有关的优先，否则用系统设置里的任务通知员工。
 
     `origin_first`：在 AI 员工私聊里建的事，完成、取消的通知由那位员工发，回到原来的私聊。
+    `to`：私聊发给谁。前面的员工最近因为对他不可见没发到的，换发得到的（见 `reach.pick`）。
     """
     candidates = [row.assignee_bot_id, row.requester_bot_id, row.dispatcher_bot_id]
     candidates.insert(0 if origin_first else len(candidates), row.origin_bot_id)
@@ -182,11 +189,15 @@ async def sender(session: AsyncSession, row: WorkTask, *, origin_first: bool = F
             candidates.append(uuid.UUID(str(setting.value)))
         except ValueError:
             pass
-    for bot_id in candidates:
+    found: list[Bot] = []
+    for bot_id in dict.fromkeys(candidates):
         bot = await session.get(Bot, bot_id) if bot_id else None
         if bot is not None and bot.enabled and bot.platform == "feishu" and not is_assistant(bot):
-            return bot
-    return None
+            found.append(bot)
+    pid = await feishu_user_id(session, to) if to is not None and found else None
+    if pid:
+        return await reach.pick(session, row, found, pid)
+    return found[0] if found else None
 
 
 def _button(
@@ -1069,10 +1080,11 @@ async def _send_notice(
             else None
         )
         allowed = await answerers(session, ask, people, principal)
-        target = {"chat_id": root.chat_id}
+        target, marker = {"chat_id": root.chat_id}, {}
     else:
-        bot, pid = await sender(session, row), await feishu_user_id(session, to)
+        bot, pid = await sender(session, row, to=to), await feishu_user_id(session, to)
         mention, allowed, target = "", [], {"user_id": pid}
+        marker = reach.mark([row], to, ask_id=ask["id"])
         if not pid:
             return
     if bot is None:
@@ -1085,7 +1097,7 @@ async def _send_notice(
         kind="send",
         dedupe_key=_ask_key(row, ask["id"]),
         target=target,
-        payload={"card": card, "_fallback": progress.link_card(row, base_url)},
+        payload={"card": card, "_fallback": progress.link_card(row, base_url), **marker},
     )
 
 
@@ -1100,8 +1112,10 @@ async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None
         # 从群里发起的事：问题画在群里那张进展卡上，卡片挪到最新的位置并 @ 他，不另发一张。
         await progress.refresh(session, row, base_url=base_url)
         return
-    bot = await sender(session, row)
-    if bot is None or not pid:
+    if not to or not pid:
+        return
+    bot = await sender(session, row, to=uuid.UUID(to))
+    if bot is None:
         return
     await outbox.add(
         session,
@@ -1113,6 +1127,7 @@ async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None
         payload={
             "card": ask_card(row, ask, base_url),
             "_fallback": progress.link_card(row, base_url),
+            **reach.mark([row], uuid.UUID(to), ask_id=ask["id"]),
         },
     )
 
@@ -1131,9 +1146,11 @@ async def close_ask(
 
     `step`：同一张卡改第几回（例如点了同意合并后先写「平台正在合并」，合并完再写结果）。
     """
+    key = _ask_key(row, ask_id)
+    # 原来那张没送到、由调度员补发的，改补发的那张。
     sent = await session.scalar(
         select(OutboxItem).where(
-            OutboxItem.dedupe_key == _ask_key(row, ask_id), OutboxItem.status == "sent"
+            OutboxItem.dedupe_key.in_((key, key + reach.RESENT)), OutboxItem.status == "sent"
         )
     )
     message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
@@ -1158,9 +1175,6 @@ async def _notify(
     AI 员工拆出来的子任务和它问的问题，结果交回上级任务，不再逐件私信代表人；从群里发起的事
     在群里有进展卡。这两类只通知自己点了关注的人。
     """
-    bot = await sender(session, row, origin_first=True)
-    if bot is None:
-        return
     watchers = set(
         await session.scalars(
             select(WorkTaskWatcher.user_id).where(WorkTaskWatcher.work_task_id == row.id)
@@ -1172,7 +1186,8 @@ async def _notify(
         assert user_id is not None
         user = await session.get(User, user_id)
         pid = await feishu_user_id(session, user_id) if user and user.status == "active" else None
-        if not pid:
+        bot = await sender(session, row, origin_first=True, to=user_id) if pid else None
+        if bot is None:
             continue
         await outbox.add(
             session,
@@ -1181,7 +1196,10 @@ async def _notify(
             kind="send",
             dedupe_key=f"work-task:{row.id}:{row.status}:{row.updated_at.timestamp()}:{user_id}",
             target={"user_id": pid},
-            payload={"card": result_card(row, line, base_url)},
+            payload={
+                "card": result_card(row, line, base_url),
+                **reach.mark([row], user_id, tell=False),
+            },
         )
 
 
@@ -1190,12 +1208,12 @@ async def _tell_owner(
 ) -> None:
     """被派的人转给了别人：告诉提出人换了谁。AI 员工派的子任务由上级员工管，不通知。"""
     owner = None if bot_subtask(row) else await owner_of(session, row)
-    bot = await sender(session, row, origin_first=True)
     ask = row.ask or {}
-    if owner is None or bot is None or str(owner.id) in (str(actor_id), ask["to_user_id"]):
+    if owner is None or str(owner.id) in (str(actor_id), ask["to_user_id"]):
         return
+    bot = await sender(session, row, origin_first=True, to=owner.id)
     pid = await feishu_user_id(session, owner.id)
-    if not pid:
+    if bot is None or not pid:
         return
     await outbox.add(
         session,
@@ -1204,7 +1222,10 @@ async def _tell_owner(
         kind="send",
         dedupe_key=f"{_ask_key(row, ask['id'])}:passed",
         target={"user_id": pid},
-        payload={"card": result_card(row, await outcome_line(session, row), base_url)},
+        payload={
+            "card": result_card(row, await outcome_line(session, row), base_url),
+            **reach.mark([row], owner.id, tell=False),
+        },
     )
 
 

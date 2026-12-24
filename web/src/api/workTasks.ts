@@ -228,6 +228,11 @@ export interface WorkTaskDetail extends WorkTask {
     } | null
   }
 }
+/** 等本人确认（或刚处理过）的业务系统写操作全文：群里的确认卡只写摘要，这里只给本人看。 */
+export interface WorkTaskWrite {
+  id: string; systems: string; count: number
+  status: 'open' | 'submitted' | 'cancelled' | 'expired'; text: string
+}
 export interface WorkTaskQuery {
   view?: WorkTaskView; status?: string; q?: string; include_shadow?: boolean; before_id?: number; limit?: number
   /** 把自动记下的接口任务、求助也列出来（默认不列）。 */
@@ -308,6 +313,7 @@ export const workTasks = {
   reopen: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/reopen`, { text })),
   update: (code: string, body: WorkTaskPatch) => call<WorkTaskDetail>(http.patch(one(code), body)),
   watch: (code: string, on: boolean) => call<WorkTaskDetail>(http.post(`${one(code)}/watch`, { on })),
+  writes: (code: string) => call<WorkTaskWrite[]>(http.get(`${one(code)}/writes`)),
   attachments: (code: string) => call<WorkTaskAttachment[]>(http.get(`${one(code)}/attachments`)),
   attachmentUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/download`,
   attachmentThumbUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/thumbnail`,

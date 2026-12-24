@@ -59,6 +59,7 @@ from coreman.core.work_tasks import (
     merge_review,
     patrol,
     progress,
+    reach,
     service,
     ship,
     wakeups,
@@ -97,6 +98,8 @@ HISTORY_KINDS = (
     "approve_other",
     "approve_self",
     approval.UNSENT,
+    # 卡没送到人手里（确认卡没送到的，那几项写操作已经作废）：它停着时没叫它，下一轮要看得到。
+    reach.EVENT,
 )
 # 没用工具、只写了「待确认」的：卡上的背景放这一轮回复的前多少字。
 CONFIRM_CONTEXT_MAX = 1200
@@ -787,8 +790,11 @@ async def drive_follow_up(session: AsyncSession, ctx: TaskContext, intake: Intak
         or row.status in ("shadow", "cancelled")
         or speaker is None
         or speaker == principal_of(row)
-        or not service.drive(row, speaker)
     ):
+        return
+    user = await session.get(User, speaker)
+    borrowed = await service.borrows(session, row, user) if user is not None else {}
+    if not service.drive(row, speaker):
         return
     name = intake.speaker.display_name or "说话的人"
     session.add(
@@ -798,6 +804,7 @@ async def drive_follow_up(session: AsyncSession, ctx: TaskContext, intake: Intak
             actor_type="human",
             actor_id=str(speaker),
             human_text=f"{name}接着找{intake.bot.name}，之后以{name}的身份做",
+            agent_detail=borrowed,
             chat_task_id=ctx.task.id,
         )
     )
@@ -1663,15 +1670,20 @@ async def _wait_for_write_card(
 ) -> str:
     """停在等某人点业务系统写操作的确认卡：点了（或取消）平台交回它接着做。
 
-    写明卡发在哪：子任务没有自己的群时卡私聊发给他（他和执行员工的私聊），不在任务群里；
-    不写的话调度员只会说「请在确认卡上点确认」，他在群里找不到（T-5131）。"""
+    写明卡会发到哪：子任务没有自己的群时卡私聊发给他（他和执行员工的私聊），不在任务群里；
+    不写的话调度员只会说「请在确认卡上点确认」，他在群里找不到。卡在这一轮收尾之后才发，
+    这里不能写成「已发给他」；没送到时 `work_writes.undelivered` 另外记原因。"""
     user = await session.get(User, confirmer)
     where = await systems_confirm.awaiting_where(session, chat_task_id)
     if where == "single":
         me = await session.get(Bot, bot_id)
-        place = f"，卡私聊发给了他（在他和{me.name if me else '执行员工'}的私聊里，不在群里）"
+        place = f"，卡会私聊发给他（在他和{me.name if me else '执行员工'}的私聊里，不在群里）"
     elif where == "group":
-        place = "，卡发在群里"
+        place = "，卡会发在群里"
+    elif where == "mention":
+        place = "，卡会由调度员发在任务群里 @ 他"
+    elif where == "dm":
+        place = "，卡会由调度员私聊发给他"
     else:
         place = ""
     said = f"等{name_of(user)}在确认卡上确认这一轮的写操作{place}，点了才执行"

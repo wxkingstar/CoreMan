@@ -34,6 +34,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import get_logger
 from coreman.core.object_store import MAX_SIZE
 from coreman.core.s3_store import S3ObjectStore
+from coreman.core.systems_catalog import work_writes
 from coreman.core.wecom.media import mime_for
 from coreman.core.work_tasks import (
     attachments,
@@ -705,6 +706,23 @@ async def watch_work_task(
     row = await _load(session, code)
     await service.watch(session, row, user, body.on)
     return await _done(session, row, user)
+
+
+@router.get("/{code}/writes")
+async def list_writes(
+    code: str,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """这件事里等本人确认的写操作全文：群里的确认卡只写摘要。别人（管理员也一样）看不到。"""
+    _active(user)
+    row = await _load(session, code)
+    cipher = request.app.state.cipher
+    return {
+        "code": 0,
+        "data": await work_writes.full_text(session, cipher, row, user, datetime.now(UTC)),
+    }
 
 
 # ---- 附件 ----------------------------------------------------------------------------------

@@ -19,6 +19,7 @@ import WorkTaskTerm from '@/components/workTasks/WorkTaskTerm.vue'
 import WorkTaskStatusIcon from '@/components/workTasks/WorkTaskStatusIcon.vue'
 import WorkTaskText from '@/components/workTasks/WorkTaskText.vue'
 import { confirmClose } from '@/components/workTasks/confirmClose'
+import WorkTaskWrites from '@/components/workTasks/WorkTaskWrites.vue'
 import { eventTag, splitLead, type EventTagType } from '@/components/workTasks/eventTag'
 import { workTasks, type AssigneeIn, type HandoverIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent } from '@/api/workTasks'
 import { usePageMemory } from '@/composables/usePageMemory'
@@ -664,6 +665,11 @@ function commentKey(e: KeyboardEvent): void {
       class="task-body"
     >
       <section class="task-detail cm-panel task-main">
+        <WorkTaskWrites
+          v-if="!detail.mirror"
+          :code="detail.code"
+          :stamp="detail.updated_at"
+        />
         <WorkTaskOverview
           :detail="detail"
           @answered="answered"

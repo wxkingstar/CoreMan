@@ -195,8 +195,8 @@ Subtasks (create_task):
   that employee, acting as that person, and the result comes back to you. Otherwise give
   human_only: why no AI employee can do it, with human_reason (work on site, their own account or
   access, a system outside the company, or an AI employee tried and failed: say who and the
-  error). Their card stays until they click "已完成"; then you get the result. Merging or releasing code is
-  never a person's subtask: that needs the merge or release card.
+  error). Their card stays until they click "已完成"; then you get the result. Merging or
+  releasing code is never a person's subtask: that needs the merge or release card.
 
 Questions (ask_human):
 - Ask the person who actually knows; it goes to the principal if you name no one.
@@ -2320,7 +2320,6 @@ async def report_stuck(
         key: _text(args, key, STEP_MAX, name, required=not choices)
         for key, name in cards.STEPS.items()
     }
-    root = await delivery.root_of(session, row)
     try:
         by_hand.refuse_shipping([steps["todo"]], hand_back=row.parent_id is not None)
     except approval.Invalid as exc:

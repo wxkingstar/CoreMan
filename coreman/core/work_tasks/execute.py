@@ -230,7 +230,10 @@ async def start(
         "resume": f"等的事都有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
         "approved": f"{who}同意了，{bot.name}正在以{who}的身份做",
-        "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下",
+        # 没有写名字的：平台说子任务上的卡没送到人手里（见 reach）。
+        "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下"
+        if who
+        else f"子任务上有卡没送到人手里，交回{bot.name}看一下",
         "ci": f"CI 有结果了，{bot.name}接着做",
         "github": f"GitHub 有新动静，{bot.name}接着推",
         "quota": f"额度恢复，{bot.name}自动接着做",
@@ -304,6 +307,7 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
             403, f"{row.code} 在等子任务的结果，只有发起人、代表人、验收人或管理员能叫它看一下"
         )
     note = await waiting_note(session, row, f"{name_of(user)}在任务页叫你看一下。") if wake else ""
+    borrowed = await service.borrows(session, row, user) if row.claimed_at is not None else {}
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id
     service.drive(row, user.id)
@@ -314,7 +318,7 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
                 row,
                 bot=bot,
                 trigger="web",
-                triggered_by={"user_id": str(user.id), "name": name_of(user)},
+                triggered_by={"user_id": str(user.id), "name": name_of(user), **borrowed},
                 note=note,
                 wake=wake,
             )
@@ -602,7 +606,9 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) ->
     返回交回了没有。
     """
     try:
-        await _hand_back(session, row, user, note)
+        await _hand_back(
+            session, row, user, note, borrowed=await service.borrows(session, row, user)
+        )
     except WorkTaskError:
         return False
     return True
@@ -616,11 +622,13 @@ async def _hand_back(
     *,
     approved: bool = False,
     trying: bool = False,
+    borrowed: dict[str, str] | None = None,
 ) -> None:
     """`resume` 的本体，交不回去时抛 `WorkTaskError`。
 
     `approved`：他点了「同意，交给 AI 做」：这一轮一定以他的身份做，代表人锁定时也一样。
     `trying`：他点了「交给 AI 试试」，同样以他的身份做。
+    `borrowed`：他没有权限推进这件事时的记号（见 `service.borrows`）。
     """
     from coreman.core.work_tasks import github_hooks  # 它引用本模块
 
@@ -656,7 +664,11 @@ async def _hand_back(
                 row,
                 bot=bot,
                 trigger="approved" if approved else "try_ai" if trying else "comment",
-                triggered_by={"user_id": str(user.id), "name": name_of(user)},
+                triggered_by={
+                    "user_id": str(user.id),
+                    "name": name_of(user),
+                    **(borrowed or {}),
+                },
                 note=note,
                 silent=row.requester_bot_id is not None,
                 wake=wake,

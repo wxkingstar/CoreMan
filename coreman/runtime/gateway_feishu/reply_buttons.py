@@ -319,7 +319,17 @@ async def _initiator_clicked(
     if kind != "personal" or not raw_id.isdigit():
         return None
     origin = await session.get(Task, int(raw_id))
-    if origin is None or origin.bot_id != bot_id or origin.inbound_event_id is None:
+    if origin is not None and origin.bot_id != bot_id:
+        # 任务里的写操作由调度员代发的确认卡：等谁确认记在那一批上。
+        level = str((message.card_action or {}).get("level") or "")
+        try:
+            staged = await session.get(InteractionState, uuid.UUID(level.partition(":")[2]))
+        except ValueError:
+            return None
+        if staged is None or staged.state.get("card_bot_id") != str(bot_id):
+            return None
+        return bool(staged.state.get("platform_user_id") == message.sender.platform_user_id)
+    if origin is None or origin.inbound_event_id is None:
         return None
     event = await session.get(InboundEvent, origin.inbound_event_id)
     if event is None or not event.sender_platform_user_id:

@@ -25,7 +25,7 @@ from coreman.core.bus import outbox, tasks
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task, User
-from coreman.core.systems_catalog import confirm, member, proxy
+from coreman.core.systems_catalog import confirm, member, proxy, work_writes
 from coreman.core.systems_catalog.context import Context
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker.context import TaskContext
@@ -82,15 +82,14 @@ async def _scheduled_clicker(
 async def _work_clicker(
     session: AsyncSession, origin: Task, inbound: InboundEvent
 ) -> tuple[uuid.UUID, str] | None:
-    """A work task turn's card is in the task's group or a private chat: only the person the turn
-    ran as counts, clicking where the card was sent (`confirm.work_origin`)."""
+    """A work task turn's card is in a group or a private chat: only the person the turn ran as
+    counts (`work_writes.may_confirm`), clicking where the card was sent (`_answerer`)."""
     speaker = await resolve_speaker(
         session, platform="feishu", platform_user_id=inbound.sender_platform_user_id or ""
     )
     if not speaker.known or speaker.user_id is None or speaker.user_id != origin.user_id:
         return None
-    where = await confirm.work_origin(session, origin, speaker.user_id)
-    if where is None or where[0] != inbound.chat_id:
+    if not await work_writes.may_confirm(session, origin, speaker.user_id):
         return None
     return _verified_click(inbound, speaker.user_id)
 
@@ -126,13 +125,39 @@ def _answerer(
     is one of `anyone_while`, any group member allowed to use the bot may answer (`clicked` was
     checked for that), and the writes run as them.
     """
-    if clicked is None or clicked[1] != staged.get("chat_id"):
+    if clicked is None:
+        return None
+    # A dispatcher's private card (`work_writes`) has no chat on record: it was sent to the member
+    # directly, and the caller proved it reached whoever clicked.
+    if clicked[1] != staged.get("chat_id") and staged.get("via") != work_writes.DM:
         return None
     if str(clicked[0]) == staged.get("user_id"):
         return clicked
     if group and status in anyone_while:
         return clicked
     return None
+
+
+async def staged_by(
+    session: AsyncSession, bot: Bot, origin: Task | None, state_id: uuid.UUID, kind: str
+) -> tuple[InteractionState, Bot] | None:
+    """The batch behind a card `bot` sent, locked, and the bot that staged it: another one when a
+    dispatcher sent the card for it (`work_writes`). None when `bot` did not send this card."""
+    if origin is None:
+        return None
+    state = await session.scalar(
+        select(InteractionState)
+        .where(
+            InteractionState.id == state_id,
+            InteractionState.kind == kind,
+            InteractionState.bot_id == origin.bot_id,
+        )
+        .with_for_update()
+    )
+    owner = await session.get(Bot, origin.bot_id)
+    if state is None or owner is None or confirm.card_bot(state) != bot.id:
+        return None
+    return state, owner
 
 
 async def taken(
@@ -282,7 +307,6 @@ async def handle(
         return "ignored"
     if (
         origin is None
-        or origin.bot_id != bot.id
         or ctx.task.kind != "card_action"
         or ctx.task.status not in tasks.ACTIVE
         or ctx.task.cancel_requested_at
@@ -291,17 +315,12 @@ async def handle(
         or inbound.bot_id != bot.id
     ):
         return "ignored"
-    state = await session.scalar(
-        select(InteractionState)
-        .where(
-            InteractionState.id == state_id,
-            InteractionState.kind == confirm.KIND,
-            InteractionState.bot_id == bot.id,
-        )
-        .with_for_update()
-    )
-    staged = state.state if state else {}
-    if state is None or staged.get("origin_task_id") != origin.id or not staged.get("sent"):
+    found = await staged_by(session, bot, origin, state_id, confirm.KIND)
+    if found is None:
+        return "ignored"
+    state, owner = found
+    staged = state.state
+    if staged.get("origin_task_id") != origin.id or not staged.get("sent"):
         return "ignored"
     clicked = await _clicker(session, origin, inbound, str(staged.get("chat_type")), ctx.cipher)
     group = await writes.group_origin(session, origin)
@@ -320,8 +339,8 @@ async def handle(
         # 过期卡片上的「重新发起」：同一份暂存内容发一张新卡，确认时照样整批复查。
         if not confirm.lapsed(state, now):
             return "ignored"
-        body = confirm.card(origin.id, state.id, confirm.unseal(ctx.cipher, origin.id, staged))
-        if await confirm.resend(session, state, body, now, **where):
+        body = await work_writes.body(session, ctx.cipher, state)
+        if body is not None and await confirm.resend(session, state, body, now, **where):
             return "systems_write_resent"
         await confirm.expire(session, state, now, **where)
         return "expired"
@@ -340,7 +359,12 @@ async def handle(
     state.status = "submitted"
     await session.commit()
     user = await session.get(User, who[0])
-    pctx = await _context(session, ctx, bot, origin, user) if user is not None else None
+    # 权限和执行都用暂存这一批的员工的授权；卡是调度员代发的也一样。
+    pctx = (
+        await _context(session, ctx, owner, origin, user)
+        if user is not None and owner.enabled
+        else None
+    )
     if pctx is None:
         await _update(session, bot, inbound, "无法以你的身份调用业务系统，没有执行。")
         await _resume(session, origin, state, "确认后无法以提问人身份调用业务系统，都没有执行。")
@@ -348,9 +372,9 @@ async def handle(
     checked = await _recheck(pctx, items)
     if isinstance(checked, tuple):
         index, reason = checked
-        await _update(
-            session, bot, inbound, f"第 {index} 项已不能执行（{reason}），整批都没有执行。"
-        )
+        # 群里的卡不写原因：里面可能带着请求的内容，由 AI 员工对他说。
+        shown = "" if staged.get("brief") else f"（{reason}）"
+        await _update(session, bot, inbound, f"第 {index} 项已不能执行{shown}，整批都没有执行。")
         await _resume(
             session,
             origin,
@@ -379,7 +403,11 @@ async def handle(
         return "systems_write_interrupted"
     progress, briefs = ran
     all_ok = all(status == "ok" for status in progress)
-    lines = confirm.outcome_lines(items, progress)
+    lines = (
+        work_writes.brief_outcome(progress)
+        if staged.get("brief")
+        else confirm.outcome_lines(items, progress)
+    )
     notes = confirm.outcome_notes(items, progress, briefs)
     unknown = "unknown" in progress
     follow = "" if origin.kind == "cron_run" else "AI 员工会接着说明。"

@@ -39,6 +39,8 @@ const TAGS: Record<string, [label: string, type: EventTagType]> = {
   approval_unsent: ['failed', 'danger'],
   rerun_failed: ['failed', 'danger'],
   missing_report: ['failed', 'danger'],
+  card_unreached: ['failed', 'danger'],
+  write_card: ['reminded', 'warning'],
   due_soon: ['dueSoon', 'warning'],
   overdue: ['overdue', 'danger'],
   reopened: ['reopened', 'warning'],

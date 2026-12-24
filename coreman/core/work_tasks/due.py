@@ -34,7 +34,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import aftercare, cards, view
+from coreman.core.work_tasks import aftercare, cards, reach, view
 from coreman.core.work_tasks.service import (
     ACCEPT,
     add_event,
@@ -196,8 +196,8 @@ def due_card(
 async def _remind(
     session: AsyncSession, row: WorkTask, line: str, key: str, base: str, now: datetime
 ) -> None:
-    bot = await cards.sender(session, row)
     to = holder(row)
+    bot = await cards.sender(session, row, to=to)
     pid = await feishu_user_id(session, to) if to else None
     if bot is not None and pid and to is not None:
         names = await view.names_of(session, *view.ids_of([row]))
@@ -208,7 +208,7 @@ async def _remind(
             kind="send",
             dedupe_key=f"work-task:{row.id}:{key}:{row.due_at.isoformat() if row.due_at else ''}",
             target={"user_id": pid},
-            payload={"card": due_card(row, to, names, base, now)},
+            payload={"card": due_card(row, to, names, base, now), **reach.mark([row], to)},
         )
     add_event(session, row, kind=key, actor_type="system", actor_id=None, human_text=line)
 
