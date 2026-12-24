@@ -524,6 +524,20 @@ async def list_bots(
     return {"code": 0, "data": {**page, "items": items}}
 
 
+@router.get("/models")
+async def list_used_models(
+    user: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """列表筛选用：可见的 AI 员工目前在用的模型，可见范围与 list_bots 的 scope=all 一致。"""
+    models = await session.scalars(
+        select(Bot.model)
+        .where(or_(Bot.kind == "standard", Bot.owner_id == user.id))
+        .distinct()
+        .order_by(Bot.model)
+    )
+    return {"code": 0, "data": list(models)}
+
+
 async def _active_tasks(
     session: AsyncSession, bot_ids: list[uuid.UUID]
 ) -> dict[str, dict[str, Any]]:
