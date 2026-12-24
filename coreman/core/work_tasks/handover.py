@@ -153,7 +153,12 @@ async def _pass_card(
 ) -> None:
     """只换个人点这张卡：问的内容不变，AI 员工继续牵头。"""
     at = _pick(row, user, asked, code)
+    picked = (at.ask or {}).get("id")
+    # 他可能正好在卡上点了：锁住再看还是不是那个问题，答过的不能又翻出来换人问。
+    await session.refresh(at, with_for_update=True)
     ask = at.ask or {}
+    if ask.get("id") != picked or at.status not in WORK_TASK_OPEN:
+        raise WorkTaskError(409, "这张卡刚刚有人答了或已经变了，请刷新")
     before = service.ask_to(at)
     if before == person.id:
         raise WorkTaskError(409, f"这张卡现在问的就是{name_of(person)}")
@@ -180,8 +185,7 @@ async def _pass_card(
             "id": uuid.uuid4().hex,
             "created_at": datetime.now(UTC).isoformat(),
             "to_user_id": str(person.id),
-            "why": f"原来问的是{old}，{name_of(user)}换成请你来点",
-            **({"said": f"{name_of(user)}：{note}"} if note else {}),
+            "said": f"原来问的是{old}，{name_of(user)}换成请你来点" + (f"：{note}" if note else ""),
         }
         if service.asks_him(at):
             at.assignee_user_id = person.id
@@ -262,13 +266,13 @@ async def _take_over(
 async def tell_holder(
     session: AsyncSession, parent: WorkTask, child: WorkTask, base_url: str
 ) -> None:
-    """整件事已经由人负责、还在继续的子任务有了结果：私聊告诉他，带「交给 AI 接着做」。"""
-    ask = parent.ask or {}
+    """整件事已经由人负责、还在继续的子任务有了结果：私聊告诉他，能交回 AI 员工的
+    带「交给 AI 接着做」。他自己答的、自己做完的不用再告诉他。"""
     if (
         not base_url
         or parent.assignee_user_id is None
+        or parent.assignee_user_id == child.assignee_user_id
         or parent.status not in service.HELD
-        or not (ask.get("helper") or {}).get("resume")
     ):
         return
     bot = await cards.sender(session, parent)

@@ -64,11 +64,8 @@ async def parse(
     raw: Any,
     principal_id: uuid.UUID | None,
     me_id: uuid.UUID,
-    *,
-    lead: bool,
 ) -> list[dict[str, Any]]:
-    """核对交付的员工（`me_id`）写的安排，返回规范化的一份（存进交付记录，完成时按它分流）。
-    `lead`：它是牵头这件事的调度员。"""
+    """核对交付的员工（`me_id`）写的安排，返回规范化的一份（存进交付记录，完成时按它分流）。"""
     if raw in (None, ""):
         return []
     if not isinstance(raw, list) or len(raw) > ITEMS_MAX:
@@ -109,7 +106,7 @@ async def parse(
                 proposal, only = approval.choice(item, label)
                 only = by_hand.reason(item, only, label)
                 if proposal is None:
-                    by_hand.refuse_shipping([text, only], lead=lead, label=label)
+                    by_hand.refuse_shipping([text, only], label=label)
                 if proposal is not None:
                     doer = await usable_bot(
                         session, uuid.UUID(str(item["proposal"].get("bot_id"))), to_id

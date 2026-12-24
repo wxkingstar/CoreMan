@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import InboundEvent, OutboxItem, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
@@ -293,3 +295,86 @@ async def test_waiting_for_acceptance_is_listed_until_parked(
     await db_session.refresh(row)
     assert row.status == "review" and row.ask["kind"] == "review"
     assert await waiting_digest.collect(db_session, utcnow()) == {}
+
+
+async def test_one_card_a_day_even_when_the_sender_changes(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """10 点起的半小时里每 30 秒看一遍：处理掉没人牵头的那件，发卡的人换了，也不再发第二张。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    led = await _todo(db_session, row, lead, turn, carol)
+    await _age(db_session, led, 3)
+    plain = await service.create(
+        db_session, alice, title="整理名单", assignee=service.Assignee("human", carol.id)
+    )
+    await _age(db_session, plain, 30)
+    first = await _employee(db_session, lead, cipher, "first")
+    first.group_role = "dispatcher"
+    first.created_at = utcnow() - timedelta(days=100)
+    await db_session.commit()
+    assert await waiting_digest.tick(db_session, TEN, BASE) == 1
+    await _click(db_session, first, cipher, "carol", plain.id, "done")
+    ((who, _),) = (await waiting_digest.collect(db_session, utcnow())).items()
+    assert who == (lead.id, carol.id)
+    assert await waiting_digest.tick(db_session, TEN + timedelta(minutes=1), BASE) == 0
+    # 第二天照常发。
+    assert await waiting_digest.tick(db_session, TEN + timedelta(days=1), BASE) == 1
+
+
+async def test_the_card_says_when_done_would_cancel_what_is_left(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    plain = await service.create(
+        db_session, alice, title="整理名单", assignee=service.Assignee("human", bob.id)
+    )
+    await _age(db_session, plain, 3)
+    ((_, (item,)),) = (await waiting_digest.collect(db_session, utcnow())).items()
+    assert "一并取消" not in _text([item], bob)
+    db_session.add(
+        WorkTask(
+            title="改页面",
+            status="in_progress",
+            source="agent",
+            parent_id=plain.id,
+            root_id=plain.id,
+            assignee_bot_id=staff[0].id,
+        )
+    )
+    await db_session.commit()
+    ((_, (item,)),) = (await waiting_digest.collect(db_session, utcnow())).items()
+    assert "一并取消" in _text([item], bob)
+
+
+async def test_two_clicks_at_once_count_only_once(
+    db_engine, db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """在那件事自己的卡上点了还没落库，又在汇总卡上点：等前一个落了再看，不重复记完成。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    child = await _todo(db_session, row, lead, turn, carol)
+    await _age(db_session, child, 3)
+    await db_session.commit()
+    child_id = child.id
+    async with AsyncSession(db_engine, expire_on_commit=False) as other:
+        locked = await other.get(WorkTask, child_id, with_for_update=True)
+        await service.answer(
+            other, locked, carol, ask_id=locked.ask["id"], option="done", text="单号 1"
+        )
+        await other.flush()
+        click = asyncio.create_task(_click(db_session, lead, cipher, "carol", child_id, "done"))
+        await asyncio.sleep(0.3)
+        await other.commit()
+    out, _ = await click
+    assert out == "expired"
+    await db_session.refresh(child)
+    assert child.summary == "单号 1"
+    delivered = list(
+        await db_session.scalars(
+            select(WorkTaskEvent).where(
+                WorkTaskEvent.work_task_id == child_id, WorkTaskEvent.kind == "delivered"
+            )
+        )
+    )
+    assert len(delivered) == 1

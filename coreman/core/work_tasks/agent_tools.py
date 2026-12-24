@@ -1221,7 +1221,9 @@ async def create_task(
             proposal, only = approval.choice(args)
             if proposal is None:
                 _no_question_task(title, summary, brief, only)
-                by_hand.refuse_shipping([title, summary, brief, only], lead=is_lead(row))
+                by_hand.refuse_shipping(
+                    [title, summary, brief, only], hand_back=is_lead(root) and not is_lead(row)
+                )
             only = by_hand.reason(args, only)
         except approval.Invalid as exc:
             raise Invalid(str(exc)) from None
@@ -1917,9 +1919,7 @@ async def submit_result(
     if args.get("aftercare") and row.parent_id is not None:
         raise Invalid("子任务交付时不写 aftercare：还要别人做的事写进结果，交回上级安排")
     try:
-        after = await aftercare.parse(
-            session, args.get("aftercare"), row.principal_user_id, me.id, lead=is_lead(row)
-        )
+        after = await aftercare.parse(session, args.get("aftercare"), row.principal_user_id, me.id)
     except aftercare.Invalid as exc:
         raise Invalid(str(exc)) from None
     if is_lead(row) and any(
@@ -2194,8 +2194,9 @@ async def report_stuck(
         key: _text(args, key, STEP_MAX, name, required=not choices)
         for key, name in cards.STEPS.items()
     }
+    root = await delivery.root_of(session, row)
     try:
-        by_hand.refuse_shipping([steps["todo"]], lead=is_lead(row))
+        by_hand.refuse_shipping([steps["todo"]], hand_back=is_lead(root) and not is_lead(row))
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
     # 任务这一轮结束时才转成等人（见 worker 的 final_transition）：和交付一样以这条记录为准。

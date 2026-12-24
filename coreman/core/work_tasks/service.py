@@ -263,7 +263,10 @@ def too_late(top: WorkTask | None) -> str:
 
 def awaited(ask: dict[str, Any] | None) -> str:
     """在等被问的人做什么。"""
-    return "验收" if (ask or {}).get("acceptance") is not None else "回答"
+    ask = ask or {}
+    if ask.get("kind") == ACCEPT:
+        return "批准" if ask.get("proposal") else "做"
+    return "验收" if ask.get("acceptance") is not None else "回答"
 
 
 def items_answer(
@@ -422,10 +425,10 @@ async def dispatchers(session: AsyncSession) -> list[Bot]:
 async def helper_for(session: AsyncSession, row: WorkTask, user_id: uuid.UUID) -> Bot | None:
     """「交给 AI 试试」交给谁：原来建它、拆出它的 AI 员工，没有（或他用不了）就默认调度员；
     都没有返回 None，卡上不出这个按钮。要合并或发布代码的事不给：那只认合并卡、发布卡。"""
-    # approval 经 delivery 引用本模块。
-    from coreman.core.work_tasks import approval
+    # by_hand 经 approval 引用本模块。
+    from coreman.core.work_tasks import by_hand
 
-    if approval.ships_code(f"{row.title}\n{row.summary}\n{row.brief}"):
+    if by_hand.ships(f"{row.title}\n{row.summary}\n{row.brief}"):
         return None
     made = [row.origin_bot_id, row.requester_bot_id]
     for bot_id in [*made, *(bot.id for bot in await dispatchers(session))]:
@@ -494,9 +497,11 @@ async def ask_own(
     said: str = "",
     since: str = "",
     resume_by: Bot | None = None,
+    sent_by: uuid.UUID | None = None,
 ) -> None:
     """他自己做：任务在他手上，留一张带「已完成」的卡，直到他点完。`since`：从什么时候交到他手上
-    （接着做同一件事时沿用原来的，汇总里的停留时间从那时算）。"""
+    （接着做同一件事时沿用原来的，汇总里的停留时间从那时算）。`sent_by`：谁把它退回、重开给他的，
+    不是他自己就要提醒他（见 `rings`）。"""
     plan = _plan_of(row)
     if resume_by is None:
         resume_by = await _resumer(session, row, user_id)
@@ -515,9 +520,16 @@ async def ask_own(
         ask["said"] = clip(said, ANSWER_MAX)
     if since:
         ask["since"] = since
+    if sent_by is not None and sent_by != user_id:
+        ask["sent_back"] = True
     row.assignee_user_id, row.assignee_bot_id = user_id, None
     row.status, row.waiting_on, row.closed_at = "in_progress", None, None
     row.ask = await _with_helper(session, row, ask, resume_by)
+
+
+def rings(ask: dict[str, Any] | None) -> bool:
+    """这张卡要不要在群里点他的名：他自己说要做的不用，别人退回、重开给他的要。"""
+    return not (ask or {}).get("own") or bool((ask or {}).get("sent_back"))
 
 
 def held_since(ask: dict[str, Any] | None) -> str:
@@ -643,7 +655,15 @@ def ask_owner(row: WorkTask, owner: User, person: User, kind: str, text: str) ->
         options=options,
         other=False,
     )
-    row.ask = {**ask, **_plan_of(row), "said": f"{name}：{text}", "person_id": str(person.id)}
+    helper = (row.ask or {}).get("helper") or {}
+    row.ask = {
+        **ask,
+        **_plan_of(row),
+        "said": f"{name}：{text}",
+        "person_id": str(person.id),
+        # 原来由 AI 员工牵头的：再问一次、自己做时还能交回它（见 _resumer）。
+        **({"helper": helper} if helper.get("resume") else {}),
+    }
     row.status = "waiting"
     row.waiting_on = {
         "kind": "human",
@@ -1209,7 +1229,10 @@ async def answer(
         if option == "again":
             person = await active_user(session, uuid.UUID(ask["person_id"]))
             row.assignee_user_id, row.status, row.waiting_on = person.id, "todo", None
-            row.ask = await hand_card(session, row, person.id, name_of(user), text)
+            resumer = await _resumer(session, row, person.id)
+            row.ask = await hand_card(
+                session, row, person.id, name_of(user), text, resume_by=resumer
+            )
         elif option == SELF:
             await ask_own(session, row, user.id, said=str(ask.get("said") or ""))
         else:
@@ -1261,7 +1284,13 @@ async def answer(
         else:
             row.ask, row.closed_at, row.waiting_on = None, None, None
             if row.assignee_user_id:
-                await ask_own(session, row, row.assignee_user_id, said=f"{who}退回：{text}")
+                await ask_own(
+                    session,
+                    row,
+                    row.assignee_user_id,
+                    said=f"{who}退回：{text}",
+                    sent_by=user.id,
+                )
             else:
                 row.status = "todo"
             if row.assignee_bot_id:
@@ -1323,7 +1352,6 @@ async def _try_ai(
             f"on_behalf_of 填 {user.id}（以他的身份做），派出去后用 cancel_task 收掉这一件；"
             "没有合适的，用 ask_human 告诉他为什么。"
         )
-    if up:
         try:
             await usable_bot(session, bot.id, user.id)
         except WorkTaskError as exc:
@@ -1404,17 +1432,18 @@ async def reopen(session: AsyncSession, row: WorkTask, user: User, reason: str =
     _manage(row, user)
     if row.status not in ("done", "cancelled"):
         raise WorkTaskError(409, "只有已完成或已取消的任务能重开")
+    if asks_him(row):
+        # 问题的选项已经没了，重开只会留一件点不掉的事。
+        raise WorkTaskError(409, "这是问人的问题，不能重开：在原来那件事里评论，让 AI 员工再问一次")
     if following := (row.delivery or {}).get("next"):
         raise WorkTaskError(409, f"{row.code} 没做完的接着在 {following} 里做：要改什么写到那件里")
     reason = _require(reason, "重开原因", REASON_MAX, required=False)
     row.closed_at, row.ask, row.waiting_on = None, None, None
     if row.assignee_bot_id:
         row.status, row.claimed_at = "todo", None
-    elif row.assignee_user_id and not asks_him(row):
-        said = f"{name_of(user)}重开" + (f"：{reason}" if reason else "")
-        await ask_own(session, row, row.assignee_user_id, said=said)
     elif row.assignee_user_id:
-        row.status = "in_progress"
+        said = f"{name_of(user)}重开" + (f"：{reason}" if reason else "")
+        await ask_own(session, row, row.assignee_user_id, said=said, sent_by=user.id)
     else:
         row.status = "todo"
     text = f"{name_of(user)}重开" + (f"：{reason}" if reason else "")

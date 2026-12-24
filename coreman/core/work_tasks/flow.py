@@ -92,8 +92,10 @@ async def settle(
 
 def _was_settled(before_status: str, row: WorkTask, before_ask: dict[str, Any] | None) -> bool:
     # 之前就有结果（例如已完成或停下等人的子任务又被评论）：不再重复交回上级。
-    if before_ask and before_ask.get("kind") == ACCEPT and not row.ask:
-        return False  # 他先写了一句话、后来又点了「不该我做」「交给 AI 试试」：是新的结果
+    if before_ask and before_ask.get("kind") == ACCEPT:
+        # 派给他的卡一直留着：先写了一句话，后来又写了一句，或点了「不该我做」「交给 AI 试试」，
+        # 都是新的结果。
+        return bool((row.ask or {}).get("id") == before_ask.get("id"))
     return before_status == row.status and before_status in ("done", "cancelled", "waiting")
 
 

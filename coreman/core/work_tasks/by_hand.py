@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
@@ -82,10 +83,32 @@ async def offered(session: AsyncSession, root: WorkTask, raw: Any) -> User | Non
     return user if user is not None and user.status == "active" else None
 
 
-def refuse_shipping(texts: list[str], *, lead: bool, label: str = "") -> None:
-    """要合并或发布代码的不能派给人自己做：只认合并卡、发布卡，点「已完成」不算同意。"""
-    if approval.ships_code("\n".join(texts)):
+_SHIP = r"(?:合并|合入|发布|部署|上线|发版|发到|推到)"
+# 说的是做过的、不用做的：背景里常写「代码已经合并」「昨天上线了」。
+_NOT_NOW = re.compile(
+    rf"已经?(?:被|都|全部)?(?:(?:修|改|做|测)好)?了?[并且]?{_SHIP}(?!的)"
+    rf"|{_SHIP}.*了$"
+    rf"|(?:不用|不要|不需要|无需|不必)[再去]?{_SHIP}"
+)
+# 同一句里又在请人做的，不算只是背景。
+_ASKED = re.compile(
+    rf"(?<!申)请(?!求)|帮(?!助)|麻烦|(?<!已)(?<!已经)把|(?<!不)需要|可以|然后|接着|再|该(?={_SHIP})"
+)
+
+
+def ships(text: str) -> bool:
+    """这段话是不是要人去合并或发布代码：先去掉只是交代背景的短句，再按 `approval` 的规则看。"""
+    parts = [part.strip() for part in re.split(r"[，。；、,;\n]", text)]
+    return approval.ships_code(
+        "\n".join(p for p in parts if not _NOT_NOW.search(p) or _ASKED.search(p))
+    )
+
+
+def refuse_shipping(texts: list[str], *, hand_back: bool = False, label: str = "") -> None:
+    """要合并或发布代码的不能派给人自己做：只认合并卡、发布卡，点「已完成」不算同意。
+    `hand_back`：这是调度员牵头的子任务，交回去由它问；不然自己发卡问。"""
+    if ships("\n".join(texts)):
         raise approval.Invalid(
             f"{label}派给人做的事里有合并或发布代码："
-            + (approval.ASK_CARD if lead else approval.HAND_BACK)
+            + (approval.HAND_BACK if hand_back else approval.ASK_CARD)
         )

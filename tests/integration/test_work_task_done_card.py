@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from coreman.core.db.models import BotAllowedUser, OutboxItem, Setting, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import aftercare, cards, flow, service, view
+from coreman.core.work_tasks import aftercare, approval, by_hand, cards, flow, service, view
 from tests.integration.test_work_task_approval import (
     PLAN,
     _answer,
@@ -366,8 +366,22 @@ async def test_a_stuck_card_cannot_ask_him_to_ship(db_session):
         "todo": "把 PR 合并后发布到正式环境",
         "where": "https://example.com/o/web/pull/1",
     }
+    # 没有上级调度员替它去问：让它自己发合并卡、发布卡。
+    refused = await _use(db_session, row, bot, turn, "report_stuck", args)
+    assert refused["error"] and "ask_human" in refused["message"]
+    # 牵头的是调度员、它做的是子任务：交回去问。
+    top = await _root_led_by_dispatcher(db_session, bot, alice)
+    row.parent_id = row.root_id = top.id
+    await db_session.commit()
     refused = await _use(db_session, row, bot, turn, "report_stuck", args)
     assert refused["error"] and "submit_result" in refused["message"]
+
+
+async def _root_led_by_dispatcher(db_session, bot, person) -> WorkTask:
+    row = await service.create(db_session, person, title="上线新页面")
+    row.assignee_bot_id = row.dispatcher_bot_id = bot.id
+    await db_session.flush()
+    return row
 
 
 async def test_a_todo_after_delivery_cannot_be_shipping(db_session):
@@ -379,13 +393,70 @@ async def test_a_todo_after_delivery_cannot_be_shipping(db_session):
         "human_only": "要他点",
         "human_reason": "account",
     }
-    for lead_it, how in ((True, "ask_human"), (False, "交回")):
-        with pytest.raises(aftercare.Invalid) as refused:
-            await aftercare.parse(db_session, [item], alice.id, lead.id, lead=lead_it)
-        assert "合并或发布代码" in str(refused.value) and how in str(refused.value)
+    # 正在交付的员工：说「用 submit_result 交回」是让它原地打转。
+    with pytest.raises(aftercare.Invalid) as refused:
+        await aftercare.parse(db_session, [item], alice.id, lead.id)
+    assert "合并或发布代码" in str(refused.value) and "ask_human" in str(refused.value)
+    assert "submit_result" not in str(refused.value)
     ok = {**item, "text": "把样品寄出去"}
-    (parsed,) = await aftercare.parse(db_session, [ok], alice.id, lead.id, lead=True)
+    (parsed,) = await aftercare.parse(db_session, [ok], alice.id, lead.id)
     assert parsed["human_only"] == "要本人账号或权限：要他点"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "代码已经合并到 main，请到后台填链接",
+        "功能已经发布到正式环境，请在后台给三件商品换图",
+        "PR #12 已合并并发布到正式环境，请核对首页",
+        "PR 上周合并了，去仓库打包",
+        "活动页昨天上线到正式环境了，请拍三张实物图",
+        "来自上一件事的结果：首页已修好并发布到正式环境，PR #3 已合并",
+        "不用合并代码，只要在后台点一下开关",
+        "新功能的合并请求已经合并到主干，去仓库打包",
+    ],
+)
+async def test_what_already_shipped_is_only_background(db_session, text: str):
+    """背景里写「已经合并、已经发布」是常事：不拦，「交给 AI 试试」也照样出。"""
+    lead, _, alice, parent, turn = await _setup(db_session)
+    by_hand.refuse_shipping([text])
+    task = {**DO, "brief": text, "assignee": {"type": "human", "id": str(alice.id)}}
+    child = await _child(
+        db_session, await _use(db_session, parent, lead, turn, "create_task", task)
+    )
+    assert "交给 AI 试试" in _labels(child)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "请他合并 PR 并发布",
+        "合并 PR 并发布到正式环境",
+        "测试已经通过，把 PR 合并到 main",
+        "预发已发布，请接着发布到正式环境",
+        "已合并的 PR 发布到正式环境",
+        "PR 已合并，发布到正式环境",
+        "已评审的 PR 合并到主干",
+        "可以把代码发布到生产了",
+        "合并了 PR 再发布到正式环境",
+        "该发布到正式环境了",
+    ],
+)
+def test_what_still_has_to_ship_is_refused(text: str):
+    with pytest.raises(approval.Invalid, match="合并或发布代码"):
+        by_hand.refuse_shipping([text])
+
+
+async def test_a_title_cannot_mention_everyone(db_session):
+    """上级的标题、计划写进卡上那句说明：里面的标签和记号按原样显示，不当真。"""
+    lead, _, alice, parent, turn = await _setup(db_session)
+    parent.title = "周报 <at id=all></at> [点我](https://example.com)"
+    await db_session.commit()
+    task = {**DO, "assignee": {"type": "human", "id": str(alice.id)}}
+    child = await _child(
+        db_session, await _use(db_session, parent, lead, turn, "create_task", task)
+    )
+    assert "<at id=all>" not in str(cards.ask_card(child, child.ask, BASE))
 
 
 async def test_a_question_cannot_be_completed_or_tried(db_session):
@@ -453,3 +524,19 @@ async def test_the_answer_is_recorded_as_done_by_him(db_session):
     )
     assert event.human_text == "bob已完成：单号 123" and event.agent_detail["by"] == str(bob.id)
     assert "单号 123" in await flow._child_result(db_session, child)
+
+
+async def test_everything_he_writes_reaches_the_lead(db_session):
+    """卡一直留在他手上，他可能写好几句：每一句都交回上级，不只第一句。"""
+    lead, _, _, bob, parent, turn, child = await _handed(db_session)
+    parent.dispatcher_bot_id = lead.id
+    await db_session.commit()
+    before = len(await _queued(db_session, parent))
+    await _answer(db_session, child, bob, service.OTHER, "少一件样品")
+    parent = await _fresh(db_session, parent)
+    parent.status, parent.waiting_on = "waiting", {"kind": "task", "codes": [child.code]}
+    await db_session.commit()
+    await _answer(db_session, child, bob, service.OTHER, "找到了，明天寄")
+    turns = await _queued(db_session, parent)
+    assert len(turns) == before + 2 and "明天寄" in turns[-1].payload["work_note"]
+    assert "已完成" in _labels(child)

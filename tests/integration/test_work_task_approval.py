@@ -752,11 +752,11 @@ async def test_a_todo_plan_needs_an_employee_that_takes_requests(db_session):
         "text": "改状态",
         "proposal": PLAN | {"bot_id": str(helper.id)},
     }
-    assert await aftercare.parse(db_session, [item], alice.id, lead.id, lead=False)
+    assert await aftercare.parse(db_session, [item], alice.id, lead.id)
     helper.accept_bot_help = False
     await db_session.flush()
     with pytest.raises(aftercare.Invalid, match="没有开启"):
-        await aftercare.parse(db_session, [item], alice.id, lead.id, lead=False)
+        await aftercare.parse(db_session, [item], alice.id, lead.id)
 
 
 @pytest.mark.parametrize(

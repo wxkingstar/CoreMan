@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox
+from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import (
     Bot,
     InboundEvent,
@@ -342,6 +343,8 @@ def ask_elements(
     question = f"{number}. {question_of(ask)}" if number else question_of(ask)
     elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
     if why := why_of(ask):
+        if ask.get("kind") == ACCEPT:
+            why = escape_markdown(why)  # 里面有上级的标题、计划，按原样显示
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{why}</font>"})
     if plan := plan_lines(ask):
         # 员工写的方案：只放进纯文本，不当 markdown 解析。
@@ -881,12 +884,10 @@ def child_card(parent: WorkTask, child: WorkTask, said: str, base_url: str) -> d
     card["body"]["elements"].insert(
         0, {"tag": "div", "text": {"tag": "plain_text", "content": line}}
     )
-    card["body"]["elements"] += _option_rows(
-        [
-            _button(parent, ask["id"], RESUME_AI, "交给 AI 接着做", False),
-            _open_button("看整件事", task_url(base_url, parent.code), True),
-        ]
-    )
+    buttons = [_open_button("看整件事", task_url(base_url, parent.code), True)]
+    if ask.get("kind") == ACCEPT and (ask.get("helper") or {}).get("resume"):
+        buttons.insert(0, _button(parent, ask["id"], RESUME_AI, "交给 AI 接着做", False))
+    card["body"]["elements"] += _option_rows(buttons)
     return card
 
 

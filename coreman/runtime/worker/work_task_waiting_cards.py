@@ -71,12 +71,12 @@ async def handle(
     user = await clicker(session, inbound)
     if verb not in ("park", "done") or not raw.isdigit() or user is None:
         return "ignored"
-    # 先锁整件事再看它是不是还在等他：点击可能和别人的回答、暂停同时到。
-    row = await session.get(WorkTask, int(raw))
+    # 先锁这一件（和它自己的卡上一样）、再锁整件事，然后看它是不是还在等他：点击可能和别人的回答、
+    # 暂停同时到。
+    row = await session.get(WorkTask, int(raw), with_for_update=True, populate_existing=True)
     if row is None:
         return "ignored"
     await session.get(WorkTask, row.root_id or row.id, with_for_update=True, populate_existing=True)
-    await session.refresh(row)
     now = datetime.now(UTC)
     item = next((i for i in await _items(session, user, now) if i.row.id == row.id), None)
     result = "expired"

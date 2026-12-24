@@ -7,13 +7,16 @@ from typing import Any
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import InboundEvent, OutboxItem, Task, WorkTask
-from coreman.core.work_tasks import cards, flow, handover, progress, service, view
+from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import cards, flow, handover, nudges, progress, service, view
 from coreman.runtime.worker import work_task_cards
 from tests.integration.test_work_task_approval import _answer, _child, _queued
 from tests.integration.test_work_task_group_create import BASE, _person
 from tests.integration.test_work_task_group_manage import _group
+from tests.integration.test_work_task_nudges import _progress_card_sent
 from tests.integration.test_work_task_patrol import _finish_runs, _use
 
 
@@ -86,7 +89,9 @@ async def test_by_default_only_the_person_on_the_card_changes(db_session, monkey
     assert row.assignee_bot_id == lead.id and row.assignee_user_id is None
     assert question.ask["id"] != before["id"] and question.ask["options"] == before["options"]
     assert question.ask["to_user_id"] == str(carol.id) and question.assignee_user_id == carol.id
-    assert "原来问的是bob" in question.ask["why"] and "口径是她定的" in question.ask["said"]
+    # 为什么问、结果是什么原样留着；谁换的、附的话写在下面。
+    assert question.ask["why"] == before["why"]
+    assert "原来问的是bob" in question.ask["said"] and "口径是她定的" in question.ask["said"]
     await _answer(db_session, question, carol, question.ask["options"][0]["key"])
     assert question.status == "done"
 
@@ -274,3 +279,113 @@ async def test_a_plain_task_in_his_hands_is_handed_on_as_before(db_session, monk
     )
     await _hand_over(db_session, plain, alice, carol)
     assert plain.assignee_user_id == carol.id and plain.ask["kind"] == "accept"
+
+
+async def test_a_card_answered_meanwhile_is_not_passed_on(db_engine, db_session, monkeypatch):
+    """页面开着的时候他已经答了：不能把答过的又翻出来换个人问。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    question = await _ask(db_session, row, lead, turn, bob)
+    async with AsyncSession(db_engine, expire_on_commit=False) as other:
+        at = await other.get(WorkTask, question.id, with_for_update=True)
+        await service.answer(
+            other, at, bob, ask_id=at.ask["id"], option=at.ask["options"][0]["key"]
+        )
+        await other.commit()
+    assert "刷新" in await _refused(db_session, row, alice, carol)
+    await db_session.refresh(question)
+    assert question.status == "done" and question.assignee_user_id == bob.id
+
+
+@pytest.mark.parametrize("resumable", [True, False])
+async def test_the_holder_hears_about_results_either_way(db_session, monkeypatch, resumable: bool):
+    """早先转交的、原来那位 AI 员工他用不了的：一样告诉他，只是没有「交给 AI 接着做」。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    question = await _ask(db_session, row, lead, turn, alice)
+    await _hand_over(db_session, row, alice, bob, mode="whole", children="keep")
+    if not resumable:
+        row.status, row.ask = "in_progress", None
+        await db_session.commit()
+    await db_session.refresh(question)
+    await _answer(db_session, question, alice, question.ask["options"][0]["key"])
+    (told,) = await db_session.scalars(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{row.id}:child:%"))
+    )
+    text = str(told.payload["card"])
+    assert question.code in text and ("交给 AI 接着做" in text) is resumable
+
+
+async def test_what_he_answered_himself_is_not_reported_to_him(db_session, monkeypatch):
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    question = await _ask(db_session, row, lead, turn, bob)
+    await _hand_over(db_session, row, alice, bob, mode="whole", children="keep")
+    await db_session.refresh(question)
+    await _answer(db_session, question, bob, question.ask["options"][0]["key"])
+    assert not list(
+        await db_session.scalars(
+            select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{row.id}:child:%"))
+        )
+    )
+
+
+async def test_it_can_still_go_back_to_the_ai_after_being_declined(db_session, monkeypatch):
+    """他说不该他做、提出人决定自己做或再问一次：「交给 AI 接着做」还在，指的还是原来那位。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _hand_over(db_session, row, alice, bob, mode="whole")
+    await _answer(db_session, row, bob, "decline", "不归我管")
+    assert row.ask["kind"] == "returned"
+    await _answer(db_session, row, alice, "again", "这次归你")
+    assert row.ask["helper"]["resume"] and "交给 AI 接着做" in str(service.options_of(row, row.ask))
+    await _answer(db_session, row, bob, "decline", "真不归我管")
+    await _answer(db_session, row, alice, service.SELF)
+    assert row.ask["helper"] == {"bot_id": str(lead.id), "bot_name": lead.name, "resume": True}
+
+
+async def test_being_sent_back_brings_the_card_up_again(db_session, monkeypatch):
+    """自己说要做的不再 @；别人退回、重开的要让他知道。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _hand_over(db_session, row, alice, bob, mode="whole", review_required=True)
+    await _answer(db_session, row, bob, service.ACCEPT)
+    await _progress_card_sent(db_session, row)
+    key = f"ask:{row.ask['id']}"
+    assert key not in (await progress.render(db_session, row, BASE)).attn
+    assert await nudges.pending_tick(db_session, utcnow()) == 0
+    await _answer(db_session, row, bob, service.DONE, "好了")
+    await _answer(db_session, row, alice, "reject", "少了两家")
+    key = f"ask:{row.ask['id']}"
+    assert key in (await progress.render(db_session, row, BASE)).attn
+    assert await nudges.pending_tick(db_session, utcnow()) == 1
+    await _answer(db_session, row, bob, service.DONE, "补齐了")
+    await _answer(db_session, row, alice, "pass")
+    await service.reopen(db_session, row, alice, "又多了一家")
+    assert service.rings(row.ask)
+    await service.cancel(db_session, row, alice, "不做了")
+    row.assignee_user_id = alice.id
+    await service.reopen(db_session, row, alice)
+    assert not service.rings(row.ask)  # 自己重开自己做的
+
+
+async def test_a_question_is_asked_again_rather_than_reopened(db_session, monkeypatch):
+    """重开一个问题没有卡可答，只会留一件点不掉的事。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    question = await _ask(db_session, row, lead, turn, bob)
+    await _answer(db_session, question, bob, question.ask["options"][0]["key"])
+    with pytest.raises(service.WorkTaskError, match="再问一次"):
+        await service.reopen(db_session, question, bob)
+    assert question.status == "done"
+
+
+async def test_a_group_task_without_steps_still_shows_him_the_card(db_session, monkeypatch):
+    """群里的事还没拆步骤就转给他：卡画在群里的进展卡上，不能两头都没有；做完了卡也跟着变。"""
+    lead, _, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    assert await progress.render(db_session, row, BASE) is None
+    await _hand_over(db_session, row, alice, bob, mode="whole", review_required=False)
+    posted = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == progress._key(row))
+    )
+    assert posted is not None and "已完成" in str(posted.payload["card"])
+    assert f"{row.ask['id']}:done" in str(posted.payload["card"])
+    await _answer(db_session, row, bob, service.DONE, "寄出了")
+    assert row.status == "done"
+    done = await progress.render(db_session, row, BASE)
+    assert done is not None and "寄出了" in str(done.card)

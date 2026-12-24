@@ -52,6 +52,8 @@ from coreman.core.work_tasks.service import (
     clip,
     is_notice,
     name_of,
+    question_of,
+    rings,
 )
 
 ASK_PREFIX = "[问题]"
@@ -82,6 +84,13 @@ def is_paused(row: WorkTask) -> bool:
 
 def _key(root: WorkTask) -> str:
     return f"work-task:{root.id}:progress"
+
+
+async def _posted(session: AsyncSession, root: WorkTask) -> bool:
+    """已经发过进展卡：之后一直跟着更新，不停在旧的样子上。"""
+    return bool(
+        await session.scalar(select(OutboxItem.id).where(OutboxItem.dedupe_key == _key(root)))
+    )
 
 
 def is_question(row: WorkTask) -> bool:
@@ -349,7 +358,7 @@ def _bar(done: int, total: int) -> str:
 
 
 async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Rendered | None:
-    """按此刻的状态画卡；根任务下面什么都没有时返回 None（没有可列的，不发卡）。"""
+    """按此刻的状态画卡；根任务下面什么都没有、也没在问人时返回 None（没有可列的，不发卡）。"""
     from coreman.core.work_tasks import cards
 
     children = list(
@@ -359,7 +368,12 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             .order_by(WorkTask.id)
         )
     )
-    if not children and (root.assignee_bot_id is None or _led(root)):
+    if (
+        not children
+        and (root.assignee_bot_id is None or _led(root))
+        and not root.ask  # 问的人在群里时不另发私聊卡，不画在这里他就看不到
+        and not await _posted(session, root)
+    ):
         return None
     bot_id = sender_id(root)
     now = datetime.now(UTC)
@@ -417,12 +431,13 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         person = name_of(await session.get(User, uuid.UUID(to))) if to else ""
         if found is None:
             # 被问的人不在这个群：问题私聊发给他了，这里只写在等谁。
-            line = f"🟡 等 **{person}** {awaited(ask)}（已私信）：{ask.get('question')}"
+            text = item.title if ask.get("own") else question_of(ask)
+            line = f"🟡 等 **{person}** {awaited(ask)}（已私信）：{text}"
             private.append(clip(line, LINE_MAX))
             continue
         mention, people = found
         allowed = await cards.answerers(session, ask, people, principal)
-        if not ask.get("own"):
+        if rings(ask):
             # 他说了自己做的：卡上留着「已完成」，不为它把卡挪到最新、再 @ 他一次。
             attn.append(f"ask:{ask.get('id')}")
         questions.append((item, ask, mention, allowed))
@@ -649,7 +664,7 @@ def _overflow_card(
         elements.append(
             {
                 "tag": "div",
-                "text": {"tag": "plain_text", "content": clip(ask["question"], 60) + count},
+                "text": {"tag": "plain_text", "content": clip(question_of(ask), 60) + count},
             }
         )
     action = "作答" if any(not ask.get("notice") for _, ask in asks) else "查看"
@@ -846,9 +861,9 @@ async def refresh(
         if not await session.scalar(
             select(WorkTask.id).where(WorkTask.parent_id == root.id).limit(1)
         ):
-            # 一位员工直接办的事：顺利办完的不发卡（回复里就有结果），停下来等人时才发，
-            # 之后原地更新到办完。
-            if root.status != "waiting":
+            # 一位员工直接办的事：顺利办完的不发卡（回复里就有结果），停下来等人、卡上有要人点的
+            # 才发，之后原地更新到办完。
+            if root.status != "waiting" and not root.ask:
                 return
         await post(_key(root))
         return

@@ -83,6 +83,8 @@ class Item:
     since: datetime
     # 别的部分还有 AI 员工在做：没有整件停住。
     moving: bool
+    # 它下面还有没结束的子任务：点「已完成」会一并取消。
+    below: bool = False
 
 
 def _slot(now: datetime) -> datetime | None:
@@ -173,6 +175,7 @@ async def collect(
         for row in rows
         if row.root_id is not None and row.assignee_bot_id and row.status == "in_progress"
     }
+    above = {row.parent_id for row in rows}
     mine: dict[uuid.UUID, list[Item]] = {}
     for row in rows:
         root = by_id.get(row.root_id) if row.root_id is not None else row
@@ -182,7 +185,7 @@ async def collect(
         if found is None or now - found[1].since < MIN_WAIT:
             continue
         to, item = found
-        mine.setdefault(to, []).append(replace(item, moving=root.id in busy))
+        mine.setdefault(to, []).append(replace(item, moving=root.id in busy, below=row.id in above))
     default = next(iter(await dispatchers(session)), None)
     out: dict[tuple[uuid.UUID, uuid.UUID], list[Item]] = {}
     for user_id, items in mine.items():
@@ -251,8 +254,10 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
             f"**{item.verb}**：{escape_markdown(clip(item.text, QUESTION_MAX))}",
             f"<font color='grey'>在你手上 {_span(now - item.since)} · {_effect(item, now)}</font>",
         ]
-        elements.append({"tag": "markdown", "content": "\n".join(lines)})
         done = finishable(item.row) is not None
+        if done and item.below:
+            lines.append("<font color='grey'>点「已完成」，下面还没结束的子任务会一并取消</font>")
+        elements.append({"tag": "markdown", "content": "\n".join(lines)})
         url = cards.task_url(base_url, item.row.code)
         buttons = [cards._open_button("去处理", url, not done)]
         if done:
@@ -301,7 +306,8 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
             bot_id=bot_id,
             platform="feishu",
             kind="send",
-            dedupe_key=f"waiting-digest:{bot_id}:{user_id}:{slot.date().isoformat()}",
+            # 不带由谁发：半小时里他处理掉几件、发卡的人换了，也不再发第二张。
+            dedupe_key=f"waiting-digest:{user_id}:{slot.date().isoformat()}",
             target={"user_id": pid},
             payload={"card": card(items, user, base_url, now)},
         )

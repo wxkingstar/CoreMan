@@ -25,7 +25,7 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.work_tasks import progress
-from coreman.core.work_tasks.service import ask_to, clip, parent_open, question_of
+from coreman.core.work_tasks.service import ask_to, clip, parent_open, question_of, rings
 
 # 回头看多久以内发出的「等你处理」「待确认」卡片。
 CLEAR_LOOKBACK = timedelta(days=7)
@@ -68,7 +68,7 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
     roots: dict[int, WorkTask | None] = {}
     for row in asks:
         to = ask_to(row)
-        if to is None or row.root_id is None or (row.ask or {}).get("own"):
+        if to is None or row.root_id is None or not rings(row.ask):
             continue  # 他说了自己做的，不再提醒他看卡
         if row.root_id not in roots:
             roots[row.root_id] = await session.get(WorkTask, row.root_id)
