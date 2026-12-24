@@ -445,7 +445,8 @@ async def test_default_branch_push_flags_conflicts(db_session, monkeypatch: pyte
     # GitHub 还没算出来：下一轮再查。
     assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 0
     assert row.delivery["mergeable_check"]["base"] == MERGE_SHA
-    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 2
+    later = utcnow() + github_hooks.RECHECK
+    assert await github_hooks.tick(db_session, later, cfg, http) == 2
     assert row.delivery["conflict_heads"] == {"acme/shop#7": HEAD}
     note = (await _latest_turn(db_session, row)).payload["work_note"]
     assert "冲突" in note and PR in note
