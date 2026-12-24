@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from coreman.core.db.models import GithubWebhookEvent, Task, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import agent_tools, github_hooks, merge_review
+from coreman.core.work_tasks import agent_tools, delivery, github_hooks, merge_review
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_patrol import _finish_runs, _use
 
@@ -461,6 +461,107 @@ async def test_deploy_workflow_records_the_result(db_session, monkeypatch: pytes
     assert deployed["conclusion"] == "success" and deployed["sha"] == ""
     assert deployed["merge_sha"] == ""
     assert "看不出发的是哪个版本" in (await _latest_turn(db_session, row)).payload["work_note"]
+
+
+def _told(conclusion: str, *, sure: bool = False, **more: Any) -> dict[str, Any]:
+    """已经告诉过的一次发布；`sure`：看得出发的版本包含这次合并。"""
+    merged = MERGE_SHA if sure else ""
+    entry = {"env": "prod", "repo": REPO, "conclusion": conclusion, "merge_sha": merged}
+    return {**entry, "for": MERGE_SHA, **more}
+
+
+OK, UNSURE = _told("success", sure=True), _told("success")
+FAILED = _told("failure")
+
+
+@pytest.mark.parametrize(
+    ("said", "ok", "sure", "told"),
+    [
+        ([], True, False, True),
+        ([UNSURE], True, False, False),
+        ([UNSURE], True, True, True),
+        ([OK], True, True, False),
+        ([OK], False, True, False),
+        ([UNSURE], False, False, False),
+        ([], False, False, True),
+        ([FAILED], False, True, False),
+        ([FAILED], True, False, True),
+        # 别的环境、别的仓库、上一次合并的发布不算说过。
+        ([{**OK, "env": "sand"}], True, False, True),
+        ([{**OK, "repo": "acme/other"}], True, False, True),
+        ([_told("success", **{"for": "e" * 40})], True, False, True),
+    ],
+)
+def test_releases_of_the_same_merge_are_told_once(said, ok: bool, sure: bool, told: bool):
+    """之后别人的每次发布也包含这次合并：确认发到了就不再说；看不出版本的，成功、没成功各说一次。"""
+    root = WorkTask(delivery={"stage": "release_approved", "deployments": said})
+    for manual in (False, True):
+        assert (
+            github_hooks._news(root, REPO, "prod", MERGE_SHA, ok=ok, sure=sure, manual=manual)
+            is told
+        )
+
+
+@pytest.mark.parametrize(
+    ("env", "ok", "sure", "manual", "told"),
+    [
+        ("test", True, False, True, False),
+        ("preview-1", False, False, True, False),
+        ("test", True, True, True, True),
+        ("test", True, False, False, True),
+        ("prod", False, True, True, False),
+        ("prod", False, False, False, True),
+        ("prod", True, False, True, True),
+    ],
+)
+def test_manual_runs_of_other_people_are_not_told(
+    env: str, ok: bool, sure: bool, manual: bool, told: bool
+):
+    """没有批准发布时，手动发到测试环境看不出版本的、手动发没成功的，是别人在发自己的。"""
+    root = WorkTask(delivery={"stage": "merged"})
+    assert github_hooks._news(root, REPO, env, MERGE_SHA, ok=ok, sure=sure, manual=manual) is told
+
+
+async def test_later_releases_do_not_wake_the_lead_again(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    row.delivery = {**row.delivery, "stage": "merged", "merge_sha": MERGE_SHA}
+    await _finish_runs(db_session, row)
+    cfg = github_hooks.Config(deploy={"*": {"prod": "ship", "test": "trial"}})
+
+    async def finished(run_id: int, name: str, conclusion: str) -> str:
+        """手动触发的一次发布跑完了；返回平台怎么处理的。"""
+        run = _run(run_id, name, "completed", conclusion, MERGE_SHA)
+        run["workflow_run"].update(event="workflow_dispatch", display_title=name)
+        event = await _event(db_session, "workflow_run", run)
+        await github_hooks.tick(db_session, utcnow(), cfg)
+        return event.outcome
+
+    quiet = [(1, "ship", "cancelled"), (2, "trial", "success"), (3, "ship", "failure")]
+    for run in quiet:
+        assert "no task" in await finished(*run)
+    assert "deployments" not in row.delivery and "github_wake" not in row.delivery
+    assert await finished(4, "ship", "success") == "deploy prod: 1 task(s)"
+    assert "prod 环境发布成功" in (await _latest_turn(db_session, row)).payload["work_note"]
+    await _finish_runs(db_session, row)
+    for n in (5, 6):
+        assert "no task" in await finished(n, "ship", "success")
+    assert len(row.delivery["deployments"]) == 1 and "github_wake" not in row.delivery
+
+
+def test_merge_commit_belongs_to_the_repo_it_was_merged_in():
+    """以前的记录只有一个合并提交，之后又换了别的仓库的 PR 跟：不能当成那个仓库的。"""
+    other = "https://github.com/acme/other/pull/3"
+    merged = {"stage": "merged", "by": "平台", "url": PR}
+    old = {"pr_url": other, "merge_sha": MERGE_SHA, "history": [merged]}
+    root = WorkTask(delivery=old)
+    assert delivery.merge_sha(root, REPO) == MERGE_SHA
+    assert delivery.merge_sha(root, "acme/other") == ""
+    # 没有平台记的「已合并」（员工自己记的）：是现在跟的这个 PR 的。
+    root = WorkTask(delivery={**old, "pr_url": PR, "history": []})
+    assert delivery.merge_sha(root, REPO) == MERGE_SHA
 
 
 def test_deployed_sha_of_manual_runs_comes_from_the_title():

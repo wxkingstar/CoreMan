@@ -39,6 +39,7 @@ from coreman.core.work_tasks import (
     approval,
     attachments,
     cards,
+    carry,
     cascade,
     delivery,
     execute,
@@ -315,8 +316,10 @@ DESCRIPTIONS = {
         "人点同意后平台以他的身份去合并、发布，做完把结果和接下来做什么交回你。仓库登记了"
         "发布步骤的：合并卡点一次同意，就从合并做到发完第一个环境（等构建、跟发布、核对线上"
         "版本都由平台做）；后面每个环境再问一次，release_env 填登记的环境名，不填 release_tag。"
-        "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段，"
-        "返回 skipped 和下一步（照 next 做）。"
+        "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段；"
+        "他三天内同意过、之后没有要他再看的变化（合并：只同步主干、解决冲突、改测试和文档；"
+        "发布：还是同一个版本），也不发卡，平台沿用那次同意接着做。都返回 skipped 和下一步"
+        "（照 next 做）。他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，合并卡和批准发布不算）。"
     ),
@@ -551,6 +554,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "release_repo": _STR,
             "release_env": _STR,
             "release_tag": _STR,
+            "recheck": {"type": "boolean"},
             "items": {
                 "type": "array",
                 "maxItems": ITEMS_MAX,
@@ -1074,8 +1078,9 @@ async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
         )
     )
     if lead:
+        # 沿用上次同意、没有发卡的，记在 ship 事件里（见 carry）。
         flow_asks = select(WorkTaskEvent.work_task_id).where(
-            WorkTaskEvent.kind == "asked",
+            WorkTaskEvent.kind.in_(("asked", "ship")),
             or_(
                 WorkTaskEvent.agent_detail.has_key("merge"),
                 WorkTaskEvent.agent_detail.has_key("release"),
@@ -1257,16 +1262,12 @@ async def ask_human(
         tech = str(((top.owners or {}).get("tech") or {}).get("id") or "")
         if tech and tech != str(person.id):
             raise Invalid("轻量通道的 diff 卡要问技术负责人（to_user_id 填他）")
-    if (
-        merge
-        and top is not None
-        and (
-            gap := delivery.acceptance_gap(
-                top, person.id, str(merge.get("head") or ""), bool(merge.get("light"))
-            )
-        )
-    ):
-        raise Invalid(gap)
+    if merge and top is not None:
+        head, light = str(merge.get("head") or ""), bool(merge.get("light"))
+        # 验收之后没有要人再看的变化：先把那次验收记到现在的提交上。
+        changed = "" if light else await delivery.carry_acceptance(session, top, merge)
+        if gap := delivery.acceptance_gap(top, person.id, pr_url, head, light):
+            raise Invalid(gap + (f"（{changed}）" if changed else ""))
     await _check_room(session, row)
     if release and (plan := await ship.release_plan(session, release, person, me.id, issuance)):
         # 发布卡上列出这次会一起上线哪些 PR：人点同意前看得到带上了别人的哪些改动。
@@ -1308,8 +1309,28 @@ async def ask_human(
     elif not (merge or release) and (decide := gate.deciders(top)):
         # 合并之前的事：需求负责人、技术负责人谁答都算数。
         child.ask["deciders"] = decide
+    # 都填完再查库：查库会先把它存下来，之后就地改的存不进去。
     child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
     child.ask["options"].append(dict(FORWARD))
+    if (
+        (merge or release)
+        and top is not None
+        and args.get("recheck") is not True
+        and (given := await carry.find(session, top, child.ask))
+    ):
+        # 他同意过、之后没有要他再看的变化：不发卡，平台接着做。
+        add_event(
+            session,
+            row,
+            kind="subtask",
+            actor_type="system",
+            actor_id=None,
+            human_text=(
+                f"沿用{name_of(given.user)}在 {given.code} 的同意（{child.code}）：{question}"
+            ),
+            detail={"child": child.code, "context": context},
+        )
+        return await carry.proceed(session, child, top, child.ask, given)
     add_event(
         session,
         child,

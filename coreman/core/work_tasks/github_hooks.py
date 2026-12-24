@@ -37,6 +37,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.work_tasks import (
+    approval,
     delivery,
     execute,
     flow,
@@ -896,12 +897,32 @@ async def released_sha(
     return record.sha if record is not None else ""
 
 
-def _reported(root: WorkTask, run_id: Any, ok: bool) -> bool:
-    """平台跟过的这次运行，结果已经交回了。交回时没成、后来重跑成功的不算，照常通知。"""
-    return bool(run_id) and any(
-        str(entry.get("run_id")) == str(run_id) and (not ok or entry.get("conclusion") == "success")
+def _news(
+    root: WorkTask, repo: str, env: str, merged: str, *, ok: bool, sure: bool, manual: bool
+) -> bool:
+    """这次发布要不要告诉牵头的员工。主干上别人之后的每次发布都包含这次合并，逐次说只会反复叫醒它：
+
+    - 确认发到了，之后的都不说；看不出版本的（`sure` 为假），成功、没成功各说一次，成功过的也不再
+      说没成功；
+    - 测试环境谁都可能手动发一次试自己的，看不出版本就不说；
+    - 手动触发没发成的，批准了发布、在等它上线时才说：别的时候是别人在发自己的。
+    """
+    if delivery.deployed(root, repo, env, merged) is not None:
+        return False
+    if manual and not sure and approval.TRIAL.search(env):
+        return False
+    said = [
+        entry
         for entry in (root.delivery or {}).get("deployments") or []
-    )
+        if entry.get("env") == env
+        and entry.get("repo") == repo
+        and merged in (entry.get("merge_sha"), entry.get("for"))
+    ]
+    if ok:
+        return sure or all(entry.get("conclusion") != "success" for entry in said)
+    if manual and (root.delivery or {}).get("stage") != "release_approved":
+        return False
+    return not said
 
 
 async def _on_workflow_run(
@@ -915,12 +936,16 @@ async def _on_workflow_run(
     env = deploy_env(ev.repo, str(p.get("name") or ""), cfg.deploy)
     if ev.action != "completed" or env is None:
         return "ci" if ev.action else "ignored"
+    repo = ev.repo.lower()
     candidates = [
         (r, merged)
         for r in await _repo_roots(session, ev.repo)
-        if (merged := str((r.delivery or {}).get("merge_sha") or ""))
+        if (merged := delivery.merge_sha(r, repo))
+        and delivery.deployed(r, repo, env, merged) is None
     ]
-    if not candidates:
+    conclusion = str(p.get("conclusion") or "")
+    if not candidates or conclusion == "cancelled":
+        # 取消的多半是被更新的一次顶掉了，看那一次的结果。
         return f"deploy {env}: no task"
     # 看不出发的版本时（手动触发、标题没写提交号、也没有对得上的发布记录）仍按触发时的提交
     # 找任务、照常通知，但不记成包含这次合并（发布记录不写 sha、merge_sha），
@@ -928,23 +953,22 @@ async def _on_workflow_run(
     run = {**p, "head_sha": ev.head_sha}
     deployed = await released_sha(client, cfg.token, ev.repo, env, run)
     roots = [
-        r
+        (r, merged)
         for r, merged in candidates
         if await _contains(client, cfg.token, ev.repo, merged, deployed or ev.head_sha)
     ]
-    if not roots:
-        return f"deploy {env}: no task"
-    conclusion = str(p.get("conclusion") or "")
     ok = conclusion == "success"
     reasons = [] if ok else await _failure(client, cfg.token, ev.repo, p.get("id"))
     url = str(p.get("html_url") or "")
-    for root in roots:
+    manual, told = p.get("trigger") == "workflow_dispatch", 0
+    for root, merged in roots:
         await _lock_delivery(session, root)
-        if _reported(root, p.get("id"), ok) or await ship.busy(
-            session, root, repo_url=ev.repo, env=env
-        ):
-            # 平台自己发的：由它跟到跑完、记结果、交回，这里不重复记。
+        if not _news(
+            root, repo, env, merged, ok=ok, sure=bool(deployed), manual=manual
+        ) or await ship.busy(session, root, repo_url=ev.repo, env=env):
+            # 说过了；或是平台自己发的，由它跟到跑完、记结果、交回。
             continue
+        told += 1
         entry = {
             "env": env,
             "conclusion": conclusion,
@@ -952,8 +976,10 @@ async def _on_workflow_run(
             "sha": deployed,
             # 记下这次发布对的是哪个仓库、哪次合并：一件事先后跟好几个 PR，
             # 发卡前核对只认同一次合并（见 delivery.deployed）。
-            "repo": ev.repo.lower(),
-            "merge_sha": str((root.delivery or {}).get("merge_sha") or "") if deployed else "",
+            "repo": repo,
+            "merge_sha": merged if deployed else "",
+            # 是为哪次合并记的，看不出版本也写（见 `_news`）。
+            "for": merged,
             "workflow": p.get("name"),
             "at": now.isoformat(),
             **({"failed": reasons} if reasons else {}),
@@ -972,9 +998,10 @@ async def _on_workflow_run(
             "接着按流程推进（验证或上线）。"
             if ok
             else "看失败原因，派人修好或重跑，不用再派人去查发没发上去。"
+            "这次合并之后再没发成不另外通知，发成了会通知你。"
         )
         _queue(root, now, note)
-    return f"deploy {env}: {len(roots)} task(s)"
+    return f"deploy {env}: {told} task(s)" if told else f"deploy {env}: no task"
 
 
 async def _process(

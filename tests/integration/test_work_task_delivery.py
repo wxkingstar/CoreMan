@@ -299,6 +299,7 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         "report_commit": "aaaaaaa",
         "title": "Return intake",
         "head": "a" * 40,
+        "base": "",
     }
     shown = str(cards.ask_elements(question, question.ask))
     assert PR in shown and PREVIEW in shown and "打开分支测试环境" in shown and "aaaaaaa" in shown

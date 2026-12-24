@@ -110,14 +110,15 @@ async def read(url: str, *, http: httpx.AsyncClient | None = None) -> PullReques
     return pull_request(pr) if isinstance(pr, dict) else None
 
 
+def pr_key(url: str) -> str:
+    """一个 PR 的记号 `<组织>/<仓库>#<编号>`（小写）；不是 PR 链接返回空。"""
+    match = PR_URL.match(url)
+    return "{}/{}#{}".format(*match.groups()).lower() if match else ""
+
+
 def same_pr(a: str, b: str) -> bool:
     """两个链接是不是同一个 PR。"""
-    one, two = PR_URL.match(a), PR_URL.match(b)
-    return (
-        one is not None
-        and two is not None
-        and [part.lower() for part in one.groups()] == [part.lower() for part in two.groups()]
-    )
+    return bool(pr_key(a)) and pr_key(a) == pr_key(b)
 
 
 def pull_request(pr: dict[str, Any]) -> PullRequest:
@@ -141,15 +142,28 @@ def _into(pr: PullRequest | None) -> dict[str, str]:
     return {"into": pr.base}
 
 
-# ---- 报告之后的新提交要不要重新评审 ----------------------------------------------------------
+# ---- 之后的新提交要不要重新评审、重新请人看 ------------------------------------------------------
 
 # 测试文件：测试目录、test_*.py、*_test.*、*.test.*、*.spec.*、conftest.py。
 TEST_PATH = re.compile(
     r"(^|/)(tests?|__tests__|e2e|specs?|testdata|fixtures)/"
     r"|(^|/)test_[^/]+$|_test\.[^/]+$|\.(test|spec)\.[^/]+$|(^|/)conftest\.py$"
 )
+# 从接口定义、表结构生成的代码：内容由别处的改动决定。文案、图标这类生成的内容人看得见，
+# 不算在内（`__generated__`、`*.generated.*`、`*.gen.tsx` 照常要看）。
+GENERATED_PATH = re.compile(
+    r"(^|/)generated/|\.gen\.(go|ts|js|py|json|ya?ml)$|generated[-_]sdk[^/]*\.json$"
+)
+# 文档：docs 目录里的和仓库的说明文件；别处的 md、txt 可能是页面内容，不算。
+DOC_PATH = re.compile(
+    r"(^|/)docs?/.*\.(md|mdx|rst|txt)$"
+    r"|(^|/)(README|CHANGELOG|CONTRIBUTING|AGENTS|CLAUDE)[^/]*\.(md|rst)$",
+    re.IGNORECASE,
+)
 # compare 接口一次最多列 300 个文件：列满了就看不全，按有实质改动算。
 FILES_MAX = 300
+# 新增的提交逐个看改了哪些文件，最多看这么多个。
+COMMITS_MAX = 10
 HUNK = re.compile(r"^@@[^@]*@@.*$", re.MULTILINE)
 
 
@@ -159,7 +173,7 @@ def is_test(path: str) -> bool:
 
 @dataclass(frozen=True)
 class Delta:
-    """评审报告的提交到 PR 当前提交之间：`ok` 是报告还算不算数，`note` 写之后改了什么。"""
+    """看过的那个提交到 PR 当前提交之间：`ok` 是看过的还算不算数，`note` 写之后改了什么。"""
 
     ok: bool
     note: str
@@ -181,24 +195,70 @@ async def _compare(
     return data if isinstance(data, dict) else None
 
 
+def _paths(data: dict[str, Any]) -> list[str]:
+    """改到的文件；改了名的连原来的名字一起算（代码文件改名成测试文件，也是改了代码）。"""
+    return [
+        str(name)
+        for item in data.get("files") or []
+        for name in (item.get("previous_filename"), item.get("filename"))
+        if name
+    ]
+
+
 def _own(data: dict[str, Any]) -> dict[str, str] | None:
-    """PR 自己对非测试文件的改动（文件 → 去掉行号的补丁）；列不全时返回 None。"""
+    """PR 自己的改动（文件 → 去掉行号的补丁）；列不全时返回 None。"""
     files = list(data.get("files") or [])
     if len(files) >= FILES_MAX:
         return None
     own: dict[str, str] = {}
     for item in files:
-        name = str(item.get("filename") or "")
-        if not name or is_test(name):
-            continue
-        patch = item.get("patch")
+        name, patch = str(item.get("filename") or ""), item.get("patch")
         # 大文件、二进制没有补丁：只能比文件内容。
         own[name] = (
             f"{item.get('status')}:" + HUNK.sub("@@", patch)
             if isinstance(patch, str)
             else f"{item.get('status')}:sha:{item.get('sha')}"
         )
+        if item.get("previous_filename"):
+            own[str(item["previous_filename"])] = "renamed"
     return own
+
+
+def _quiet(path: str, people: bool) -> str:
+    """改了它不用重新看的文件，写成 `note` 里的几个字；要重新看的返回空。"""
+    if is_test(path):
+        return "改了测试"
+    if GENERATED_PATH.search(path):
+        return "重新生成了文件"
+    return "改了文档" if people and DOC_PATH.search(path) else ""
+
+
+def _only(words: list[str]) -> str:
+    return "只" + "、".join(dict.fromkeys(words))
+
+
+async def _resolved(
+    repo: str, before: dict[str, Any], after: dict[str, Any], get: Reader
+) -> list[str] | None:
+    """PR 新增的提交都只是合并别的分支、解决冲突，或只动了不用看的文件：返回写进 `note` 的话；
+    有一个改了别的、或看不全就返回 None。`before`、`after` 是前后两个提交相对默认分支的比较。"""
+    commits = list(after.get("commits") or [])
+    if int(after.get("total_commits") or 0) > len(commits):
+        return None
+    seen = {c.get("sha") for c in before.get("commits") or []}
+    added = [c for c in commits if c.get("sha") not in seen]
+    plain = [c for c in added if len(c.get("parents") or []) < 2]
+    if len(added) == len(plain) or len(plain) > COMMITS_MAX:
+        return None
+    words = []
+    for commit in plain:
+        data = await get(f"{repo}/commits/{commit.get('sha')}")
+        paths = _paths(data) if isinstance(data, dict) else []
+        found = [_quiet(path, people=True) for path in paths]
+        if not found or not all(found):
+            return None
+        words += found
+    return words
 
 
 async def delta(
@@ -208,12 +268,16 @@ async def delta(
     *,
     base: str,
     get: Reader | None = None,
+    people: bool = False,
 ) -> Delta:
-    """报告之后的新提交要不要重新评审。
+    """看过提交 `reviewed` 之后的新提交，要不要重新看。
 
-    只改了测试文件，或只是把默认分支同步进来（解决冲突没有改到非测试文件）时报告照样算数：
-    比较报告时和现在 PR 自己（相对默认分支）对非测试文件的改动，一样就是没有实质改动。
-    其余情况（读不到、PR 被改写、改了非测试文件）都要评审员只评审这之间的改动。
+    默认问的是评审报告还算不算数：只改了测试、只重新生成了文件，或只是把默认分支同步进来
+    （比较前后 PR 自己相对默认分支的改动，别的文件都一样）的照样算数。其余情况（读不到、
+    PR 被改写、改了别的文件）都要评审员只评审这之间的改动。
+
+    `people`：问的是人验收过、同意过的还算不算数。文档和解决冲突也不用人再看一遍（评审员
+    照样复审）；被改写过的按 PR 自己的改动比。
     """
     url = compare_url(pr_url, reviewed[:12], head[:12])
     match = PR_URL.match(pr_url)
@@ -226,24 +290,28 @@ async def delta(
     status = str(step.get("status") or "")
     if status == "identical":
         return Delta(True, "没有改动", url)
-    if status != "ahead":
+    if status != "ahead" and not people:
         return Delta(False, "PR 被改写过（不是在报告的提交上追加的）", url)
-    files = [str(f.get("filename") or "") for f in step.get("files") or []]
-    if files and len(files) < FILES_MAX and all(is_test(f) for f in files):
-        return Delta(True, "只改了测试", url)
+    words = [_quiet(path, people) for path in _paths(step)]
+    if status == "ahead" and words and all(words) and len(step["files"]) < FILES_MAX:
+        return Delta(True, _only(words), url)
     if not base:
         return Delta(False, "改了非测试文件", url)
     before = await _compare(owner, repo, base, reviewed, get)
     after = await _compare(owner, repo, base, head, get)
     mine = _own(before) if before is not None else None
     now_ = _own(after) if after is not None else None
-    if mine is None or now_ is None:
+    if before is None or after is None or mine is None or now_ is None:
         return Delta(False, "改动太多或读不到，看不出有没有改到非测试文件", url)
-    if mine == now_:
-        tests = any(is_test(f) for f in files)
-        return Delta(True, "只同步了主干" + ("、改了测试" if tests else ""), url)
     changed = sorted(n for n in set(mine) | set(now_) if mine.get(n) != now_.get(n))
-    shown = "、".join(changed[:5]) + ("等" if len(changed) > 5 else "")
+    real = [name for name in changed if not _quiet(name, people)]
+    if not real:
+        return Delta(True, _only(["同步了主干", *(_quiet(n, people) for n in changed)]), url)
+    if people:
+        resolved = await _resolved(f"{owner}/{repo}", before, after, get or _get)
+        if resolved is not None:
+            return Delta(True, _only(["同步了主干、解决了冲突", *resolved]), url)
+    shown = "、".join(real[:5]) + ("等" if len(real) > 5 else "")
     return Delta(False, f"改了非测试文件（{shown}）", url)
 
 
@@ -395,6 +463,7 @@ async def facts(found: Links) -> dict[str, Any]:
         "report_commit": found.report_commit,
         "title": pr.title if pr else "",
         "head": pr.head if pr else "",
+        "base": pr.base if pr else "",
         **({"report_note": note} if note else {}),
         **_into(pr),
     }

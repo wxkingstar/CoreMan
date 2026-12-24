@@ -6,12 +6,15 @@
 问合并：任务群定了需求负责人的，要由他验收（技术负责人答也算数）；没有东西可看的，员工写明理由
 自己定免验收。小改动走轻量通道（见 `merge_review.light_diff`）时，技术负责人在 diff 卡上点同意
 同时算验收。
+验收管的是当时开着的每个 PR、各自的那个提交。之后只同步主干、解决冲突、改测试和文档的平台自动
+沿用（见 `carry_acceptance`），改了代码的才请人复验。
 开发类没到「已上线」，牵头的调度员不能交付。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md 二期。
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -79,68 +82,149 @@ def accepted(root: WorkTask) -> bool:
     return any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or [])
 
 
-def _accepted(root: WorkTask) -> dict[str, Any] | None:
-    """最近一次需求方验收（或免验收）的记录。"""
-    history = (root.delivery or {}).get("history") or []
-    return next((h for h in reversed(history) if h.get("stage") == "accepted"), None)
+def _covered(root: WorkTask, pr_url: str) -> tuple[dict[str, Any], str] | None:
+    """管到这个 PR 的最近一次需求方验收（或免验收），和验收时它的提交（空 = 当时没读到）。"""
+    key, opened = merge_review.pr_key(pr_url), ""
+    found = None
+    for entry in (root.delivery or {}).get("history") or []:
+        if entry.get("stage") == "pr_open":
+            opened = merge_review.pr_key(str(entry.get("url") or ""))
+        if entry.get("stage") != "accepted":
+            continue
+        heads = entry.get("heads")
+        if heads is None:
+            # 以前的记录只写了当时在跟的那一个 PR 的提交。
+            head = str(entry.get("head") or "")
+            heads = {(opened if head else "") or key: head}
+        if key in heads:
+            found = entry, str(heads[key] or "")
+    return found
 
 
-def _stale(accepted: dict[str, Any], head: str) -> str:
-    """验收绑定在当时 PR 的提交上：之后有新提交，返回给员工看的原因；读不到提交时不拦。"""
-    before = str(accepted.get("head") or "")
-    if not before or not head or head.startswith(before) or before.startswith(head):
+def _same_commit(before: str, head: str) -> bool:
+    return head.startswith(before) or before.startswith(head)
+
+
+WAIVE = (
+    "他没东西可看的（纯技术改动），你自己定免验收：不填 approver_id，带 waived=true，note 写明理由"
+)
+
+
+def _missing(root: WorkTask, pr_url: str, head: str) -> str:
+    """问这个 PR 的合并前还差什么验收，写给员工看；空 = 验收过了，或读不到提交（不拦）。"""
+    if not accepted(root):
+        return (
+            "问合并前要先请需求负责人在分支环境验收：用 ask_human 问他（context 写分支环境链接、"
+            "要看的功能和用例），他验收通过后 record_stage 记 accepted（approver_id 填他），"
+            "再问合并"
+        )
+    if not head:
+        return ""
+    found = _covered(root, pr_url)
+    if found is None:
+        return (
+            "需求方验收时还没有记到这个 PR：请需求负责人在分支环境验收这一部分"
+            "（写明多了什么、看哪几条），通过后记 accepted，再问合并；" + WAIVE
+        )
+    if _same_commit(found[1], head):
         return ""
     return (
-        f"需求方验收的是提交 {before[:7]}，PR 现在是 {head[:7]}：验收之后有新提交，"
-        "直接请需求负责人按当前提交复验后再记 accepted（卡上写明这次变了什么、只需复看哪几条，"
-        "不用先问技术负责人能不能沿用）；新提交只动了测试、文档，他确实没东西可看的，"
-        "你自己定免验收：不填 approver_id，带 waived=true，note 写明理由"
+        f"需求方验收的是提交 {found[1][:7]}，PR 现在是 {head[:7]}：请需求负责人按当前提交复验，"
+        "再记 accepted（卡上写明这次变了什么、只需复看哪几条，不用先问技术负责人能不能沿用）；"
+        + WAIVE
     )
 
 
-def needs_acceptance(root: WorkTask, head: str = "") -> bool:
-    """还没有验收，或最近一次验收不是 head 这个提交的。"""
-    last = _accepted(root)
-    return last is None or bool(_stale(last, head))
+def needs_acceptance(root: WorkTask, pr_url: str, head: str) -> bool:
+    """这个 PR 的这个提交还没有验收过。"""
+    return bool(_missing(root, pr_url, head))
 
 
 def acceptance_gap(
-    root: WorkTask, person_id: uuid.UUID, head: str = "", light: bool = False
+    root: WorkTask, person_id: uuid.UUID, pr_url: str, head: str, light: bool = False
 ) -> str:
     """问合并前要先过需求方验收：返回给员工看的缺什么，空 = 可以问。
 
     问的正是需求负责人时，一张合并卡同时算他验收过（他点同意前会自己在分支环境看）。
-    head 是合并卡上 PR 的当前提交，验收之后又有提交要重新验收。
+    head 是合并卡上 PR 的当前提交，验收之后又改了代码要重新验收。
     轻量通道（`light`）由技术负责人看 diff 一人拍板，不另外验收。
     """
     if root.goal_kind != "development" or light:
         return ""
     if _owner(root, "requirement") == str(person_id):
         return ""
-    last = _accepted(root)
-    if last is not None:
-        return _stale(last, head)
-    return (
-        "问合并前要先请需求负责人在分支环境验收：用 ask_human 问他（context 写分支环境链接、"
-        "要看的功能和用例），他验收通过后 record_stage 记 accepted（approver_id 填他），再问合并"
+    return _missing(root, pr_url, head)
+
+
+async def carry_acceptance(session: AsyncSession, root: WorkTask, merge: dict[str, Any]) -> str:
+    """验收之后这个 PR 又有提交、但没有要人再看的：把那次验收记到现在的提交上，不再请人验收。
+
+    哪些不用人再看见 `merge_review.delta`（people）。沿用不了时返回之后改了什么，写给员工看。
+    `merge` 是合并卡上的内容（见 `merge_review.facts`）。
+    """
+    pr_url, head = str(merge["pr_url"]), str(merge.get("head") or "")
+    found = _covered(root, pr_url)
+    if root.goal_kind != "development" or found is None or not head:
+        return ""
+    last, before = found
+    if _same_commit(before, head):
+        return ""
+    moved = await merge_review.delta(
+        pr_url, before, head, base=str(merge.get("base") or ""), people=True
     )
+    if not moved.ok:
+        return f"验收之后{moved.note}，对比 {moved.compare_url}"
+    entry: dict[str, Any] = {
+        **{key: last[key] for key in ("approver_id", "approver", "waived") if key in last},
+        **_accepted_at(pr_url, head),
+        "note": f"沿用提交 {before[:7]} 的验收，之后{moved.note}",
+    }
+    # 平台自己合并、发布时也在改这一列：锁住重读再写。阶段不往回改。
+    await session.refresh(root, attribute_names=["delivery"], with_for_update=True)
+    data = dict(root.delivery or {})
+    data["history"] = [*(data.get("history") or []), entry]
+    root.delivery = data
+    add_event(
+        session,
+        root,
+        kind="stage",
+        actor_type="system",
+        actor_id=None,
+        human_text=f"需求方验收沿用到提交 {head[:7]}：之后{moved.note}",
+        detail=entry,
+    )
+    return ""
 
 
 LIGHT_NOTE = "轻量通道：技术负责人看过 diff 同意，代替需求方验收"
 
 
-def _light_accepted(user: User, head: str) -> dict[str, Any]:
-    entry: dict[str, Any] = {
-        "stage": "accepted",
-        "at": now().isoformat(),
-        "by": "平台",
-        "approver_id": str(user.id),
-        "approver": name_of(user),
-        "note": LIGHT_NOTE,
+def _accepted_at(pr_url: str, head: str) -> dict[str, Any]:
+    """平台记的一条验收：只管这一个 PR 的这个提交。"""
+    return {"stage": "accepted", "at": now().isoformat(), "by": "平台", **bound(pr_url, head)}
+
+
+def bound(pr_url: str, head: str) -> dict[str, Any]:
+    """验收绑定在哪个 PR 的哪个提交上；读不到提交时不绑定。"""
+    return {"head": head, "heads": {merge_review.pr_key(pr_url): head}} if head else {}
+
+
+async def _heads(session: AsyncSession, root: WorkTask) -> dict[str, str]:
+    """这件事现在开着的 PR 各自的提交：记过的，加上产出里交上来的；读不到的记空。"""
+    data = root.delivery or {}
+    urls = [data.get("pr_url")]
+    urls += [h.get("url") for h in data.get("history") or [] if h.get("stage") == "pr_open"]
+    for artifacts in await session.scalars(
+        select(WorkTask.artifacts).where(or_(WorkTask.id == root.id, WorkTask.root_id == root.id))
+    ):
+        urls += [item.get("url") for item in artifacts or []]
+    known = {key: str(url) for url in urls if (key := merge_review.pr_key(str(url or "")))}
+    found = await asyncio.gather(*(merge_review.read(url) for url in known.values()))
+    return {
+        key: pr.head if pr else ""
+        for key, pr in zip(known, found, strict=True)
+        if pr is None or not (pr.merged or pr.state == "closed")
     }
-    if head:
-        entry["head"] = head
-    return entry
 
 
 def _url(value: Any) -> str:
@@ -169,6 +253,9 @@ async def record(
     if stage == "pr_open":
         if not url:
             raise WorkTaskError(422, "已开 PR 要给 url（PR 链接）")
+        if not merge_review.same_pr(str(data.get("pr_url") or ""), url):
+            # 换了一个 PR 跟：上一个关掉了不等于这个也关掉了。
+            data.pop("pr_closed", None)
         data["pr_url"] = url
     if stage == "accepted" and not args.get("approver_id") and args.get("waived") is True:
         # 合并之前的事员工能自己拍板：纯技术改动、需求负责人没有东西可看的，自己定免验收。
@@ -190,10 +277,12 @@ async def record(
         entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
         data["accepted_by"] = str(who.id)
     if stage == "accepted":
-        # 记下验收时 PR 的提交：之后再有提交要重新验收（读不到 PR 时不绑定）。
-        pr_now = await merge_review.read(str(data.get("pr_url") or ""))
-        if pr_now is not None and pr_now.head:
-            entry["head"] = pr_now.head
+        # 记下验收时每个 PR 的提交：之后哪个 PR 改了代码，哪个重新验收。
+        # 一个 PR 都没记过、读不到提交的不绑定。
+        if heads := await _heads(session, root):
+            entry["heads"] = heads
+            if head := heads.get(merge_review.pr_key(str(data.get("pr_url") or ""))):
+                entry["head"] = head
     if stage == "merge_approved":
         pr = url or str(data.get("pr_url") or "")
         seen = (
@@ -219,14 +308,13 @@ async def record(
         moved = await merge_review.check_head(seen)
         if moved:
             raise WorkTaskError(422, moved)
-        last = _accepted(root)
-        stale = _stale(last, str(seen.get("head") or "")) if last else ""
+        missing = _missing(root, pr, str(seen.get("head") or ""))
         if (
             not light
-            and stale
+            and missing
             and _owner(root, "requirement") != str(args.get("approver_id") or "")
         ):
-            raise WorkTaskError(422, stale)
+            raise WorkTaskError(422, missing)
         if seen.get("preview_url"):
             entry["preview_url"] = seen.get("preview_url")
         if seen.get("report_url"):
@@ -234,11 +322,18 @@ async def record(
         entry["head"] = seen.get("head")
         if light:
             entry["lane"] = "light"
-            if last is None or stale:
+            if missing:
                 # 轻量通道：技术负责人看过 diff 点的同意同时算验收，先补记一条验收。
                 who = await approver(session, root, args.get("approver_id"))
                 if who is not None:
-                    history.append(_light_accepted(who, str(seen.get("head") or "")))
+                    history.append(
+                        {
+                            **_accepted_at(pr, str(seen.get("head") or "")),
+                            "approver_id": str(who.id),
+                            "approver": name_of(who),
+                            "note": LIGHT_NOTE,
+                        }
+                    )
                     data["accepted_by"] = str(who.id)
     if stage in APPROVALS:
         who = await approver(session, root, args.get("approver_id"))
@@ -311,9 +406,15 @@ def record_system(
 
 
 def record_approval(
-    session: AsyncSession, root: WorkTask, stage: str, user: User, extra: dict[str, Any]
+    session: AsyncSession,
+    root: WorkTask,
+    stage: str,
+    user: User,
+    extra: dict[str, Any],
+    how: str = "在卡上点了同意",
 ) -> None:
-    """拍板人在合并卡、发布卡上点了同意，平台接着去合并、发布时由平台记批准这一步。"""
+    """拍板人在合并卡、发布卡上点了同意，平台接着去合并、发布时由平台记批准这一步。
+    `how`：他怎么同意的；沿用上次的同意时写明是哪一次（见 carry）。"""
     data: dict[str, Any] = dict(root.delivery or {})
     entry: dict[str, Any] = {
         "stage": stage,
@@ -332,7 +433,7 @@ def record_approval(
         kind="stage",
         actor_type="system",
         actor_id=None,
-        human_text=f"阶段：{STAGES[stage]}（{name_of(user)}在卡上点了同意）",
+        human_text=f"阶段：{STAGES[stage]}（{name_of(user)}{how}）",
         detail=entry,
     )
 
@@ -356,9 +457,15 @@ def merge_sha(root: WorkTask, repo: str) -> str:
     data = root.delivery or {}
     if sha := ((data.get("merges") or {}).get(repo) or {}).get("sha"):
         return str(sha)
-    if gate.normalize(str(data.get("pr_url") or "")) == repo:
-        return str(data.get("merge_sha") or "")
-    return ""
+    # 以前只记最近合并的那一个 PR 的提交，之后可能又换了别的 PR 跟：是哪个仓库的，看平台最近一次
+    # 记「已合并」的是哪个 PR。
+    seen = [
+        str(h["url"])
+        for h in data.get("history") or []
+        if h.get("stage") == "merged" and h.get("by") == "平台" and h.get("url")
+    ]
+    last = seen[-1] if seen else str(data.get("pr_url") or "")
+    return str(data.get("merge_sha") or "") if gate.normalize(last) == repo else ""
 
 
 def add_deployment(

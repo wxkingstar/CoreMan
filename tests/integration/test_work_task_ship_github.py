@@ -411,7 +411,7 @@ async def test_token_never_filled_is_handed_back(db_session, monkeypatch: pytest
     await db_session.commit()
     await case.tick(15)
     assert question.status == "done" and "一直没填 GitHub 令牌，没有合并" in question.summary
-    assert "重新发合并卡" in await case.note()
+    assert "重新问合并" in await case.note()
 
 
 async def test_a_token_without_access_is_replaced(db_session, monkeypatch: pytest.MonkeyPatch):
@@ -511,7 +511,7 @@ async def test_internal_system_approver_is_never_asked_for_a_token(
     assert question.status == "done" and f"没有{word}：" in question.summary
     assert said in question.summary
     note = await case.note()
-    assert fix in note and f"重新{'发合并卡' if word == '合并' else '问'}" in note
+    assert fix in note and "重新问" in note and "沿用这次的同意" in note
     assert ("不要请他填 GitHub 令牌" in note) is (why is NO_GRANT)
     assert list(await db_session.scalars(select(CredentialRequest))) == []
 
@@ -794,7 +794,7 @@ async def test_confirmation_that_never_comes_is_handed_back(
     await case.tick(30)
     assert question.status == "done"
     assert "bob一直没到发布服务那边确认，没有合并" in question.summary
-    assert "不用改什么，重新发合并卡" in await case.note()
+    assert "不用改什么，重新问合并：这次要发卡请他重新点" in await case.note()
     assert await ship.cleared(db_session, case.row, case.bob) == []
 
 
