@@ -1,7 +1,7 @@
 import type { RuntimeNode, SeatState } from '@/api/runtimeNodes'
 import type { RelayOut } from '@/api/types'
 import { modelHealth, quotaWindows } from '@/utils/runtimeTelemetry'
-import { BACKENDS, selectableRelays } from '@/utils/models'
+import { BACKENDS, hasValidProviderBinding, selectableRelays } from '@/utils/models'
 import { seatFeedback, waitingForAccount, type SeatNotice } from '@/stores/seatFeedback'
 
 export const ACCOUNT_TYPES = [
@@ -50,15 +50,22 @@ export function availableProviders(node: RuntimeNode, now: number) {
   const relays = selectableRelays(node.backends)
   return BACKENDS.filter(provider => {
     const cap = node.capabilities[provider]
-    if (!cap?.installed || cap.login !== 'ready') return false
+    // 纯外部 API 节点没有订阅登录，但只要有有效外部供应商绑定，照样算可用底座。
+    const externalOnly = !!cap?.installed && cap.login !== 'ready' && relays.some(backend =>
+      backend.model_provider === provider && backend.is_active && hasValidProviderBinding(backend)
+      && backend.effective_models.length > 0)
+    if (!cap?.installed || (cap.login !== 'ready' && !externalOnly)) return false
     const seat = cap.seats?.find(s => s.active)
-    if (cap.seats?.length && (!seat || seat.login !== 'ready' || seat.paused || expired(seat, now))) return false
-    if (Date.parse(seat?.quota?.exhausted_until ?? '') > now) return false
+    if (!externalOnly) {
+      if (cap.seats?.length && (!seat || seat.login !== 'ready' || seat.paused || expired(seat, now))) return false
+      if (Date.parse(seat?.quota?.exhausted_until ?? '') > now) return false
+    }
     return relays.some(backend => {
       if (backend.model_provider !== provider || !backend.is_active || backend.effective_models?.length === 0) return false
       const health = modelHealth(backend.model_health, now)
-      if (['down', 'timeout', 'auth_fail'].includes(health) || ['down', 'timeout'].includes(backend.health_status)) return false
-      return !quotaWindows(seat?.quota ?? backend, provider, now).some(w => w.state === 'fresh' && w.pct === 100)
+      if (['down', 'timeout'].includes(health) || ['down', 'timeout'].includes(backend.health_status)) return false
+      if (!externalOnly && (health === 'auth_fail' || quotaWindows(seat?.quota ?? backend, provider, now).some(w => w.state === 'fresh' && w.pct === 100))) return false
+      return true
     })
   })
 }

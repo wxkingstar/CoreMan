@@ -44,6 +44,99 @@ export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 /** 限额百分比：后端是 Numeric 列，序列化后可能是数字也可能是数字字符串，取值一律过 Number()。 */
 export type Pct = number | string | null
 
+// ---- 外部模型供应商与实例绑定 ----
+
+export type ProviderProtocol = 'anthropic' | 'openai_responses' | 'openai_chat'
+
+export interface ProviderModelEntry {
+  id: string
+  display_name?: string | null
+  supports_xhigh: boolean
+  supports_max: boolean
+}
+
+export interface ModelProviderOut {
+  id: string
+  slug: string
+  display_name: string
+  endpoints: Partial<Record<ProviderProtocol, string>>
+  models: ProviderModelEntry[]
+  api_key_masked: string
+  has_api_key: boolean
+  extra_headers: Record<string, string>
+  has_extra_headers: boolean
+  is_active: boolean
+  version: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ModelProviderIn {
+  slug: string
+  display_name: string
+  endpoints: Partial<Record<ProviderProtocol, string>>
+  api_key: string
+  extra_headers?: Record<string, string> | null
+  models: ProviderModelEntry[]
+  is_active: boolean
+}
+
+export interface ModelProviderPatch {
+  slug?: string
+  display_name?: string
+  endpoints?: Partial<Record<ProviderProtocol, string>>
+  api_key?: string
+  extra_headers?: Record<string, string> | null
+  models?: ProviderModelEntry[]
+  is_active?: boolean
+  version?: number
+}
+
+export interface ProviderTestIn {
+  protocol?: ProviderProtocol | null
+  model_id?: string | null
+}
+
+export interface ProviderTestOut {
+  ok: boolean
+  protocol: string
+  model_id: string
+  status_code: number | null
+  latency_ms: number
+  message: string
+}
+
+export interface ProviderBindingSummary {
+  id: string
+  provider_id: string
+  provider_slug: string | null
+  provider_display_name: string | null
+  provider_active: boolean
+  protocol: string
+  allowed_models: string[]
+  effective_models: string[]
+  is_active: boolean
+}
+
+export interface ProviderBindingOut extends ProviderBindingSummary {
+  relay_server_id: string
+  created_at: string
+  updated_at: string
+}
+
+export interface ProviderBindingIn {
+  provider_id: string
+  protocol?: string | null
+  allowed_models: string[]
+  is_active?: boolean
+}
+
+export interface ProviderBindingPatch {
+  protocol?: string | null
+  allowed_models?: string[]
+  is_active?: boolean
+}
+
 /** 运行时列表项：旧的手工部署字段（主机、端口、SSH/chroot、agent 令牌）后端已不再下发。 */
 export interface RelayOut {
   driver_health?: RuntimeHealthObservation | null
@@ -57,6 +150,10 @@ export interface RelayOut {
   id: string; name: string; relay_url: string
   model_provider: string; supported_models_mode: ModelsMode; supported_models: string[] | null
   effective_models: string[]; default_model: string | null
+  /** 管理员关闭后，该实例不暴露节点本地订阅模型（用于锁定纯外部模型节点）；旧版服务端缺省为 true。 */
+  allow_subscription_models?: boolean
+  /** 该实例绑定的外部模型供应商（不含密钥）；旧版服务端不返回。 */
+  provider_bindings?: ProviderBindingSummary[]
   team_id: string | null; team_name: string | null; visibility: Visibility
   description: string | null; is_active: boolean
   /** 在个人助理池里：只给个人助理用。 */

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { errorMessage, fieldErrorMap, isVersionConflict } from '@/utils/errors'
 import { fitEffort, supportedEfforts } from '@/utils/effort'
-import { selectableRelays } from '@/utils/models'
+import { relayUnavailable, selectableRelays } from '@/utils/models'
 import { useUnsavedChanges } from '@/composables/useUnsavedChanges'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { computed, nextTick, onMounted, provide, reactive, ref, watch } from 'vue'
@@ -63,7 +63,7 @@ const runtimeBackends = computed(() => relayList.value.filter(r => r.runtime_nod
 async function selectRuntime(id: string | null) {
   chosenRuntime.value = id
   const providers = relayList.value.filter(r => r.runtime_node_id === id)
-  const picked = providers.find(r => r.unavailable_reason === null && r.effective_models.length)
+  const picked = providers.find(r => !relayUnavailable(r) && r.effective_models.length)
   await selectRelay(picked?.id ?? null)
 }
 const catalogRows = ref<CatalogOut[]>([])
@@ -106,7 +106,10 @@ function fail(e: unknown): void {
 
 /** 选 relay：换成该 relay 的有效模型集；当前模型不在里面就落到 relay 的默认模型。 */
 async function selectRelay(id: string | null, keepModel = false): Promise<void> {
-  if (props.mode === 'create' && id && relayList.value.find(r => r.id === id)?.unavailable_reason !== null) return
+  if (props.mode === 'create' && id) {
+    const target = relayList.value.find(r => r.id === id)
+    if (target && relayUnavailable(target)) return
+  }
   form.relay_server_id = id
   const selected = relayList.value.find(r => r.id === id)
   if (!props.bot && selected?.workspace_root) {
