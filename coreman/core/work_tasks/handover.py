@@ -208,7 +208,10 @@ async def _pass_card(
     if ask.get("kind") == service.ACCEPT:
         # 派给别人做的那件：换个人做，照平常的转交。
         before_status = at.status
-        await service.assign(session, at, user, Assignee("human", person.id), note=note)
+        # 能管整件事就能换（上面核对过）：AI 员工派出去的那件，他多半不是它的发起人、代表人。
+        await service.assign(
+            session, at, user, Assignee("human", person.id), note=note, managed=True
+        )
     else:
         if ask.get("kind") == "approve" and at.assignee_bot_id is not None:
             # 他点了同意，这位员工就以他的身份做：他要用得了。
@@ -230,6 +233,8 @@ async def _pass_card(
             if at.assignee_bot_id is not None:
                 # 换了验收人：自动通过的日子从现在重新算。
                 at.ask = {**at.ask, **service.review_times(), "held": ""}
+            # 「先放着」是原来那位点的，不跟着换过来。
+            at.ask = {k: v for k, v in at.ask.items() if k != "parked"}
         if (at.waiting_on or {}).get("user_id"):
             at.waiting_on = {**(at.waiting_on or {}), "user_id": str(person.id)}
         human_event(
@@ -299,7 +304,8 @@ async def _take_over(
         )
         # 下面已经停了：卡上不再写「会一并取消」。
         ask = row.ask or {}
-        row.ask = {**ask, "why": service.why_of(ask).replace(service.LEFT_WHY, "")}
+        why = service.why_of(ask).replace(service.LEFT_WHY, "").replace(service.LEFT_ON, "")
+        row.ask = {**ask, "why": why}
 
 
 async def tell_holder(

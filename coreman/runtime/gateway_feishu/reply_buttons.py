@@ -34,6 +34,9 @@ from coreman.core.db.models import (
     OutboxItem,
     Task,
     TaskStream,
+    User,
+    UserIdentity,
+    WorkTask,
 )
 from coreman.core.feishu_cards.reply_buttons import (
     UsedRow,
@@ -117,6 +120,8 @@ Outcome = Literal[
     # 任务提问卡：已收下；这张卡已经认不出来（换成了新卡、记录对不上），点了不会生效。
     "work_task_answer",
     "card_stale",
+    # 交付结果卡上的「全部开工」：点的人管不了这件事。
+    "follow_denied",
     # 批量写操作结果卡上的「重试失败的 N 项」。
     "batch_retry",
 ]
@@ -294,6 +299,26 @@ async def _card_known(session: AsyncSession, bot_id: uuid.UUID, message: Inbound
     return bool(mid) and found is not None
 
 
+async def _follow_denied(session: AsyncSession, message: InboundMessage) -> bool:
+    """「全部开工」（见 aftercare.start_button）点的人管不了这件事；认不出的交给 worker。"""
+    from coreman.core.work_tasks import aftercare, service
+
+    action = message.card_action or {}
+    _, _, raw = str(action.get("task_id") or "").partition(":")
+    if message.kind != "card_action" or action.get("event_key") != aftercare.START_EVENT:
+        return False
+    row = await session.get(WorkTask, int(raw)) if raw.isdigit() else None
+    user = await session.scalar(
+        select(User)
+        .join(UserIdentity, UserIdentity.user_id == User.id)
+        .where(
+            UserIdentity.platform == "feishu",
+            UserIdentity.platform_user_id == str(message.sender.platform_user_id or ""),
+        )
+    )
+    return row is not None and user is not None and not service.can_manage(row, user)
+
+
 # 只有发起人能点的确认卡：按钮 value 的 task_id 是 `personal:<发起那条消息的任务>`；
 # 成员本机发起的写操作是 `personal:member-write:<待确认记录>`，发起人记在那条记录里。
 _INITIATOR_ONLY = frozenset(
@@ -460,6 +485,9 @@ async def admit(
     ):
         # 认不出的任务提问卡：worker 也会丢掉，不入队，提示他去任务页或最新的卡片上点。
         return "card_stale"
+    if await _follow_denied(session, message):
+        # 群里的结果卡谁都看得到：worker 不会做也不改卡，当场说清楚谁能点。
+        return "follow_denied"
     task = await enqueue_inbound(session, bot, message, lease_generation=lease_generation)
     if task is not None:
         # 入队成功：私聊、群里 @ 它的消息马上在原消息上打「处理中」表情，不等开流。

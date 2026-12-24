@@ -118,6 +118,17 @@ async def pause_note(session: AsyncSession, root: WorkTask) -> str:
     parts = ["不再派新活、不合并、不发布"]
     if doing:
         parts.append(f"正在做的 {doing} 件会把手上这一轮做完，做完不往下推")
+    batches = await session.scalar(
+        select(func.count())
+        .select_from(WorkTask)
+        .where(
+            WorkTask.root_id == root.id,
+            WorkTask.status == "waiting",
+            WorkTask.waiting_on["kind"].astext == "writes",
+        )
+    )
+    if batches:
+        parts.append("平台在测试系统里整批执行的写操作做完手上这一项就停")
     parts += [line for raw in shipping if (line := ship.unstoppable(raw, datetime.now(UTC)))]
     return "；".join(parts)
 

@@ -113,7 +113,7 @@ async def test_passing_the_review_starts_what_was_handed_to_agents(db_session):
     helper.enabled = True
     await _deliver(db_session, root, lead, _items(helper, "补重试测试", "整理文档"), review=alice)
     first, second = await _planned(db_session, root)
-    options = root.ask["options"]
+    options = service.options_of(root, root.ask)
     # 第一个是默认的主按钮。
     assert options[0] == AGAIN
     assert options[1:] == [
@@ -258,5 +258,6 @@ async def test_changing_the_reviewer_keeps_what_follows(db_session):
     bob = await _person(db_session, "bob")
     await _deliver(db_session, root, lead, _items(helper, "补重试测试"), review=alice)
     await service.update(db_session, root, alice, fields={"reviewer_user_id": bob.id})
-    assert root.ask["to_user_id"] == str(bob.id) and root.ask["options"][0] == AGAIN
+    assert root.ask["to_user_id"] == str(bob.id)
+    assert service.options_of(root, root.ask)[0] == AGAIN
     assert len(root.ask["follow"]) == 1

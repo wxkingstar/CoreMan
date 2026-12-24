@@ -514,7 +514,7 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
     return {
         "status": "pending_confirmation",
         "count": len(items),
-        "hint": HINT + WORK_NOTE if work else HINT,
+        "hint": HINT + confirm.work_hint(WORK_NOTE, meta) if work else HINT,
     }
 
 
@@ -1223,11 +1223,13 @@ async def checked(pctx: Context, state: InteractionState) -> tuple[Any, Any, dic
         # 没有人点过确认，执行前再看一遍：还是测试系统，任务也还在做。
         from coreman.core.systems_catalog import work_writes
 
+        if not proxy.test_direct(system, op):
+            raise Halt("系统不再是测试环境，或改成了写操作要人确认")
+        if why := await work_writes.moved_on(pctx.session, int(meta["origin_task_id"])):
+            raise Halt(why)
         origin = await pctx.session.get(Task, int(meta["origin_task_id"]), populate_existing=True)
-        if not proxy.test_direct(system, op) or not await work_writes.direct(
-            pctx.session, origin, pctx.member.user.id
-        ):
-            raise Halt("这一批已经不能不经确认直接执行（系统不再是测试环境，或任务已经暂停、结束）")
+        if not await work_writes.direct(pctx.session, origin, pctx.member.user.id):
+            raise Halt("现在以他的身份写这个系统要先由人确认")
     return system, loaded, op
 
 
@@ -1265,6 +1267,8 @@ async def run_chunk(
     Items after the first of the stretch wait the system's `batch_interval_ms` before they go
     out; when the stretch has no time left for the wait it ends with `MORE`, and `next_chunk`
     queues the next stretch that much later (the first item of a stretch waits in the queue)."""
+    from coreman.core.systems_catalog import work_writes
+
     session = pctx.session
     now = utcnow()
     # 上一段发出后没写回结果的：过了宽限仍没有结果才记为结果未知，不重发。还在宽限内的可能仍
@@ -1304,6 +1308,10 @@ async def run_chunk(
             return SUPERSEDED
         if state.state.get(STOP):
             return DONE
+        if meta.get("direct") and (
+            why := await work_writes.moved_on(session, int(meta["origin_task_id"]))
+        ):
+            raise Halt(why)
         trial = state.state.get("trial")
         if trial and await _handled(session, state.id) >= int(trial):
             return PAUSE_TRIAL
@@ -1953,6 +1961,16 @@ async def finish(
     await confirm.update_card(
         session, locked, body, dedupe_key=f"{meta.get('card_key')}:result:{round_}"
     )
+    if meta.get("direct"):
+        from coreman.core.systems_catalog import work_writes
+
+        quiet = await work_writes.left_off(
+            session,
+            locked,
+            _note_title(cipher, locked),
+            done=total - found["skipped"],
+            rest=found["skipped"],
+        )
     meta = {**meta, "finished_at": now.isoformat(), "quiet": quiet}
     meta.pop("paused", None)
     meta.pop("trial", None)
@@ -2008,6 +2026,11 @@ async def finish(
     return "\n".join(note)
 
 
+def _note_title(cipher: Cipher, state: InteractionState) -> str:
+    note = _sealed(cipher, state).get("note") or {}
+    return confirm._plain(note.get("title") or _title(state.state), 60)
+
+
 async def _note_direct(
     session: AsyncSession, cipher: Cipher, state: InteractionState, found: Counter[str]
 ) -> None:
@@ -2023,7 +2046,7 @@ async def _note_direct(
         session,
         int(meta["origin_task_id"]),
         system,
-        title=(_sealed(cipher, state).get("note") or {}).get("title") or _title(meta),
+        title=_note_title(cipher, state),
         target=f"整批 {meta['count']} 项：{tally(found)}",
         method=meta["method"],
         url=None,

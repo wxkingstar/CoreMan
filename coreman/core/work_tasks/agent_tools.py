@@ -303,7 +303,7 @@ Other rules:
 # 阶段名的长度上限：任务页上当小标题用。
 PHASE_MAX = 12
 
-# request_approval 和 proposal 都能带的清单（见 approval.WRITES_SCHEMA）。
+# request_approval 和 proposal 都能带的清单（见 approval.WRITES_SCHEMA），全文只写在前一个里。
 WRITES_HELP = (
     "要写业务系统的（会发确认卡的那种），把已经定好参数的写操作逐条写进 writes，卡上会列给他看："
     f"他点同意后 24 小时内照原样提交就直接执行，不用再点确认卡（最多 {approval.WRITES_MAX} 条，"
@@ -333,14 +333,14 @@ DESCRIPTIONS = {
         "同事会收到飞书卡片。之后调用 wait_for 等结果。"
         "派给同事时 proposal 和 human_only 必须二选一：他点头后 AI 员工就能做的写 proposal"
         "（bot_id 交给哪位员工，不能是你自己；action 做什么、impact 影响范围、verify 怎么核对、"
-        f"rollback 怎么回滚，每项 ≤{approval.FIELD_MAX} 字；ships_code 这一步会不会合并代码、"
-        "或把代码发布到测试以外的环境，会的不能这样派，用 ask_human 发合并卡、发布卡），"
+        f"rollback 怎么回滚，每项 ≤{approval.FIELD_MAX} 字；ships_code 照实写），"
         "卡上是「同意，交给 AI 做」"
         "「我自己做」「不同意」，他点同意后平台立刻以他的身份交给那位员工，结果交回你；"
         "bot_id 要选确实有工具和权限做这件事的员工。"
-        f"proposal 里{WRITES_HELP}"
+        "要写业务系统的同样逐条写进 proposal 的 writes，规则见 request_approval。"
         f"确实只能由人动手的写 {by_hand.HOW}。他的卡一直留着，做完点「已完成」就交回你，"
-        "也可能点「交给 AI 试试」或「不该我做」；要合并或发布代码的不派给人，只认合并卡、发布卡。"
+        "也可能点「交给 AI 试试」或「不该我做」；要合并代码、把代码发布到测试以外的环境的不能"
+        "派给人，用 ask_human 发合并卡、发布卡。"
         "你自己做之前要人批准的不用拆子任务，用 request_approval 或 ask_human；"
         "牵头的事里请人验收也不派任务，用 ask_human 发验收卡；"
         "要他定、要他回答的也不派任务，用 ask_human 问。"
@@ -497,7 +497,7 @@ DESCRIPTIONS = {
         "notice=只是让他知道、不用做什么（在群里 @ 他说一声）。"
         "to_id 用 find_assignees 查（ai 填 AI 员工 id，其余填同事 id）；"
         f"text 写要他做什么（≤{aftercare.TEXT_MAX} 字，不用写他的名字）；"
-        f"due_at 可选（带时区），不写默认 {aftercare.DEFAULT_DUE.days} 天后。"
+        f"due_at 可选（带时区），不写默认 {aftercare.DEFAULT_DUE.days} 天后（ai 从开工算起）。"
         "没有明确对象的不写（如「运营」「有空的同事」）；你自己现在就能做完的先做完再交付；"
         "要人点头后你还得接着做的事（例如同意合并）不写在这里："
         "先用 ask_human 问，等答复、办完再交付。"
@@ -1361,11 +1361,13 @@ async def create_task(
     tested = await _to_retest(session, row, args.get("verifies"), kind)
     await _check_room(session, tested or row, person=kind == "human")
     child = _child(tested or row, me, title=title, summary=summary, brief=brief)
+    lent = False
     if args.get("on_behalf_of"):
         root = await delivery.root_of(session, row)
-        approved = await delivery.approver(
-            session, root, args["on_behalf_of"]
-        ) or await by_hand.offered(session, root, args["on_behalf_of"])
+        approved = await by_hand.offered(session, root, args["on_behalf_of"])
+        if approved is None:
+            approved = await delivery.approver(session, root, args["on_behalf_of"])
+            lent = approved is not None
         if approved is None:
             raise Invalid(
                 "on_behalf_of 要是在这件事里用 ask_human 问过、而且回答了的同事，"
@@ -1462,6 +1464,19 @@ async def create_task(
         who = name_of(person)
     else:
         raise Invalid("assignee.type 只能是 bot 或 human")
+    if lent:
+        from coreman.core.systems_catalog.work_writes import LENT
+
+        created = await session.scalar(
+            select(WorkTaskEvent).where(
+                WorkTaskEvent.work_task_id == child.id, WorkTaskEvent.kind == "created"
+            )
+        )
+        if created is not None:
+            created.agent_detail = {
+                **created.agent_detail,
+                LENT: str(child.principal_user_id),
+            }
     add_event(
         session,
         row,
@@ -2855,7 +2870,7 @@ async def _readonly(
     """只读排查、只读定位：不出确认卡，以报告人的身份直接交回调度员去查，结论回群 @ 他。
 
     T-424：群里不同的人报问题，先只读定位也要需求负责人点确认，业务方被拉进不必要的确认。
-    改数据、改配置、发布这类写操作仍要确认（由交回的那一轮用 ask_human 问报告人）。
+    改数据、改配置仍要确认（由交回的那一轮用 ask_human 问报告人），合并、发布只认合并卡、发布卡。
     """
     turn = await session.get(Task, chat_task_id)
     pid = await feishu_user_id(session, reporter.id)
@@ -2870,7 +2885,8 @@ async def _readonly(
         f"讨论结论：{summary}\n打算怎么做：{plan}\n"
         "只查、只读定位：不改数据、不改配置、不发布。查清后用 update_task 写结论，"
         f"notify_user_id 填{who}（{reporter.id}），在群里 @ 他。"
-        f"查完要改数据、改配置或发布的，用 ask_human 问{who}确认后再做。"
+        f"查完要改数据、改配置的，用 ask_human 问{who}确认后再做；要改代码的照开发类的流程走，"
+        "合并、发布只用合并卡、发布卡，他确认了也不算。"
     )
     add_event(
         session,

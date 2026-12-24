@@ -156,7 +156,8 @@ async function submit(option: string): Promise<void> {
     pick(option)
     return
   }
-  if (option === 'done' && !(await confirmClose(props.running ?? [], t))) return
+  // 点了这件事就结束的：下面没结束的会一并取消，先让他看到是哪几件。
+  if ((props.ask.closes ?? ['done']).includes(option) && !(await confirmClose(props.running ?? [], t))) return
   busy.value = true
   try {
     const detail = await workTasks.answer(props.code, {

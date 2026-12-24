@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import escape_markdown
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskEvent
+from coreman.core.db.models import WORK_TASK_OPEN, Bot, OutboxItem, User, WorkTask, WorkTaskEvent
 from coreman.core.work_tasks import cards, progress, reach, ship_wait
 from coreman.core.work_tasks.due import _span
 from coreman.core.work_tasks.service import (
@@ -39,6 +39,7 @@ from coreman.core.work_tasks.service import (
     clip,
     dispatchers,
     held_since,
+    left_why,
     options_of,
     parent_open,
     question_of,
@@ -252,7 +253,7 @@ def _button(label: str, level: str, primary: bool) -> dict[str, Any]:
 
 def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[str, Any]:
     elements: list[dict[str, Any]] = []
-    parks = False
+    parks = reviews = False
     for number, item in enumerate(items[:ITEMS_MAX], 1):
         if elements:
             elements.append({"tag": "hr"})
@@ -266,14 +267,19 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
             lines.append(f"[发布的运行记录]({item.run_url})，确认之后平台自动接着发")
         done = finishable(item.row) is not None
         if done and item.below:
-            lines.append("<font color='grey'>点「已完成」，下面还没结束的子任务会一并取消</font>")
+            after = left_why(item.row, user.id).removeprefix("；")
+            lines.append(f"<font color='grey'>点「已完成」，{after}</font>")
+        asked = item.row.ask or {}
+        if asked.get("ship_warned"):
+            lines.append(f"<font color='grey'>{escape_markdown(asked['noted'])}</font>")
         elements.append({"tag": "markdown", "content": "\n".join(lines)})
         url = cards.task_url(base_url, item.row.code)
         buttons = [cards._open_button("去处理", url, not done)]
         if done:
             buttons.insert(0, _button("已完成", f"done:{item.row.id}", True))
         if parkable(item, user):
-            parks = True
+            reviews |= item.root.status == "review"
+            parks |= item.root.status != "review"
             buttons.append(_button("先放着", f"park:{item.row.id}", False))
         elements += cards._option_rows(buttons)
     notes = []
@@ -282,6 +288,10 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
         notes.append(f"还有 {len(items) - ITEMS_MAX} 件，[在任务页查看全部]({url})")
     if parks:
         notes.append("「先放着」会暂停整件事、不再提醒；要接着做，在进展卡或任务页上点「继续推进」")
+    if reviews:
+        notes.append(
+            "待验收的「先放着」：不再提醒，也不自动通过；看好了在任务页上点「通过」或「退回」"
+        )
     if not items:
         notes.append("现在没有在等你处理的事了")
     elements += [
@@ -305,10 +315,22 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
     if slot is None:
         return 0
     sent = 0
+    today = slot.date().isoformat()
+    # 今天谁发过都算：半小时里他处理掉几件、发卡的人换了，也不再发第二张。编号里仍带由谁发，
+    # 和旧版一样：正好在这半小时里发布或退回，两边都认得出对方发过的。
+    done = set(
+        await session.scalars(
+            select(func.split_part(OutboxItem.dedupe_key, ":", 3)).where(
+                OutboxItem.dedupe_key.like(f"waiting-digest:%:{today}")
+            )
+        )
+    )
     for (bot_id, user_id), items in (await collect(session, now)).items():
         bot = await session.get(Bot, bot_id)
         user = await session.get(User, user_id)
         pid = await feishu_user_id(session, user_id)
+        if str(user_id) in done:
+            continue
         if bot is None or not bot.enabled or user is None or user.status != "active" or not pid:
             continue
         # 牵头的调度员发不到他：换发得到的（见 reach）。
@@ -318,8 +340,7 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
             bot_id=bot.id,
             platform="feishu",
             kind="send",
-            # 不带由谁发：半小时里他处理掉几件、发卡的人换了，也不再发第二张。
-            dedupe_key=f"waiting-digest:{user_id}:{slot.date().isoformat()}",
+            dedupe_key=f"waiting-digest:{bot.id}:{user_id}:{today}",
             target={"user_id": pid},
             payload={
                 "card": card(items, user, base_url, now),

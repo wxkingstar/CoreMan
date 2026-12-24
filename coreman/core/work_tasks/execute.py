@@ -215,7 +215,10 @@ async def start(
     ):
         row.platform, row.chat_id = "feishu", chat_id
     if row.claimed_at is None:
+        from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
         row.claimed_at = now()
+        await aftercare.due_from_start(session, row)
     if wake and service.waiting_for_children(row):
         # 照旧等子任务：这一轮跑着时子任务有了结果，平台照常交回它（排在这一轮之后）。
         row.ask, row.closed_at = None, None

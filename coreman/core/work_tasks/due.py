@@ -34,7 +34,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import cards, reach, view
+from coreman.core.work_tasks import aftercare, cards, reach, view
 from coreman.core.work_tasks.service import (
     ACCEPT,
     add_event,
@@ -237,6 +237,12 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
     sent = 0
     for row in rows:
         assert row.due_at is not None
+        hold = await aftercare.not_yet(session, row) if _unstarted(row) else ""
+        if hold == "wait":
+            continue  # 开不开工在验收卡上一起定：不为它另催一次
+        if hold == "declined":
+            row.due_reminded_at = row.overdue_notified_at = now
+            continue
         if row.due_at <= now:
             row.overdue_notified_at = now
             await _remind(

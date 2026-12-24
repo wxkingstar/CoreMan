@@ -1365,7 +1365,7 @@ async def test_check_waits_for_the_named_reviewer(db_session):
     mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(bob.id)))
     assert root.code in set(mine)
     # 到期自动通过见 test_work_task_review_pass。
-    left = datetime.fromisoformat(root.ask["auto_pass_at"]) - datetime.now(UTC)
+    left = datetime.fromisoformat(root.ask[service.PASS_AT]) - datetime.now(UTC)
     assert timedelta(days=2) < left <= service.AUTO_PASS_AFTER
 
 

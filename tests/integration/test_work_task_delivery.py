@@ -7,7 +7,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import Task, WorkTask
+from coreman.core.db.models import Task, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import cards, delivery, flow, merge_review, patrol, service
 from tests.integration.test_work_task_group_create import BASE, _person
@@ -197,6 +197,17 @@ async def test_work_is_done_as_the_approver(db_session, monkeypatch: pytest.Monk
     )
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     assert child.principal_user_id == bob.id
+    # 他只答过问题：记下来，写测试系统时仍要他确认（见 systems_catalog.work_writes.direct）。
+    assert await _lent(db_session, child) == str(bob.id)
+
+
+async def _lent(db_session, child: WorkTask) -> str | None:
+    created = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == child.id, WorkTaskEvent.kind == "created"
+        )
+    )
+    return created.agent_detail.get("lent")
 
 
 async def test_wake_on_any_hands_back_the_first_result(db_session, monkeypatch: pytest.MonkeyPatch):

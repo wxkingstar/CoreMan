@@ -831,6 +831,9 @@ async def test_discussion_readonly_check_needs_no_confirmation(
     assert not queued.payload.get("work_silent")
     assert queued.payload["work_triggered_by"]["act_as"] == str(alice.id)
     assert "只读" in queued.payload["work_note"] and "banner" in queued.payload["work_note"]
+    # 报告人确认了也不能发布：那一步只认卡。
+    assert "改配置或发布的" not in queued.payload["work_note"]
+    assert "合并、发布只用合并卡、发布卡" in queued.payload["work_note"]
 
     from types import SimpleNamespace
 
@@ -859,8 +862,8 @@ async def test_an_answer_the_lead_was_not_waiting_for_still_goes_back(
         turn,
         "ask_human",
         {
-            "question": "合 master 吗？",
-            "options": ["合"],
+            "question": "按新口径吗？",
+            "options": ["按"],
             "context": "x",
             "must": "only_he",
             "to_user_id": str(alice.id),

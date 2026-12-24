@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 
 from coreman.core.chat import dispatch
 from coreman.core.db.models import RepoGate, WorkTask, WorkTaskRun
-from coreman.core.prompting.defaults import DEV_MODE_RULE
+from coreman.core.prompting.defaults import DEV_MODE_RULE, DEV_PREVIEW_RULE
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
@@ -439,6 +439,7 @@ async def test_direct_work_that_only_writes_the_question_is_told_to_send_the_car
     (queued,) = await _queued(db_session, root)
     assert queued.payload["work_trigger"] == patrol.KIND
     assert "ask_human" in queued.payload["work_note"]
+    assert "touches_money" in queued.payload["work_note"]
 
     again = await _started(db_session, root, lead)
     await _ends(db_session, root, lead, again, f"{root.code} 待确认：合并 PR #12 到默认分支")
@@ -579,6 +580,15 @@ async def test_stuck_without_choices_cannot_ask_to_ship(
         ("这个版本可以发了吗？", []),
         ("PR #12 在测试环境验过了", ["同意合并", "再等等"]),
         ("测试环境验过了", ["现在上线", "再等等"]),
+        # 要做什么写在上一句，逗号后面只剩「可以吗」。
+        ("要发布到正式环境，可以吗？", []),
+        ("准备合并 PR #12，行吗", ["行", "再等等"]),
+        ("现在上线，请确认", []),
+        ("把改动合并到主干，你同意吗？", []),
+        ("评审过了，直接合并，好不好？", []),
+        # 选项只写一个「发」「合」。
+        ("这个版本测完了", ["发", "先不发"]),
+        ("PR #12 评审过了", ["合", "先不合"]),
     ],
 )
 def test_questions_that_ask_to_ship(question: str, options: list[str]):
@@ -599,6 +609,12 @@ def test_questions_that_ask_to_ship(question: str, options: list[str]):
         ("要不要先把主干合并到你的分支再验？", ["要", "不要"]),
         ("这条通知可以发了吗？", ["发", "不发"]),
         ("请确认 PR #12 是否已经合并", []),
+        ("上线后发一条通知，可以吗？", []),
+        ("先部署到测试环境，可以吗？", []),
+        ("先不合并 PR #12，可以吗？", []),
+        ("PR #12 合并时间改到周四，可以吗？", []),
+        ("公告发布到线上，可以吗？", ["可以", "不行"]),
+        ("这条通知写好了", ["发", "先不发"]),
     ],
 )
 def test_questions_that_only_mention_it(question: str, options: list[str]):
@@ -718,6 +734,15 @@ async def test_an_owner_noted_by_hand_does_not_settle_what_was_wrong(dev: Dev): 
 
 def test_what_the_employees_are_told_matches():
     told = agent_tools.DESCRIPTIONS
+    # 派任务的说明里同一条规则只说一遍，清单怎么写只在 request_approval 里写全。
+    assert told["create_task"].count("把代码发布到测试以外的环境") == 1
+    assert agent_tools.WRITES_HELP in told["request_approval"]
+    assert agent_tools.WRITES_HELP not in told["create_task"]
+    assert "writes" in told["create_task"] and "ships_code" in told["create_task"]
+    # 开发环境预览：任务里能直接加的表和字段，不再叫人先走一遍测试环境发布。
+    preview = " ".join(DEV_PREVIEW_RULE.split())
+    assert "follow those rules" in preview and "the repository's own migration" in preview
+    assert "no schema changes)" not in preview
     assert "已经有没答的" in told["ask_human"] and "release_evidence" in told["ask_human"]
     assert "不能免" in told["record_stage"] and "打字" in told["record_stage"]
     for text in (dispatch.LEAD_POLICY, dispatch.DISCUSSION_NOTE):

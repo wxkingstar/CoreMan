@@ -62,6 +62,7 @@ from coreman.core.work_tasks.service import (
     other_label,
     owner_of,
     question_of,
+    takes_words,
     why_of,
 )
 
@@ -411,7 +412,11 @@ def ask_elements(
         if o["key"] in NEEDS_ASSIGNEE and base_url
     ]
     texted = [o for o in options if o["key"] in NEEDS_TEXT]
-    if not texted and not ask.get("other"):
+    words = takes_words(row, ask)
+    # 派给他做的事：输入框里写什么都行，点哪个按钮就按哪个用。「提问」和它们排在一起，不放在输入框
+    # 旁边：写了结果的人会顺手点旁边那个。
+    doing = ask.get("kind") == ACCEPT and not ask.get("proposal") and not bot_subtask(row)
+    if not texted and not words and not doing:
         buttons = [
             _button(row, ask["id"], option["key"], option["label"], i == 0, allowed, on)
             for i, option in enumerate(options)
@@ -437,6 +442,9 @@ def ask_elements(
     hint = f"{reasons}理由，或其他意见" if texted else "其他意见"
     if ask.get("kind") == ACCEPT and not ask.get("proposal"):
         hint = "结果说明（可以不写）" + (f"，或{reasons}的理由" if texted else "")
+        if doing and words:
+            hint = f"结果说明、要问的，或{reasons}的理由"
+            choices.append(submit(OTHER, "提问", False))
     if ask.get("acceptance") is not None:
         hint = "哪里不对"
     if ask.get("kind") in OWNER_KINDS:
@@ -452,7 +460,7 @@ def ask_elements(
             body += _option_rows([submit(OTHER, "只回一句话", False)])
         elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
         return elements
-    if ask.get("other"):
+    if words and not doing:
         label = {"其他": "提交", "有话要问": "提问"}.get(other_label(row, ask), "有问题")
         body.append(_side_by_side([entry, submit(OTHER, label, False)], weights=[3, 1]))
     elif ask.get("kind") in OWNER_KINDS:

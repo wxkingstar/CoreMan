@@ -473,7 +473,7 @@ async def test_reassigning_the_whole_task_drops_the_plan_for_one_step(db_session
     lead, alice, row, turn = await _asked(db_session)
     bob = await _person(db_session, lead, "bob", "ou_b")
     ask = service.ask_accept(row, bob.id, "alice")
-    assert "proposal" not in ask and [o["key"] for o in ask["options"]] == ["done", "decline"]
+    assert "proposal" not in ask and "done" in [o["key"] for o in service.options_of(row, ask)]
 
 
 async def test_the_question_never_loses_who_acts_and_as_whom(db_session):
