@@ -34,7 +34,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import execute, service, view, wakeups
+from coreman.core.work_tasks import execute, service, view, waits, wakeups
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
@@ -75,6 +75,8 @@ class Verdict:
     stalled: bool = False
     # 这次说的是哪几张没人点的批准卡：记下来，同一张不再叫第二次。
     asks: tuple[str, ...] = ()
+    # 到了它定的叫醒时间：叫成了，这个时间就不再等。
+    on_time: bool = False
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:
@@ -211,6 +213,7 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             f"{WAKE_HEAD}（{wake_at.isoformat()}）。看一下现在的情况，接着推："
             "该派的派、该问的问；还要等就再 wait_for（可以再写 wake_at）。",
             stalled=True,
+            on_time=True,
         )
     if row.status == "waiting" and waiting.get("kind") in ("task", "human"):
         unclicked = await _unclicked(session, row, now)
@@ -405,7 +408,8 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
     code = row.code
     try:
         async with session.begin_nested():
-            row.waiting_on = None
+            if verdict.on_time:
+                waits.drop(row, wake_at=True)
             await execute.start(
                 session,
                 row,

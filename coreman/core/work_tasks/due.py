@@ -354,8 +354,8 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
     sent = 0
     for row in rows:
         ask = row.ask or {}
-        if not ask.get("id"):
-            continue  # JSON 的 null：没有待答的问题
+        if not ask.get("id") or progress.is_paused(row):
+            continue  # JSON 的 null：没有待答的问题；暂停中答了也不生效，不催
         root = await session.get(WorkTask, row.root_id) if row.root_id else None
         if root is not None and (root.status not in WORK_TASK_OPEN or progress.is_paused(root)):
             continue  # 整件事暂停或已结束：问题不用再答，不催

@@ -2,7 +2,8 @@
 
 暂停：停掉执行员工正在跑的那一轮，任务停在「已暂停」，巡检、子任务交回和 GitHub 事件都不再
 叫醒它；
-继续推进：排一轮让执行员工接着做，暂停期间 GitHub 上的动静一起交给它。
+继续推进：排一轮让执行员工接着做，暂停期间 GitHub 上的动静一起交给它；暂停前在等的 CI、
+没答的卡都还有效。
 调用方（`card_actions`）已核对卡片确实是我们发到这个群的。
 """
 
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import Bot, InboundEvent, Task, User, WorkTask, WorkTaskMessage
-from coreman.core.work_tasks import execute, github_hooks, progress, service, sources
+from coreman.core.work_tasks import execute, github_hooks, progress, service, sources, waits
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.work_task_cards import clicker
@@ -84,8 +85,8 @@ async def pause(session: AsyncSession, row: WorkTask, user: User, *, reason: str
     await background_runs.close_for_session(
         session, row.assignee_bot_id, work_session_key(row.code), "user"
     )
+    row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": f"{name_of(user)}暂停了"})
     row.status = "waiting"
-    row.waiting_on = {"kind": "paused", "human_text": f"{name_of(user)}暂停了"}
     add_event(
         session,
         row,
@@ -133,7 +134,6 @@ async def handle(
         worker = await session.get(Bot, row.assignee_bot_id)
         if worker is None:
             return "ignored"
-        row.waiting_on = None
         add_event(
             session,
             row,
@@ -158,6 +158,7 @@ async def handle(
             await progress.refresh(session, row, base_url=ctx.public_base_url)
             return "work_task_resumed"
         before = row.delivery
+        failed = waits.keep(row, {"kind": "paused", "human_text": "没能继续，请再点一次"})
         note = f"{name_of(user)}在进展卡上点了「继续推进」：看一下各件事的状态，接着往下推。"
         note += github_hooks.take_wakes(row)
         try:
@@ -172,8 +173,7 @@ async def handle(
                     silent=row.requester_bot_id is not None or progress.group_root(row),
                 )
         except WorkTaskError:
-            row.waiting_on = {"kind": "paused", "human_text": "没能继续，请再点一次"}
-            row.delivery = before
+            row.waiting_on, row.delivery = failed, before
             return "work_task_resume_failed"
         result = "work_task_resumed"
     await progress.refresh(session, row, base_url=ctx.public_base_url)

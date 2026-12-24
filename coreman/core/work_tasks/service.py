@@ -1281,9 +1281,12 @@ def waiting_for_children(row: WorkTask) -> bool:
 
 
 def wakeable(row: WorkTask, user: User) -> bool:
-    """人补了话或叫开工时能不能交回 AI 员工：停下等人的谁都能叫；在等子任务的，
+    """人补了话或叫开工时能不能交回 AI 员工：停下等人的谁都能叫；在等子任务、等 CI 的，
     只有能管这件事的人能叫（交回后等不等由它决定）。"""
-    return restartable(row) or (waiting_for_children(row) and can_manage(row, user))
+    waiting = waiting_for_children(row) or (
+        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "ci"
+    )
+    return restartable(row) or (waiting and can_manage(row, user))
 
 
 def needs_drive(row: WorkTask) -> bool:
