@@ -256,10 +256,12 @@ async def check_acceptance(
                 f"还有验收卡没答：{rest}。都通过了再问合并；不用他看了的，先用 cancel_task 取消那张"
             )
             continue
-        if not light and not decides:
-            if wrong := await delivery.disputed(session, top, str(merge["pr_url"])):
+        if not light and (wrong := await delivery.disputed(session, top, str(merge["pr_url"]))):
+            if not decides:
                 reasons.append(wrong)
                 continue
+            # 他点之前要看得到；名单里别的人也能点这张卡，不归他们定（见 `ship.unready`）。
+            merge["disputed"] = await delivery.complaints(session, top, str(merge["pr_url"]))
         changed = "" if light else await delivery.carry_acceptance(session, top, merge)
         gap = delivery.acceptance_gap(top, person.id, str(merge["pr_url"]), head, light)
         if not light and (why := delivery.waived(top, str(merge["pr_url"]), head)):
@@ -428,7 +430,8 @@ def _more(release: dict[str, Any]) -> str:
             + (
                 "他点同意后发布时一起执行"
                 if release.get("migrate")
-                else f"平台发布时不会执行：先派人在 {release['env']} 执行好，再请他点"
+                else f"平台发布时不会执行：先派人在 {release['env']} 执行好"
+                "（标题和说明只写执行表结构改动这一步），再请他点"
             )
         )
     if broken := release.get("broken"):

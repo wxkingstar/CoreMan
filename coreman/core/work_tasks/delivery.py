@@ -249,15 +249,20 @@ def _missing(root: WorkTask, pr_url: str, head: str) -> str:
     )
 
 
-async def disputed(
-    session: AsyncSession, root: WorkTask, pr_url: str, *, since: datetime | None = None
-) -> str:
-    """有人在验收卡上说这个 PR 有问题，之后他没有复验通过，负责人也没有通过：写明是谁、怎么办，没有
-    是空。每个人只看他最近答的那张；别人通过了不算他也通过。`since`：只看这之后答的。"""
-    key, first = merge_review.pr_key(pr_url), _first_pr(root)
+def settlers(root: WorkTask) -> set[str]:
+    """别人说有问题的，由谁拿主意：需求负责人、技术负责人。"""
     settle = {*gate.requirement_owners(root), _owner(root, "tech")} - {""}
     # 群里调度出来、没有负责人的事：发起人、代表人就是拿主意的人。
-    settle = settle or {str(root.requester_user_id), str(root.principal_user_id)}
+    return settle or {str(root.requester_user_id), str(root.principal_user_id)}
+
+
+async def complaints(
+    session: AsyncSession, root: WorkTask, pr_url: str, *, since: datetime | None = None
+) -> str:
+    """有人在验收卡上说这个 PR 有问题，之后他没有复验通过，负责人也没有通过：谁在哪里说了什么，没有
+    是空。每个人只看他最近答的那张；别人通过了不算他也通过。`since`：只看这之后答的。"""
+    key, first = merge_review.pr_key(pr_url), _first_pr(root)
+    settle = settlers(root)
     passes = [entry for entry, _ in _passes(root, pr_url)]
     seen: set[uuid.UUID | None] = set()
     wrong = []
@@ -279,8 +284,16 @@ async def disputed(
             continue
         who = name_of(await session.get(User, card.user_id))
         wrong.append(f"{who}在 {card.code} 里写的「{clip(card.text, NOTE_MAX)}」")
+    return "；".join(wrong)
+
+
+async def disputed(
+    session: AsyncSession, root: WorkTask, pr_url: str, *, since: datetime | None = None
+) -> str:
+    """有人说这个 PR 有问题、还没了结（见 `complaints`）：写给员工看，是谁说的、怎么办。"""
+    wrong = await complaints(session, root, pr_url, since=since)
     return (
-        f"验收时说有问题、还没有复验通过的：{'；'.join(wrong)}。改好了再发一张验收卡请他复验"
+        f"验收时说有问题、还没有复验通过的：{wrong}。改好了再发一张验收卡请他复验"
         "（他后来在群里说过现在可以了的，用 record_stage 记 accepted：approver_id 填他、"
         "note 附原话）；"
         "他没回、说的不是这个 PR、不归这次改的（另开 PR 做），都不能自己记免验收：用 ask_human 带 "

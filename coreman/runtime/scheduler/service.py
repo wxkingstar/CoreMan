@@ -503,7 +503,10 @@ class SchedulerService(Service):
                         try:
                             async with self._factory() as session:
                                 nudged += await github_hooks.tick(
-                                    session, now, github_hooks.config()
+                                    session,
+                                    now,
+                                    github_hooks.config(),
+                                    base_url=get_settings().public_base_url,
                                 )
                                 await session.commit()
                         except Exception as exc:  # noqa: BLE001

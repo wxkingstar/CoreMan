@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
@@ -23,7 +23,18 @@ from coreman.core.bus import tasks as bus
 from coreman.core.chat import background_runs
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask
-from coreman.core.work_tasks import cards, cascade, flow, gate, progress, service, view
+from coreman.core.work_tasks import (
+    cards,
+    cascade,
+    delivery,
+    flow,
+    gate,
+    progress,
+    reach,
+    service,
+    ship,
+    view,
+)
 from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, human_event, name_of
 
 CARD = "card"
@@ -84,6 +95,26 @@ def _ships(ask: dict[str, Any]) -> bool:
     return bool(ask.get("merge") or ask.get("release"))
 
 
+async def lock_below(session: AsyncSession, code: str) -> None:
+    """换卡、停掉下面的都会改子任务：先锁它们、再锁这件事（调用方接着锁），和点卡、子任务收尾一样
+    由下往上，正好有人在点同一张卡时不会互相等死。"""
+    top = await session.scalar(select(WorkTask.id).where(WorkTask.code == code))
+    if top is None:
+        return
+    # 子任务的 id 总比上级大。
+    root = select(func.coalesce(WorkTask.root_id, WorkTask.id)).where(WorkTask.id == top)
+    await session.execute(
+        select(WorkTask.id)
+        .where(
+            WorkTask.root_id == root.scalar_subquery(),
+            WorkTask.id > top,
+            WorkTask.status.in_(WORK_TASK_OPEN),
+        )
+        .order_by(WorkTask.id.desc())
+        .with_for_update()
+    )
+
+
 async def hand_over(
     session: AsyncSession,
     row: WorkTask,
@@ -97,8 +128,8 @@ async def hand_over(
     card: str = "",
     base_url: str = "",
 ) -> None:
-    """任务页、命令行上的「指派 / 转交」。调用方在外面收尾 `row`；换的是下面子任务的卡时，
-    那一件在这里收尾。
+    """任务页、命令行上的「指派 / 转交」。调用方先 `lock_below` 再锁 `row`，在外面收尾 `row`；
+    换的是下面子任务的卡时，那一件在这里收尾。
 
     `mode`：不给时，有待答的卡就只换点卡的人，没有就是整件事。`children`：整件事由他负责时，
     没结束的子任务停掉（stop）还是继续（keep）。`card`：有几张卡在等人时换哪张（任务编号）。
@@ -169,6 +200,11 @@ async def _pass_card(
             "合并卡、发布卡只能换给放行名单里的人"
             + (f"：{'、'.join(names)}" if names else "；这张卡没有登记放行名单，不能换人"),
         )
+    if ask.get("merge") and (
+        why := await ship.unready(session, await delivery.root_of(session, at), person.id, ask)
+    ):
+        # 问的是需求负责人时，他点同意同时算验收；换成别人就不算了，那个人点不了。
+        raise WorkTaskError(422, f"不能换成{name_of(person)}：他点了也还不能合并，{why}")
     if ask.get("kind") == service.ACCEPT:
         # 派给别人做的那件：换个人做，照平常的转交。
         before_status = at.status
@@ -270,17 +306,19 @@ async def tell_holder(
     session: AsyncSession, parent: WorkTask, child: WorkTask, base_url: str
 ) -> None:
     """整件事已经由人负责、还在继续的子任务有了结果：私聊告诉他，能交回 AI 员工的
-    带「交给 AI 接着做」。他自己答的、自己做完的不用再告诉他。"""
+    带「交给 AI 接着做」。他自己答的、自己做完的不用再告诉他；他点了同意、平台去合并发布的，
+    做没做成他不知道，照样告诉他。"""
     if (
         not base_url
         or parent.assignee_user_id is None
-        or parent.assignee_user_id == child.assignee_user_id
         or parent.status not in service.HELD
         # 合并问题下面的复测：结论由平台接着用，不用告诉放行人每一步。
         or progress.shipping(parent)
     ):
         return
-    bot = await cards.sender(session, parent)
+    if parent.assignee_user_id == child.assignee_user_id and not await ship.ended(session, child):
+        return
+    bot = await cards.sender(session, parent, to=parent.assignee_user_id)
     pid = await feishu_user_id(session, parent.assignee_user_id)
     if bot is None or not pid:
         return
@@ -296,5 +334,32 @@ async def tell_holder(
         kind="send",
         dedupe_key=f"work-task:{parent.id}:child:{child.id}:{child.status}:{mark.isoformat()}",
         target={"user_id": pid},
-        payload={"card": cards.child_card(parent, child, said, base_url)},
+        payload={
+            "card": cards.child_card(parent, child, said, base_url),
+            **reach.mark([parent], parent.assignee_user_id),
+        },
+    )
+
+
+async def tell_news(
+    session: AsyncSession, row: WorkTask, said: str, key: str, base_url: str
+) -> None:
+    """由人负责的事上出了要有人处理的情况，没有 AI 员工可叫：私聊告诉他。同一个 `key` 只说一次。"""
+    if not base_url or row.assignee_bot_id is not None or row.assignee_user_id is None:
+        return
+    bot = await cards.sender(session, row, to=row.assignee_user_id)
+    pid = await feishu_user_id(session, row.assignee_user_id)
+    if bot is None or not pid:
+        return
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{row.id}:news:{key}",
+        target={"user_id": pid},
+        payload={
+            "card": cards.result_card(row, said, base_url),
+            **reach.mark([row], row.assignee_user_id),
+        },
     )

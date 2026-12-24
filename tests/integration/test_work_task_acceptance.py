@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import OutboxItem, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
@@ -454,6 +455,28 @@ async def test_only_the_lead_of_a_development_task_sends_it(db_session, dev: Dev
     task = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     refused = await _use(db_session, task, dev.staff[0], dev.turn, "ask_human", CARD)
     assert refused["error"] and "写进结果交回" in refused["message"]
+
+
+async def test_it_still_works_after_the_task_goes_to_another_employee(db_session, dev: Dev):
+    """牵头的开发任务转交给普通员工：平台照样要他先请人验收，验收卡就由他发，不算问人的次数。"""
+    dev.row.assignee_bot_id = dev.staff[0].id
+    await db_session.commit()
+    assert not is_lead(dev.row)
+
+    async def use(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        made = await _use(db_session, dev.row, dev.staff[0], dev.turn, name, args)
+        await db_session.commit()
+        return made
+
+    dev.use = use  # type: ignore[method-assign]
+    refused = await dev.merge()
+    assert refused["error"] and "acceptance=true" in refused["message"]
+    for _ in range(agent_tools.MAX_ASKS_PER_CHAIN + 1):
+        made = await use("ask_human", CARD)
+        assert made.get("code"), made
+        question = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+        await dev.click(question, dev.alice)
+    assert dev.accepted() and (await dev.merge()).get("code")
 
 
 async def test_other_kinds_of_tasks_ask_as_usual(db_session):

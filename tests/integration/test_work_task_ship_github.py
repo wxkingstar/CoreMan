@@ -50,6 +50,7 @@ from tests.fakes.github import HEAD, MERGED, RUN_URL, TAG, GitHub
 from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_patrol import _use
+from tests.integration.test_work_task_reach import BLIND, _dispatcher
 from tests.integration.test_work_task_ship import (
     CONFIG,
     MERGE_CARD,
@@ -415,6 +416,44 @@ async def test_missing_token_is_asked_for_and_the_work_goes_on(
     await case.tick(15)
     assert case.github.pr["merged"] and question.waiting_on["steps"][0]["do"] != "merge"
     assert len(list(await db_session.scalars(select(CredentialRequest)))) == 1
+
+
+@pytest.mark.parametrize("reachable", ["by another", "", "network"])
+async def test_the_token_form_that_never_arrived_is_sent_by_someone_else(
+    db_session, monkeypatch: pytest.MonkeyPatch, reachable: str
+):
+    """发表单的员工对他不可见：换发得到他的再发一份，填了接着合并；谁都发不到就马上交回，写明让他
+    自己去存，不写着「表单已私信」等上三天。"""
+    case = await _case(db_session, monkeypatch, [SAND], token=None)
+    other = await _dispatcher(db_session, "小通") if reachable else None
+    await db_session.commit()
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    first = await db_session.scalar(select(CredentialRequest))
+    form = await db_session.get(OutboxItem, first.request_outbox_id)
+    form.status, form.last_error = "failed", BLIND if reachable != "network" else "timeout"
+    await db_session.commit()
+    await case.tick(15)
+    await db_session.refresh(first)
+    assert first.status == "expired"
+    if reachable != "by another":
+        assert question.status == "done" and "没法私信他" in question.summary
+        assert github_person.KEY in await case.note()
+        return
+    again = await db_session.scalar(
+        select(CredentialRequest).where(CredentialRequest.status == "open")
+    )
+    assert again.bot_id == other.id and question.waiting_on["asked"] == 1
+    await credentials.submit(
+        db_session,
+        CIPHER,
+        again.id,
+        actor_id=case.bob.id,
+        values={github_person.KEY: "tok-bob"},
+    )
+    await db_session.commit()
+    await case.tick(15)
+    assert case.github.pr["merged"]
 
 
 async def test_token_never_filled_is_handed_back(db_session, monkeypatch: pytest.MonkeyPatch):

@@ -434,11 +434,29 @@ def asks_ship(question: str, options: list[str]) -> bool:
 
 # 说的是要谁在别处动手，不是问要不要合、要不要发。
 _ELSEWHERE = re.compile(r"GitHub(?!\.com)|权限|分支保护|保护规则|管理员|门禁|审批系统", re.I)
+# 写的是缺什么：没有测试环境、没有评审报告。
+_MISSING = re.compile(r"缺|没有(?!问题|意见|异议)|没(?:登记|配|建|出|写)|拿不到|看不到|打不开")
+# 因此问不了、点不了头的那半句：只是说后果，不是在问要不要合。
+_BLOCKED = re.compile(
+    r"(?:没法|没办法|无法|(?<!能)不能|没人能|不敢)(?:(?!但|不过|所以|请(?!人)).){0,12}?"
+    r"(?:同意|确认|批准|点头|判断|决定|问|请人)"
+)
+# 另外又请人点头的，照样是在问。
+_NOD_PLEASE = re.compile(r"(?:请|麻烦|等|要)[^，。；\n]{0,12}(?:同意|确认|批准|点头|拍板|定一?下)")
+
+
+def _why_blocked(text: str) -> str:
+    """说缺什么的话里，去掉「没法同意合并」「还不能问能否合并」这样只说后果的半句。"""
+    if not _MISSING.search(text):
+        return text
+    parts = re.findall(r"[^，。；,;!！?？\n]+[，。；,;!！?？\n]*", text)
+    rest = "".join(part for part in parts if not _BLOCKED.search(part))
+    return text if _NOD_PLEASE.search(rest) else rest
 
 
 def stuck_on_ship(*texts: str) -> bool:
     """「卡住了」写的其实是在等人点头合并或发布代码：那张卡只有「已完成」，点了不算同意。"""
-    return any(asks_ship(text, []) and not _ELSEWHERE.search(text) for text in texts)
+    return any(asks_ship(_why_blocked(text), []) and not _ELSEWHERE.search(text) for text in texts)
 
 
 def says_ship(text: str) -> bool:

@@ -161,7 +161,7 @@ async def _not_agreed(
     session: AsyncSession, root: WorkTask, repo: str, env: str, number: int
 ) -> str:
     """这件任务里放行人还没同意这个 PR 上线（发到 `env`）：写明他同意到哪一步；同意过了返回空。
-    只看最近一次；点了同意、后来那张卡取消了的不算。"""
+    只看最近一次；点了同意、后来那张卡取消了，或再问的那张没人点就收掉了的不算。"""
     from coreman.core.work_tasks import retest, ship  # ship 引用本模块
 
     key, merged = f"{repo}#{number}", _merged_at(root, f"{repo}#{number}")
@@ -191,7 +191,14 @@ async def _not_agreed(
                     upto = upto or f"只同意了发到 {card.get('env')}，没同意上线"
                 continue
             if agreed and status != "cancelled" and "replaces" not in card:
-                if not await ship.void(session, event, own=True):
+
+                def same(other: dict[str, Any]) -> bool:
+                    late = other.get("last") or other.get("env") == env
+                    return ship.repo_of(other) == repo and bool(late)
+
+                if not await ship.void(session, event, own=True) and not await ship.withdrawn(
+                    session, root, event, "release", same
+                ):
                     if card.get("verify") and not await retest.cleared(session, event):
                         return "合并了，还没在测试环境复测通过"
                     return ""

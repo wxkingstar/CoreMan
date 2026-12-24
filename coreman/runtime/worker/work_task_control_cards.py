@@ -114,7 +114,10 @@ async def handle(
     user = await clicker(session, inbound)
     if row is None or user is None or row.chat_id != inbound.chat_id:
         return "ignored"
-    if not service.can_manage(row, user) or row.assignee_bot_id is None:
+    held = row.assignee_bot_id is None
+    if not service.can_manage(row, user) or (
+        held and not (verb == "resume" and progress.is_paused(row))
+    ):
         return "not_allowed"
     if row.status not in ("todo", "in_progress", "waiting"):
         return "expired"
@@ -130,11 +133,14 @@ async def handle(
     else:
         if not progress.is_paused(row):
             return "expired"
-        worker = await session.get(Bot, row.assignee_bot_id)
-        if worker is None:
+        worker = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
+        if worker is None and not held:
             return "ignored"
         try:
-            await control.resume(session, row, user, worker, where="进展卡")
+            if worker is None:
+                control.resume_held(session, row, user)
+            else:
+                await control.resume(session, row, user, worker, where="进展卡")
         except WorkTaskError as exc:
             row.waiting_on = {
                 "kind": "paused",

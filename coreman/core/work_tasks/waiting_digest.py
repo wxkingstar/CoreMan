@@ -323,7 +323,7 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
             target={"user_id": pid},
             payload={
                 "card": card(items, user, base_url, now),
-                **reach.mark([item.row for item in items[:ITEMS_MAX]], user_id),
+                **reach.mark([item.row for item in items[:ITEMS_MAX]], user_id, remind=True),
             },
         )
         sent += 1 if made is not None else 0

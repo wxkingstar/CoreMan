@@ -574,6 +574,7 @@ async def assign_work_task(
         )
         return await execute.start_now(session, row, user) if body.start else ""
 
+    await handover.lock_below(session, code)
     return await _act(request, session, user, code, op)
 
 

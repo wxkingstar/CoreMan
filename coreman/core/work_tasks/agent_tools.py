@@ -405,7 +405,8 @@ DESCRIPTIONS = {
         + "、".join(f"{key}={meaning}" for key, meaning in MUST.items())
         + "。都不是的先按你推荐的做，放进 settled。"
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
-        "牵头开发类任务请人验收用 acceptance=true：question 写验收什么，context 写要他看什么、"
+        "开发类任务（你牵头的，或直接派给你的）请人验收用 acceptance=true："
+        "question 写验收什么，context 写要他看什么、"
         "每条配链接（卡上整段展开），选项由平台定（「验收通过」，不通过的他写哪里不对）；"
         "to_user_id 不填时问需求负责人，谁报的问题就填谁；prs 写这张卡请他验的是哪几个 PR"
         "（链接，先用 record_stage 记过 pr_open），只开着一个时可以不写。他点通过平台自动记"
@@ -413,7 +414,8 @@ DESCRIPTIONS = {
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
-        "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
+        "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么"
+        "（只写缺什么、要谁补上）。"
         f"问合并每个 PR 都必须写 touches_money：{merge_review.MONEY_HOW}"
         "开发类的 PR 要先过了需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
@@ -1492,7 +1494,7 @@ async def _to_retest(session: AsyncSession, row: WorkTask, code: Any, kind: Any)
 
 
 async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
-    """这条任务链问过人几次。合并卡、发布卡不算；牵头的事里必经的流程、只是发给他看的也不算
+    """这条任务链问过人几次。合并卡、发布卡、验收卡不算；牵头的事里方案、只是发给他看的也不算
     （见 UNCOUNTED）。"""
     query = (
         select(func.count())
@@ -1510,7 +1512,7 @@ async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
         or_(
             *(
                 WorkTaskEvent.agent_detail.has_key(key)
-                for key in (UNCOUNTED if lead else ("merge", "release"))
+                for key in (UNCOUNTED if lead else ("merge", "release", "acceptance"))
             )
         ),
     )
@@ -1634,7 +1636,7 @@ def _settled(raw: Any, start: int) -> list[dict[str, Any]]:
 def _check_acceptance(args: dict[str, Any], *, allowed: bool) -> None:
     if not allowed:
         raise Invalid(
-            "acceptance 只有牵头开发类任务的调度员能用：子任务里要人验收的，把要看什么、"
+            "acceptance 只用在开发类任务的顶层任务上：子任务里要人验收的，把要看什么、"
             "测试环境链接写进结果交回；别的事照常用 question、options 问"
         )
     if used := [key for key in NOT_WITH_ACCEPTANCE if args.get(key)]:
@@ -1674,7 +1676,8 @@ async def ask_human(
     leading = lead and row.id == root
     accepting = args.get("acceptance") is True
     if accepting:
-        _check_acceptance(args, allowed=leading and row.goal_kind == "development")
+        # 牵头的事转交给别的员工后，还是由他请人验收、问合并（见 `repo_card.check_acceptance`）。
+        _check_acceptance(args, allowed=row.id == root and row.goal_kind == "development")
     elif args.get("prs"):
         raise Invalid("prs 只和 acceptance=true 一起用；问合并写 pr_url，其余的写在 more 里")
     try:
@@ -1746,15 +1749,15 @@ async def ask_human(
             raise Invalid("to_user_id 对应的同事不存在或未启用")
         person = named
     limit = MAX_ASKS_PER_LEAD_CHAIN if lead else MAX_ASKS_PER_CHAIN
-    # 合并、发布只能这样问，谁牵头都不算次数。
-    uncounted = card is not None or (lead and (accepting or notice))
+    # 合并、发布、开发类的验收只能这样问，谁牵头都不算次数。
+    uncounted = card is not None or accepting or (lead and notice)
     if not uncounted and await _asked(session, root, lead=lead) >= limit:
         raise AskLimit(
             f"这件事已经问过人 {limit} 次"
             + (
                 "（合并、发布、验收、讨论结论和只填 settled 的不算）"
                 if lead
-                else "（合并、发布的不算）"
+                else "（合并、发布、验收的不算）"
             )
             + "，不能再问了。不要停下："
             + (
@@ -2215,6 +2218,13 @@ async def submit_result(
                 "不再需要的用 cancel_task 取消（reason 写原因），还要的 wait_for 等它有结果，"
                 "都结束了再交付"
             )
+    if not batch and (ships := await ship.unsettled(session, row)):
+        # 交付会把下面没结束的一起取消：点过同意的合并、发布就没人做了。直接派给员工的也一样。
+        raise Invalid(
+            f"合并卡、发布卡还没有结果（{'、'.join(ships)}）：现在交付会把它们一起取消。"
+            "调用 wait_for 结束这一轮，点了同意平台做完会交回你，有结果再交付；"
+            "没人点、也不要了的用 cancel_task 取消"
+        )
     if args.get("aftercare") and row.parent_id is not None:
         raise Invalid("子任务交付时不写 aftercare：还要别人做的事写进结果，交回上级安排")
     try:
@@ -2325,6 +2335,13 @@ async def wait_for(
     pending = [c for c in children if not settled(c)]
     wake_at = _wake_at(row, (args or {}).get("wake_at"))
     if not pending and wake_at is None:
+        if row.status == "waiting" and (row.waiting_on or {}).get("kind") == "queue":
+            # 等的这一轮里就有结果了（他点了、平台做完了）：已经另排了一轮交回。
+            return {
+                "ok": True,
+                "next": "要等的已经有结果，平台另排了一轮带着结果交回你：直接结束这一轮，"
+                "不要交付，也不要再问一遍",
+            }
         return {"error": "nothing_to_wait", "stop": False, "message": "没有在等结果的子任务或问题"}
     row.status, row.ask = "waiting", None
     when = f"{wake_at.astimezone(WAKE_ZONE):%m-%d %H:%M}（北京时间）" if wake_at else ""
@@ -2498,7 +2515,10 @@ async def report_stuck(
         said = approval.human_only(args.get("human_only"))
         # 看他自己写的原话：归类加上的「要本人账号或权限」会被当成在别处动手。
         if not choices and approval.stuck_on_ship(reason, said, str(args.get("todo") or "")):
-            raise Invalid(_ship_words(row))
+            raise Invalid(
+                f"{_ship_words(row)}。缺测试环境、评审报告、放行人而发不了卡的，"
+                "只写缺什么、要谁补上，不写要不要合并、发布"
+            )
         only = by_hand.reason(args, said)
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
@@ -3135,6 +3155,27 @@ _NOT_WHILE_PAUSED = frozenset(
 )
 
 
+def _in_discussion(made: dict[str, Any]) -> dict[str, Any]:
+    """讨论汇总那一轮发了合并卡、发布卡（或不用发）：wait_for、cancel_task、交付这一轮都用不了，
+    接下来做什么换成这一轮做得到的。"""
+    done, url = made.get("skipped"), made.get("url")
+    if done is None:
+        then = "发好了，回一句请他点一下就做，这一轮就结束，不用 wait_for：他点了平台会交回你"
+    elif done == "already_asked":
+        then = (
+            f"{made['code']} 就是同一张卡，还在等他点，没有重复发：把这个链接给他（{url}），"
+            "请他点一下就做，这一轮就结束，不用 wait_for：他点了平台会交回你"
+        )
+    elif done == "approved":
+        then = str(made["next"]).replace("调用 wait_for 后结束这一轮", "回一句就结束这一轮")
+    else:
+        then = (
+            f"{made['next']}\n这一轮是讨论汇总：只回一句现状，或接着发下一张发布卡；"
+            "派活、交付这些等平台下次交回你再做"
+        )
+    return {**made, "next": then}
+
+
 async def invoke(
     session: AsyncSession,
     row: WorkTask,
@@ -3150,6 +3191,12 @@ async def invoke(
     turn = await session.get(Task, chat_task_id)
     payload = (turn.payload if turn is not None else None) or {}
     discussion = payload.get("work_mode") == DISCUSSION
+    if discussion and name == "wait_for":
+        return {
+            "error": "refused",
+            "stop": False,
+            "message": "讨论汇总这一轮不用等：回一句就结束，有结果时平台会交回你",
+        }
     if discussion and name not in DISCUSSION_TOOLS:
         return {
             "error": "refused",
@@ -3224,7 +3271,7 @@ async def invoke(
                 )
                 # 群里发起的事：多了一件子任务或一个问题，进展卡跟着变。
                 await progress.refresh(session, row, base_url=base_url)
-                return made
+                return _in_discussion(made) if discussion else made
             if name == "update_task":
                 updated = await update_task(session, row, me, args)
                 if args.get("goal_kind") is not None:

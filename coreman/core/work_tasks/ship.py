@@ -33,21 +33,27 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 import httpx
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.audit import record_audit
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.auth.token_providers import TokenProviderError
+from coreman.core.bus import outbox
 from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import (
+    WORK_TASK_OPEN,
     BusinessSystem,
     CredentialRequest,
+    OutboxItem,
     RepoGate,
     User,
     WorkTask,
@@ -709,6 +715,36 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
     return action
 
 
+async def unready(
+    session: AsyncSession, root: WorkTask, user_id: uuid.UUID, ask: dict[str, Any]
+) -> str:
+    """这张合并卡由他点同意还差什么，写给点的人看；空 = 他可以点（发布卡、不是开发类的不看）。
+
+    发卡时是按问的那个人核对的；名单里别的人也能点，换人点的时候也要再看一遍。
+    """
+    if root.goal_kind != "development" or not ask.get("merge"):
+        return ""
+    for card in merge_review.each(ask["merge"]):
+        url, light = str(card["pr_url"]), bool(card.get("light"))
+        # 已经合并了的（几个 PR 一起问，它只差发布）不用再验收。
+        if card.get("merged"):
+            continue
+        if delivery.acceptance_gap(root, user_id, url, str(card.get("head") or ""), light):
+            # 缺什么那段是写给员工看的（记哪个阶段、填哪个参数），点按钮的人只要知道找谁。
+            return (
+                "需求负责人还没验收这张卡上的提交。请他先验收，"
+                "或让牵头的 AI 员工补好验收后重新发合并卡"
+            )
+        if light or str(user_id) in delivery.settlers(root):
+            continue
+        if wrong := await delivery.complaints(session, root, url):
+            return (
+                f"有人验收时说有问题、还没有复验通过：{wrong}。"
+                "请他复验通过，或请需求负责人、技术负责人看过再定"
+            )
+    return ""
+
+
 async def approve(
     session: AsyncSession,
     root: WorkTask,
@@ -730,13 +766,8 @@ async def approve(
         for card in (merge_review.each(merge) if action == "merge" else [])
         if not card.get("merged")
     }
-    if any(delivery.acceptance_gap(root, user.id, url, head, light) for url, head in prs.items()):
-        # 缺什么那段是写给员工看的（记哪个阶段、填哪个参数），点按钮的人只要知道找谁。
-        raise WorkTaskError(
-            409,
-            "还不能合并：需求负责人还没验收这张卡上的提交。请他先验收，"
-            "或让牵头的 AI 员工补好验收后重新发合并卡",
-        )
+    if why := await unready(session, root, user.id, ask):
+        raise WorkTaskError(409, f"还不能合并：{why}")
     if unseen := {
         url: head for url, head in prs.items() if delivery.needs_acceptance(root, url, head)
     }:
@@ -796,11 +827,46 @@ async def void(
     return found is not None
 
 
+async def withdrawn(
+    session: AsyncSession,
+    root: WorkTask,
+    given: WorkTaskEvent,
+    action: str,
+    same: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """他点了同意（`given`）之后，又为同一件（`same`）发过卡，那张没人点就收掉了：多半是他打字说
+    先不合、先不发，调度员按提示记成完成或取消的。原来那次同意不能再用。还没答的不算改口。"""
+    ended = (
+        select(WorkTaskEvent.work_task_id)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(
+            delivery.under(root),
+            WorkTask.status.in_(("done", "cancelled")),
+            WorkTaskEvent.kind.in_(("done", "cancelled")),
+            WorkTaskEvent.id > given.id,
+            WorkTaskEvent.work_task_id != given.work_task_id,
+        )
+    )
+    replied = select(WorkTaskEvent.work_task_id).where(
+        WorkTaskEvent.work_task_id.in_(ended), WorkTaskEvent.kind == "answer"
+    )
+    cards = await session.scalars(
+        select(WorkTaskEvent.agent_detail).where(
+            WorkTaskEvent.work_task_id.in_(ended),
+            WorkTaskEvent.work_task_id.not_in(replied),
+            WorkTaskEvent.kind == "asked",
+        )
+    )
+    return any(did == action and same(card) for one in cards for did, card, _ in answered(one))
+
+
 async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str]:
     """他在这件事的合并卡、发布卡上点过同意、还没做成的：派员工以他的身份去做时写进本轮，
     不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算
     （在发布服务那边拒绝了也是）；平台自己正在做的也不列，免得员工再做一遍。前面各批的已经交付：
-    只留还开着的 PR 的合并。"""
+    只留还开着的 PR 的合并。整件事暂停着的一件都不列：点过同意的现在也不做。"""
+    if progress.is_paused(root):
+        return []
     opened = delivery.open_prs(root)
     events = await session.execute(
         select(WorkTaskEvent, WorkTask.root_id, WorkTask.parent_id)
@@ -832,6 +898,7 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
                 not agreed
                 or _did(root, action, card, event.created_at)
                 or await void(session, event)
+                or await withdrawn(session, root, event, action, partial(_same_card, card))
                 or (root.goal_kind != "development" and await _took(session, event))
             ):
                 continue
@@ -915,6 +982,13 @@ def _did(root: WorkTask, action: str, card: dict[str, Any], since: datetime) -> 
         and after(d)
         for d in data.get("deployments") or []
     )
+
+
+def _same_card(card: dict[str, Any], other: dict[str, Any]) -> bool:
+    """合并的是同一个 PR，或发布的是同一个仓库、同一个环境。"""
+    if card.get("pr_url"):
+        return merge_review.same_pr(str(card["pr_url"]), str(other.get("pr_url") or ""))
+    return repo_of(card) == repo_of(other) and card.get("env") == other.get("env")
 
 
 def _same_pr(entry: dict[str, Any], card: dict[str, Any]) -> bool:
@@ -1268,6 +1342,11 @@ async def _load(
             waiting["memo"] = {}
         for key in (*WAITS, *(["since"] if job.do in ("build", "verify") else [])):
             job.memo.pop(key, None)
+        if job.do == "release" and not (job.memo.get("run") or job.memo.get("tried")):
+            # 还没触发：停了多久都可能，这期间主干会有别的改动，重新核对一次会带上什么。已经发出去、
+            # 不知道收没收到的不清：找到了要按发之前核对的写结果，确实没有、再触发时会重新核对。
+            for key in ("checked", "extra", "unsure"):
+                job.memo.pop(key, None)
     if user is None or user.status != "active":
         return job, Failed(f"{who}已停用，平台没法以他的身份{WORDS[job.action]}")
     if waiting.get("state") == "token":
@@ -1932,18 +2011,21 @@ async def _ask_token(
     session: AsyncSession, row: WorkTask, job: _Job, *, base_url: str
 ) -> Later | Failed:
     from coreman.core.personal_credentials import service as credentials
-    from coreman.core.work_tasks import cards
+    from coreman.core.work_tasks import cards, reach
 
     waiting, word = job.waiting, WORDS[job.action]
+    asked, lost = int(waiting.get("asked") or 0), ""
     if waiting.get("request_id"):
         open_one = await session.get(
             CredentialRequest, uuid.UUID(str(waiting["request_id"])), populate_existing=True
         )
-        if open_one is not None and open_one.status == "open":
+        if open_one is not None and (lost := await _form_lost(session, open_one)):
+            # 他没收到：这份作废，换发得到他的员工再发，不算请他填过一次。
+            open_one.status, asked = "expired", asked - 1
+        elif open_one is not None and open_one.status == "open":
             # 又试了一次还是不行：接着等那份表单，不再发一份。
             waiting.update(state="token", memo={}, token_since=job.at.isoformat())
             return Later(TOKEN_POLL, _token_line(job))
-    asked = int(waiting.get("asked") or 0)
     if asked >= TOKEN_ASKS_MAX:
         return Failed(
             f"{job.who}填的 GitHub 令牌没有权限，没有{word}：换一份有 repo、workflow 权限的",
@@ -1951,6 +2033,10 @@ async def _ask_token(
         )
     user = await session.get(User, job.user_id)
     bot = await cards.sender(session, row, to=user.id if user is not None else None)
+    pid = await feishu_user_id(session, user.id) if user is not None else None
+    stuck = lost and not lost.startswith(reach.NOT_VISIBLE)
+    if bot is not None and pid and (stuck or await reach.unreached(session, bot.id, pid)):
+        bot = None  # 谁都私聊不到他，或重试完了还是发不出去：马上说清，让他自己去存
     purpose = (
         "你存的令牌没有权限或已经失效：换一份，或在 GitHub 上给它补好权限，平台会自动再试。"
         if job.gh.armed
@@ -1979,6 +2065,15 @@ async def _ask_token(
     return Later(TOKEN_POLL, _token_line(job))
 
 
+async def _form_lost(session: AsyncSession, request: CredentialRequest) -> str:
+    """请他填令牌的表单还开着，但私聊没发出去：为什么（多半是发表单的员工对他不可见）；发出去了、
+    还在发的是空。"""
+    if request.status != "open" or request.request_outbox_id is None:
+        return ""
+    item = await session.get(OutboxItem, request.request_outbox_id, populate_existing=True)
+    return (item.last_error or "failed") if item is not None and item.status == "failed" else ""
+
+
 def _token_line(job: _Job) -> str:
     return f"等{job.who}填 GitHub 令牌（表单已私信），填好平台接着{WORDS[job.action]}"
 
@@ -1997,6 +2092,8 @@ async def _filled(
         waiting["state"] = "queued"
         waiting["human_text"] = _doing(job.who, waiting["steps"])
         return None
+    if request is not None and await _form_lost(session, request):
+        return NeedToken()
     if status == "open":
         if "probe" in job.fresh:
             return None
@@ -2415,16 +2512,101 @@ def unstoppable(raw: dict[str, Any], at: datetime) -> str:
     return ""
 
 
-def dropped(row: WorkTask) -> str:
-    """平台做到一半被取消：做到哪了、什么停不下来，写给取消它的调度员。"""
+async def unsettled(session: AsyncSession, row: WorkTask) -> list[str]:
+    """这件事下面还没了结的合并卡、发布卡：没人点的，和点过同意、平台正在做的。"""
+    rows = await session.scalars(
+        select(WorkTask)
+        .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
+        .order_by(WorkTask.id)
+    )
+    return [c.code for c in rows if progress.shipping(c) or _asks_ship(c.ask or {})]
+
+
+def _asks_ship(ask: dict[str, Any]) -> bool:
+    return bool(ask.get("merge") or ask.get("release"))
+
+
+async def asked(session: AsyncSession, row: WorkTask) -> bool:
+    """这件是不是一张合并卡、发布卡（答过、做完、收掉了的，和沿用上次同意没发卡的都算）。"""
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind.in_(("asked", "ship")),
+            or_(
+                WorkTaskEvent.agent_detail.has_key("merge"),
+                WorkTaskEvent.agent_detail.has_key("release"),
+            ),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def ended(session: AsyncSession, row: WorkTask) -> bool:
+    """这件点过同意，平台去做、已经有了结果（成没成都算）。"""
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == "ship",
+            WorkTaskEvent.agent_detail.has_key("ok"),
+        )
+        .limit(1)
+    )
+    return row.status == "done" and found is not None
+
+
+async def tell_dropped(
+    session: AsyncSession,
+    row: WorkTask,
+    waiting: dict[str, Any],
+    line: str,
+    actor_id: str | None,
+    base_url: str,
+) -> None:
+    """他点过同意、平台还没做完就随整件事取消了（`waiting` 是取消前的 waiting_on）：改掉他点的
+    那张卡，再私聊说一声，不然他以为已经合并、上线了。自己取消的不用告诉自己。"""
+    from coreman.core.work_tasks import cards, reach
+
+    if not base_url:
+        return
+    if waiting.get("ask_id"):
+        await cards.close_ask(session, row, str(waiting["ask_id"]), line, base_url, step="shipped")
+    raw = waiting.get("user_id")
+    user = await session.get(User, uuid.UUID(str(raw))) if raw else None
+    if user is None or user.status != "active" or str(user.id) == actor_id:
+        return
+    pid = await feishu_user_id(session, user.id)
+    bot = await cards.sender(session, row, to=user.id) if pid else None
+    if bot is None:
+        return
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{row.id}:dropped:{waiting.get('ask_id') or ''}",
+        target={"user_id": pid},
+        payload={
+            "card": cards.result_card(row, line, base_url),
+            **reach.mark([row], user.id, tell=False),
+        },
+    )
+
+
+def dropped(row: WorkTask, *, brief: bool = False) -> str:
+    """平台做到一半被取消：做到哪了、什么停不下来，写给取消它的调度员。`brief`：只写停不下来的和
+    没做的，不带链接（经过里一行放不下全部）。"""
     waiting = _state(row.waiting_on)
-    lines, steps, memo = list(waiting.get("lines") or []), waiting["steps"], waiting["memo"]
+    steps, memo = waiting["steps"], waiting["memo"]
+    lines = [] if brief else list(waiting.get("lines") or [])
     if steps[0]["do"] == "release" and (memo.get("run") or memo.get("tried") or memo.get("mcp")):
         env, url = steps[0]["card"].get("env"), memo.get("run_url")
         name = f"{steps[0]['name']} " if steps[0].get("name") else ""
         lines.append(
             f"{name}发到 {env} 的发布已经触发，取消不了，会自己跑完"
-            + (f"（{url}）" if url else "")
+            + (f"（{url}）" if url and not brief else "")
             + "，平台不再跟"
         )
         steps = steps[1:]

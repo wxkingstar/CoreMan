@@ -94,11 +94,27 @@ _NOT_NOW = re.compile(
 _ASKED = re.compile(
     rf"(?<!申)请(?!求)|帮(?!助)|麻烦|(?<!已)(?<!已经)把|(?<!不)需要|可以|然后|接着|再|该(?={_SHIP})"
 )
+# 合并、发布后面跟着的是什么、去哪里。
+_WHAT = (
+    r"\s*(?:[到进入至上]\s*)?(?:PRs?\b|#\d+|[这那][个次批]|代码|改动|版本|分支|环境"
+    r"|正式|生产|线上|预发|仿真|主干|主线"
+    r"|\b(?:main|master|develop|prod|production|staging|sand)\b|[的和、\s])*"
+)
+# 只是交代先后、请人核对的：发布前先做什么、做好才能发布、之后由平台发布、确认发布跑完。
+# 只去掉这几个字，同一句里另外要他合并、发布的照样看得到。
+_ORDER = re.compile(
+    rf"{_SHIP}{_WHAT}(?:之前|以前|(?<![当目])前)(?![端台面置的一二两三几\d])"
+    rf"|(?:(?<=[好完过后成齐])|(?<=[好完过后成齐]了))才(?:能|可以|可){_SHIP}{_WHAT}"
+    rf"|(?:^|(?<=[后让由等好完]))平台(?:再|会|才|就|来|去|自动|接着|能|可以)*{_SHIP}{_WHAT}"
+    rf"|(?:确认|核对|核实)(?:(?!{_SHIP}|后|并|再|然后|无误|通过).){{0,20}}{_SHIP}{_WHAT}"
+    r"(?:已经?|都|是否|有没有)*(?:跑完|跑好|跑通|完成|成功|结束)了?",
+    re.I | re.A,
+)
 
 
 def ships(text: str) -> bool:
-    """这段话是不是要人去合并或发布代码：先去掉只是交代背景的短句，再按 `approval` 的规则看。"""
-    parts = [part.strip() for part in re.split(r"[，。；、,;\n]", text)]
+    """这段话是不是要人去合并或发布代码：先去掉只是交代背景、先后的，再按 `approval` 的规则看。"""
+    parts = [_ORDER.sub("", part.strip()) for part in re.split(r"[，。；、,;\n]", text)]
     return approval.ships_code(
         "\n".join(p for p in parts if not _NOT_NOW.search(p) or _ASKED.search(p))
     )
@@ -111,4 +127,5 @@ def refuse_shipping(texts: list[str], *, hand_back: bool = False, label: str = "
         raise approval.Invalid(
             f"{label}派给人做的事里有合并或发布代码："
             + (approval.HAND_BACK if hand_back else approval.ASK_CARD)
+            + "。他只做其中一步（例如先执行表结构改动）、合并发布由平台做的，标题和说明只写他那一步"
         )

@@ -269,7 +269,7 @@ LEAD_POLICY = (
     "release_env（登记了的填下一个环境，版本由平台定；没登记的可以用 release_tag 写版本）"
     "及上一步的报告 report_url，几个仓库的也用 more 合成一张；"
     "之前先只合并、等着一起发正式的仓库也带上，排在最后；"
-    "返回里写明平台不会执行表结构改动的，先派人在那个环境执行好；"
+    "返回里写明平台不会执行表结构改动的，先派人在那个环境执行好（标题和说明只写这一步）；"
     "他点同意后平台以他的身份发布、跟到跑完，结果照第 6 步处理。"
     "平台说线上已经包含、你或员工查到线上现在跑的版本里其实没有的，带 release_evidence 写明依据"
     "再用发布卡问，不要改用普通问题。"
@@ -1291,10 +1291,14 @@ _SHIP_SAID = re.compile(
 )
 
 
+# 群里的话转过来时，每行前面带着「谁说的：」。
+_SPEAKER = re.compile(r"^[^：:，。；！？\n]{1,40}[：:]\s*", re.M)
+
+
 def _says_ship(said: str) -> bool:
     """像是在说可以合并、可以上线：半句话里带着点头，或整个短句就是「合并」「上线」。"""
     return _SHIP_SAID.search(said) is not None or any(
-        approval.says_ship(part) for part in re.split(r"[，。；！,;!\n]", said)
+        approval.says_ship(part) for part in re.split(r"[，。；！,;!\n]", _SPEAKER.sub("", said))
     )
 
 
@@ -1390,7 +1394,7 @@ async def stop(
     的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。
     """
     from coreman.core.chat import background_runs
-    from coreman.core.work_tasks import progress, ship
+    from coreman.core.work_tasks import cascade, control, progress, ship
     from coreman.core.work_tasks.service import add_event
     from coreman.core.work_tasks.service import now as task_now
 
@@ -1408,8 +1412,16 @@ async def stop(
             await progress.refresh(session, row, base_url=base_url)
         return f"{link} 已经暂停了，要接着做请在进展卡或任务页上点「继续推进」"
     if mode == "pause" and row.assignee_bot_id is None:
-        # 停了也没有「继续推进」可点：那个按钮是叫 AI 员工接着做的。
-        return f"{link} 现在在人手上，没有 AI 员工在做，不用暂停；不做了可以说终止"
+        # 他自己在做的不归平台停；下面留着继续的 AI 员工、点过同意的合并发布要停得下来。
+        below = await cascade.open_descendants(session, row)
+        if not any(progress.shipping(c) or c.assignee_bot_id for c in below):
+            return f"{link} 现在在人手上，没有 AI 员工在做，不用暂停；不做了可以说终止"
+        await control.pause_held(session, row, user, reason)
+        await progress.refresh(session, row, base_url=base_url)
+        return (
+            f"{link} 已暂停：{await progress.pause_note(session, row)}。"
+            "这件事在人手上，他自己做的不受影响；要接着做请在进展卡或任务页上点「继续推进」"
+        )
     rows = [row]
     if mode == "cancel":
         rows += list(

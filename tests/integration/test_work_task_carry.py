@@ -265,6 +265,51 @@ async def test_approval_that_no_longer_counts(
     assert question.waiting_on is None or question.waiting_on.get("kind") != "ship"
 
 
+async def _typed_no(case: Case, args: dict[str, Any], tool: str) -> WorkTask:
+    """又发了一张卡，他没点、打字说先别；调度员照提示记下来，或把卡取消了。"""
+    out, card = await _again(case, {**args, "recheck": True})
+    assert card is not None, out
+    word = "result" if tool == "resolve_task" else "reason"
+    done = await _use(
+        case.db, case.row, case.lead, case.turn, tool, {"code": card.code, word: "他说先别"}
+    )
+    assert done.get("ok"), done
+    return card
+
+
+@pytest.mark.parametrize("tool", ["resolve_task", "cancel_task"])
+async def test_a_typed_no_takes_the_earlier_merge_approval_back(
+    db_session, monkeypatch: pytest.MonkeyPatch, tool: str
+):
+    """同意过、没合成，再问的那张他打字说先别合，按提示收掉了：下次照常发卡，不沿用更早的同意，
+    也查不到他批准过合并、发布，不叫员工替他去做。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    await _conflicted(case, monkeypatch, "ship_ok")
+    await _fake_github(monkeypatch, SYNCED)
+    assert await carry.approved_merge(db_session, case.row, PR) is not None
+    assert await ship.cleared(db_session, case.row, case.bob)
+    await _typed_no(case, MERGE_CARD, tool)
+    assert await carry.approved_merge(db_session, case.row, PR) is None
+    assert await carry.approved_release(db_session, case.row, "o/r", "sand") is None
+    assert await ship.cleared(db_session, case.row, case.bob) == []
+
+    out, question = await _again(case, MERGE_CARD)
+    assert "skipped" not in out and question is not None and question.ask is not None, out
+    await case.tick()
+    assert not case.github.pr["merged"]
+
+
+async def test_a_typed_no_about_something_else_keeps_the_approval(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """先别发 prod：发 sand 的同意照旧算数。"""
+    case = await _case(db_session, monkeypatch, [SAND, PROD])
+    await _live_on_sand(case)
+    await _typed_no(case, PROD_CARD, "resolve_task")
+    assert await carry.approved_release(db_session, case.row, "o/r", "sand") is not None
+    assert await carry.approved_merge(db_session, case.row, PR) is not None
+
+
 @pytest.mark.parametrize("stage", ["merge", "release"])
 @pytest.mark.parametrize("how", ["declined", "missed", "declined later"])
 async def test_not_carried_after_he_declined_at_the_gateway(

@@ -131,6 +131,27 @@ async def test_pending_feed_is_cleared_once_nobody_waits_on_that_person(
     assert len(list(cleared)) == 1
 
 
+@pytest.mark.parametrize("write_card", [True, False])
+async def test_a_write_waiting_for_its_card_points_to_that_card(
+    db_session, monkeypatch: pytest.MonkeyPatch, write_card: bool
+):
+    """停在等写操作确认卡：在群里回复不算，进展卡写明在确认卡上点；也不出「等你处理」把他引到没有
+    按钮的进展卡上（确认卡自己有提醒）。别的等人处理照旧。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    row.status, row.ask = "waiting", None
+    row.waiting_on = {
+        "kind": "human",
+        "user_id": str(bob.id),
+        "human_text": "等bob在确认卡上确认这一轮的写操作，点了才执行",
+        **({"write_card": True} if write_card else {}),
+    }
+    await _progress_card_sent(db_session, row)
+    shown = await progress.render(db_session, row, "https://e.example.com")
+    assert ("（请在确认卡上点）" in str(shown.card)) is write_card
+    assert ("在群里回复就行" in str(shown.card)) is not write_card
+    assert await nudges.pending_tick(db_session, utcnow()) == (0 if write_card else 1)
+
+
 async def test_confirm_feed_cards_left_for_a_day_are_removed(db_session, monkeypatch):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     now = utcnow()

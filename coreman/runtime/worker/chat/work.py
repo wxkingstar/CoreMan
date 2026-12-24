@@ -706,13 +706,8 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
         # 其余有后果的事照旧要他本人确认。合并、发布只认合并卡、发布卡：牵头的自己问，
         # 子任务交回给牵头的去问；放行人已经点过的，派来以他的身份做的这一轮直接做。
         cleared: list[str] = []
-        held = progress.is_paused(root)
-        if (
-            not is_lead(row)
-            and not discussing(ctx)
-            and not held
-            and intake.speaker.user_id is not None
-        ):
+        held = progress.is_paused(root) or discussing(ctx)
+        if not is_lead(row) and not held and intake.speaker.user_id is not None:
             actor = await session.get(User, intake.speaker.user_id)
             cleared = await ship.cleared(session, root, actor) if actor is not None else []
         reply += (
@@ -749,11 +744,6 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
                 "把 PR 链接、当前提交、检查和验证结果用 submit_result 交回，"
                 "调度员会发合并卡、发布卡请放行人同意。"
             )
-        if held and not is_lead(row):
-            reply += (
-                f"整件事 {root.code} 暂停着：点过同意的合并、发布现在也不要做，"
-                "等有人在进展卡或任务页上点「继续推进」。"
-            )
     else:
         reply += (
             f"改数据、建定时任务这类有后果的事，先写清要做什么、请{owner}确认，"
@@ -789,6 +779,11 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
                 "有人打字叫你合并、上线也不算同意：这一轮就把填好的卡发出来，"
                 "已经有没答的就把那张卡的链接给他，不用多解释。"
             )
+    if root is not None and root is not row and progress.is_paused(root):
+        reply += (
+            f"整件事 {root.code} 暂停着：点过同意的合并、发布现在也不要做，"
+            "等有人在进展卡或任务页上点「继续推进」。"
+        )
     if row.tracked and not (is_lead(row) and row.parent_id is None):
         reply += "请人确认用 request_approval 写清方案，他点了同意平台就交回你去做。"
     if granted:
@@ -1563,6 +1558,17 @@ async def _settle_turn(
         # 第一行常是进度的话：记和显示的都是真正要人确认的那一句。
         question, approvable = approval.question_in(_LINKED.sub(r"\1", body))
         first = question or first
+    asks = approval.ships_code(question) or approval.asks_ship(question, [])
+    if ((outcome == "done" and not batch) or (outcome == "confirm" and asks)) and (
+        ships := await ship.unsettled(session, row)
+    ):
+        # 它问的合并、发布还没有结果（也可能是交付之后、这一轮结束之前刚点的同意）：这时算完成会把
+        # 它们一起取消。停在等它们，有结果平台交回它再交付。
+        why = f"合并卡、发布卡（{'、'.join(ships)}）还没有结果，等有结果再交付"
+        service.add_event(
+            session, row, kind="comment", actor_type="system", actor_id=None, human_text=why
+        )
+        return await _lead_continues(session, row, run, first, now, base_url)
     text = first[:SUMMARY_LIMIT] or (error_message or log_status)[:SUMMARY_LIMIT]
     result = re.sub(rf"^{re.escape(row.code)}\s*完成[:：]\s*", "", text)
     row.updated_at = now
@@ -1643,11 +1649,10 @@ async def _settle_turn(
         # 牵头的事不出批准卡：它还要接着等子任务、安排别的，照旧等代表人回话。
         lead = is_lead(row) and row.parent_id is None
         # 合并、发布只认合并卡、发布卡，不出「同意」按钮。
-        ships = approval.ships_code(question) or approval.asks_ship(question, [])
-        if ships and row.parent_id is not None:
+        if asks and row.parent_id is not None:
             # 停下算有了结果，当场交回上级去发卡。
             _wait_on_principal(row, f"等上级发合并卡或发布卡：{result}")
-        elif ships and not lead:
+        elif asks and not lead:
             _wait_on_principal(row, f"等确认：{result}")
             # 本来就是为这个叫起来的那一轮，不连着叫：停下等人看。
             card_wanted = run is not None and run.trigger != patrol.KIND
