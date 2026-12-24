@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from coreman.core.db.models import GithubWebhookEvent, Task, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
@@ -408,7 +408,8 @@ async def test_default_branch_push_flags_conflicts(db_session, monkeypatch: pyte
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == f"/repos/{REPO}/pulls/7"
-        return httpx.Response(200, json={"state": "open", **next(states)})
+        pr = {"state": "open", "head": {"sha": HEAD}, **next(states)}
+        return httpx.Response(200, json=pr)
 
     http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     push = {
@@ -426,9 +427,85 @@ async def test_default_branch_push_flags_conflicts(db_session, monkeypatch: pyte
     assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 0
     assert row.delivery["mergeable_check"]["base"] == MERGE_SHA
     assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 2
-    assert row.delivery["conflict_base"] == MERGE_SHA
+    assert row.delivery["conflict_heads"] == {"acme/shop#7": HEAD}
     note = (await _latest_turn(db_session, row)).payload["work_note"]
     assert "冲突" in note and PR in note
+
+
+def _conflicting(head: str) -> dict[str, Any]:
+    return {"head": {"sha": head}, "mergeable": False, "mergeable_state": "dirty"}
+
+
+async def _main_moves(db_session, row: WorkTask, pr: dict[str, Any]) -> tuple[int, int]:
+    """默认分支来一个新提交，这时在跟的 PR 是 `pr` 这样。返回一共记了几条冲突、叫醒过几次。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        _, number = github_hooks.parse_pr(row.delivery["pr_url"])
+        assert request.url.path == f"/repos/{REPO}/pulls/{number}"
+        return httpx.Response(200, json={"state": "open", **pr})
+
+    push = {
+        "ref": "refs/heads/main",
+        "after": f"{next(_seq):040x}",
+        "repository": {"full_name": REPO, "default_branch": "main"},
+    }
+    await _event(db_session, "push", push)
+    cfg = github_hooks.Config(token="t0ken")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        await github_hooks.tick(db_session, utcnow(), cfg, http)
+    assert "mergeable_check" not in row.delivery
+    await _finish_runs(db_session, row)
+    recorded = select(func.count()).where(
+        WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.human_text.contains("冲突")
+    )
+    woken = select(func.count()).where(
+        Task.session_key == f"work:{row.code}", Task.payload["work_trigger"].astext == "github"
+    )
+    return await db_session.scalar(recorded), await db_session.scalar(woken)
+
+
+async def test_a_conflict_is_told_once_per_commit(db_session, monkeypatch: pytest.MonkeyPatch):
+    """默认分支一直往前走：同一个提交的冲突只记一条、只叫醒一次。推了新提交还是冲突的、
+    解决过又冲突了的，再说一次。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _finish_runs(db_session, row)
+    # 没有冲突了，只是还缺评审或检查。
+    resolved = {"head": {"sha": NEW_HEAD}, "mergeable": True, "mergeable_state": "blocked"}
+    for pr, told in [
+        (_conflicting(HEAD), 1),
+        (_conflicting(HEAD), 1),
+        (_conflicting(HEAD), 1),
+        (_conflicting(NEW_HEAD), 2),
+        (_conflicting(NEW_HEAD), 2),
+        (resolved, 2),
+        (_conflicting(NEW_HEAD), 3),
+        (_conflicting(NEW_HEAD), 3),
+    ]:
+        assert await _main_moves(db_session, row, pr) == (told, told)
+
+
+async def test_another_pr_with_the_same_commit_is_told_again(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """换了 PR 跟按新的算，同一个分支重新开的（提交一样）也是；换回说过的那个不重复说。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    for number, told in [(7, 1), (8, 2), (7, 2)]:
+        opened = {"stage": "pr_open", "url": f"https://github.com/{REPO}/pull/{number}"}
+        assert (await _use(db_session, row, lead, turn, "record_stage", opened))["ok"]
+        await _finish_runs(db_session, row)
+        for _ in range(2):
+            assert await _main_moves(db_session, row, _conflicting(HEAD)) == (told, told)
+
+
+async def test_conflicts_told_before_heads_were_kept(db_session, monkeypatch: pytest.MonkeyPatch):
+    """以前记的是默认分支的提交，看不出说过的是 PR 的哪个提交：再说一次，之后不重复。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    row.delivery = {**row.delivery, "conflict_base": MERGE_SHA}
+    await _finish_runs(db_session, row)
+    for _ in range(3):
+        assert await _main_moves(db_session, row, _conflicting(HEAD)) == (1, 1)
 
 
 async def test_deploy_workflow_records_the_result(db_session, monkeypatch: pytest.MonkeyPatch):
