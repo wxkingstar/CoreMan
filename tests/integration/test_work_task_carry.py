@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import func, select, update
 
 from coreman.core.db.models import RepoGate, WorkTask, WorkTaskEvent
+from coreman.core.systems_catalog import mcp_client
 from coreman.core.work_tasks import (
     agent_tools,
     carry,
@@ -24,12 +25,22 @@ from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_patrol import _finish_runs, _use
 from tests.integration.test_work_task_ship import (
+    CONFIG,
     MERGE_CARD,
     _compare,
     _fake_github,
     _patch,
 )
-from tests.integration.test_work_task_ship_github import PROD, SAND, Case, _case, _push, _stages
+from tests.integration.test_work_task_ship_github import (
+    DECLINED,
+    PROD,
+    SAND,
+    UNCONFIRMED,
+    Case,
+    _case,
+    _push,
+    _stages,
+)
 
 NEXT = "b" * 40
 WEB = "https://github.com/o/web/pull/3"
@@ -233,6 +244,43 @@ async def test_approval_that_no_longer_counts(
     out, question = await _again(case, args)
     assert "skipped" not in out and question is not None and question.ask is not None, out
     assert question.waiting_on is None or question.waiting_on.get("kind") != "ship"
+
+
+@pytest.mark.parametrize("stage", ["merge", "release"])
+@pytest.mark.parametrize("how", ["declined", "missed", "declined later"])
+async def test_not_carried_after_he_declined_at_the_gateway(
+    db_session, monkeypatch: pytest.MonkeyPatch, stage: str, how: str
+):
+    """他在发布服务那边拒绝了、或一直没确认（包括沿用那次同意再做的时候）：照常发卡请他点，
+    不拿原来的同意再去要他确认一次。"""
+    case = await _case(db_session, monkeypatch, [SAND], token=None, reply=DECLINED, kind="internal")
+    if how == "missed":
+        case.gateway.result = UNCONFIRMED
+    elif how == "declined later":
+        case.gateway.result = mcp_client.ToolResult(False, "连不上")
+    call = case.gateway.call
+
+    async def answer(url: str, token: str, name: str, *args: Any, **kwargs: Any) -> Any:
+        if stage == "release" and name == CONFIG.merge_tool:
+            return mcp_client.ToolResult(True, "merged")
+        return await call(url, token, name, *args, **kwargs)
+
+    monkeypatch.setattr(case.gateway, "call", answer)
+    await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    args = MERGE_CARD if stage == "merge" else SAND_CARD
+    if how == "missed":
+        await case.tick(ship.CONFIRM_WAIT.total_seconds())
+    elif how == "declined later":
+        case.gateway.result = DECLINED
+        out, _ = await _again(case, args)
+        assert out["skipped"] == "approved", out
+        await case.tick()
+    note = await case.note()
+    assert "这次要发卡请他重新点" in note and "沿用这次的同意" not in note
+    assert await ship.cleared(db_session, case.row, case.bob) == []
+    out, question = await _again(case, args)
+    assert "skipped" not in out and question is not None and question.ask is not None, out
 
 
 async def test_carried_even_if_the_next_card_would_go_to_someone_else(
