@@ -35,6 +35,14 @@ describe('WorkTaskAsk items', () => {
     })
   })
 
+  // 调度员先定下、发给他看的：不用答，按钮写「提交修改」，没有别的选项可点。
+  it('submits changes to what the dispatcher settled for now', () => {
+    const notice: Ask = { ...ask, notice: true, other: false, options: [{ key: 'items', label: '提交逐条答复' }] }
+    const wrapper = mount(WorkTaskAskCard, { props: { code: 'T-7-Q1', ask: notice }, global: { plugins: [ElementPlus, i18n] } })
+    expect(wrapper.find('[data-test="ask-items-submit"]').text()).toBe(i18n.global.t('workTasks.itemsChange'))
+    expect(wrapper.findAll('[data-test^="ask-option-"]')).toHaveLength(0)
+  })
+
   it('shows only a hint in the compact list', () => {
     const wrapper = mount(WorkTaskAskCard, { props: { code: 'T-7-Q1', ask, compact: true }, global: { plugins: [ElementPlus, i18n] } })
     expect(wrapper.find('[data-test="ask-items"]').exists()).toBe(false)

@@ -151,7 +151,8 @@ async def test_either_owner_answers_a_question_before_merging(
         db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
     )
     # 问的是需求负责人 alice，技术负责人 bob 答也算数，算他自己的份（不是代答）。
-    question = await _ask(db_session, row, lead, turn, alice, {"options": ["按 A 做", "按 B 做"]})
+    asked = {"options": ["按 A 做", "按 B 做"], "must": "unsure"}
+    question = await _ask(db_session, row, lead, turn, alice, asked)
     assert set(question.ask["deciders"]) == {str(alice.id), str(bob.id)}
     await _click(db_session, question, bob, "o1")
     assert question.assignee_user_id == bob.id

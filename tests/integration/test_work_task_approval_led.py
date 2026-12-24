@@ -234,19 +234,59 @@ async def test_the_card_comes_back_to_the_bottom_when_the_person_only_talks(db_s
     at = await _waiting(db_session)
     await _shown(db_session, at.root)
     before = len([i for i in await _progress_items(db_session, at.root) if i.kind == "send"])
-    # 说话的人不是在等的那位：不挪。
-    assert not await progress.bring_forward(db_session, at.root, ["someone"], base_url=BASE)
-    assert await progress.bring_forward(db_session, at.root, [str(at.alice.id)], base_url=BASE)
-    await db_session.commit()
+
+    async def says(user: str, *, agreed: bool) -> bool:
+        moved = await progress.bring_forward(
+            db_session, at.root, [user], agreed=agreed, base_url=BASE
+        )
+        await db_session.commit()
+        return moved
+
+    async def sent(minutes_ago: int) -> OutboxItem:
+        """最新那张卡发出去这么久了。"""
+        card = [i for i in await _progress_items(db_session, at.root) if i.kind == "send"][-1]
+        await _mark_sent(db_session, card, f"om_{card.id}")
+        card.sent_at = datetime.now(UTC) - timedelta(minutes=minutes_ago)
+        await db_session.commit()
+        return card
+
+    alice = str(at.alice.id)
+    card = await sent(3)
+    # 说话的人不是在等的那位：不挪。说的是别的、卡片才发出几分钟：不跟着他每句话刷。
+    assert not await says("someone", agreed=True) and not await says(alice, agreed=False)
+    # 打字说了同意：不算数，马上挪到他说的话下面。
+    assert await says(alice, agreed=True)
     sends = [i for i in await _progress_items(db_session, at.root) if i.kind == "send"]
     assert len(sends) == before + 1
-    assert sends[-1].payload["_progress_previous"]["message_id"] == "om_card"
+    assert sends[-1].payload["_progress_previous"]["message_id"] == f"om_{card.id}"
     # 刚挪过、紧接着又说一句：不再发。
-    await _mark_sent(db_session, sends[-1], "om_card2")
-    assert not await progress.bring_forward(db_session, at.root, [str(at.alice.id)], base_url=BASE)
-    await db_session.commit()
+    await sent(0)
+    assert not await says(alice, agreed=True)
+    # 过了一阵他来问进度：卡已经被刷上去了，也挪。
+    await sent(11)
+    assert await says(alice, agreed=False)
     sends = [i for i in await _progress_items(db_session, at.root) if i.kind == "send"]
-    assert len(sends) == before + 1
+    assert len(sends) == before + 2
+
+
+async def test_asking_how_it_goes_brings_an_ordinary_question_down_too(db_session):
+    """不是只认点击的卡：说了「可以」多半就是答复，不急着挪；隔了一阵来催的挪。"""
+    lead, _, alice, root = await _setup(db_session)
+    turn = await _lead_turn(db_session, root, lead)
+    question = {"question": "口径按哪个？", "options": ["A", "B"], "context": "背景"}
+    made = await _use(db_session, root, lead, turn, "ask_human", {**question, "must": "only_he"})
+    (card,) = [i for i in await _progress_items(db_session, root) if i.kind == "send"]
+    await _mark_sent(db_session, card, "om_card")
+    for minutes, agreed, moved in ((3, True, False), (11, False, True)):
+        card.sent_at = datetime.now(UTC) - timedelta(minutes=minutes)
+        await db_session.commit()
+        assert moved == await progress.bring_forward(
+            db_session, root, [str(alice.id)], agreed=agreed, base_url=BASE
+        )
+    note = await dispatch._waiting_notes(db_session, root, [str(alice.id)], moved=True)
+    assert made["code"] in note and dispatch.ANSWERED_NOTE in note and dispatch.MOVED_NOTE in note
+    note = await dispatch._waiting_notes(db_session, root, [str(alice.id)])
+    assert dispatch.MOVED_NOTE not in note
 
 
 async def test_the_dispatcher_can_take_back_an_approval_that_is_not_needed(db_session):
@@ -364,7 +404,12 @@ async def test_a_subtask_hands_a_merge_back_unless_the_card_was_already_approved
         lead,
         turn,
         "ask_human",
-        {"question": "合并退货页改动？", "options": ["同意合并", "先不合并"], "context": "背景"},
+        {
+            "question": "合并退货页改动？",
+            "options": ["同意合并", "先不合并"],
+            "context": "背景",
+            "must": "only_he",
+        },
     )
     question = await _child(db_session, asked)
     service.add_event(

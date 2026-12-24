@@ -382,7 +382,7 @@ async function submit(option: string): Promise<void> {
           data-test="ask-items-submit"
           @click="submitItems"
         >
-          {{ t('workTasks.itemsSubmit') }}
+          {{ ask.notice ? t('workTasks.itemsChange') : t('workTasks.itemsSubmit') }}
         </el-button>
       </div>
     </div>

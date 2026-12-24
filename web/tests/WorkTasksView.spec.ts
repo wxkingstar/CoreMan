@@ -347,6 +347,29 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('tells an acceptance and what was settled for now apart from ordinary questions', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    const [ask] = full.overview.asks
+    const settled = { code: 'T-7-Q2', question: '默认排序', by: '调度员', at: null, answer: '默认排序：按更新时间倒序', notice: true }
+    async function open(asks: unknown[]) {
+      vi.mocked(workTasks.get).mockResolvedValueOnce({ ...full, overview: { ...full.overview, asks, decisions: [settled] } } as never)
+      const router = makeRouter()
+      await router.push('/work-tasks/T-7')
+      const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] } })
+      await flushPromises()
+      return wrapper
+    }
+    // 等别人验收：写等谁验收。定过的事里，调度员先定下的写明还能改。
+    let wrapper = await open([{ ...ask, acceptance: true, can_answer: false, mine: false }])
+    expect(wrapper.find('[data-test="overview-asks"]').text()).toContain(i18n.global.t('workTasks.overview.waitingAccept', { name: '韩梅梅' }))
+    expect(wrapper.find('[data-test="overview-decisions"]').text()).toContain(`${i18n.global.t('workTasks.overview.settledAs')}默认排序：按更新时间倒序`)
+    // 它自己那一页：标题写可以改，不标成要他处理。
+    wrapper = await open([{ ...ask, notice: true }])
+    const label = wrapper.find('[data-test="overview-asks"] h4')
+    expect(label.text()).toBe(i18n.global.t('workTasks.overview.settled'))
+    expect(label.classes()).not.toContain('attention')
+  })
+
   it('calls the one-liner the result once the work is delivered and waiting for review', async () => {
     const full = await vi.mocked(workTasks.get)('T-7')
     vi.mocked(workTasks.get).mockResolvedValueOnce({

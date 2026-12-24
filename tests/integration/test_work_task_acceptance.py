@@ -1,0 +1,394 @@
+"""验收卡（ask_human 带 acceptance）：问需求负责人或报问题的人，点一下通过平台就记好验收；
+牵头的事里请人验收不再派任务（先问接不接、看完还要回来点完成）。"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+
+from coreman.core.db.models import OutboxItem, WorkTask, WorkTaskEvent
+from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import (
+    agent_tools,
+    cards,
+    delivery,
+    merge_review,
+    progress,
+    service,
+    view,
+    waiting_digest,
+)
+from tests.integration.test_work_task_delivery import PR, PREVIEW, REVIEW, _ask_and_answer
+from tests.integration.test_work_task_group_create import BASE, _person
+from tests.integration.test_work_task_group_manage import _group
+from tests.integration.test_work_task_patrol import _finish_runs, _use
+from tests.integration.test_work_task_progress import _setup, _subtask, _tool
+from tests.integration.test_work_task_ship import _click, _resumed
+
+FIRST, NEXT = "a" * 40, "b" * 40
+KEY = merge_review.pr_key(PR)
+STEPS = "这次改了退货页，要你看三处：\n" + "\n".join(
+    f"{n}. 打开 https://r-session-1.dev.example.com/return?step={n} ，应该看到第 {n} 步的说明和按钮"
+    for n in range(1, 16)
+)
+CARD = {"question": "退货页改好了，请验收", "context": STEPS, "acceptance": True}
+
+
+class Dev:
+    """一件开发类的事：调度员牵头，alice 提的需求，bob 是技术负责人，PR 已经开了。"""
+
+    def __init__(self, db: Any, group: tuple[Any, ...], pull: dict[str, Any]) -> None:
+        self.db, self.pull = db, pull
+        self.lead, _, self.alice, self.bob, self.staff, self.turn, _, self.row = group
+
+    async def use(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        made = await _use(self.db, self.row, self.lead, self.turn, name, args)
+        await self.db.commit()
+        return made
+
+    async def ask(self, **extra: Any) -> WorkTask:
+        """发一张验收卡，停下等，有一张答了就交回。"""
+        made = await self.use("ask_human", {**CARD, **extra})
+        assert "平台已经记好 accepted" in made.get("next", ""), made
+        assert (await self.use("wait_for", {"wake_on": "any"}))["ok"]
+        await _finish_runs(self.db, self.row)
+        await self.db.commit()
+        question = await self.db.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+        assert question is not None
+        return question
+
+    async def click(self, question: WorkTask, person: Any, option: str = "accepted") -> None:
+        await _click(self.db, question, person, option)
+
+    async def merge(self) -> dict[str, Any]:
+        """问合并。"""
+        return await self.use(
+            "ask_human",
+            {
+                "question": "同意合并吗？",
+                "context": "看过再定",
+                "to_user_id": str(self.bob.id),
+                "pr_url": PR,
+                "preview_url": PREVIEW,
+                **{**REVIEW, "report_commit": self.pull["head"]},
+            },
+        )
+
+    def accepted(self) -> list[dict[str, Any]]:
+        history = (self.row.delivery or {}).get("history") or []
+        return [h for h in history if h["stage"] == "accepted"]
+
+    async def note(self) -> str:
+        """交回调度员的那一轮写的话。"""
+        task = await _resumed(self.db, self.row)
+        return str(task.payload["work_note"]) if task else ""
+
+
+@pytest.fixture
+async def dev(db_session, monkeypatch: pytest.MonkeyPatch) -> Dev:
+    pull = {"head": FIRST, "merged": False}
+
+    async def read(url: str, *, http: Any = None) -> merge_review.PullRequest:
+        state = "closed" if pull["merged"] else "open"
+        return merge_review.PullRequest("t", pull["head"], state, pull["merged"], base="main")
+
+    monkeypatch.setattr(merge_review, "read", read)
+    case = Dev(db_session, await _group(db_session, monkeypatch), pull)
+    assert (await case.use("record_stage", {"stage": "pr_open", "url": PR}))["ok"]
+    return case
+
+
+def _panel(question: WorkTask) -> dict[str, Any]:
+    """卡上「要你看的」。"""
+    elements = cards.ask_elements(question, question.ask)
+    (panel,) = [e for e in elements if e["tag"] == "collapsible_panel"]
+    return panel
+
+
+async def test_the_card_shows_what_to_look_at_and_asks_the_requester(dev: Dev):
+    question = await dev.ask()
+    # 没写问谁：问需求负责人。
+    assert question.assignee_user_id == dev.alice.id
+    assert [o["label"] for o in question.ask["options"]] == ["验收通过", "该问别人"]
+    # 要看的场景整段展开，不截断也不用先点开。
+    panel, form = _panel(question), cards.ask_elements(question, question.ask)[-1]
+    assert panel["expanded"] is True
+    assert panel["header"]["title"]["content"] == "**要你看的**"
+    assert panel["elements"][0]["content"] == STEPS
+    # 不通过的写哪里不对。
+    entry, submit = [column["elements"][0] for column in form["elements"][-1]["columns"]]
+    assert entry["placeholder"]["content"] == "哪里不对"
+    assert submit["text"]["content"] == "有问题"
+    # 群里和任务页都写在等他验收。
+    rendered = await progress.render(dev.db, dev.row, BASE)
+    assert rendered is not None and "退货页改好了，请验收" in str(rendered.card)
+    seen = await view.detail(dev.db, dev.row, dev.alice)
+    (ask,) = seen["overview"]["asks"]
+    assert ask["acceptance"] and ask["can_answer"]
+    assert (await view.detail(dev.db, question, dev.alice))["now"] == (
+        "等alice验收：退货页改好了，请验收"
+    )
+    asked = {**question.ask, "created_at": (utcnow() - timedelta(days=1)).isoformat()}
+    question.ask = asked
+    await dev.db.commit()
+    ((_, items),) = (await waiting_digest.collect(dev.db, utcnow())).items()
+    assert [item.verb for item in items] == ["等你验收"]
+
+
+async def test_one_click_records_the_version_he_looked_at(dev: Dev):
+    question = await dev.ask()
+    # 他还没点，员工又推了一版：他看的是发卡时那一版。
+    dev.pull["head"] = NEXT
+    await dev.click(question, dev.alice)
+    assert question.status == "done" and question.summary == "验收通过"
+    (entry,) = dev.accepted()
+    assert (entry["approver_id"], entry["by"]) == (str(dev.alice.id), "平台")
+    assert (entry["heads"], entry["head"]) == ({KEY: FIRST}, FIRST)
+    assert dev.row.delivery["stage"] == "accepted"
+    assert dev.row.delivery["accepted_by"] == str(dev.alice.id)
+    said = await dev.db.scalar(
+        select(WorkTaskEvent.human_text).where(
+            WorkTaskEvent.work_task_id == dev.row.id,
+            WorkTaskEvent.kind == "stage",
+            WorkTaskEvent.actor_type == "system",
+        )
+    )
+    assert said == "阶段：需求方验收（alice在验收卡上点了通过）"
+    # 交回调度员：不用再记，接着问合并。
+    note = await dev.note()
+    assert "平台已经记好需求方验收" in note and "接着问合并" in note
+    # 新的那一版他没看过：问合并前要复验。
+    refused = await dev.merge()
+    assert refused["error"] and "按当前提交复验" in refused["message"]
+    dev.pull["head"] = FIRST
+    assert (await dev.merge()).get("code")
+
+
+async def test_whoever_reported_it_can_accept(dev: Dev):
+    """修的是别人报的问题：问报的那个人，他不是负责人，点了通过一样算数。"""
+    carol, dave = await _person(dev.db, "carol"), await _person(dev.db, "dave")
+    question = await dev.ask(to_user_id=str(carol.id))
+    await dev.click(question, carol)
+    assert [h["approver"] for h in dev.accepted()] == ["carol"]
+    assert (await dev.merge()).get("code")
+    # 他在群里说通过、调度员记成完成的，也能照他的名字记；没用验收卡问过的人不行。
+    again = await dev.ask(to_user_id=str(carol.id))
+    done = await dev.use("resolve_task", {"code": again.code, "result": "群里说可以了"})
+    assert done["ok"], done
+    stage = {"stage": "accepted", "approver_id": str(carol.id)}
+    assert (await dev.use("record_stage", stage))["ok"]
+    await _ask_and_answer(dev.db, dev.row, dev.lead, dev.turn, dave)
+    refused = await dev.use("record_stage", {**stage, "approver_id": str(dave.id)})
+    assert refused["error"] and "验收卡" in refused["message"]
+
+
+async def test_what_is_wrong_goes_back_without_being_recorded(dev: Dev):
+    question = await dev.ask()
+    before_ask = question.ask
+    await service.answer(
+        dev.db,
+        question,
+        dev.alice,
+        ask_id=before_ask["id"],
+        option="other",
+        text="第二步按钮点不动",
+    )
+    from coreman.core.work_tasks import flow
+
+    await flow.settle(
+        dev.db,
+        question,
+        before_ask=before_ask,
+        before_status="todo",
+        actor_id=dev.alice.id,
+        base_url=BASE,
+    )
+    await dev.db.commit()
+    assert question.summary == "有问题：第二步按钮点不动"
+    assert dev.accepted() == [] and dev.row.delivery["stage"] == "pr_open"
+    note = await dev.note()
+    assert "第二步按钮点不动" in note and "平台已经记好" not in note
+
+
+async def test_merging_waits_for_everyone_who_was_asked(dev: Dev):
+    """几个人报的问题各发一张：一个人通过不算别人也通过。"""
+    carol = await _person(dev.db, "carol")
+    first, second = await dev.ask(), await dev.ask(to_user_id=str(carol.id))
+    # 一张都没答时，说的是等哪几张，不是叫它再发一张。
+    refused = await dev.merge()
+    assert refused["error"], refused
+    assert f"{first.code}（等alice）、{second.code}（等carol）" in refused["message"]
+    await dev.click(first, dev.alice)
+    note = await dev.note()
+    assert f"还有验收卡没答：{second.code}（等carol）" in note and "接着问合并" not in note
+    refused = await dev.merge()
+    assert refused["error"] and f"还有验收卡没答：{second.code}（等carol）" in refused["message"]
+    # 不用他看了的取消掉，就不再等。
+    assert (await dev.use("cancel_task", {"code": second.code, "reason": "同一处问题"}))["ok"]
+    assert (await dev.merge()).get("code")
+
+
+async def test_the_light_lane_does_not_wait_for_acceptance_cards(
+    dev: Dev, monkeypatch: pytest.MonkeyPatch
+):
+    """轻量通道由技术负责人看 diff 一人拍板：有验收卡没答也问得了。"""
+
+    async def get(path: str, *, http: Any = None) -> Any:
+        patch = "@@ -1 +1 @@\n-旧\n+新"
+        file = {"filename": "zh.ts", "status": "modified", "additions": 1, "deletions": 1}
+        return [{**file, "patch": patch}] if path.endswith("files?per_page=4") else None
+
+    monkeypatch.setattr(merge_review, "_get", get)
+    await dev.ask()
+    assert (await dev.merge())["error"]
+    light = {"to_user_id": str(dev.bob.id), "pr_url": PR, "light": True}
+    asked = {"question": "同意合并吗？", "context": "改文案", **light}
+    assert (await dev.use("ask_human", asked)).get("code")
+
+
+async def test_a_late_click_does_not_move_a_released_task_back(dev: Dev):
+    """上线后才请他看一眼的、或者他点晚了：记下验收，阶段还是已上线，照样能交付。"""
+    late = await dev.ask()
+    history = [*dev.row.delivery["history"], {"stage": "merged", "url": PR}, {"stage": "released"}]
+    dev.row.delivery = {**dev.row.delivery, "stage": "released", "history": history}
+    dev.pull["merged"] = True
+    await dev.db.commit()
+    after = await dev.ask(question="已经上线了，请看一眼")
+    assert after.ask["acceptance"] == {"heads": {}}
+    for question in (late, after):
+        await dev.click(question, dev.alice)
+    assert len(dev.accepted()) == 2 and delivery.released(dev.row)
+    assert "接着问合并" not in await dev.note()
+
+
+async def test_another_open_pr_still_moves_the_stage(dev: Dev):
+    """前一个仓库已经合并，又请他验收下一个仓库的：阶段照常走到验收。"""
+    other = "https://github.com/o/web/pull/3"
+    history = [*dev.row.delivery["history"], {"stage": "merged", "url": PR}]
+    dev.row.delivery = {**dev.row.delivery, "stage": "merged", "history": history}
+    await dev.db.commit()
+    assert (await dev.use("record_stage", {"stage": "pr_open", "url": other}))["ok"]
+    question = await dev.ask()
+    dev.row.delivery = {**dev.row.delivery, "stage": "merged"}
+    await dev.db.commit()
+    await dev.click(question, dev.alice)
+    assert dev.row.delivery["stage"] == "accepted"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"options": ["通过"]},
+        {"items": [{"question": "一", "options": ["是"]}]},
+        {"settled": [{"question": "一", "decision": "A", "basis": "推荐"}]},
+        {"pr_url": PR},
+        {"preview_url": PREVIEW},
+        {"report_url": "https://files.example.com/r.html"},
+        {"release_repo": "https://github.com/o/r"},
+        {"more": [{"pr_url": PR}]},
+    ],
+)
+async def test_the_card_has_a_fixed_shape(dev: Dev, extra: dict[str, Any]):
+    (key,) = extra
+    refused = await dev.use("ask_human", {**CARD, **extra})
+    assert refused["error"] and f"验收卡不带 {key}" in refused["message"], refused
+
+
+async def test_acceptance_is_not_counted_against_the_limit(
+    dev: Dev, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(agent_tools, "MAX_ASKS_PER_LEAD_CHAIN", 1)
+    first = await dev.ask()
+    assert (await dev.use("cancel_task", {"code": first.code, "reason": "换一版"}))["ok"]
+    plain = {"question": "口径？", "options": ["A"], "context": "背景", "must": "only_he"}
+    assert (await dev.use("ask_human", plain)).get("code")
+    assert (await dev.use("ask_human", plain))["error"]
+    await dev.ask()
+
+
+async def test_only_the_lead_of_a_development_task_sends_it(db_session, dev: Dev):
+    made = await dev.use("create_task", _subtask(dev.staff[0], "改退货页"))
+    task = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    refused = await _use(db_session, task, dev.staff[0], dev.turn, "ask_human", CARD)
+    assert refused["error"] and "写进结果交回" in refused["message"]
+
+
+async def test_other_kinds_of_tasks_ask_as_usual(db_session):
+    lead, _, alice, root = await _setup(db_session)
+    refused = await _tool(db_session, root, lead, "ask_human", CARD)
+    assert refused["error"] and "照常用 question、options 问" in refused["message"]
+    # 请人验收也不派任务：直接问他。
+    person = {"type": "human", "id": str(alice.id)}
+    task = {"title": "验收周报", "brief": "看一眼对不对", "assignee": person}
+    refused = await _tool(db_session, root, lead, "create_task", task)
+    assert refused["error"] and "must=only_he" in refused["message"]
+
+
+async def test_asking_someone_to_accept_is_not_a_task(db_session, dev: Dev):
+    person = {"type": "human", "id": str(dev.alice.id)}
+    task = {"title": "复验退货页", "brief": "看一眼对不对", "assignee": person}
+    refused = await dev.use("create_task", task)
+    assert refused["error"] and "acceptance=true 发验收卡" in refused["message"]
+    # 派给 AI 员工的、不是请人验收的，照常派。
+    assert (await dev.use("create_task", _subtask(dev.staff[0], "准备验收数据"))).get("code")
+    other = {**task, "title": "准备测试账号", "human_only": "账号只有他开得了"}
+    assert (await dev.use("create_task", other)).get("code")
+    # 接子任务的员工交回去，由牵头的调度员发卡。
+    made = await dev.use("create_task", _subtask(dev.staff[1], "改退货页"))
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    refused = await _use(db_session, child, dev.staff[1], dev.turn, "create_task", task)
+    assert refused["error"] and "由牵头的调度员发验收卡" in refused["message"]
+
+
+async def test_without_a_lead_it_is_handed_out_as_usual(db_session):
+    """没有调度员牵头的事发不了验收卡：请人验收照常派给他。"""
+    _, helper, alice, root = await _setup(db_session, source="web")
+    root.assignee_bot_id = helper.id
+    await db_session.commit()
+    task = {
+        "title": "验收周报",
+        "brief": "看一眼对不对",
+        "assignee": {"type": "human", "id": str(alice.id)},
+        "human_only": "要他本人看",
+    }
+    assert (await _tool(db_session, root, helper, "create_task", task)).get("code")
+
+
+@pytest.mark.parametrize(("owners", "asked"), [(["tech"], "bob"), ([], "carol")])
+async def test_who_is_asked_when_nobody_is_named(dev: Dev, owners: list[str], asked: str):
+    """没有需求负责人的问技术负责人，都没有的问代表人。"""
+    carol = await _person(dev.db, "carol")
+    dev.row.owners = {role: dev.row.owners[role] for role in owners} or None
+    dev.row.principal_user_id = carol.id
+    await dev.db.commit()
+    question = await dev.ask()
+    assert question.assignee_user_id == {"bob": dev.bob.id, "carol": carol.id}[asked]
+
+
+async def test_a_long_list_says_where_the_rest_is(dev: Dev):
+    question = await dev.ask(context=STEPS + "\n" + "例" * 3000)
+    panel = _panel(question)
+    assert "全文见任务页" in panel["header"]["title"]["content"]
+    assert len(panel["elements"][0]["content"]) <= 3001 and panel["expanded"]
+
+
+async def test_the_progress_card_says_who_is_checking_it(db_session):
+    """被请的人不在群里、卡私信给他的：群里的进展卡上写在等他验收，不写成等他回答。"""
+    lead, _, _, root = await _setup(db_session)
+    root.goal_kind = "development"
+    carol = await _person(db_session, "carol")
+    made = await _tool(db_session, root, lead, "ask_human", {**CARD, "to_user_id": str(carol.id)})
+    assert made.get("code"), made
+    rendered = await progress.render(db_session, root, BASE)
+    assert rendered is not None
+    assert "等 **carol** 验收（已私信）：退货页改好了，请验收" in str(rendered.card)
+
+
+async def test_nothing_is_sent_twice(dev: Dev):
+    """画在群里的进展卡上：不另发一张，也不私信。"""
+    question = await dev.ask()
+    keys = set(await dev.db.scalars(select(OutboxItem.dedupe_key)))
+    assert not [k for k in keys if k.startswith(f"work-task:{question.id}:")]

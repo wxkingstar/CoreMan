@@ -108,7 +108,7 @@ def _ask_context_full(row: WorkTask) -> str:
 
 
 def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[str, Any] | None:
-    """任务上待回答的问题（给人看）；没有时是 None。"""
+    """任务上的问题（给人看）：待回答的，或先定下、还能改的（`notice`）；没有时是 None。"""
     ask = row.ask
     if not ask:
         return None
@@ -125,6 +125,8 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "human_only": ask.get("human_only") or "",
         "merge": ask.get("merge"),
         "release": ask.get("release"),
+        "acceptance": ask.get("acceptance") is not None,
+        "notice": service.is_notice(row),
         "options": service.options_of(row, ask),
         # 选了要再选交给谁的选项。
         "needs_assignee": sorted(service.NEEDS_ASSIGNEE),
@@ -177,7 +179,8 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         # 人派给 AI 员工、还没被领取：页面上提示人去叫它开工。
         "needs_drive": service.needs_drive(row),
         "now": service.current_line(row, names),
-        "ask": ask_out(row, names, viewer),
+        # 先定下、发给他看的不等人答（见 overview 的 asks）。
+        "ask": None if service.is_notice(row) else ask_out(row, names, viewer),
         "can_manage": viewer is not None and service.can_manage(row, viewer),
         # 在等子任务：能管这件事的人可以叫 AI 员工看一下（交回它，等不等由它定）。
         "can_wake": viewer is not None
@@ -256,18 +259,28 @@ def open_asks(tree: list[WorkTask]) -> list[WorkTask]:
 
 
 def decisions_of(tree: list[WorkTask], names: dict[str, str]) -> list[dict[str, Any]]:
-    """这件事上上下下人定过的事：AI 员工问过、已经答了的问题，谁、什么时候、答了什么。"""
-    return [
-        {
-            "code": item.code,
-            "question": item.title.removeprefix("问："),
-            "by": names.get(str(item.assignee_user_id), ""),
-            "at": item.closed_at,
-            "answer": item.summary,
-        }
-        for item in tree[1:]
-        if progress.is_question(item) and item.status == "done"
-    ]
+    """这件事上上下下定过的事：AI 员工问过、已经答了的问题，谁、什么时候、答了什么；还有调度员
+    先定下、没人改的（`notice`），写它定成了什么。"""
+    out: list[dict[str, Any]] = []
+    for item in tree[1:]:
+        if not (progress.is_question(item) and item.status == "done"):
+            continue
+        notice = service.is_notice(item)
+        settled = (item.ask or {})["items"] if notice else []
+        out.append(
+            {
+                "code": item.code,
+                "question": item.title.removeprefix("问："),
+                "by": names.get(
+                    str(item.requester_bot_id if notice else item.assignee_user_id), ""
+                ),
+                "at": item.closed_at,
+                "answer": "；".join(f"{i['title']}：{i['decision']}" for i in settled)
+                or item.summary,
+                "notice": notice,
+            }
+        )
+    return out
 
 
 # 多久没动算「没在动」：排队这么久还没开始，或者上一轮结束、心跳断了这么久。
@@ -377,6 +390,10 @@ async def overview(
     分类用 `progress.step_kind`，和进展卡一致；这里给结构化的数据，时间由页面按看的人的时区画。
     """
     asks = open_asks(tree)
+    if service.is_notice(row) and viewer is not None and service.can_answer(row, viewer):
+        # 调度员先定下、发给他看的：这一页就是给他改的。
+        if not service.too_late(await session.get(WorkTask, row.root_id)):
+            asks = [row]
     steps = [c for c in children if c.status != "shadow"]
     asked = await progress.asked_names(session, steps)
     stalled = await stalled_of(session, [row, *steps], service.now())

@@ -571,7 +571,12 @@ async def _accept(case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyP
         case.lead,
         case.turn,
         "ask_human",
-        {"question": "验收过了吗？", "context": "c", "to_user_id": str(case.alice.id)},
+        {
+            "question": "验收过了吗？",
+            "context": "c",
+            "must": "only_he",
+            "to_user_id": str(case.alice.id),
+        },
     )
     question = await case.db.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
     question.status, question.ask = "done", None
