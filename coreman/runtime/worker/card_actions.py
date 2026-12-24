@@ -28,6 +28,7 @@ from coreman.core.chat import (
     topics,
 )
 from coreman.core.chat.identity import resolve_speaker
+from coreman.core.db import outage
 from coreman.core.db.models import Bot, InboundEvent, InteractionState, OutboxItem
 from coreman.core.feishu_personal import inflow
 from coreman.core.i18n.messages import msg
@@ -39,6 +40,7 @@ from coreman.core.wecom.cards import (
     parse_task_id,
     waiting_card,
 )
+from coreman.core.work_tasks.progress import CONTROL_EVENT
 from coreman.runtime.worker.background_watch import handle_card as handle_background_card
 from coreman.runtime.worker.busy_choice import handle as handle_busy
 from coreman.runtime.worker.choice_flow import advance_choice, record_answer
@@ -78,7 +80,12 @@ class CardActionHandler:
     kind = "card_action"
 
     async def run(self, ctx: TaskContext) -> None:
-        card_task_id = str((ctx.task.payload.get("card_action") or {}).get("task_id") or "")
+        action = ctx.task.payload.get("card_action") or {}
+        card_task_id = str(action.get("task_id") or "")
+        if action.get("event_key") == CONTROL_EVENT:
+            # 点暂停、继续和那一轮收尾可能同时发生、互相等：整个事务重跑一遍。
+            await outage.retry_deadlock(lambda: self._run(ctx), what="work_task_control")
+            return
         if not card_task_id.startswith(CARD_PREFIX):
             await self._run(ctx)
             return
@@ -175,7 +182,6 @@ class CardActionHandler:
                 from coreman.core.work_tasks import due as work_task_due
                 from coreman.core.work_tasks import feishu_access as work_task_feishu
                 from coreman.core.work_tasks import group_manage as work_task_group
-                from coreman.core.work_tasks import progress as work_task_progress
                 from coreman.core.work_tasks import waiting_digest as work_task_waiting
                 from coreman.runtime.worker import (
                     app_scope_cards,
@@ -221,7 +227,7 @@ class CardActionHandler:
                     work_task_due.EVENT_KEY: work_task_cards.handle,
                     work_task_chat_create.CARD_EVENT: work_task_create_cards.handle,
                     work_task_group.DISSOLVE_EVENT: work_task_group_cards.handle,
-                    work_task_progress.CONTROL_EVENT: work_task_control_cards.handle,
+                    CONTROL_EVENT: work_task_control_cards.handle,
                     work_task_waiting.EVENT_KEY: work_task_waiting_cards.handle,
                     work_task_feishu.CARD_EVENT: work_feishu_cards.handle,
                 }.get(str(action.get("event_key")), handle_selection)

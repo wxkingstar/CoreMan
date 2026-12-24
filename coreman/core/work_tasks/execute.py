@@ -28,7 +28,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.wecom.messages import InboundMessage, Sender, TextPart
-from coreman.core.work_tasks import approval, cards, progress, service, waits
+from coreman.core.work_tasks import approval, cards, progress, service, turns, waits
 from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now, usable_bot
 
 # chat：人在对话里叫它；web：人在任务页上点开工（新建、指派时选了现在开工也算）；cron：定时领取；
@@ -89,6 +89,7 @@ async def start(
     trigger: str,
     triggered_by: dict[str, Any],
     note: str = "",
+    original: str | None = None,
     silent: bool = False,
     quiet: bool = False,
     as_user: User | None = None,
@@ -108,6 +109,9 @@ async def start(
 
     `as_user`：这一轮以他的身份做，不以代表人（问的人答复后交回、以答复人身份推进时用，
     见 flow.resume_parent）；代表人不变。
+
+    `original`：说明里除了平台写的开头，这一轮真正要办的事（见 `turns.ORIGINAL_KEY`）；不传
+    表示说明本身就是。
 
     回复发到哪：不出声的一轮不发；调度员交来的任务回到原群；其余发到代表人和它的私聊。
     代表人还没和它私聊过时也不出声：结果记在任务上，要他验收、回答时平台照常发卡片给他，
@@ -156,6 +160,23 @@ async def start(
         # 派给调度员的事一律由它牵头：巡检、停了接着推、合并上线那一套只认牵头的事。
         # 之前存的 chat_id 是代表人的私聊，不是任务群，清掉。
         row.dispatcher_bot_id, row.platform, row.chat_id = bot.id, "feishu", None
+    if trigger != "github":
+        # GitHub 的动静之前没能叫起它、一直留着的，和这一轮一起交；这一轮又断了也不能丢。
+        missed = await github_hooks.with_missed(session, row, "")
+        note += missed
+        if missed and trigger in turns.RESUMED:
+            original = turns.join(original or "", missed.strip())
+    left = ""
+    if original is None:
+        # 上一轮断了、还没重来就有人先叫了它（平台自己重来的，说明里已经带了）。
+        left = await turns.left_over(
+            session,
+            row,
+            platform_user_id=pid,
+            silent=silent or quiet,
+            spoken="user_id" in triggered_by,
+        )
+    note, told = turns.with_left_over(note, left, original)
     chat_type = "single"
     unreached = False
     silent = silent or quiet
@@ -171,9 +192,6 @@ async def start(
             chat_id = f"work:{row.code}"
         else:
             chat_id = reached.platform_chat_id
-    if trigger != "github":
-        # GitHub 的动静之前没能叫起它、一直留着的，和这一轮一起交。
-        note = await github_hooks.with_missed(session, row, note)
     seq = int(
         await session.scalar(
             select(func.count()).select_from(WorkTaskRun).where(WorkTaskRun.work_task_id == row.id)
@@ -293,6 +311,7 @@ async def start(
             payload={
                 "work_task_id": row.id,
                 "work_note": note,
+                **told,
                 "work_trigger": trigger,
                 "work_silent": silent,
                 **({QUIET_KEY: True} if quiet else {}),
@@ -463,8 +482,32 @@ async def speak_after_recheck(
         row.status == "waiting" and waiting in (service.APPROVAL, "retry", "queue")
     ):
         return
+    await say(
+        session,
+        row,
+        bot_id=bot_id,
+        user_id=row.principal_user_id,
+        head="复查审批后有了进展",
+        line=state or "⏳ 进行中",
+        dedupe=f"{chat_task_id}:recheck",
+        base_url=base_url,
+    )
+
+
+async def say(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    bot_id: uuid.UUID,
+    user_id: uuid.UUID | None,
+    head: str,
+    line: str,
+    dedupe: str,
+    base_url: str,
+) -> None:
+    """执行员工在他的私聊里说一句这件事怎样了，附任务页链接；没私聊过的不说。"""
     bot = await session.get(Bot, bot_id)
-    principal = await session.get(User, row.principal_user_id) if row.principal_user_id else None
+    principal = await session.get(User, user_id) if user_id else None
     if bot is None or principal is None:
         return
     reached = await session.get(UserReached, (bot.id, principal.id))
@@ -472,14 +515,14 @@ async def speak_after_recheck(
     if reached is None or not reached.platform_chat_id or not pid:
         return
     link = cards.task_url(base_url, row.code) if base_url else ""
-    text = clip(f"**{row.code}** {bot.name}复查审批后有了进展：{row.title}", 200)
-    text += f"\n{state or '⏳ 进行中'}" + (f"\n[查看任务]({link})" if link else "")
+    text = clip(f"**{row.code}** {bot.name}{head}：{row.title}", 200)
+    text += f"\n{line}" + (f"\n[查看任务]({link})" if link else "")
     await outbox.add(
         session,
         bot_id=bot.id,
         platform="feishu",
         kind="send",
-        dedupe_key=f"work-task:{row.id}:{chat_task_id}:recheck",
+        dedupe_key=f"work-task:{row.id}:{dedupe}",
         target={
             "chat_id": reached.platform_chat_id,
             "recipient_user_id": str(principal.id),

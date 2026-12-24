@@ -59,7 +59,16 @@ JUDGE_INSTRUCTION = (
     "normally and the coordinator can keep waiting."
 )
 # 不算「新进展」的经过：巡检自己、开始/领取/等待这类流水，以及额度用完、出错后停下等自动接着做。
-_ROUTINE = ("patrol", "claimed", "started", "waiting", "ask_reminded", "plan", "auto_wait")
+_ROUTINE = (
+    "patrol",
+    "claimed",
+    "started",
+    "waiting",
+    "ask_reminded",
+    "plan",
+    "auto_wait",
+    "turn_merged",
+)
 
 
 class Judge(Protocol):
@@ -80,7 +89,8 @@ class Verdict:
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:
-    """这件事此刻有一轮在排队或在跑（执行回合都在任务会话 work:<编号> 里）。"""
+    """这件事此刻有一轮在排队或在跑（执行回合都在任务会话 work:<编号> 里）。排在以后才重来的
+    不算：等额度的可能要等几天，这期间照常巡检、照常叫醒。"""
     if row.assignee_bot_id is None:
         return False
     found = await session.scalar(
@@ -89,6 +99,7 @@ async def _running(session: AsyncSession, row: WorkTask) -> bool:
             Task.bot_id == row.assignee_bot_id,
             Task.session_key == work_session_key(row.code),
             Task.status.in_(tasks.OPEN),
+            tasks.not_postponed(),
         )
         .limit(1)
     )

@@ -62,6 +62,7 @@ from coreman.core.work_tasks import (
     progress,
     ship,
     ship_steps,
+    turns,
     waits,
 )
 from coreman.core.work_tasks.service import WorkTaskError, add_event, ask_to, clip, holds
@@ -373,8 +374,8 @@ def _queue(root: WorkTask, now: datetime, note: str) -> None:
         *(data.get("github_wake") or []),
         {"at": now.isoformat(), "note": clip(note, 1000)},
     ]
-    # 冲突只说一次，暂停、叫不起来又可能很久：这期间的都留着。
-    keep = progress.is_paused(root) or any("tries" in wake for wake in wakes)
+    # 冲突只说一次，暂停、叫不起来又可能很久：这期间的都留着；停下的那一轮的说明也不能挤掉。
+    keep = progress.is_paused(root) or any("tries" in w or "turn" in w for w in wakes)
     data["github_wake"] = wakes if keep else wakes[-WAKES_MAX:]
     root.delivery = data
 
@@ -385,7 +386,22 @@ def _take(root: WorkTask, lead: str) -> str:
     if not wakes:
         return ""
     root.delivery = data
-    return f"\n\n{lead}（按先后，可能又变了，先看现在的状态）：\n\n{_notes(wakes)}"
+    said, news = _stopped(wakes)
+    if news:
+        said.append(f"{lead}（按先后，可能又变了，先看现在的状态）：\n\n{_notes(news)}")
+    return "".join(f"\n\n{each}" for each in said)
+
+
+def _stopped(wakes: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]]]:
+    """分开两种：暂停时停下的那几轮原来的说明（带 `turn`，见 `turns.keep`），和 GitHub 上的事。
+    说明里有人说的话、子任务的结果，只在这里有，不跟着后者省略。"""
+    said = [str(wake.get("note") or "") for wake in wakes if wake.get("turn")]
+    return said, [wake for wake in wakes if not wake.get("turn")]
+
+
+def _told(wakes: list[dict[str, Any]]) -> str:
+    said, news = _stopped(wakes)
+    return "\n\n".join([*said, *([_notes(news)] if news else [])])
 
 
 def _notes(wakes: list[dict[str, Any]]) -> str:
@@ -416,7 +432,7 @@ async def with_missed(session: AsyncSession, row: WorkTask, note: str) -> str:
         return note
     await session.flush()
     await session.refresh(row, attribute_names=["delivery"], with_for_update=True)
-    return note + _take(row, "之前 GitHub 上有这些动静，没能及时交给你")
+    return note + _take(row, turns.MISSED_LEAD)
 
 
 def keep_wakes(root: WorkTask) -> None:
@@ -458,7 +474,7 @@ async def _wake(session: AsyncSession, row: WorkTask, note: str, trigger: str) -
                 bot=bot,
                 trigger=trigger,
                 triggered_by={"github": True},
-                note=note[:NOTE_LIMIT],
+                note=note,
                 silent=row.requester_bot_id is not None or progress.group_root(row),
             )
     except WorkTaskError as exc:
@@ -988,7 +1004,7 @@ async def _ci_waits(
         # 只摘掉有结论的这几个 PR，其余的 PR、子任务、约好的时间照旧等。
         urls = [str(ci.get("pr_url")) for ci, _ in done]
         waits.drop(row, prs=urls)
-        reason = await _wake(session, row, note, "ci")
+        reason = await _wake(session, row, note[:NOTE_LIMIT], "ci")
         if reason == "running":
             row.waiting_on = waiting
             return 0
@@ -1702,7 +1718,7 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
         if row is None or not _wakeable(row, now):
             return 0
         wakes = (row.delivery or {}).get("github_wake")
-        reason = await _wake(session, row, _notes(wakes), "github") if wakes else "empty"
+        reason = await _wake(session, row, _told(wakes), "github") if wakes else "empty"
         if reason == "running":
             return 0
         if reason not in (None, "not_active", "empty"):

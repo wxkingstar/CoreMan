@@ -278,6 +278,7 @@ class SchedulerService(Service):
                     now,
                     chat_logs_factory=self._factory,
                     reap_lost=loop.time() >= reap_after,
+                    base_url=get_settings().public_base_url,
                 )
                 from coreman.core.chat.bot_collaboration import tick as collaboration_tick
 

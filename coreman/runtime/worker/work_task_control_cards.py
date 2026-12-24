@@ -17,7 +17,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import Bot, InboundEvent, Task, User, WorkTask, WorkTaskMessage
-from coreman.core.work_tasks import execute, github_hooks, progress, service, sources, waits
+from coreman.core.work_tasks import (
+    execute,
+    github_hooks,
+    progress,
+    service,
+    sources,
+    turns,
+    waits,
+)
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.work_task_cards import clicker
@@ -67,9 +75,30 @@ async def _after_recall(
     return "work_task_resumed"
 
 
+async def _lock_turns(session: AsyncSession, work_task_id: int) -> None:
+    """先锁它没做完的几轮、再锁任务：和一轮收尾同一个顺序，同时发生时不会互相等。"""
+    row = await session.get(WorkTask, work_task_id)
+    if row is None or row.assignee_bot_id is None:
+        return
+    await session.execute(
+        select(Task.id)
+        .where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.status.in_(tasks.OPEN),
+        )
+        .order_by(Task.id)
+        .with_for_update(key_share=True)
+    )
+
+
 async def pause(session: AsyncSession, row: WorkTask, user: User, *, reason: str) -> None:
-    """停掉执行员工正在跑的那一轮，任务停在「已暂停」。调用方已核对权限和状态。"""
+    """停掉执行员工正在跑的那一轮，任务停在「已暂停」；没做完的说明留到继续那一轮。
+
+    调用方已核对权限和状态。
+    """
     assert row.assignee_bot_id is not None
+    await turns.keep_open(session, row, turns.parked(row))
     live = await session.scalars(
         select(Task.id).where(
             Task.bot_id == row.assignee_bot_id,
@@ -111,7 +140,9 @@ async def handle(
         return "ignored"
     if ctx.task.kind != "card_action" or inbound.kind != "card_action" or inbound.bot_id != bot.id:
         return "ignored"
-    row = await session.get(WorkTask, int(raw), with_for_update=True)
+    if verb == "pause":
+        await _lock_turns(session, int(raw))
+    row = await session.get(WorkTask, int(raw), with_for_update=True, populate_existing=True)
     user = await clicker(session, inbound)
     if row is None or user is None or row.chat_id != inbound.chat_id:
         return "ignored"

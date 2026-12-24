@@ -27,6 +27,9 @@ _CARDS = ("approve", "handle", "pick")
 # 的（见 aside），在等的收在 `kept` 里。
 _WAITS = ("human", "task", "ci")
 PARTS = ("codes", "wake_on", "wake_at", "ci", "ci_more")
+# 断了还没重来的几轮（见 turns）：写在 `waiting_on` 最外面，不是在等的事，不跟着收进 `kept`，
+# 不然已经交出去的说明等摆回来时又会再交一遍。
+_TURNS = "turns"
 
 
 def card(row: WorkTask) -> bool:
@@ -107,6 +110,7 @@ def current(row: WorkTask) -> dict[str, Any]:
         return shape({k: v for k, v in waiting.items() if k != "kind"})
     if waiting.get("kind") != "human":
         waiting = {**waiting, "human_text": str((row.ask or {}).get("question") or "等人处理")}
+    waiting = {k: v for k, v in waiting.items() if k != _TURNS}
     return shape({**waiting, "kind": "human", "user_id": str(ask_to(row))})
 
 

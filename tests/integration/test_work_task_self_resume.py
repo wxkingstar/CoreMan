@@ -488,10 +488,8 @@ async def test_a_retry_that_finds_the_node_down_waits_for_the_node(db_session):
     assert await _queued(db_session, row) == []
 
 
-@pytest.mark.parametrize(
-    ("code", "said"), [("run_interrupted", "连接运行时出错"), ("runtime_busy", "运行节点满载")]
-)
-async def test_a_turn_dropped_by_a_live_node_is_retried_in_a_minute(db_session, code, said):
+async def test_a_turn_dropped_by_a_live_node_is_retried_in_a_minute(db_session):
+    code, said = "run_interrupted", "连接运行时出错"
     bot, row, _, alice, _, _ = await _started(db_session)
     for _ in range(wakeups.MAX_RETRIES):
         turn = await _turn(db_session, row)

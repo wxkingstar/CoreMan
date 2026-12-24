@@ -25,11 +25,14 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
 from coreman.core.db.models import RelayServer, Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import failure_fields
+from coreman.core.work_tasks import recover
 from coreman.runtime.worker.background import DEFAULT_TIMING, Timing
 from coreman.runtime.worker.chat import queued_batch
 from coreman.runtime.worker.chat.capacity import DEFERRALS_KEY, CapacityStage
@@ -43,6 +46,8 @@ from coreman.runtime.worker.chat.opening import OpenStage, ReboundPending
 from coreman.runtime.worker.chat.session_switch import SessionSwitchStage
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.replies import reply_once
+
+STOPPED = "这一轮还没开始就被停掉了"
 
 
 class ChatTaskHandler(
@@ -244,6 +249,7 @@ class ChatTaskHandler(
             current = await tasks.get(session, ctx.task.id)
             if current and current.cancel_requested_at:
                 await tasks.finish(session, ctx.task.id, status="cancelled")
+                await self._recover(session, ctx, None, STOPPED)
                 await session.commit()
                 return None
             resolved = await self._resolve(session, ctx)
@@ -435,9 +441,13 @@ class ChatTaskHandler(
                 reply_context=intake.inbound.reply_context,
                 text=msg("session_busy", ctx.locale),
             )
-            await tasks.finish(
+            owned = await tasks.finish(
                 session, ctx.task.id, status="failed", error_code="session_busy", only_active=True
             )
+            if owned:
+                await self._recover(
+                    session, ctx, "session_busy", "上一轮一直没停下来，这一轮没排上"
+                )
             await session.commit()
 
     async def _outdated(self, ctx: TaskContext, intake: Intake) -> bool:
@@ -467,7 +477,7 @@ class ChatTaskHandler(
         """还没开流就被取消：没有气泡要收尾，stop 的回执由命令自己发，只写终态。"""
         async with ctx.session_factory() as session:
             code, said = tasks.cancel_outcome(ctx.cancel_reason)
-            await tasks.finish(
+            owned = await tasks.finish(
                 session,
                 ctx.task.id,
                 status="cancelled",
@@ -476,5 +486,24 @@ class ChatTaskHandler(
                 bot_id=ctx.task.bot_id,
                 only_active=True,
             )
+            if owned:
+                await self._recover(session, ctx, None, STOPPED)
             await session.commit()
         ctx.log.info("cancelled_before_open", reason=ctx.cancel_reason)
+
+    async def _recover(
+        self, session: AsyncSession, ctx: TaskContext, error_code: str | None, reason: str
+    ) -> None:
+        """任务会话的一轮还没开就结束了：任务不能停在「排队」没人管（见 `recover.lost`）。"""
+        turn = await tasks.get(session, ctx.task.id)
+        # 没人请求停、是这一轮自己不用开了（例如原消息撤回）：由撤回那边处理任务。
+        if turn is None or (error_code is None and turn.cancel_requested_at is None):
+            return
+        await recover.lost(
+            session,
+            turn,
+            error_code=error_code,
+            reason=reason,
+            now=datetime.now(UTC),
+            base_url=ctx.public_base_url,
+        )

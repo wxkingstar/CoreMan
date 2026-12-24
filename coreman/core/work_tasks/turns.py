@@ -1,0 +1,484 @@
+"""任务会话里排的一轮断了以后，它的说明怎么再交出去。
+
+说明（载荷 `work_note`）只在排队那一刻写进这一轮：人补的话、子任务的结果、GitHub 的动静都在里面，
+那一轮没做完就断了，不管的话就没人再看到。人点完确认卡、存好凭证、审批有了结果之后续接的那一轮
+也一样：做过什么只写在那一轮的载荷上。这里只管取出、并进后面排着的一轮、照原样再排一次、
+暂停时留到继续那一轮；要不要重来、等多久由 `wakeups` 和 `recover` 定。
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Iterable
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import or_, select, true
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
+from coreman.core.assistants.approvals import batch as assistant_writes
+from coreman.core.bus import tasks
+from coreman.core.chat.background_runs import OWNER_KINDS
+from coreman.core.chat.dispatch import DISCUSSION, work_session_key
+from coreman.core.cloud_proxy import confirm as cloud_confirm
+from coreman.core.cloud_proxy.resume import RESUME_KIND as APPROVAL_KIND
+from coreman.core.cloud_proxy.resume import resume_text
+from coreman.core.db.models import (
+    CloudPendingApproval,
+    CredentialRequest,
+    InboundEvent,
+    Task,
+    User,
+    WorkTask,
+)
+from coreman.core.feishu_docs import resume as feishu_resume
+from coreman.core.personal_credentials.cards import delivered_resume_text
+from coreman.core.personal_credentials.service import RESUME_KIND as CREDENTIAL_KIND
+from coreman.core.systems_catalog import confirm as systems_confirm
+from coreman.core.work_tasks.service import name_of, now
+
+# 重来的一轮，说明开头固定是这句：做过的写操作可能已经生效，先核对再动手。
+INTERRUPTED = "上一轮中断了，先核对上次做到哪，再接着做。"
+KEPT_HEAD = "暂停时停下的那一轮还没做完，它原来的说明（先核对做到哪，没做的接着做）：\n"
+NOTE_LIMIT = 20000
+KEPT_LIMIT = 10000
+# 平台自动接着做的几种触发方式（见 `wakeups`）。
+RESUMED = ("quota", "retry", "runtime")
+# 这一轮要办的事，不含平台写的开头：说明不只是要办的事时另记一份，又断了从这里取，不会一层套
+# 一层，也不会漏掉重来之前后补的话。没有这个键的，说明本身就是要办的事。
+ORIGINAL_KEY = "work_original"
+# 本人点了确认卡之后平台替他执行的结果，只写在续接那一轮的载荷上（各键在各自的模块里定义）。
+RESULTS = {
+    systems_confirm.RESULT_KEY: "业务系统写操作",
+    cloud_confirm.RESULT_KEY: "云服务写操作",
+    assistant_writes.RESULT_KEY: "飞书写操作",
+    feishu_resume.CONFIRM_RESULT_KEY: "飞书操作",
+}
+WRITTEN_HEAD = "平台已经替他执行过这些，不要重做：\n"
+# 定时复盘那一轮的说明，后面接任务编号（见 `patrol.judge`）：说的是当时的情况，后面那一轮自己
+# 会看，不转达；过了截止、到了它自己定的时间这类只说一次的，写法不同，照样转达。
+PATROL_HEAD = "这一轮是平台巡检："
+# 之前没能叫起它、跟着这一轮一起交的 GitHub 动静，开头是这句（见 `github_hooks.with_missed`）。
+MISSED_LEAD = "之前 GitHub 上有这些动静，没能及时交给你"
+AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
+# 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
+_CARRIED = (
+    "work_task_id",
+    "work_trigger",
+    "work_triggered_by",
+    "work_silent",
+    "work_quiet",
+    "work_mode",
+    "work_speakers",
+    "work_readonly",
+    "bot_key",
+    "platform_user_id",
+)
+
+
+def _handed(turn: Task) -> bool:
+    return turn.kind == "chat" and "work_task_id" in (turn.payload or {})
+
+
+def from_platform(turn: Task) -> bool:
+    """平台交给它的一轮（开工、交回结果、转达补充、续接），不是有人在群里直接 @ 它。"""
+    return _handed(turn) or continues(turn)
+
+
+def continues(turn: Task) -> bool:
+    """他点完确认卡、完成授权、存好凭证，或审批有了结果之后，平台续接的一轮。"""
+    if turn.kind != "chat":
+        return turn.kind in OWNER_KINDS
+    return any((turn.payload or {}).get(key) for key in (*RESULTS, feishu_resume.PAYLOAD_KEY))
+
+
+def limited(turn: Task) -> bool:
+    """讨论汇总、只读排查：不以谁的身份动手，重来时也只能照这个方式。"""
+    payload = turn.payload or {}
+    return payload.get("work_mode") == DISCUSSION or bool(payload.get("work_readonly"))
+
+
+# ---- 这一轮要办的事 ---------------------
+
+
+def join(*texts: str) -> str:
+    return "\n\n".join(text for text in texts if text)
+
+
+async def _message(session: AsyncSession, turn: Task) -> InboundEvent | None:
+    """带起这一轮的那条消息；平台自己写的开工消息不算。"""
+    if turn.inbound_event_id is None:
+        return None
+    event = await session.get(InboundEvent, turn.inbound_event_id)
+    if event is None or event.platform_msg_id.startswith(WORK_SYNTHETIC_PREFIX):
+        return None
+    return event
+
+
+def _parts(event: InboundEvent) -> list[dict[str, Any]]:
+    return [p for p in (event.payload or {}).get("parts") or [] if isinstance(p, dict)]
+
+
+def _attached(event: InboundEvent) -> bool:
+    """消息里带着图片、文件：转成文字就没有了，只能连那条消息一起再交一次。"""
+    return any(
+        p.get("type") in ("image", "file") or (p.get("type") == "quote" and p.get("refs"))
+        for p in _parts(event)
+    )
+
+
+async def _own(session: AsyncSession, turn: Task) -> str:
+    """这一轮自己要办的事，不含它那条消息的原文和点卡执行的结果（这两样它自己带着）。"""
+    payload = turn.payload or {}
+    if turn.kind == CREDENTIAL_KIND:
+        return await _credentials(session, payload)
+    if turn.kind == APPROVAL_KIND:
+        approval = await session.get(CloudPendingApproval, str(payload.get("external_id") or ""))
+        if approval is None:
+            return ""
+        return resume_text(
+            approval_id=approval.approval_id or "",
+            status=approval.status,
+            product=approval.product,
+            action=approval.action,
+            reason=approval.reason or "",
+        )
+    if turn.kind == "choice_submit":
+        # 那一轮没了，存着的答案也清掉了；多半已经写进会话。
+        return "他刚答了你在选择卡上问的问题：看对话里他选了什么，找不到就再问他一次。"
+    if ORIGINAL_KEY in payload:
+        return str(payload[ORIGINAL_KEY] or "")
+    if payload.get("work_trigger") in RESUMED:
+        # 平台自动叫它接着做的一轮：说明只是平台写的那句开头，没有要转达的。
+        return ""
+    return str(payload.get("work_note") or "")
+
+
+async def _credentials(session: AsyncSession, payload: dict[str, Any]) -> str:
+    row = await session.get(CredentialRequest, uuid.UUID(str(payload.get("credential_request_id"))))
+    if row is None:
+        return ""
+    if row.deliver is not None:
+        return delivered_resume_text(row.deliver)
+    keys = "、".join(str(f.get("key")) for f in row.fields)
+    if row.save:
+        return f"他已通过安全表单存好凭证 {keys}，在环境变量里，不用再要。接着做之前的事。"
+    return (
+        f"他通过安全表单给过一次性密钥 {keys}，只在断掉的那一轮里有效，现在已经没有了："
+        "先核对用上没有，还需要就重新请他填。"
+    )
+
+
+async def original_note(session: AsyncSession, turn: Task, *, message: bool = True) -> str:
+    """这一轮要办的事：那条消息的原文、平台写给它的说明、点卡之后已经执行过的。
+
+    `message`：再排的一轮还挂在同一条消息上时传 False，原文它自己会读到。
+    """
+    payload = turn.payload or {}
+    event = await _message(session, turn) if message else None
+    said = "\n".join(
+        str(p.get("text") or p.get("transcript"))
+        for p in (_parts(event) if event is not None else [])
+        if p.get("text") or p.get("transcript")
+    )
+    written = [f"- {name}：{payload[key]}" for key, name in RESULTS.items() if payload.get(key)]
+    return join(
+        WRITTEN_HEAD + "\n".join(written) if written else "",
+        AUTHORIZED if payload.get(feishu_resume.PAYLOAD_KEY) else "",
+        said,
+        await _own(session, turn),
+    )
+
+
+def with_original(head: str, original: str) -> str:
+    """重来那一轮的说明：开头写为什么又来一轮，后面接原来要办的事。"""
+    return (head + (f"\n\n上一轮要办的事（原来的说明）：\n{original}" if original else ""))[
+        :NOTE_LIMIT
+    ]
+
+
+def with_left_over(note: str, left: str, original: str | None = None) -> tuple[str, dict[str, Any]]:
+    """新排一轮的说明（`note`）后面接上之前断掉的（`left`），返回说明和要写进载荷的键。
+
+    `original`：说明里除了平台写的开头，真正要办的事；不传表示说明本身就是。
+    """
+    if left:
+        original = join(left, note if original is None else original)
+        note = join(note, with_original(INTERRUPTED, left))
+    return note, {} if original is None else {ORIGINAL_KEY: original[:NOTE_LIMIT]}
+
+
+# ---- 并进别的一轮，或照原样再排 ---------------------
+
+
+async def _folds(
+    session: AsyncSession, turn: Task, *, platform_user_id: str, plain: bool, silent: bool
+) -> bool:
+    """断掉的这一轮能不能并进以 `platform_user_id` 的身份做的另一轮（`plain`：那一轮照常动手，
+    不是讨论汇总、只读排查；`silent`：那一轮不出声）。
+
+    不能用这个人的权限去办那个人说的事；并进不出声的一轮，说话的人就等不到答复；带着图片、文件的
+    要连那条消息一起交，都另排一轮。
+    """
+    event = await _message(session, turn)
+    speaker = (turn.payload or {}).get("platform_user_id") or (
+        event.sender_platform_user_id if event is not None else None
+    )
+    return (
+        speaker == platform_user_id
+        and plain
+        and not limited(turn)
+        and not (silent and not (turn.payload or {}).get("work_silent"))
+        and not (event is not None and _attached(event))
+    )
+
+
+async def _folds_into(session: AsyncSession, turn: Task, later: Task) -> bool:
+    payload = later.payload or {}
+    return await _folds(
+        session,
+        turn,
+        platform_user_id=str(payload.get("platform_user_id") or ""),
+        plain=not limited(later),
+        silent=bool(payload.get("work_silent")),
+    )
+
+
+async def merge(
+    session: AsyncSession, row: WorkTask, turn: Task, *, postponed: bool = False
+) -> bool:
+    """后面已经排着一轮的，把断掉那一轮的说明并进去，返回并进去没有。
+
+    只并进以同一个人的身份、同样方式做的一轮（见 `_folds`）。正被认领的跳过（锁不到），由调用方
+    另排一轮。`postponed`：排在以后才重来的也算（同样断在额度上：一起等，不越排越多）。
+    """
+    later_on = ~tasks.not_postponed()
+    waiting = await session.scalars(
+        select(Task)
+        .where(
+            Task.bot_id == turn.bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.kind == "chat",
+            Task.status == "queued",
+            Task.id != turn.id,
+            or_(Task.id > turn.id, later_on),
+            true() if postponed else ~later_on,
+            Task.cancel_requested_at.is_(None),
+        )
+        .order_by(Task.run_after, Task.id)
+        .with_for_update(key_share=True, skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    for later in waiting:
+        if not _handed(later) or not await _folds_into(session, turn, later):
+            continue
+        original = await original_note(session, turn)
+        if original.startswith(f"{PATROL_HEAD}{row.code}"):
+            # 跟着这一轮一起交的 GitHub 动静只说这一次，留下。
+            _, lead, news = original.partition(MISSED_LEAD)
+            original = lead + news
+        if original:
+            own = await _own(session, later)
+            both = join(original, own) if later.id > turn.id else join(own, original)
+            later.payload = {
+                **later.payload,
+                "work_note": with_original(INTERRUPTED, both),
+                ORIGINAL_KEY: both[:NOTE_LIMIT],
+            }
+        return True
+    return False
+
+
+async def again(
+    session: AsyncSession,
+    row: WorkTask,
+    turn: Task,
+    *,
+    head: str,
+    before: str = "",
+    run_after: datetime | None = None,
+    extra: dict[str, Any] | None = None,
+) -> bool:
+    """照原样再排一次：同一条消息、同一个身份，说明换成 `head` 接上原来要办的事（`before` 是并给
+    它的、更早断掉的）。一轮最多再排一次，返回这次排了没有。"""
+    payload = {k: v for k, v in (turn.payload or {}).items() if k in _CARRIED}
+    if not _handed(turn):
+        # 直接找它说的、点完卡续接的：再排的是平台交给它的一轮，仍以原来那个人的身份做。
+        payload["work_trigger"] = "retry"
+        user = await session.get(User, turn.user_id) if turn.user_id else None
+        if user is not None and user.id != (row.principal_user_id or row.requester_user_id):
+            payload["work_triggered_by"] = {"act_as": str(user.id), "act_as_name": name_of(user)}
+        event = (
+            await session.get(InboundEvent, turn.inbound_event_id)
+            if turn.inbound_event_id is not None
+            else None
+        )
+        if event is not None and event.chat_id == work_session_key(row.code):
+            # 来源那一轮就不出声，没有会话可回。
+            payload["work_silent"] = True
+    original = join(before, await original_note(session, turn, message=False))
+    made = await tasks.enqueue(
+        session,
+        tasks.NewTask(
+            bot_id=turn.bot_id,
+            kind="chat",
+            user_id=turn.user_id,
+            inbound_event_id=turn.inbound_event_id,
+            session_key=work_session_key(row.code),
+            dedupe_key=f"work-again:{turn.id}",
+            run_after=run_after,
+            payload={
+                **payload,
+                "work_task_id": row.id,
+                "work_note": with_original(head, original),
+                ORIGINAL_KEY: original[:NOTE_LIMIT],
+                "serialize_session": True,
+                **(extra or {}),
+            },
+        ),
+    )
+    return made is not None
+
+
+async def regroup(session: AsyncSession, lost: Iterable[Task]) -> list[tuple[Task, str]]:
+    """断掉的几轮重来时，前面一轮能并进后面一轮的就并：返回要重来的每一轮，和并给它的话。"""
+    groups: list[tuple[Task, str]] = []
+    for turn in lost:
+        before = ""
+        if groups and await _folds_into(session, groups[-1][0], turn):
+            earlier, more = groups.pop()
+            before = join(more, await original_note(session, earlier))
+        groups.append((turn, before))
+    return groups
+
+
+async def replays(session: AsyncSession, turn: Task) -> bool:
+    """重来时只能照原样再排一次，不能当成代表人的一轮新叫：讨论汇总、只读排查，挂着群里一条消息
+    的（原话、附件都在那条消息上），点完卡、存好凭证续接的（要以他的身份做）。"""
+    return limited(turn) or not _handed(turn) or await _message(session, turn) is not None
+
+
+# ---- 暂停 ---------------------
+
+
+async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
+    """暂停了：这一轮的说明留着，和暂停期间攒的话一起交给继续推进那一轮
+    （见 `github_hooks.take_wakes`）。调用方已锁住任务这一行。"""
+    data = dict(row.delivery or {})
+    kept = list(data.get("github_wake") or [])
+    note = await original_note(session, turn) if from_platform(turn) else ""
+    if not note or any(item.get("turn") == turn.id for item in kept):
+        return
+    item = {"at": now().isoformat(), "turn": turn.id, "note": KEPT_HEAD + note[:KEPT_LIMIT]}
+    data["github_wake"] = [*kept, item]
+    row.delivery = data
+
+
+async def keep_open(session: AsyncSession, row: WorkTask, lost: list[int]) -> None:
+    """暂停：还没做完的几轮（在跑的、排着的、中断了等着重来的）的说明都留着。
+
+    `lost`：暂停之前任务上记着的、断了没重来的几轮（见 `parked`）。
+    """
+    found = await session.scalars(
+        select(Task)
+        .where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.kind.in_(OWNER_KINDS),
+            or_(Task.status.in_(tasks.OPEN), Task.id.in_(lost)),
+        )
+        .order_by(Task.id)
+    )
+    for turn in found:
+        await keep(session, row, turn)
+        if turn.status == "queued" and tasks.postponed(turn):
+            # 等着重来的一轮随暂停停掉：马上收走，不留在队列里等到原定的时间。
+            turn.run_after = now()
+
+
+# ---- 会话里还有没有别的 ---------------------
+
+
+async def has_open(session: AsyncSession, row: WorkTask, turn: Task) -> bool:
+    """除了这一轮，任务会话里还有排着、跑着的（排在以后才重来的不算）。"""
+    found = await session.scalar(
+        select(Task.id)
+        .where(
+            Task.bot_id == turn.bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.status.in_(tasks.OPEN),
+            Task.id != turn.id,
+            tasks.not_postponed(),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+def parked(row: WorkTask) -> list[int]:
+    """任务因为这几轮断了停着（等平台重来，或重来的次数用完了等人）。"""
+    return list((row.waiting_on or {}).get("turns") or []) if row.status == "waiting" else []
+
+
+def remember(row: WorkTask, *turn_ids: int) -> None:
+    """不再自动重来、停下等人了：记着断的是哪几轮，人叫它接着做时带上那几轮的说明。"""
+    ids = list(dict.fromkeys([*parked(row), *turn_ids]))
+    if ids:
+        row.waiting_on = {**(row.waiting_on or {}), "turns": ids}
+
+
+async def parked_turns(session: AsyncSession, row: WorkTask) -> list[Task]:
+    found = [await session.get(Task, turn_id) for turn_id in parked(row)]
+    return [turn for turn in found if turn is not None]
+
+
+async def left_over(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    platform_user_id: str,
+    silent: bool,
+    plain: bool = True,
+    spoken: bool = False,
+) -> str:
+    """要新排一轮：任务上记着的、断了还没重来的几轮，说明并进新的这一轮，返回并进来的
+    （没有返回空串）。并不进去的（见 `_folds`）照原样另排一轮，排在新的这一轮前面。
+
+    `spoken`：这一轮是人说了话才排的：插进来断了、排在以后重来的那些也一起（见 `wakeups.redo`），
+    不能让他后说的话先办、之前说的反而放到以后。平台自己叫的不管它们，到时间照样重来。
+    """
+    told = []
+    for turn in await parked_turns(session, row):
+        if await _folds(
+            session, turn, platform_user_id=platform_user_id, plain=plain, silent=silent
+        ):
+            told.append(await original_note(session, turn))
+        else:
+            await again(session, row, turn, head=INTERRUPTED)
+    for turn in await _postponed(session, row) if spoken else []:
+        if await _folds(
+            session, turn, platform_user_id=platform_user_id, plain=plain, silent=silent
+        ):
+            told.append(await original_note(session, turn))
+            await tasks.finish(session, turn.id, status="cancelled", error_code="merged")
+        elif (turn.payload or {}).get("platform_user_id") == platform_user_id:
+            turn.run_after = now()
+    return join(*told)
+
+
+async def _postponed(session: AsyncSession, row: WorkTask) -> list[Task]:
+    found = await session.scalars(
+        select(Task)
+        .where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.status == "queued",
+            Task.cancel_requested_at.is_(None),
+            ~tasks.not_postponed(),
+        )
+        .order_by(Task.id)
+        .with_for_update(key_share=True, skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    return list(found)

@@ -1117,6 +1117,9 @@ async def record(
         if target is not None:
             codes.append(target.code)
             if live:
+                from coreman.core.work_tasks import turns
+
+                lost, paused = turns.parked(target), is_paused(target)
                 line = await stop(
                     session,
                     target,
@@ -1125,6 +1128,9 @@ async def record(
                     reason=plan.reason,
                     base_url=base_url,
                 )
+                if is_paused(target) and not paused:
+                    # 停下的几轮没做完，说明留到继续推进那一轮。
+                    await turns.keep_open(session, target, lost)
     elif plan.action == "status" and live:
         line = await board.text(session, chat_id, base_url, recheck=True)
     elif plan.action == "clarify" and live:
@@ -1426,11 +1432,21 @@ async def hand_off(
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
         return
-    if discussion is None and not readonly:
-        # 汇总讨论、只读排查的那种不接着推进这件事，不带。
-        from coreman.core.work_tasks import github_hooks
+    from coreman.core.work_tasks import github_hooks, turns
 
+    plain = discussion is None and not readonly
+    if plain:
+        # 汇总讨论、只读排查的那种不接着推进这件事，不带。
         note = await github_hooks.with_missed(session, row, note)
+    left = await turns.left_over(
+        session,
+        row,
+        platform_user_id=requester_pid,
+        silent=silent,
+        plain=plain,
+        spoken=True,
+    )
+    note, told = turns.with_left_over(note, left)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
     # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等人处理的，这一轮没有另作
@@ -1453,6 +1469,7 @@ async def hand_off(
             payload={
                 "work_task_id": row.id,
                 "work_note": note,
+                **told,
                 "work_trigger": "dispatch",
                 "bot_key": bot.bot_key,
                 "platform_user_id": requester_pid,
