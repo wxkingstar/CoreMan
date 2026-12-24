@@ -25,6 +25,7 @@ from coreman.core.systems_catalog import batch as systems_batch
 from coreman.core.systems_catalog import confirm, proxy, work_writes
 from coreman.core.timeutils import utcnow
 from coreman.core.wecom.messages import InboundMessage, Sender
+from coreman.core.work_tasks import trial_env
 from coreman.runtime.gateway_feishu import reply_buttons
 from coreman.runtime.worker.chat import work
 from tests.api import test_systems_write_confirm as single
@@ -235,6 +236,50 @@ async def test_the_catalog_says_which_writes_run_at_once(client, app, db_session
     assert "提问人在确认卡上确认" in listed["call_rules"]
 
 
+async def test_a_paused_task_does_not_write_at_once(client, app, db_session, fake) -> None:
+    """有人暂停了：手上这一轮还在跑，但没人确认的写操作不再直接做，照旧发卡问他。"""
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    row.status, row.waiting_on = "waiting", {"kind": "paused", "human_text": "alice暂停了"}
+    await db_session.commit()
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert out.get("status") == "pending_confirmation", out
+    assert posts(fake) == [] and await _notes(db_session, row) == []
+
+
+async def _items(db_session: AsyncSession, row: WorkTask) -> list[dict[str, Any]]:
+    return [one for event in await _notes(db_session, row) for one in event.agent_detail["items"]]
+
+
+async def test_only_what_it_created_counts_as_its_own(client, app, db_session, fake) -> None:
+    """只有新建、而且返回了新编号的才算自己建的：改别人的、作废别人的、没成功的都不算。"""
+    import httpx
+
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    replies = iter(
+        [
+            httpx.Response(200, json={"code": 0, "data": {"id": "D7", "code": "SO-1"}}),
+            httpx.Response(422, json={"id": "D8"}),
+            # 按已有的编号改了一条：返回的编号是请求里带去的。
+            httpx.Response(200, json={"code": 0, "data": {"id": 5, "code": "SKU-3"}}),
+            httpx.Response(200, json={"code": 0, "message": "ok"}),
+        ]
+    )
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: next(replies)
+    sent = [draft(f"SKU-{n}") for n in range(1, 5)]
+    made, *_ = await stage(client, app, task, user, *sent, CANCEL)
+    assert "created" in made["note"]
+    first, failed, changed, bare, cancelled = await _items(db_session, row)
+    assert first["ids"] == ["D7", "SO-1"] and "id=D7，code=SO-1" in work_writes.line_of(first)
+    for one in (failed, changed, bare, cancelled):
+        assert not one.get("ids"), one
+    # 外层的状态码不是编号。
+    assert bare["made"] == ""
+    own = await trial_env.made(db_session, row)
+    assert "id=D7" in own and own.count("\n") == 1 and "D1" not in own
+
+
 # ---- 整批 --------------------------------------------------------------------------------
 
 
@@ -294,7 +339,21 @@ async def test_a_batch_that_keeps_failing_stops_and_comes_back(
     assert (await _notes(db_session, row))[0].agent_detail["failed"] == 2
 
 
-@pytest.mark.parametrize("change", ["environment", "closed", "marked"])
+async def test_a_batch_of_new_documents_asks_for_their_numbers(
+    client, app, db_session, db_engine, fake
+) -> None:
+    """整批的经过只记几项、没有编号：不算创建记录，请它自己用 created 记下来。"""
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    await submit(client, app, task, user, lines(line("SKU-1"), line("SKU-2")))
+    await release_batch(app, task)
+    await run_all(db_session, db_engine)
+    (follow,) = await resumed(db_session)
+    assert "created" in follow.payload[confirm.RESULT_KEY]
+    assert await trial_env.made(db_session, row) == ""
+
+
+@pytest.mark.parametrize("change", ["environment", "closed", "paused", "marked"])
 async def test_a_batch_checks_again_before_it_runs(
     client, app, db_session, db_engine, fake, change
 ) -> None:
@@ -306,6 +365,9 @@ async def test_a_batch_checks_again_before_it_runs(
         await _env(db_session, "production")
     elif change == "marked":
         await _env(db_session, test_write_confirm=True)
+    elif change == "paused":
+        row.status, row.waiting_on = "waiting", {"kind": "paused", "human_text": "alice暂停了"}
+        await db_session.commit()
     else:
         row.status = "cancelled"
         await db_session.commit()
@@ -339,6 +401,26 @@ async def test_a_batch_that_never_started_is_handed_back(client, app, db_session
     told = follow.payload[confirm.RESULT_KEY]
     assert "没有执行" in told and "重新提交" in told and "确认卡" not in told
     assert "没收到" not in str([e.human_text for e in await _all(db_session, row)])
+
+
+async def test_a_dropped_batch_does_not_end_the_wait_for_someone_elses_card(
+    client, app, db_session, fake
+) -> None:
+    """任务现在等的是另一轮发给人的确认卡：没开跑的那一批作废就行，不能把等他确认改没了。"""
+    from datetime import timedelta
+
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    await submit(client, app, task, user, lines(line("SKU-1")))
+    waiting = {"kind": "human", "human_text": "等Reader在确认卡上确认", "write_card": True}
+    row.status, row.waiting_on = "waiting", waiting
+    (await state_of(db_session)).expires_at = utcnow() - timedelta(minutes=1)
+    await db_session.commit()
+    async with app.state.session_factory() as session:
+        await confirm.sweep(session, utcnow())
+        await session.commit()
+    await db_session.refresh(row)
+    assert row.waiting_on == waiting and await resumed(db_session) == []
 
 
 async def _all(db_session: AsyncSession, row: WorkTask) -> list[WorkTaskEvent]:

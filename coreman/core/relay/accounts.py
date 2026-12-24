@@ -384,7 +384,9 @@ async def note_limit_hit(
                 # 单轮覆盖模型撞限时，仅在存在未过期且已达 100% 的账号级窗口时才标整个账号耗尽，
                 # 避免单模型限额或已过重置时刻的陈数据误伤同账号其他员工。
                 exhausted_window = any(
-                    pct is not None and float(pct) >= 100 and (resets_at is None or resets_at > now)
+                    pct is not None
+                    and float(pct) >= 100
+                    and (resets_at is None or resets_at > now)
                     for pct, resets_at in (
                         (account.five_hour_used_pct, account.five_hour_resets_at),
                         (account.seven_day_used_pct, account.seven_day_resets_at),

@@ -1064,13 +1064,13 @@ async def _lead_continues(
     """牵头的事这一轮没交付：还有没结束的子任务就接着等（有一件有结果就交回）；没有就是
     没安排下一步，马上再叫它一轮（见 patrol.nudge）。这一轮本身就是被叫起来的，不连着叫：
     停在进行中，巡检过一阵再叫。"""
-    open_codes = list(
-        await session.scalars(
-            select(WorkTask.code)
-            .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
-            .order_by(WorkTask.id)
-        )
+    children = await session.scalars(
+        select(WorkTask)
+        .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
+        .order_by(WorkTask.id)
     )
+    # 要不要清理的问题没人答也能交付，不算在等它：只剩它就是没安排下一步。
+    open_codes = [child.code for child in children if not trial_env.cleanup(child)]
     before_ask, before_status = row.ask, row.status
     row.updated_at, row.closed_at = now, None
     if open_codes:

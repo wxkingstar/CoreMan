@@ -124,7 +124,7 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "proposal": approval.shown(ask.get("proposal")),
         "human_only": ask.get("human_only") or "",
         # 他自己做时照着做的方案；卡住要人处理时写明的要他做什么、去哪做。
-        "doing": ask.get("doing"),
+        "doing": approval.shown(ask.get("doing")),
         "steps": ask.get("steps"),
         "merge": ask.get("merge"),
         "release": ask.get("release"),

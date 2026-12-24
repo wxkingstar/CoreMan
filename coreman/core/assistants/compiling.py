@@ -469,7 +469,9 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
                 await session.commit()
             except Exception as exc:  # noqa: BLE001 一位助理出错不挡别人；只记类型
                 await session.rollback()
-                log.warning("assistant_compile_failed", bot_id=str(bot_id), **failure_fields(exc))
+                log.warning(
+                    "assistant_compile_failed", bot_id=str(bot_id), **failure_fields(exc)
+                )
                 code = "failed"
         if code is not None:
             counts[code] = counts.get(code, 0) + 1

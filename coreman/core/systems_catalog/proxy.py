@@ -570,6 +570,12 @@ TEST_NOTE = (
     "这是测试系统：任务里的写操作不用人确认，已经直接执行并记进任务经过，不用再请人确认，也不要说在等"
     "确认。没有成功的先看返回内容，结果未知的先用读操作核对，不要直接重做。"
 )
+# 是不是这件事自己建的，以后清理时要凭记录（见 trial_env）。
+TEST_MADE = "返回的编号已经记成这件事自己建的，以后清理凭它，不用再写 created。"
+TEST_NOT_MADE = (
+    "平台没有从返回里认出新建的编号：这一步要是新建了以后要清理的东西，用 update_task 的 created "
+    "写明是什么、编号。"
+)
 
 
 def test_direct(system: BusinessSystem, op: dict[str, Any]) -> bool:
@@ -974,7 +980,7 @@ async def _in_test(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
         "path_params": args.path_params,
         "note": args.note.model_dump(exclude_none=True) if args.note else None,
     }
-    await work_writes.noted(
+    new = await work_writes.noted(
         ctx.session,
         ctx.member.task_id,
         p.system,
@@ -983,9 +989,14 @@ async def _in_test(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
         method=p.op["method"],
         url=p.url,
         result=result,
+        # 路径里的一律当编号看，纯数字的也是。
+        sent={"id": list((args.path_params or {}).values()), "rest": [args.query, args.body]},
     )
     await ctx.session.commit()
-    return {**result, "note": TEST_NOTE}
+    note = TEST_NOTE
+    if result.get("ok") and p.op["method"].upper() == "POST":
+        note += TEST_MADE if new else TEST_NOT_MADE
+    return {**result, "note": note}
 
 
 async def _approved(

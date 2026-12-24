@@ -3,16 +3,16 @@
 以前加个字段、删自己建的测试单据都要停下来问人，没人答整件事就交不了。现在：
 
 - 只增不改的表结构直接做；会碰到旧数据的才问，由牵头的带上背景统一问（`db_rule`）；
-- 建了什么记在任务经过里：直接写测试系统的由平台记（见 work_writes.noted），临时分支、测试环境
-  这些由员工用 `update_task` 的 created 记。整件事的每一轮都看得到（`made`），用完凭它直接清理，
-  查不到记录的留着不删；
+- 建了什么记在任务经过里：在测试系统里新建、返回了新编号的由平台记（见 work_writes.entry 的
+  `ids`；改的、作废的不是它建的，不算），临时分支、测试环境、整批新建的由员工用 `update_task` 的
+  created 记。整件事的每一轮都看得到（`made`），用完凭它直接清理，查不到记录的留着不删；
 - 清理的问题（ask_human 的 must=cleanup）不挡事：不用等，交付时还没人答就收掉、东西留着。
 """
 
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -57,16 +57,45 @@ def cleanup(row: WorkTask) -> bool:
     return bool((row.ask or {}).get(CLEANUP))
 
 
-def _same(one: str, item: str) -> bool:
-    """说的是不是同一样东西。
+class Made(NamedTuple):
+    """一条创建记录：哪件任务、建了什么；平台记的带着业务系统返回的编号。"""
 
-    测试系统里建的由平台记，员工写的说法不会一字不差：编号对得上就算。"""
-    return one in item or item in one or bool(_numbers(one) & _numbers(item))
+    code: str
+    text: str
+    ids: tuple[str, ...] = ()
+
+
+# 接口版本、日期、任务编号：哪条记录里都可能有，对上了不说明是同一样东西。
+_COMMON = re.compile(r"[vV]\d+|\d{4}-\d\d-\d\d\w*|T-\d+")
+_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+_ABOUT_CLEANING = re.compile(
+    r"清|删|留|撤|销毁|回收|下线|关掉|停掉|还要|clean|delete|remove|keep|drop", re.I
+)
+
+
+def not_cleaning(questions: list[str]) -> str | None:
+    """标成 cleanup 却看不出在问要不要清理的那个问题；都是就返回 None。"""
+    return next((q for q in questions if not _ABOUT_CLEANING.search(q)), None)
+
+
+def same(one: str, made: Made) -> bool:
+    """员工说清理了的 `one` 是不是这条记录建的东西。
+
+    说法不会一字不差：有编号的看编号，宁可认不出（留着、再记一次），不能把别的当成它。"""
+    if one == made.text:
+        return True
+    if made.ids:
+        return bool(set(made.ids) & {x for x in _WORD.findall(one) if not _COMMON.fullmatch(x)})
+    mine, its = _numbers(one), _numbers(made.text)
+    if mine or its:
+        return bool(mine and its) and (mine <= its or its <= mine)
+    short, long = sorted((one, made.text), key=len)
+    return re.search(rf"(?<![A-Za-z0-9_/-]){re.escape(short)}(?![A-Za-z0-9_/-])", long) is not None
 
 
 def _numbers(text: str) -> set[str]:
-    found = re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]+", text)
-    return {x for x in found if re.search(r"\d", x) and (len(x) > 2 or not x.isdigit())}
+    found = _WORD.findall(text)
+    return {x for x in found if re.search(r"\d", x) and not _COMMON.fullmatch(x)}
 
 
 async def _group(session: AsyncSession, row: WorkTask) -> list[WorkTask]:
@@ -82,9 +111,9 @@ async def _group(session: AsyncSession, row: WorkTask) -> list[WorkTask]:
     )
 
 
-async def _records(session: AsyncSession, row: WorkTask) -> tuple[list[tuple[str, str]], set[str]]:
-    """（任务编号，建了什么）按先后，和已经记过清理的。"""
-    from coreman.core.systems_catalog.work_writes import TEST_WRITE
+async def _records(session: AsyncSession, row: WorkTask) -> tuple[list[Made], set[str]]:
+    """建了什么，按先后，和已经记过清理的。"""
+    from coreman.core.systems_catalog.work_writes import TEST_WRITE, line_of
 
     codes = {item.id: item.code for item in await _group(session, row)}
     events = await session.scalars(
@@ -93,16 +122,20 @@ async def _records(session: AsyncSession, row: WorkTask) -> tuple[list[tuple[str
         .order_by(WorkTaskEvent.id.desc())
         .limit(_EVENTS_MAX)
     )
-    made: list[tuple[str, str]] = []
+    made: list[Made] = []
     cleaned: set[str] = set()
     for event in reversed(list(events)):
         detail = event.agent_detail or {}
         code = codes[event.work_task_id]
         if event.kind == TEST_WRITE:
             system = f"测试系统 {detail.get('system')}："
-            made += [(code, system + one) for one in str(detail.get("text") or "").splitlines()]
+            made += [
+                Made(code, system + line_of(one), tuple(one["ids"]))
+                for one in detail.get("items") or []
+                if one.get("ids")
+            ]
         else:
-            made += [(code, str(one)) for one in detail.get("created") or []]
+            made += [Made(code, str(one)) for one in detail.get("created") or []]
             cleaned |= {str(one) for one in detail.get("cleaned") or []}
     return made, cleaned
 
@@ -113,9 +146,9 @@ async def made(session: AsyncSession, row: WorkTask) -> str:
     lines: list[str] = []
     used = 0
     # 太多时留最近的。
-    left = [(c, o) for c, o in records if not any(_same(o, gone) for gone in cleaned)]
-    for code, one in reversed(left):
-        line = f"- {code}：{one}"
+    left = [one for one in records if not any(same(gone, one) for gone in cleaned)]
+    for one in reversed(left):
+        line = f"- {one.code}：{one.text}"
         used += len(line)
         if used > _MADE_MAX:
             lines.append("- （更早的没有列出来，任务页的经过里有）")
@@ -130,7 +163,7 @@ async def note_items(
     """记下建了什么、清理了什么；返回清理了却没有创建记录的那几个。"""
     from coreman.core.work_tasks.service import add_event, clip
 
-    known = {one for _, one in (await _records(session, row))[0]} | set(created)
+    known = (await _records(session, row))[0] + [Made(row.code, one) for one in created]
     said = [
         f"{label} {len(items)} 项：{'、'.join(items)}"
         for label, items in (("建了", created), ("清理了", cleaned))
@@ -145,7 +178,7 @@ async def note_items(
         human_text=clip("；".join(said)),
         detail={"created": created, "cleaned": cleaned, "text": "\n".join(said)},
     )
-    return [one for one in cleaned if not any(_same(one, item) for item in known)]
+    return [one for one in cleaned if not any(same(one, item) for item in known)]
 
 
 async def close_unanswered(session: AsyncSession, row: WorkTask, me: Bot, base_url: str) -> None:

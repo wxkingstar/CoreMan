@@ -23,6 +23,7 @@ dm）、`brief`（只写摘要）。权限和执行照旧用执行员工（`Inte
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -208,8 +209,10 @@ async def confirmed_for(
 async def direct(session: AsyncSession, task: Task | None, user_id: uuid.UUID) -> bool:
     """这一轮在做一件有编号的任务，真的以他的身份做事：写测试系统不用发确认卡。
 
-    讨论汇总、只读排查、靠一句补充当上代表人的、任务已经结束的都不算；群里顺口一问的小事没有
-    编号、没有经过可记，照旧发卡。"""
+    讨论汇总、只读排查、靠一句补充当上代表人的、任务已经结束或被人暂停的都不算；群里顺口一问的
+    小事没有编号、没有经过可记，照旧发卡。"""
+    from coreman.core.work_tasks.progress import is_paused
+
     payload = (task.payload or {}) if task is not None else {}
     if task is None or task.kind != "chat" or not payload.get("work_task_id"):
         return False
@@ -220,40 +223,84 @@ async def direct(session: AsyncSession, task: Task | None, user_id: uuid.UUID) -
     return (
         row.tracked
         and row.status in WORK_TASK_OPEN
+        and not is_paused(row)
         and not await refused(session, row, user_id, payload)
     )
 
 
-def _made(result: dict[str, Any]) -> str:
-    """业务系统返回的编号（`id`、`code` 这类）：以后清理自己建的东西时要对得上。"""
+async def stopped(session: AsyncSession, row: WorkTask) -> bool:
+    """这件事或整件事已经结束、或被人暂停了：批准过的写操作也不再直接发出去。"""
+    from coreman.core.work_tasks.progress import is_paused
+
+    root = await _root(session, row)
+    return any(one.status not in WORK_TASK_OPEN or is_paused(one) for one in (row, root))
+
+
+_ID_KEYS = ("id", "code", "no", "key", "number")
+# 外层常见的状态码（`code: 0`）不是编号。
+_STATUS_CODE = re.compile(r"-?\d{1,6}")
+
+
+def _made(result: dict[str, Any]) -> dict[str, str]:
+    """业务系统返回的编号（`id`、`code` 这类）：以后清理自己建的东西时要对得上。先看最里层。"""
+    layers: list[dict[str, Any]] = []
     data = result.get("data")
-    for _ in range(2):
-        if not isinstance(data, dict):
-            return ""
-        found = [
-            f"{key}={data[key]}"
-            for key in ("id", "code", "no", "key", "number")
-            if isinstance(data.get(key), str | int) and not isinstance(data.get(key), bool)
-        ]
-        if found:
-            return "，".join(found)[:120]
+    while isinstance(data, dict) and len(layers) < 3:
+        layers.append(data)
         data = next((data[k] for k in ("data", "result") if isinstance(data.get(k), dict)), None)
-    return ""
+    for layer in reversed(layers):
+        found = {
+            key: str(layer[key])
+            for key in _ID_KEYS
+            if isinstance(layer.get(key), str | int)
+            and not isinstance(layer[key], bool)
+            and str(layer[key]).strip()
+            and not (key == "code" and _STATUS_CODE.fullmatch(str(layer[key])))
+        }
+        if found:
+            return found
+    return {}
+
+
+def _given(sent: Any, key: str = "") -> set[str]:
+    """请求里带去的编号：返回的是这些，就是动了已有的东西，不是新建。
+
+    纯数字的只认名字像编号的参数：数量、价格碰巧一样的不算。"""
+    if isinstance(sent, dict):
+        return {one for k, v in sent.items() for one in _given(v, str(k))}
+    if isinstance(sent, list):
+        return {one for v in sent for one in _given(v, key)}
+    if sent is None or isinstance(sent, bool):
+        return set()
+    text = str(sent)
+    return set() if text.isdigit() and not key.lower().endswith(_ID_KEYS) else {text}
 
 
 def entry(
-    *, title: str, target: str, method: str, url: httpx.URL | None, result: dict[str, Any]
+    *,
+    title: str,
+    target: str,
+    method: str,
+    url: httpx.URL | None,
+    result: dict[str, Any],
+    sent: Any = None,
 ) -> dict[str, Any]:
-    """经过里的一项：做了什么、对象、发到哪、返回的编号、结果（见 `line_of`）。"""
+    """经过里的一项：做了什么、对象、发到哪、返回的编号、结果（见 `line_of`）。
+
+    `ids`：这一项新建出来的东西的编号，以后凭它清理（见 trial_env）。只有 POST 成功、返回了请求里
+    没有的编号才算；`sent` 是请求的参数和正文。改的、作废的、没成功的都没有。"""
     from coreman.core.systems_catalog.confirm import _plain
 
     outcome = "ok" if result.get("ok") else "unknown" if result.get("maybe_sent") else "failed"
+    made = _made(result) if outcome == "ok" else {}
+    new = method.upper() == "POST" and not (set(made.values()) & _given(sent))
     return {
         "title": _plain(title, 60),
         "target": _plain(target, 80) if target else "",
         # 只记路径：查询参数里可能有很长的条件。
         "url": f"{method} {url.path}" if url is not None else "",
-        "made": _made(result) if outcome == "ok" else "",
+        "made": "，".join(f"{key}={value}" for key, value in made.items())[:120],
+        "ids": list(made.values()) if new else [],
         "outcome": outcome,
     }
 
@@ -280,12 +327,14 @@ async def noted(
     method: str,
     url: httpx.URL | None,
     result: dict[str, Any],
+    sent: Any = None,
     count: int = 1,
     failed: int | None = None,
-) -> None:
+) -> bool:
     """把直接写了测试系统的事记进任务经过：一轮、一个系统一条，后面的并进同一条。
 
-    `count`、`failed`：整批执行的一次记一条，写明几项、几项没成功。"""
+    `count`、`failed`：整批执行的一次记一条，写明几项、几项没成功。返回这一项算不算新建了东西
+    （见 `entry` 的 `ids`）。"""
     from coreman.core.work_tasks.service import add_event, clip
 
     task = await session.get(Task, task_id)
@@ -293,8 +342,8 @@ async def noted(
     # 锁住任务再读旧的那条：同一轮的几个调用可能同时回来。
     row = await session.get(WorkTask, int(code), with_for_update=True) if code else None
     if task is None or row is None:
-        return
-    item = entry(title=title, target=target, method=method, url=url, result=result)
+        return False
+    item = entry(title=title, target=target, method=method, url=url, result=result, sent=sent)
     outcome = item["outcome"]
     event = await session.scalar(
         select(WorkTaskEvent)
@@ -330,6 +379,7 @@ async def noted(
     event.human_text = clip(
         f"在测试系统「{system.name}」直接做了 {detail['count']} 项写操作{wrong}：{what}"
     )
+    return bool(item["ids"]) and item in items
 
 
 async def where(
@@ -663,6 +713,9 @@ async def never_sent(session: AsyncSession, state: InteractionState, now: dateti
     if found is None or not (found[1].waiting_on or {}).get("write_card"):
         return False
     if state.state.get("direct"):
+        # 任务现在等的是别的（例如另一轮发给人的确认卡）：这一批过期作废就行，不去动它。
+        if (found[1].waiting_on or {}).get("kind") != "writes":
+            return False
         return await _never_ran(session, state, found, now)
     waiting_since = await session.scalar(
         select(WorkTaskEvent.chat_task_id)

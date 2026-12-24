@@ -460,7 +460,8 @@ DESCRIPTIONS = {
         "（写结论和链接）；更新卡片本身不会提醒任何人。只是例行进展不要填。"
         "created 可选：这一轮新建了测试数据、临时分支、测试环境时逐项写（是什么、编号或名字、在哪，"
         f"每项 ≤{trial_env.ITEM_MAX} 字），以后这件事里谁都能凭它清理；"
-        "直接写测试系统的平台已经记了，不用再写。cleaned 可选：清理掉了哪几项，照创建时写的写。"
+        "在测试系统里新建、返回里写明编号已经记下的不用再写，没写明的和整批新建的照样要写。"
+        "cleaned 可选：清理掉了哪几项，照创建时写的写。"
     ),
     "submit_result": (
         "交付当前任务：result ≤60 字给人看，一句人话说清现在怎样了，"
@@ -1659,6 +1660,11 @@ async def ask_human(
         and not settled_raw
         and all(why == trial_env.CLEANUP for why in whys)
     )
+    if cleaning and (other := trial_env.not_cleaning([x["question"] for x in items] or [question])):
+        raise Invalid(
+            f"「{other}」问的不是要不要清理，不能写 must=cleanup：cleanup 只用于问测试数据、临时"
+            "分支、测试环境要不要清理（写清要删什么）；别的问题按它真正的理由写，照常等他答"
+        )
     if gated is not None:
         person = gated[0]
     else:

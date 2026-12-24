@@ -23,9 +23,9 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
 )
-from coreman.core.systems_catalog import approved_writes, proxy
+from coreman.core.systems_catalog import approved_writes, proxy, work_writes
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import agent_tools, approval, cards, service
+from coreman.core.work_tasks import agent_tools, approval, cards, service, view
 from tests.api import test_systems_write_confirm as single
 from tests.api.test_systems_catalog import bearer, call
 from tests.api.test_systems_work_writes import _work
@@ -247,6 +247,32 @@ async def test_while_a_new_request_waits_nothing_runs(client, app, db_session, f
     assert not out.get("ok") and len(posts(fake)) == before
 
 
+@pytest.mark.parametrize("change", ["paused", "cancelled", "root_paused", "root_cancelled"])
+async def test_a_paused_or_cancelled_task_uses_no_approval(
+    client, app, db_session, fake, monkeypatch, change
+) -> None:
+    """人刚点了暂停或取消，这一轮还没停下来：批准过的正式环境写操作也不能再直接发出去。"""
+    bot, user, task, row = await _ready(client, app, db_session)
+    await _approve(db_session, bot, user, task, row, [listed("SKU-1")])
+    at = await db_session.get(WorkTask, row.root_id) if change.startswith("root_") else row
+    assert at is not None and (at.id != row.id) == change.startswith("root_")
+    if change.endswith("paused"):
+        at.status, at.waiting_on = "waiting", {"kind": "paused", "human_text": "alice暂停了"}
+    else:
+        at.status = "cancelled"
+    await db_session.commit()
+
+    # 调用进来时任务还开着，查到批准之后才被停下。
+    async def still(*_: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(work_writes, "direct", still)
+    before = len(posts(fake))
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert not out.get("ok") and len(posts(fake)) == before
+    assert await _done(db_session, row) == []
+
+
 async def test_an_earlier_card_still_counts_after_another_approval(
     client, app, db_session, fake
 ) -> None:
@@ -373,6 +399,28 @@ async def test_the_card_lists_every_write_in_plain_words(client, app, db_session
     assert "作废旧单据" in shown and "id=D1" in shown and "录入错误" in shown
     # 删了恢复不了的要写明。
     assert "删除后无法恢复" in shown
+
+
+async def test_a_long_object_is_shown_whole(client, app, db_session, fake) -> None:
+    """对象写在网址里：再长也要在卡上看得全，不能中间省掉一截让他同意。"""
+    bot, _, task, row = await _ready(client, app, db_session)
+    whole = "D" + "0123456789" * 12
+    item = {**CANCEL, **NOTE_ARGS, "path_params": {"id": whole}}
+    await _request(db_session, bot, task, row, [item])
+    asked = await db_session.scalar(
+        select(WorkTaskEvent).where(WorkTaskEvent.kind == "approval_request")
+    )
+    assert whole in "\n".join(approval.lines(asked.agent_detail["proposal"]))
+
+
+async def test_the_page_never_gets_the_raw_request(client, app, db_session, fake) -> None:
+    """自己做、照方案做的那一份（doing）也只给人看的那几行，不带请求体和摘要。"""
+    bot, user, task, row = await _ready(client, app, db_session)
+    event = await _approve(db_session, bot, user, task, row, [listed("SKU-1")])
+    service.ask_approve(row, user.id, PLAN["action"], proposal=None)
+    row.ask = {**row.ask, "doing": event.agent_detail["proposal"]}
+    doing = view.ask_out(row, {}, user)["doing"]
+    assert all(isinstance(one, str) for one in doing["writes"]), doing["writes"]
 
 
 async def test_the_next_turn_is_told_what_is_left(client, app, db_session, fake) -> None:

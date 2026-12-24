@@ -7,7 +7,7 @@
 
 - 比的是规范化后的请求（网址、正文、请求头），操作的定义也要和批准时一样（`confirm.op_digest`）；
 - 24 小时内有效，每条只能用一次，先记成用掉再发出去，失败了也算用过；
-- 换了人、批准被推翻、事情已经交付、又在请他批准别的，都照旧发确认卡；
+- 换了人、批准被推翻、事情已经交付、暂停或取消了、又在请他批准别的，都照旧发确认卡；
 - 动钱的、收密码的、带文件的、整批的、合并或发布代码的不收；参数在卡上显示不全的也不收：
   他同意的必须是看得到的。
 """
@@ -80,10 +80,13 @@ def _lines(item: dict[str, Any], op: dict[str, Any], label: str) -> list[str]:
     """卡上的几行：在哪个系统做什么、对象，和这个请求设的每一个值。"""
     head = f"{item['system_name']} · {confirm.title(item)}：{item['title']}"
     lines = [head + confirm.WARNINGS.get(item["risk"], "")]
-    for name, value in (item.get("path_params") or {}).items():
-        _shown(name, value, label)
     if target := confirm.target({**item, "note": {"target": item["target"]}}):
         lines.append(f"   对象：{target}")
+    for name, value in (item.get("path_params") or {}).items():
+        whole = _shown(name, value, label)
+        # 「对象」那行里太长的会省掉中间一截：另起一行写全。
+        if len(card_view.show(value, VALUE_MAX)) > confirm.SHOW_MAX:
+            lines.append(whole)
     values = card_view.fields(item)
     names = card_view.labels(op, {path for path, _ in values})
     lines += [_shown(card_view.name(path, names), value, label) for path, value in values]
@@ -205,7 +208,9 @@ async def take(ctx: Context, p: proxy.Prepared) -> tuple[WorkTaskEvent, dict[str
         return None
     # 锁住再认一次：同一轮几个调用同时来只有一个拿得到，批准也可能刚被推翻。先提交再发请求。
     await session.refresh(row, with_for_update=True)
-    found = None if holds(row) else await _find(session, row, member.user.id, *wanted)
+    # 人刚点了暂停或取消、这一轮还没停下来的，也不再发。
+    held = holds(row) or await work_writes.stopped(session, row)
+    found = None if held else await _find(session, row, member.user.id, *wanted)
     if found is None:
         await session.commit()
         return None

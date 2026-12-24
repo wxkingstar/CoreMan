@@ -1227,7 +1227,7 @@ async def checked(pctx: Context, state: InteractionState) -> tuple[Any, Any, dic
         if not proxy.test_direct(system, op) or not await work_writes.direct(
             pctx.session, origin, pctx.member.user.id
         ):
-            raise Halt("这一批已经不能不经确认直接执行（系统不再是测试环境，或任务已经结束）")
+            raise Halt("这一批已经不能不经确认直接执行（系统不再是测试环境，或任务已经暂停、结束）")
     return system, loaded, op
 
 
@@ -1975,6 +1975,11 @@ async def finish(
     note = [f"{how} {meta['system']}.{meta['operation_id']}，共 {total} 项：{tally(found)}。"]
     if direct:
         await _note_direct(session, cipher, locked, found)
+        if found["ok"] and str(meta["method"]).upper() == "POST":
+            note.append(
+                "整批的编号平台没有逐个记下来：这一批要是新建了以后要清理的数据，用 update_task 的 "
+                "created 写明是什么、编号范围，以后才清得掉。"
+            )
     if halted:
         note.append(f"中途停下：{halted}。剩下的没有执行。")
     elif stopped:

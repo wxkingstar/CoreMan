@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from sqlalchemy import select
 
 from coreman.core.chat import dispatch
@@ -133,10 +135,53 @@ async def test_writes_to_a_test_system_count_as_a_record(db_session) -> None:
         actor_type="bot",
         actor_id=str(helper.id),
         human_text="在测试系统「库存」直接做了 1 项写操作：建一张草稿单",
-        detail={"system": "stock", "text": "建一张草稿单 POST /docs，返回 id=D9"},
+        detail={"system": "stock", "items": [_item("建一张草稿单", "D9"), _item("改备注", "")]},
     )
     await db_session.commit()
-    assert "id=D9" in await _note(db_session, root, lead, alice.id)
+    text = await _note(db_session, root, lead, alice.id)
+    # 改的、作废的不是它建的：不列成「自己建的」。
+    assert "id=D9" in text and "改备注" not in text
+    out = await _tool(
+        db_session, root, lead, "update_task", {"detail": "收尾", "cleaned": ["草稿单 D9"]}
+    )
+    assert "unknown" not in out
+    assert "id=D9" not in await _note(db_session, root, lead, alice.id)
+
+
+def _item(title: str, made: str) -> dict[str, Any]:
+    return {
+        "title": title,
+        "target": "",
+        "url": "POST /api/v1/docs",
+        "made": f"id={made}" if made else "",
+        "ids": [made] if made else [],
+        "outcome": "ok",
+    }
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "same"),
+    [
+        ("测试单据 D-1", "单据 D-1", True),
+        ("临时分支 tmp/returns", "tmp/returns", True),
+        # 编号不同、只是说法像，或者只有接口版本、日期、任务编号一样。
+        ("订单 1", "订单 12", False),
+        ("测试单据 D-1（SKU-1）", "测试单据 D-2（SKU-1）", False),
+        ("订单", "订单 8842", False),
+        ("/api/v1/docs 的草稿", "/api/v1/users 的账号", False),
+        ("2026-12-25 建的用户 u-7", "2026-12-25 建的用户 u-8", False),
+    ],
+)
+def test_cleaning_one_thing_does_not_hide_another(one: str, other: str, same: bool) -> None:
+    assert trial_env.same(one, trial_env.Made("", other)) is same
+    assert trial_env.same(other, trial_env.Made("", one)) is same
+
+
+def test_what_the_platform_noted_is_matched_by_its_number() -> None:
+    noted = trial_env.Made("", "测试系统 stock：建单 POST /api/v1/docs/12，返回 id=17", ("17",))
+    assert trial_env.same("草稿单 17", noted) and trial_env.same("id=17", noted)
+    for other in ("草稿单 12", "/api/v1/docs 的单据", "草稿单 170"):
+        assert not trial_env.same(other, noted), other
 
 
 async def test_earlier_batches_records_still_count(db_session) -> None:
@@ -269,6 +314,34 @@ async def test_merge_and_acceptance_cards_can_never_pass_as_cleanup(db_session) 
         assert "cleanup" not in (await _row(db_session, made)).ask
     else:
         assert made["error"] == "invalid_arguments"
+
+
+async def test_only_cleaning_questions_pass_as_cleanup(db_session) -> None:
+    """标成 cleanup 就不拦交付：别的没答的问题不能借它混过去。"""
+    lead, _, _, root = await _setup(db_session)
+    out = await _tool(db_session, root, lead, "ask_human", {**PICK, "must": "cleanup"})
+    assert out["error"] == "invalid_arguments" and "清理" in out["message"]
+    items = [
+        {"question": "删测试单据？", "options": ["删", "留"], "must": "cleanup"},
+        {"question": "退货口径？", "options": ["A", "B"], "must": "cleanup"},
+    ]
+    out = await _tool(
+        db_session, root, lead, "ask_human", {"question": "两件", "context": "x", "items": items}
+    )
+    assert out["error"] == "invalid_arguments" and "退货口径" in out["message"]
+
+
+async def test_a_turn_that_left_only_a_cleanup_question_is_not_parked_on_it(db_session) -> None:
+    """牵头的这一轮没交付，下面只剩没人答的清理问题：不算在等它，没有别的要等就还在做。"""
+    lead, _, _, root = await _setup(db_session)
+    cleanup = await _tool(db_session, root, lead, "ask_human", CLEAN)
+    now = datetime.now(UTC)
+    root.status, root.waiting_on = "in_progress", None
+    await work._lead_continues(db_session, root, None, "", now, BASE)
+    assert (root.status, root.waiting_on) == ("in_progress", None)
+    other = await _tool(db_session, root, lead, "ask_human", PICK)
+    await work._lead_continues(db_session, root, None, "", now, BASE)
+    assert root.waiting_on["codes"] == [other["code"]] != [cleanup["code"]]
 
 
 async def test_missing_information_keeps_the_cleanup_question_open(db_session) -> None:
