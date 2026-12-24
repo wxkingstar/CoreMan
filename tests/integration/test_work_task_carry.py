@@ -420,6 +420,12 @@ async def test_carried_approval_tells_the_gateway_when_he_gave_it(
     await _click(db_session, first, case.bob, "release_ok", channel)
     await case.tick()
     assert first.status == "done" and "没触发成功" in first.summary
+    # 三小时前点的。
+    clicked = update(WorkTaskEvent).where(
+        WorkTaskEvent.work_task_id == first.id, WorkTaskEvent.kind == "answer"
+    )
+    earlier = WorkTaskEvent.created_at - timedelta(hours=3)
+    await db_session.execute(clicked.values(created_at=earlier))
 
     case.gateway.result = mcp_client.ToolResult(True, "done", {"executed": True})
     out, question = await _again(case, card)
@@ -430,7 +436,8 @@ async def test_carried_approval_tells_the_gateway_when_he_gave_it(
         assert before is after is None
     else:
         assert before is not None and after is not None and after["task"] == first.code
-        assert abs(after.pop("at") - before.pop("at")) <= 1 and after == before
+        ago = before.pop("at") - after.pop("at")
+        assert abs(ago - 3 * 3600) <= 1 and after == before
 
 
 LIGHT = {"pr_url": PR, "light": True, "digest": "d1"}
