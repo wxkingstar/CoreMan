@@ -458,6 +458,21 @@ async def test_only_developers_are_asked_for_a_token(
     assert "向发布服务申请权限，不要请他填 GitHub 令牌；批下来后再把这几个仓库照原样问一次" in note
 
 
+async def test_token_is_sorted_out_before_anything_is_merged(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """他的令牌动不了其中一个仓库：一个都不先合，请他补权限；补好后照样等每个都能合并。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND])
+    web.pr["mergeable_state"], web.readonly = "behind", {"tok-bob"}
+    question = await case.approve(BOTH, "ship_ok")
+    await case.tick()
+    assert question.waiting_on["state"] == "token"
+    web.pr["mergeable_state"], web.readonly = "dirty", set()
+    await case.tick(120)
+    assert question.status == "done" and "web：PR 和主干有冲突" in question.summary
+    assert case.github.writes == []
+
+
 async def test_internal_systems_without_a_release_service_are_handed_back(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):

@@ -229,13 +229,14 @@ async def _pull(
         return Failed("PR 还是草稿，没有合并：先在 GitHub 上转成待评审")
     head = str((pr.get("head") or {}).get("sha") or "")
     if memo.get("head") != head:
-        memo["head"], memo["head_at"] = head, at.isoformat()
-        memo.pop("quiet_at", None)
         moved = await merge_review.check_head(
             card, pr=merge_review.pull_request(pr), get=_reader(gh)
         )
         if moved:
             return Failed(f"没有合并：{moved}", {"needs_review": True})
+        # 核对过才记下：核对时 GitHub 断了，恢复后要重新核对。
+        memo["head"], memo["head_at"] = head, at.isoformat()
+        memo.pop("quiet_at", None)
     return path, pr, head
 
 
