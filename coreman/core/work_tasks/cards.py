@@ -385,7 +385,7 @@ def _open_button(label: str, url: str, primary: bool) -> dict[str, Any]:
 
 def _ship_note(line: str) -> dict[str, Any]:
     """仓库登记了发布步骤的合并卡、发布卡：点同意之后平台接着做什么，写在按钮上面。"""
-    text = f"点同意后平台以你的 GitHub 身份{line}；要用你的令牌时，会私信请你填一次"
+    text = f"点同意后平台以你的身份{line}"
     return {"tag": "markdown", "content": f"<font color='grey'>{text}</font>"}
 
 

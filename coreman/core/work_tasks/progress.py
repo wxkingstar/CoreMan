@@ -152,6 +152,12 @@ def shipping(row: WorkTask) -> bool:
     return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "ship"
 
 
+def _on_him(row: WorkTask) -> bool:
+    """平台替他合并、发布时停下来等他本人：填 GitHub 令牌，或到发布服务那边确认。"""
+    waiting = row.waiting_on or {}
+    return waiting.get("state") == "token" or "confirm_at" in (waiting.get("memo") or {})
+
+
 def step_kind(child: WorkTask, asked: list[str]) -> str:
     """一件子任务此刻算哪一类：done / cancelled / waiting_human（在等人）/ running。
 
@@ -160,9 +166,7 @@ def step_kind(child: WorkTask, asked: list[str]) -> str:
     if child.status in ("done", "cancelled"):
         return child.status
     if shipping(child):
-        # 等他填 GitHub 令牌时在等人，其余时候是平台自己在做。
-        token = (child.waiting_on or {}).get("state") == "token"
-        return "waiting_human" if token else "running"
+        return "waiting_human" if _on_him(child) else "running"
     if is_question(child) or asked or child.status == "review":
         return "waiting_human"
     if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human":
@@ -197,7 +201,7 @@ async def _line_text(
             return clip(f"⏹ 不用{who}回答了：{question}", LINE_MAX)
         if shipping(child):
             waiting = child.waiting_on or {}
-            mark = "🟡" if waiting.get("state") == "token" else "⏳"
+            mark = "🟡" if _on_him(child) else "⏳"
             doing = str(waiting.get("human_text") or "平台正在处理")
             return clip(f"{mark} {who} 同意了：{question} → {doing}", LINE_MAX)
         text = clip(f"🟡 等 **{who}** 回答：{question}", LINE_MAX)

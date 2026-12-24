@@ -84,7 +84,8 @@ async def _setup(db_session, monkeypatch, result: mcp_client.ToolResult, *, merg
 
     async def call(url, token, name, arguments, *, http=None):
         out = await gateway.call(url, token, name, arguments, http=http)
-        state["merged"] = merged_after and out.ok and name == CONFIG.merge_tool
+        did = out.ok and out.data.get("executed") is not False
+        state["merged"] = merged_after and did and name == CONFIG.merge_tool
         return out
 
     monkeypatch.setattr(merge_review, "read", read)
