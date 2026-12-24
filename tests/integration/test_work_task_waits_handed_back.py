@@ -325,6 +325,21 @@ async def _merge_failed_meanwhile(case) -> tuple[SimpleNamespace, Task, WorkTask
     return s, turn, question, await _opens(s, turn, speaker=case.bob)
 
 
+async def test_a_child_sent_back_to_work_is_not_a_result_any_more(db_session, monkeypatch):
+    """暂停期间卡住过、又重新开工的子任务：说要等时不当成已经有结果，照旧等齐。"""
+    _webhook(monkeypatch)
+    s = await _lead(db_session, monkeypatch)
+    first, second = await _led_child(s, "第一件"), await _led_child(s, "第二件")
+    codes = [first.code, second.code]
+    s.row.waiting_on = {waits.KEPT: waits.shape({"codes": codes})}
+    s.row.delivery = {**(s.row.delivery or {}), flow.UNSEEN: [first.code]}
+    await s.db.commit()
+    out = await _use(s.db, s.row, s.lead, s.turn, "wait_for", {})
+    assert "已经有结果" not in out["next"]
+    left = waits.current(s.row)
+    assert left["codes"] == codes and left.get("wake_on") != "any"
+
+
 async def test_a_result_it_has_not_seen_is_shown_before_the_delivery(db_session, monkeypatch):
     case = await _employee(db_session, monkeypatch)
     s, turn, question, told = await _merge_failed_meanwhile(case)
@@ -437,7 +452,10 @@ async def test_an_answer_that_comes_while_a_lead_waits_to_retry_is_not_lost(
         assert question.code in out["next"]
     await _ends(s, s.turn, "接上了。")
     if ending == "wait_for":
-        assert waits.current(s.row)["codes"] == [slow.code]
+        # 其余的仍按它说的等齐，不变成有一件就叫。
+        left = waits.current(s.row)
+        assert left["codes"] == [slow.code] and left.get("wake_on") != "any"
+        assert flow.HAND_NOW not in (s.row.delivery or {})
     assert "用新口径" in "".join(await _notes(s.db, s.row))
     assert s.row.ask["id"] == ask_id and waits.card(s.row)
 

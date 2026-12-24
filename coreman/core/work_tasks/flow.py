@@ -44,6 +44,8 @@ from coreman.core.work_tasks.service import (
 
 # 牵头的 `delivery` 里的一项：停着时有了结果的子任务编号（见 `unseen`）。
 UNSEEN = "unseen_children"
+# 它又说了要等：已经有结果的先交回这一次，其余的仍按它说的等齐或有一件就叫（见 wait_for）。
+HAND_NOW = "hand_now"
 DETAIL_LIMIT = 6000
 NOTE_LIMIT = 20000
 # 没在等的结果交回牵头的调度员时，前后各说一句：怎么来的、接下来怎么办。
@@ -136,6 +138,7 @@ def _handed(row: WorkTask, codes: list[str]) -> None:
     """这几件的结果交回了：不再等，其余的子任务、CI、约好的时间照旧等（见 waits）。"""
     waits.drop(row, codes=codes)
     data = dict(row.delivery or {})
+    data.pop(HAND_NOW, None)
     if left := [code for code in data.pop(UNSEEN, None) or [] if code not in codes]:
         data[UNSEEN] = left
     if data != (row.delivery or {}):
@@ -380,7 +383,9 @@ async def resume_parent(
     children = [c for c in children if settled(c)]
     held = [c for c in pending if holds(c)] if is_lead(parent) else []
     if not children or (
-        len(held) < len(pending) and (parent.waiting_on or {}).get("wake_on") != "any"
+        len(held) < len(pending)
+        and (parent.waiting_on or {}).get("wake_on") != "any"
+        and not (parent.delivery or {}).get(HAND_NOW)
     ):
         return
     bot = await session.get(Bot, parent.assignee_bot_id)

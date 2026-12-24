@@ -2362,9 +2362,9 @@ async def wait_for(
             select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
         )
     )
-    from coreman.core.work_tasks.flow import settled
+    from coreman.core.work_tasks import flow
 
-    pending = [c for c in children if not settled(c)]
+    pending = [c for c in children if not flow.settled(c)]
     wake_at = _wake_at(row, (args or {}).get("wake_at"))
     queued = row.status == "waiting" and (row.waiting_on or {}).get("kind") == "queue"
     wake_on = (args or {}).get("wake_on")
@@ -2377,8 +2377,8 @@ async def wait_for(
         waits.drop(row, prs=[str(ci.get("pr_url")) for ci in waits.cis(waits.current(row))])
     ready = _not_handed_back(row, pending)
     if is_lead(row) and row.parent_id is None and ready:
-        # 已经有结果、还没交回它的：马上就交，不跟着其余的一起等齐。
-        wake_on = "any"
+        # 已经有结果、还没交回它的：马上就交，不跟着其余的一起等齐；其余的照它说的等。
+        row.delivery = {**(row.delivery or {}), flow.HAND_NOW: True}
     left = waits.current(row)
     if not pending and not ready and wake_at is None:
         done = left.get("codes") or []
@@ -2439,9 +2439,10 @@ def _not_handed_back(row: WorkTask, pending: list[WorkTask]) -> list[str]:
     （见 flow.resume_parent）。牵头的平时有结果当场就另排了一轮，只算它停着时来的那几件。"""
     from coreman.core.work_tasks import flow
 
-    if is_lead(row) and row.parent_id is None:
-        return flow.unseen(row)
+    # 叫回去重做、又没结果了的不算。
     still = {c.code for c in pending}
+    if is_lead(row) and row.parent_id is None:
+        return [c for c in flow.unseen(row) if c not in still]
     return [c for c in waits.current(row).get("codes") or [] if c not in still]
 
 
