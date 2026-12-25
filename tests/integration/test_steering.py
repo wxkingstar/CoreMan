@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import tasks
+from coreman.core.chat import busy_choice
 from coreman.core.chat import steering as core_steering
 from coreman.core.db.models import (
     Bot,
@@ -21,10 +22,11 @@ from coreman.core.db.models import (
     TaskStream,
 )
 from coreman.core.i18n.messages import msg
+from coreman.core.prompting.defaults import STOPPED_TO_ADJUST_NOTE
 from coreman.runtime.worker.chat import steering
 from tests.fakes.fake_media import FakeMedia
 from tests.fakes.fake_relay import DONE, FINISH, FakeRelay, _text
-from tests.integration.test_busy_merge import _claim, _done, _row, _say, _sent
+from tests.integration.test_busy_merge import _ask, _claim, _click, _done, _row, _say, _sent
 from tests.integration.test_chat_handler import run, stream_of
 from tests.integration.test_chat_handler_media import KEY, PNG, run_with_media
 from tests.integration.test_feishu_quote import _delivered_card as _delivered
@@ -259,13 +261,81 @@ async def test_a_long_wait_is_explained_once(
     bot = await _seed(db_session)
     relay = SteerRelay(wait=99)
     _first, turn = await _start(db_engine, db_session, relay, bot)
-    await _say(db_session, bot, "只看本月的")
+    noted = await _say(db_session, bot, "只看本月的")
     await _say(db_session, bot, "按金额排序")
     await asyncio.sleep(0.5)
     relay.release.set()
     await asyncio.wait_for(turn, 10)
     rows = await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))
-    assert [r.payload.get("text") for r in rows].count(msg("steer_waiting")) == 1
+    keys = [r.dedupe_key for r in rows if "card" in r.payload]
+    assert keys == [f"task:{noted.id}:steer_waiting"]
+
+
+async def test_stop_now_and_go_on_with_the_note(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """不想等命令跑完：点「现在就停下改」，停下这一轮，下一轮照补充接着做。"""
+    monkeypatch.setattr(steering, "NOTICE_SECONDS", 0.0)
+    bot = await _seed(db_session)
+    relay = SteerRelay(wait=99, reads=False)
+    first, turn = await _start(db_engine, db_session, relay, bot)
+    note = await _say(db_session, bot, "只看本月的")
+    await asyncio.sleep(0.3)
+    card = (await _cards(db_session))[0].payload["card"]
+    assert [b["key"] for b in card["button_list"]] == [busy_choice.ADJUST]
+    await _click(db_engine, db_session, bot, note, busy_choice.ADJUST)
+    assert (await _row(db_session, first)).cancel_requested_at is not None
+    relay.release.set()
+    await asyncio.wait_for(turn, 10)
+    await _done(db_session, await _row(db_session, first))
+
+    claimed = await _claim(db_session)
+    assert claimed is not None and claimed.id == note.id
+    following = FakeRelay("codex_normal")
+    await run(db_engine, claimed, following)
+    assert "只看本月的" in _sent(following)
+    assert STOPPED_TO_ADJUST_NOTE in json.dumps(following.requests[0], ensure_ascii=False)
+
+
+async def test_the_card_goes_away_once_the_note_is_read(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(steering, "NOTICE_SECONDS", 0.0)
+    bot = await _seed(db_session)
+    bot.platform = "feishu"
+    await db_session.commit()
+    relay = SteerRelay(wait=99)
+    _first, turn = await _start(db_engine, db_session, relay, bot)
+    await _say(db_session, bot, "只看本月的")
+    await asyncio.sleep(0.4)
+    sent = (await _cards(db_session))[0]
+    sent.status, sent.payload = "sent", {**sent.payload, "_feishu_message_id": "om_card"}
+    await db_session.commit()
+    relay.release.set()
+    await asyncio.wait_for(turn, 10)
+    update = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
+    assert update is not None and update.target["message_id"] == "om_card"
+    assert "button" not in json.dumps(update.payload)
+
+
+@pytest.mark.parametrize("able", [True, False])
+async def test_asking_how_far_it_is_gets_the_progress_at_once(
+    db_engine: AsyncEngine, db_session: AsyncSession, able: bool
+) -> None:
+    bot = await _seed(db_session, able=able)
+    first = await _say(db_session, bot, "查订单")
+    # 还没开始做：照常排队。
+    assert await _ask(db_session, bot, "到哪了？") is not None
+    claimed = await _claim(db_session)
+    assert claimed is not None and claimed.id == first.id
+    for text in ("到哪了？", "做完了吗", "还要多久呀"):
+        assert await _ask(db_session, bot, text) is None
+    # 别人问、问的是别的事：不是在问这一轮。
+    assert await _ask(db_session, bot, "到哪了", user="ls") is not None
+    assert await _ask(db_session, bot, "订单 12 到哪了") is not None
+    rows = list(await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send")))
+    told = [r.payload["text"] for r in rows if r.dedupe_key.endswith(":progress")]
+    assert len(told) == 3 and all(msg("progress_asked_tail") in text for text in told)
 
 
 async def test_a_withdrawn_follow_up_is_not_counted(

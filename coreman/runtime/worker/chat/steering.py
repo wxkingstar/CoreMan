@@ -15,10 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import sealed
 from coreman.core.bus import outbox, tasks
-from coreman.core.chat import steering
+from coreman.core.chat import busy_choice, steering
 from coreman.core.chat.content import ContentBuilder
 from coreman.core.db import outage
-from coreman.core.db.models import Bot, InboundEvent, Task
+from coreman.core.db.models import Bot, InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import failure_fields
 from coreman.core.prompting import sanitize_user_input
@@ -37,6 +37,10 @@ NOTICE_SECONDS = 30.0
 MEDIA = ("image", "file")
 # 任务里转来的补充没有原消息可回复，也不在群里说等着：进展卡上看得到（见 lead_note）。
 WORK = "work"
+
+
+def _notice_key(task_id: int) -> str:
+    return f"task:{task_id}:steer_waiting"
 
 
 @dataclass(frozen=True)
@@ -252,8 +256,45 @@ class Steering:
                 }
             )
             head.payload = {**head.payload, queued_batch.MERGED: merged}
+            await self._settle_card(session, row)
             await self._joined(session, head, row)
         return sent.said
+
+    async def _settle_card(self, session: AsyncSession, row: Task) -> None:
+        """已经读到：等的时候发过的卡换掉，「现在就停下改」不用再点。企微的卡只能在点击时改。"""
+        sent = await session.scalar(
+            select(OutboxItem).where(
+                OutboxItem.bot_id == row.bot_id,
+                OutboxItem.platform == "feishu",
+                OutboxItem.dedupe_key == _notice_key(row.id),
+                OutboxItem.status == "sent",
+            )
+        )
+        message_id = sent.payload.get("_feishu_message_id") if sent is not None else None
+        if sent is None or not message_id:
+            return
+        card_id = busy_choice.card_task_id(row.id)
+        await outbox.add(
+            session,
+            bot_id=row.bot_id,
+            platform="feishu",
+            kind="card_update",
+            dedupe_key=f"task:{row.id}:steer_read",
+            target={
+                "message_id": message_id,
+                "chat_id": sent.target.get("chat_id"),
+                "task_id": card_id,
+            },
+            payload={
+                "card": busy_choice.result_card(
+                    "feishu",
+                    card_id,
+                    title=msg("steer_read_title", self.ctx.locale),
+                    desc=msg("steer_read_desc", self.ctx.locale),
+                    locale=self.ctx.locale,
+                )
+            },
+        )
 
     @staticmethod
     async def _joined(session: AsyncSession, head: Task, row: Task) -> None:
@@ -270,7 +311,8 @@ class Steering:
     async def _notice(self, task_id: int, message_id: str | None) -> None:
         bot: Bot = self.pre.intake.bot
         target: dict[str, Any] = {"chat_id": self.pre.intake.chat_id}
-        payload: dict[str, Any] = {"text": msg("steer_waiting", self.ctx.locale)}
+        card = busy_choice.adjust_card(bot.platform, task_id, locale=self.ctx.locale)
+        payload: dict[str, Any] = {"card": card}
         if bot.platform == "feishu" and message_id:
             target["message_id"] = message_id
             payload["_reply"] = True
@@ -280,7 +322,7 @@ class Steering:
                 bot_id=bot.id,
                 platform=bot.platform,
                 kind="send",
-                dedupe_key=f"task:{task_id}:steer_waiting",
+                dedupe_key=_notice_key(task_id),
                 target=target,
                 payload=payload,
             )

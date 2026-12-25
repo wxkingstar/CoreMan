@@ -137,7 +137,7 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/chat/feishu_quote.py": 2,  # session.scalar
     "coreman/runtime/worker/chat/queued_batch.py": 1,  # 显式还原
     "coreman/core/chat/steering.py": 1,  # 显式还原；中途插话，个人助理不支持
-    "coreman/runtime/worker/chat/steering.py": 1,  # 同上
+    "coreman/runtime/worker/chat/steering.py": 2,  # 同上；另一处取等待提示卡，只读消息编号
     "coreman/runtime/worker/chat/lead_in.py": 1,  # 显式还原；@ 之前刚发的附件消息
     "coreman/runtime/worker/chat/wecom_personal.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/choice_flow.py": 1,  # session.scalar
@@ -274,7 +274,7 @@ COLUMN_REFERENCES = {
     "coreman/runtime/gateway_feishu/reply_buttons.py": 4,
     "coreman/runtime/gateway_feishu/transport.py": 2,  # 下划线开头的明文键
     "coreman/runtime/scheduler/reaper.py": 1,  # 任务报错：取值后 open_value
-    "coreman/runtime/worker/busy_choice.py": 1,  # 明文键 platform_user_id
+    "coreman/runtime/worker/busy_choice.py": 2,  # 明文键 platform_user_id
     # 批准之后的那一轮排上了没有：按载荷键 work_trigger 筛；个人助理不接任务，没有封存的行
     "coreman/runtime/worker/chat/work.py": 1,
     # 判断任务的明文载荷键 mentioned：只有群聊调度员的判断任务带，个人助理不旁听群聊

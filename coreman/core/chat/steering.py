@@ -135,6 +135,24 @@ async def can_join(
     relay = await session.get(RelayServer, bot.relay_server_id)
     if not await supported(session, bot, relay, capability):
         return False
+    running, waiting = await _his(session, bot_id, session_key, sender)
+    return any(is_plain(task) for task in running) and all(joinable(task) for task in waiting)
+
+
+async def working_for(
+    session: AsyncSession, bot_id: uuid.UUID, session_key: str, sender: str
+) -> bool:
+    """这个会话里正在做这个人直接交代的事。"""
+    if not sender:
+        return False
+    running, _waiting = await _his(session, bot_id, session_key, sender)
+    return any(is_plain(task) for task in running)
+
+
+async def _his(
+    session: AsyncSession, bot_id: uuid.UUID, session_key: str, sender: str
+) -> tuple[list[Task], list[Task]]:
+    """这个人在会话里没做完的：正在跑的、排着的。"""
     rows = list(
         await session.scalars(
             select(Task)
@@ -152,5 +170,4 @@ async def can_join(
     await sealed.open_rows(session, rows)
     rows = [task for task in rows if task.cancel_requested_at is None]
     running = [task for task in rows if task.status in ACTIVE]
-    waiting = [task for task in rows if task.status not in ACTIVE]
-    return any(is_plain(task) for task in running) and all(joinable(task) for task in waiting)
+    return running, [task for task in rows if task.status not in ACTIVE]

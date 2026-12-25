@@ -867,6 +867,10 @@ class OpenStage(ChatStageBase):
             from coreman.core.prompting.defaults import STOPPED_PREVIOUS_NOTE
 
             ctx.turn_notes.append(STOPPED_PREVIOUS_NOTE)
+        if ctx.task.payload.get("stopped_to_adjust"):
+            from coreman.core.prompting.defaults import STOPPED_TO_ADJUST_NOTE
+
+            ctx.turn_notes.append(STOPPED_TO_ADJUST_NOTE)
         if bot.workspace_env_note:
             # 上一次换运行时没带过来的（依赖目录，或者整份文件）：换过来之后每个会话的第一轮说一次，
             # 让它自己补上。

@@ -30,6 +30,8 @@ RESUME = "busy_resume"
 DROP = "busy_drop"
 CANCEL = "busy_cancel"
 # 会话正在后台阶段（别人交代的后台任务还在跑）时的两个选项。
+# 中途补的话还没读到时：停下手上的命令，照补充接着改。
+ADJUST = "busy_adjust"
 BG_WAIT = "busy_bg_wait"
 BG_STOP = "busy_bg_stop"
 # 等确认的消息最多留这么久，没人回就作废。
@@ -129,6 +131,34 @@ def offer_card(
                 button(CANCEL, "busy_opt_cancel", "default"),
             ]
         },
+        "task_id": tid,
+    }
+
+
+def adjust_card(platform: str, task_id: int, *, locale: str = "zh") -> dict[str, Any]:
+    """中途补的话等了一会儿还没读到（多半在跑命令）：说明一声，给一个马上停下的按钮。"""
+    tid = card_task_id(task_id)
+    title, body = msg("steer_waiting_title", locale), msg("steer_waiting", locale)
+    label = msg("busy_opt_adjust", locale)
+    if platform == "wecom":
+        return {
+            "card_type": "button_interaction",
+            "source": {"desc": msg("card_source_ai", locale)},
+            "main_title": {"title": title, "desc": body},
+            "button_list": [{"text": label, "style": 1, "key": ADJUST}],
+            "task_id": tid,
+        }
+    button = {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": "default",
+        "width": "fill",
+        "behaviors": [{"type": "callback", "value": {"task_id": tid, "event_key": ADJUST}}],
+    }
+    return {
+        "schema": "2.0",
+        "header": {"template": "blue", "title": {"tag": "plain_text", "content": title}},
+        "body": {"elements": [{"tag": "markdown", "content": body}, button]},
         "task_id": tid,
     }
 
@@ -405,6 +435,28 @@ def progress_text(
         recent = _clip(recent, 50)
         text += "\n" + msg("busy_progress_recent", locale, recent=recent)
     return text
+
+
+def asked_text(view: Progress, *, locale: str = "zh") -> str:
+    """他问「到哪了」时的回答：同样只读实时状态，不打断正在做的，也不调用模型。"""
+    head = msg("busy_progress_head", locale, elapsed=_elapsed(view.seconds, locale))
+    if steps := _steps(view.thinking_md):
+        head += msg("busy_progress_head_steps", locale, steps=steps)
+    lines = _recent_lines(view.reply_text)
+    quiet = view.quiet_seconds >= QUIET_NOTICE_SECONDS
+    return "\n".join(
+        line
+        for line in [
+            head,
+            msg("busy_progress_quiet_line", locale, elapsed=_elapsed(view.quiet_seconds, locale))
+            if quiet
+            else "",
+            msg("busy_progress_step", locale, step=view.step) if view.step else "",
+            msg("busy_progress_recent", locale, recent=_clip(lines[-1], 50)) if lines else "",
+            msg("progress_asked_tail", locale),
+        ]
+        if line
+    )
 
 
 async def progress_of(

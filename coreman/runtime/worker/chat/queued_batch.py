@@ -154,6 +154,7 @@ async def hold_if_stale(
         or p.get("stale_confirmed")
         or p.get("busy_wait")
         or p.get("stopped_previous")
+        or p.get("stopped_to_adjust")
         # 换运行时期间排的队：等得久是平台的原因，已经告诉过会自动处理。
         or p.get("queued_migrating")
     ):

@@ -144,7 +144,7 @@ async def test_stop_moves_on_to_the_next_message(
 ) -> None:
     bot, _, _ = await seed_bot(db_session)
     task = await _running(db_session, bot)
-    following = await _say(db_session, bot, "好了吗")
+    following = await _say(db_session, bot, "再查一下库存")
     # 别人点了不算。
     assert await _click(db_engine, db_session, bot, task, quiet_notice.STOP, user="ls") is None
     await db_session.refresh(task)

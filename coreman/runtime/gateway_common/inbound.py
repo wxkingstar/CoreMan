@@ -18,7 +18,12 @@ from coreman.core.assistants import sealed
 from coreman.core.bus import outbox
 from coreman.core.bus.tasks import NewTask, enqueue
 from coreman.core.chat import steering, topics
-from coreman.core.chat.commands import GATEWAY_COMMANDS, classify_command, is_cancel_word
+from coreman.core.chat.commands import (
+    GATEWAY_COMMANDS,
+    asks_progress,
+    classify_command,
+    is_cancel_word,
+)
 from coreman.core.db.models import InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
@@ -341,6 +346,12 @@ async def _enqueue_task(
         helper_reply = await is_helper_reply(
             session, bot.id, message.reply_context, message.sender.platform_user_id
         )
+    if (
+        new.kind == "chat"
+        and not helper_reply
+        and await _told_progress(session, bot, message, str(key), event_id)
+    ):
+        return None
     if message.platform == "feishu" and message.chat_type == "group" and not helper_reply:
         from coreman.core.chat.bot_collaboration import admit_human
 
@@ -436,6 +447,42 @@ async def _enqueue_task(
             payload={"card": topics.offer_card(task.id), "_reply": True},
         )
     return task
+
+
+async def _told_progress(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, key: str, event_id: int
+) -> bool:
+    """正在做他交代的事时他问「到哪了」：直接回进度，不排队、不打断、不进模型。"""
+    if not asks_progress(text_of(message)) or message.reply_context.get("parent_id"):
+        return False
+    if any(part.type != "text" for part in message.parts):
+        return False
+    sender = message.sender.platform_user_id or ""
+    if not await steering.working_for(session, bot.id, key, sender):
+        return False
+    from coreman.core.chat import busy_choice
+
+    view = await busy_choice.progress_snapshot(
+        session, bot.id, key, sender, before_task_id=2**63 - 1
+    )
+    if view is None:
+        return False
+    target: dict[str, Any] = {"chat_id": message.chat_id}
+    payload: dict[str, Any] = {"text": busy_choice.asked_text(view)}
+    message_id = message.reply_context.get("message_id")
+    if message.platform == "feishu" and message_id:
+        target["message_id"] = message_id
+        payload["_reply"] = True
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform=message.platform,
+        kind="send",
+        dedupe_key=f"inbound:{event_id}:progress",
+        target=target,
+        payload=payload,
+    )
+    return True
 
 
 async def _steers(

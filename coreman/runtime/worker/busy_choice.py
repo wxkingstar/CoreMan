@@ -68,6 +68,8 @@ async def handle(
         return "ignored", None
     if choice in (busy_choice.RESUME, busy_choice.DROP):
         return "late", card("late")
+    if choice == busy_choice.ADJUST:
+        return await _adjust(session, target, clicker, card)
     if choice == busy_choice.CANCEL:
         await tasks.finish(session, target.id, status="cancelled", error_code="user_dropped")
         return "drop", card("dropped")
@@ -109,6 +111,29 @@ async def handle(
         # 停下的是已经开跑的：新一轮的本轮块据此告诉模型上一条做到一半被停了，别接着做它。
         target.payload = {**target.payload, "stopped_previous": True}
     return "stop", card("stopped")
+
+
+async def _adjust(
+    session: AsyncSession, target: Task, clicker: str, card: Callable[[str], dict[str, Any]]
+) -> tuple[str, dict[str, Any] | None]:
+    """补的话还没读到就不想等了：停下正在跑的那一轮，下一轮照补充接着做。"""
+    running = await session.scalars(
+        select(Task.id).where(
+            Task.bot_id == target.bot_id,
+            Task.session_key == target.session_key,
+            Task.kind == "chat",
+            Task.status.in_(tasks.ACTIVE),
+            Task.id < target.id,
+            Task.payload["platform_user_id"].astext == clicker,
+        )
+    )
+    stopped = [
+        tid for tid in list(running) if await tasks.request_cancel(session, tid, "user_stop")
+    ]
+    if not stopped:
+        return "late", card("prevdone")
+    target.payload = {**target.payload, "stopped_to_adjust": True}
+    return "stop", card("adjust")
 
 
 async def _background_choice(
