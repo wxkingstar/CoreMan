@@ -17,6 +17,9 @@ from coreman.core.relay import accounts
 
 log = get_logger(__name__)
 
+# 上报没带账号时，靠最近一次心跳里的席位清单认账号；心跳停了这么久，清单就不可信了。
+ACCOUNT_FRESH = timedelta(minutes=10)
+
 
 class QuotaWindow(BaseModel):
     used_percentage: float | None = Field(default=None, ge=0, le=100)
@@ -35,6 +38,8 @@ class Quota(BaseModel):
     plan_type: str | None = Field(default=None, max_length=40, pattern=r"^[a-zA-Z0-9_.-]+$")
     account_verified: StrictBool | None = None
     seat_id: str | None = Field(default=None, pattern=r"^(default|[a-f0-9]{12})$")
+    # 节点读额度时席位登录的账号；旧节点和对话收尾带回的额度没有。
+    account: str | None = Field(default=None, max_length=255)
     observed_at: datetime | None = None
     source: Literal["conversation", "probe", "driver_cache", "unknown"] = "unknown"
     read_status: Literal["observed", "no_data", "unsupported", "error"] = "observed"
@@ -69,6 +74,28 @@ def _shareable(quota: Quota) -> bool:
     )
 
 
+def _account_ref(node: RuntimeNode | None, provider: str, quota: Quota) -> accounts.SeatRef | None:
+    """这次上报算哪个账号的；认不准时返回 None。
+
+    上报带了账号就以它为准：和心跳里的不一致（节点刚换了登录）时只写那个账号，不动上报实例，
+    实例上显示的还是心跳里的账号。没带账号时按心跳里的席位清单认，但节点心跳停了（守护进程还在
+    定时上报）时清单可能早已过期，不能用。OpenCode 的账号按席位区分，不看上报的账号。
+    """
+    ref = accounts.seat_ref(node, provider, quota.seat_id)
+    reported = (quota.account or "").strip().casefold()
+    if reported and provider != "opencode":
+        if reported == ref.account:
+            return ref
+        return accounts.SeatRef(reported, ref.active and not ref.account, reported)
+    if (
+        node is not None
+        and node.heartbeat_at is not None
+        and node.heartbeat_at < datetime.now(UTC) - ACCOUNT_FRESH
+    ):
+        return None
+    return ref
+
+
 async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -> bool:
     """A failed/empty read never repaints old quota as fresh. Each window owns its time.
 
@@ -77,8 +104,8 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
     它的当前席位时）照旧直接按自己的记录合并，读失败、没数据这类只关这台节点的结果也只记在它上面。
     解析不出账号（旧节点没报账号）时只写上报实例，和以前一样。
 
-    返回是否真的写了东西（账号行或上报实例）：备用席位账号未知、上报比已有的旧或时间在未来时
-    什么也没写，返回 False。
+    返回是否真的写了东西（账号行或上报实例）：备用席位账号未知、节点心跳停了又没报账号、上报比
+    已有的旧或时间在未来时什么也没写，返回 False。
     """
     await accounts.lock_node(session, relay_id)
     origin = await session.get(RelayServer, relay_id)
@@ -90,7 +117,10 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
         if origin.runtime_node_id
         else None
     )
-    ref = accounts.seat_ref(node, provider, quota.seat_id)
+    ref = _account_ref(node, provider, quota)
+    if ref is None:
+        log.info("runtime_quota_ignored_stale_node", relay_id=str(relay_id))
+        return False
     # 加锁顺序：账号行 → 实例行（按 id）。能解析出账号就先锁账号行，哪怕这次不写它：同一事务
     # 里稍后记撞限（note_limit_hit）也要这把锁，先拿实例锁再拿它会和别的上报互相等。
     account = (await accounts.lock(session, provider, [ref.account])).get(ref.account)
@@ -110,7 +140,9 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
     # 拿到实例锁之后按库里最新的节点状态再认一次：和换席位并发时，以锁内看到的当前席位为准。
     if node is not None:
         await session.refresh(node)
-    ref = accounts.seat_ref(node, provider, quota.seat_id)
+    ref = _account_ref(node, provider, quota)
+    if ref is None:
+        return False
     now = datetime.now(UTC)
     relay = locked.get(relay_id) if ref.active else None
     before: dict[str, Any] | None = None
