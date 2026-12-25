@@ -25,7 +25,11 @@ import (
 // next --resume launch fail like a session the node does not have; stop_task / interrupt control
 // requests behave like the CLI; a message containing "hang" waits for an
 // interrupt; $FAKE_ABSORB seconds lets a completion turn absorb a message
-// written while it runs. Every stdin line is logged to $FAKE_DIR/stdin.log.
+// written while it runs. A message containing "busy" keeps its turn going
+// without taking further messages in, until a file "go" lets it end or an
+// interrupt stops it; messages held meanwhile get turns of their own, like the
+// CLI does while it writes text, unless cancel_async_message withdrew them.
+// With --replay-user-messages each message taken in is echoed. Every stdin line is logged to $FAKE_DIR/stdin.log.
 // modelUsage is cumulative over the process, usage is per turn.
 const fakeLiveClaude = `#!/usr/bin/env python3
 import json, os, sys, threading, queue, time
@@ -71,14 +75,23 @@ def msg_text(m):
     if isinstance(c, str):
         return c
     return "".join(b.get("text", "") for b in c if b.get("type") == "text")
+held = []
+def echo(m):
+    if m.get("uuid") and "--replay-user-messages" in sys.argv:
+        out({"type": "user", "uuid": m["uuid"], "isReplay": True, "message": m["message"]})
+def cancel(m):
+    held[:] = [h for h in held if h.get("uuid") != m["request"]["message_uuid"]]
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {"cancelled": True}}})
 def interrupt(m):
     out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
     for k, v in list(tasks.items()):
         if v == "running":
             end_task(k, "stopped")
     result("error_during_execution", True)
-def turn(t, absorb=0.0):
+def turn(t, absorb=0.0, m=None):
     out({"type": "system", "subtype": "init"})
+    if m:
+        echo(m)
     if "spawn" in t:
         for tid in ("t1", "t2"):
             tasks[tid] = "running"
@@ -104,6 +117,21 @@ def turn(t, absorb=0.0):
                 got[m["response"]["request_id"]] = m["response"]
         perm = got.get("perm-1", {})
         text(" perm:%s/%s other:%s" % (perm.get("subtype"), perm.get("response", {}).get("behavior"), got.get("other-1", {}).get("subtype")))
+    if "busy" in t:
+        while not os.path.exists(os.path.join(D, "go")):
+            try:
+                l = q.get(timeout=0.02)
+            except queue.Empty:
+                continue
+            m = json.loads(l)
+            if m["type"] == "user":
+                held.append(m)
+            elif m["request"]["subtype"] == "cancel_async_message":
+                cancel(m)
+            elif m["request"]["subtype"] == "interrupt":
+                interrupt(m)
+                return
+        os.remove(os.path.join(D, "go"))
     if absorb or "hang" in t:
         deadline = time.time() + (absorb or 30)
         while time.time() < deadline:
@@ -116,6 +144,7 @@ def turn(t, absorb=0.0):
                 break
             m = json.loads(l)
             if m["type"] == "user":
+                echo(m)
                 text(" absorbed:" + msg_text(m))
                 break
             if m["type"] == "control_request" and m["request"]["subtype"] == "interrupt":
@@ -133,6 +162,10 @@ while True:
             if tasks.get(tid) == "running":
                 end_task(tid, "completed")
                 turn("done " + tid + " BG-OK", float(os.environ.get("FAKE_ABSORB", "0")))
+    if held:
+        m = held.pop(0)
+        turn(msg_text(m), m=m)
+        continue
     if eof[0]:
         sys.exit(0)
     try:
@@ -144,7 +177,7 @@ while True:
         continue
     m = json.loads(l)
     if m["type"] == "user":
-        turn(msg_text(m))
+        turn(msg_text(m), m=m)
     elif m["type"] == "control_request":
         r = m["request"]
         if r["subtype"] == "interrupt":
@@ -183,6 +216,7 @@ func newLiveEnv(t *testing.T) *liveEnv {
 	mux.HandleFunc("/live/close", liveCloseHandler)
 	mux.HandleFunc("/live/list", liveListHandler)
 	mux.HandleFunc("/health", healthHandler)
+	mux.HandleFunc("/steer", steerHandler)
 	srv := httptest.NewServer(mux)
 	e := &liveEnv{t: t, dir: dir, srv: srv}
 	t.Cleanup(func() {

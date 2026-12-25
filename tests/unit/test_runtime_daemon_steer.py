@@ -40,8 +40,9 @@ def test_malformed_bodies_are_refused(daemon, change):
 
 
 def test_other_backends_and_assistant_nodes_refuse_it(daemon):
+    daemon.agents["opencode"] = daemon.agents["codex"]
     with pytest.raises(ValueError, match="请求路径不支持"):
-        daemon.validate_command(steer(BODY, provider="claude"))
+        daemon.validate_command(steer(BODY, provider="opencode"))
     daemon.assistant_only = True
     with pytest.raises(Exception, match="assistant_only"):
         daemon.validate_command(steer(BODY))
