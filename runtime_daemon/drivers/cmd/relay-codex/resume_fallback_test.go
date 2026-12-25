@@ -29,16 +29,9 @@ func TestWithResumeFallbackGoesInsideLatestTurnBlock(t *testing.T) {
 // this one: the new-thread retry must carry the platform's text continuation,
 // the resume attempt must not.
 func TestStaleThreadRetryCarriesResumeFallback(t *testing.T) {
-	stdinLog := filepath.Join(t.TempDir(), "stdin.log")
-	t.Setenv("STDINLOG", stdinLog)
-	dir := fakeCodex(t, `for a in "$@"; do
-  if [ "$a" = resume ]; then /bin/cat >> "$STDINLOG"; echo '----' >> "$STDINLOG"; echo 'Error: no rollout found for thread id dead-thread' >&2; exit 1; fi
-done
-/bin/cat >> "$STDINLOG"
-echo '{"type":"thread.started","thread_id":"fresh-thread"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"hello again"}}'
-echo '{"type":"turn.completed"}'
-`)
+	applog := filepath.Join(t.TempDir(), "app.log")
+	t.Setenv("APPLOG", applog)
+	dir := fakeCodex(t, appServerStub(staleResume, answerOn("fresh-thread", "hello again")))
 	withSessionState(t)
 	if err := threads.Set("s1", "dead-thread"); err != nil {
 		t.Fatal(err)
@@ -57,24 +50,17 @@ echo '{"type":"turn.completed"}'
 	if strings.Contains(rec.Body.String(), "之前的会话记录已不存在") {
 		t.Errorf("carried context must not be announced as lost:\n%s", rec.Body.String())
 	}
-	data, _ := os.ReadFile(stdinLog)
-	runs := strings.SplitN(string(data), "----\n", 2)
-	if len(runs) != 2 || strings.Contains(runs[0], "carried") || !strings.Contains(runs[1], "- speaker\n- carried\n[/SYS_TURN:t]") {
-		t.Errorf("stdin per run = %q", runs)
+	data, _ := os.ReadFile(applog)
+	runs := strings.SplitN(string(data), `"method":"thread/resume"`, 2)
+	if len(runs) != 2 || strings.Count(string(data), "carried") != 1 || !strings.Contains(runs[1], `- speaker\n- carried\n[/SYS_TURN:t]`) {
+		t.Errorf("requests = %s", data)
 	}
 }
 
 // Without a text continuation the conversation really starts over, and the
 // answer says so.
 func TestStaleThreadRetryWithoutFallbackSaysTheRecordIsGone(t *testing.T) {
-	dir := fakeCodex(t, `for a in "$@"; do
-  if [ "$a" = resume ]; then /bin/cat > /dev/null; echo 'Error: no rollout found for thread id dead-thread' >&2; exit 1; fi
-done
-/bin/cat > /dev/null
-echo '{"type":"thread.started","thread_id":"fresh-thread"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"hello again"}}'
-echo '{"type":"turn.completed"}'
-`)
+	dir := fakeCodex(t, appServerStub(staleResume, answerOn("fresh-thread", "hello again")))
 	withSessionState(t)
 	if err := threads.Set("s1", "dead-thread"); err != nil {
 		t.Fatal(err)

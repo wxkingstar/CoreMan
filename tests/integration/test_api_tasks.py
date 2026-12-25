@@ -124,6 +124,15 @@ async def test_p2p_round_trip_runs_in_private_chat_and_returns_reply(db_engine, 
     assert not view["reply"].endswith("✅ 回复已生成")
 
 
+async def test_development_mode_is_kept_in_the_members_own_chat(db_engine, db_session):
+    bot, owner, minted = await _setup(db_session)
+    bot.dev_mode = True
+    row, _ = await _create(db_session, minted, owner)
+    await _trigger_sent(db_session, row)
+    body = (await _run(db_engine, await _claim(db_session))).requests[0]
+    assert body["worktree"] is True and "# Development Mode" in str(body)
+
+
 async def test_create_checks_bot_permissions_and_conversation(db_session):
     bot, owner, minted = await _setup(db_session, api_access=False, reached=False)
     with pytest.raises(TokenError) as denied:

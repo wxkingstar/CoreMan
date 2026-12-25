@@ -1557,7 +1557,8 @@ async def test_progress_form_fits_bytes_or_links_to_the_whole_form(db_session, n
     if n == 13:
         assert args["context"] in card_json(wire)
     else:
-        assert "背景全文见任务页" in card_json(wire)
+        # 群里那张卡是根任务的：链接直达这一题。
+        assert f"[背景全文见任务页]({BASE}/work-tasks/{root.code}-Q1)" in card_json(wire)
         # 两份完整表单放不下时不能只留一部分题。
         await _tool(db_session, root, lead, "ask_human", {**args, "question": "还有这些"})
         (updated,) = await _progress_items(db_session, root)
@@ -1603,6 +1604,58 @@ async def test_too_many_plain_questions_link_to_the_task_page(db_session):
     rendered = await progress.render(db_session, root, BASE)
     _assert_overflow(rendered.card, root.code, "补充11")
     assert card_json(rendered.card).count("请你来定") == 1
+
+
+async def _with_ships(db_session, root: WorkTask, contexts: list[str]) -> list[str]:
+    """照第一题的样子再加几张合并卡、发布卡，说明各是 `contexts`；返回它们的编号。"""
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    pr = {"pr_url": "https://github.com/o/r/pull/7", "preview_url": "https://preview.example.com"}
+    release = {"repo_url": "https://github.com/o/r", "owner": "o", "repo": "r", "env": "prod"}
+    codes = [f"{root.code}-Q{n}" for n in range(10, 10 + len(contexts))]
+    for n, (code, context) in enumerate(zip(codes, contexts, strict=True)):
+        ask = {**child.ask, "id": f"{n:032x}", "question": f"第{n}张，同意吗", "context": "略"}
+        ask |= {"release": release} if n % 2 else {"merge": pr}
+        db_session.add(
+            WorkTask(
+                code=code,
+                title="问同不同意",
+                status=child.status,
+                source=child.source,
+                parent_id=root.id,
+                root_id=root.id,
+                brief=f"[问题]\n{context}",
+                ask=ask,
+            )
+        )
+    await db_session.flush()
+    return codes
+
+
+async def test_merge_and_release_words_make_room_first(db_session):
+    """放不下时先把合并卡、发布卡上的说明换成直达那一题的链接，别的问题的背景还写在卡上。"""
+    lead, _, _, root = await _setup(db_session)
+    ask = {"options": ["是", "否"], "context": "例" * 2000, "must": "only_he"}
+    for i in range(2):
+        await _tool(db_session, root, lead, "ask_human", {**ask, "question": f"第{i}件事"})
+    codes = await _with_ships(db_session, root, ["合" * 1000, "发" * 1500])
+    shown = card_json((await progress.render(db_session, root, BASE)).card)
+    assert shown.count(ask["context"]) == 2
+    # 两张里先换长的，放得下就停。
+    assert f"[背景全文见任务页]({BASE}/work-tasks/{codes[1]})" in shown
+    assert "合" * 1000 in shown and shown.count("背景全文见任务页") == 1
+
+
+async def test_short_merge_words_make_room_too(db_session):
+    """说明都不长、没有折叠面板的，放不下时也能收：不为它把整张卡换成去任务页操作。"""
+    lead, _, _, root = await _setup(db_session)
+    first = {"question": "先问这个", "options": ["是", "否"], "context": "略", "must": "only_he"}
+    await _tool(db_session, root, lead, "ask_human", first)
+    root.summary = "目" * 1800
+    codes = await _with_ships(db_session, root, ["说" * 300] * 6)
+    shown = card_json((await progress.render(db_session, root, BASE)).card)
+    assert "内容较多，飞书卡片放不下" not in shown
+    moved = [code for code in codes if f"[背景全文见任务页]({BASE}/work-tasks/{code})" in shown]
+    assert moved and shown.count("说" * 300) == len(codes) - len(moved)
 
 
 @pytest.mark.parametrize("rejected", [False, True])

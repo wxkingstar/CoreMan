@@ -459,6 +459,30 @@ class RelayClient:
         if not parser.done:
             raise RelayError("live_attach_eof")
 
+    async def steer(self, session_id: str, steer_id: str, text: str) -> bool:
+        """`POST /steer`：把一句话送进会话正在跑的那一轮；返回 CLI 收下没有。
+
+        收下不等于模型读到：读到时那一轮的流里会来一个 `SteeredEvent`。没有正在跑的一轮（404）、
+        或这一轮此刻不收（409）返回 False。同一个 `steer_id` 重发不会插两次。
+
+        Raises:
+            RelayError: 其余 HTTP 错误或连接失败
+        """
+        try:
+            r = await self._http.post(
+                "/steer",
+                json={"session_id": session_id, "steer_id": steer_id, "text": text},
+                timeout=httpx.Timeout(30.0),
+                extensions={SLOTLESS_EXTENSION: True},
+            )
+        except httpx.HTTPError as exc:
+            raise RelayError(f"连接失败: {type(exc).__name__}") from exc
+        if r.status_code in (404, 409):
+            return False
+        if r.status_code >= 300:
+            raise RelayError(f"HTTP {r.status_code}: {r.text[:200]}")
+        return True
+
     async def live_control(self, action: str, body: dict[str, Any]) -> bool:
         """`POST /live/stop_task` 或 `/live/close`；返回是否生效，会话不在后台阶段返回 False。
 

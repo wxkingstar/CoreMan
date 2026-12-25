@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
+
+import pytest
 
 from coreman.core.db.models import WorkTask
-from coreman.core.work_tasks import view
+from coreman.core.work_tasks import cards, merge_review, view
 from coreman.core.work_tasks.service import make_ask
 
 FULL = "这次变了什么：只合入了最新代码。\n只需复看：1）已取消；2）拒收保留作废记录。\n评审报告：https://files.example.com/r"
@@ -33,8 +36,6 @@ def test_ask_out_has_no_full_context_without_question_brief() -> None:
 
 
 def _card_context(row: WorkTask) -> list[dict]:
-    from coreman.core.work_tasks import cards
-
     return cards.context_elements(row, row.ask["context"])
 
 
@@ -71,3 +72,32 @@ def test_card_folds_and_points_to_task_page_when_context_is_huge() -> None:
 def test_card_falls_back_to_clipped_context_for_old_rows() -> None:
     (block,) = _card_context(_row("普通任务说明", "一句背景"))
     assert block["content"] == "<font color='grey'>背景：一句背景</font>"
+
+
+MERGE = {
+    "pr_url": "https://github.com/o/web/pull/7",
+    "title": "fix: links",
+    "preview_url": "https://preview.example.com",
+}
+RELEASE = {"repo_url": "https://github.com/o/web", "owner": "o", "repo": "web", "env": "prod"}
+
+
+@pytest.mark.parametrize("number", [0, 2])
+@pytest.mark.parametrize(
+    ("ship", "links"),
+    [
+        ({"merge": MERGE}, "**合并前请先看**：[fix: links]"),
+        ({"merge": {**MERGE, "light": True, "patch": "+1"}}, "**合并前请先看**：[fix: links]"),
+        ({"merge": merge_review.together([MERGE, MERGE])}, "**合并前请先看**：2 个 PR"),
+        ({"release": RELEASE}, "**发布**：[o/web]"),
+    ],
+)
+def test_merge_and_release_cards_say_what_changed_above_the_links(
+    ship: dict[str, Any], links: str, number: int
+) -> None:
+    """合并卡、发布卡上也写着改了什么，在 PR、环境上面；只有这一题、和别的题在一张卡上都一样。"""
+    row = _row(f"[问题]\n{FULL}", "这次变了什么：只合入了最新代码。 只需复看…")
+    row.id, row.ask = 7, {**row.ask, **ship}
+    texts = [str(e.get("content", "")) for e in cards.ask_elements(row, row.ask, number=number)]
+    (said,) = [i for i, text in enumerate(texts) if "评审报告：https://files.example.com/r" in text]
+    assert said < next(i for i, text in enumerate(texts) if text.startswith(links))

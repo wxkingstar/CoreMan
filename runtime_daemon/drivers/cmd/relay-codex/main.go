@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,7 +25,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"clawrelay-api/pkg/attachments"
@@ -174,6 +177,36 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// steerHandler adds a user message to the turn a session is running. 200 only
+// says Codex took it; an x_runtime.steered frame in the turn's own stream says
+// the model has read it. A message that never gets that frame belongs in the
+// next turn.
+func steerHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		openai.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is accepted")
+		return
+	}
+	var body struct {
+		SessionID string `json:"session_id"`
+		SteerID   string `json:"steer_id"`
+		Text      string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.SessionID == "" || body.SteerID == "" || body.Text == "" {
+		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "session_id, steer_id and text are required")
+		return
+	}
+	switch err := steer(body.SessionID, body.SteerID, body.Text); {
+	case errors.Is(err, errNoTurn):
+		openai.WriteError(w, http.StatusNotFound, "no_active_turn", err.Error())
+	case err != nil:
+		log.Printf("steer refused session_id=%s: %v", body.SessionID, err)
+		openai.WriteError(w, http.StatusConflict, "steer_refused", err.Error())
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"accepted":true}`))
+	}
+}
+
 func modelsHandler(w http.ResponseWriter, r *http.Request) {
 	openai.SetCORSHeaders(w, r, allowedOrigins)
 	if r.Method == http.MethodOptions {
@@ -219,6 +252,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"session_fork_v1":    true,
 			// Per-turn external provider_config via the loopback proxy.
 			"custom_provider_v1": true,
+			// POST /steer adds a message to the session's running turn.
+			"turn_steer_v1": true,
 		},
 	})
 }
@@ -241,6 +276,7 @@ func main() {
 	model := flag.String("model", "", "default model name (e.g. gpt-6.2-sol, gpt-5.4, gpt-5.3-codex)")
 	sessionsDir := flag.String("sessions-dir", "sessions", "directory for session log files + attachments + thread bindings")
 	logFilePath := flag.String("log-file", "relay-codex.log", "log file path (use - for stdout only)")
+	keepIdle := flag.Duration("keep-idle", 30*time.Minute, "how long a session's codex app-server is kept after its turn (0 closes it at once)")
 	showVersion := flag.Bool("version", false, "show version and exit")
 	flag.Parse()
 
@@ -279,9 +315,18 @@ func main() {
 	sessionStore.StartCleanup(72*time.Hour, 1*time.Hour)
 	threads = newThreadMap(sessionStore.AbsDir())
 	meter = newUsageMeter(sessionStore.AbsDir())
+	startKeeping(*keepIdle)
+	// The daemon has moved on to a newer driver; this one only finishes its turns.
+	retired := make(chan os.Signal, 1)
+	signal.Notify(retired, syscall.SIGUSR1)
+	go func() {
+		<-retired
+		stopKeeping()
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", chatCompletionsHandler)
+	mux.HandleFunc("/steer", steerHandler)
 	mux.HandleFunc("/v1/models", modelsHandler)
 	mux.HandleFunc("/v1/stats", statsHandler)
 	mux.HandleFunc("/health", healthHandler)
@@ -307,6 +352,7 @@ func main() {
 	log.Printf("Starting relay-codex (Codex CLI → OpenAI) on %s", addr)
 	log.Printf("Endpoints:")
 	log.Printf("  POST /v1/chat/completions")
+	log.Printf("  POST /steer")
 	log.Printf("  GET  /v1/models")
 	log.Printf("  GET  /v1/stats")
 	log.Printf("  GET  /health")

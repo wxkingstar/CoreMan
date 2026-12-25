@@ -50,10 +50,11 @@ def repo(tmp_path, remote):
     return path
 
 
-def push_upstream(remote, text):
+def push_upstream(remote, text, name="README.md"):
     seed, bare = remote
-    (seed / "README.md").write_text(text)
-    git(seed, "commit", "-q", "-am", "update")
+    (seed / name).write_text(text)
+    git(seed, "add", name)
+    git(seed, "commit", "-q", "-m", "update")
     git(seed, "push", "-q", str(bare), "main")
 
 
@@ -140,6 +141,23 @@ def test_refresh_fast_forwards_clean_main_checkout(repo, remote):
     (repo / "README.md").write_text("local edit\n")
     worktree.refresh(repo)
     assert (repo / "README.md").read_text() == "local edit\n"
+
+
+def test_refresh_fast_forwards_despite_untracked_files(repo, remote):
+    tree = worktree.ensure(repo, "s1")
+    (repo / "tmp").mkdir()
+    (repo / "tmp" / "scratch.txt").write_text("scratch\n")
+    push_upstream(remote, "two\n")
+    worktree.refresh(repo)
+    assert (repo / "README.md").read_text() == "two\n"
+    assert (repo / "tmp" / "scratch.txt").read_text() == "scratch\n"
+
+    # 远端新增的文件与未跟踪文件同名：不覆盖、停在原处，后面的清理照做。
+    push_upstream(remote, "theirs\n", name="notes.txt")
+    (repo / "notes.txt").write_text("mine\n")
+    worktree.refresh(repo, time.time() + worktree.IDLE_SECONDS + 60)
+    assert (repo / "notes.txt").read_text() == "mine\n"
+    assert not tree.exists()
 
 
 def test_refresh_skips_repositories_without_dev_mode(repo, remote):

@@ -4,8 +4,8 @@ worktree 放在工作目录下的 `.coreman-worktrees/<会话 id>`，分支 `cor
 路径由会话 id 定死：Claude 的续聊记录按目录存，同一会话换了目录就续不上。
 `.coreman-` 前缀的目录文件管理看不到、换机复制也不带（worktree 元数据里是绝对路径）。
 
-定期刷新：拉取远端、主检出干净且停在默认分支时快进；清理闲置超过 IDLE_SECONDS 的已合并 worktree，
-连分支一起删（认位置不认分支名：Agent 把分支改成 `fix/…` 的也清，见 prune）。
+定期刷新：拉取远端、主检出停在默认分支且已跟踪文件没有改动时快进；清理闲置超过 IDLE_SECONDS 的
+已合并 worktree，连分支一起删（认位置不认分支名：Agent 把分支改成 `fix/…` 的也清，见 prune）。
 闲置按最近一次使用算（mark_used，每轮对话记一次，记在 worktree 的元数据目录里随
 `.git` 走）：目录的修改时间每换一次机就被刷新，频繁换机的员工永远到不了闲置时间。
 「已合并」认三种：分支提交都在主干里（普通合并、快进）；把分支合进主干什么都不变
@@ -320,8 +320,13 @@ def refresh(repo: Path, now: float | None = None) -> None:
     with locked(repo):
         base = fetch(repo)
         if base and git(repo, "branch", "--show-current") == base:
-            if not git(repo, "status", "--porcelain"):
-                git(repo, "merge", "--ff-only", f"origin/{base}")
+            # 只看已跟踪的文件：主检出里常有没进仓库的临时文件，不能因此一直停在旧代码上。
+            # 新提交要写的位置正好有未跟踪文件时 git 自己会拒绝，什么都不动。
+            if not git(repo, "status", "--porcelain", "--untracked-files=no"):
+                try:
+                    git(repo, "merge", "--ff-only", f"origin/{base}")
+                except OperationError as exc:
+                    LOG.warning("main checkout fast-forward failed: %s", str(exc)[:200])
         for tree in sorted((repo / DIRECTORY).iterdir()):
             if tree.is_symlink() or not (tree / ".git").is_file():
                 continue

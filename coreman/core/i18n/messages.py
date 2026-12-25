@@ -223,6 +223,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "no_text_no_tools": "AI 已完成处理，但未生成文本回复。请尝试换个方式描述您的需求。",
         "done_suffix": "\n\n✅ 回复已生成",
         "background_started_suffix": "\n\n⏳ 已在后台开始 {n} 项，完成后会逐条回复在这条消息下",
+        "steered_line": "💬 已看到你的补充：{text}",
+        "steer_waiting": (
+            "收到。我正在跑一条命令，跑完就看你这句。要我马上停下，回复「停」（群聊里请 @ 我）。"
+        ),
         "live_joined_line": "🔁 接着后台进行中的会话处理，后台还有 {n} 项在跑",
         "live_merged_note": "\n\n（后台任务 {which} 在这一轮里完成，结果可能已并入这条回复）",
         "live_running_suffix": (
@@ -808,6 +812,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "done_suffix": "\n\n✅ 返信を生成しました",
         "background_started_suffix": (
             "\n\n⏳ バックグラウンドで {n} 件を開始しました。完了ごとにこのメッセージへ返信します"
+        ),
+        "steered_line": "💬 追加の内容を確認しました：{text}",
+        "steer_waiting": (
+            "了解です。いまコマンドを実行中なので、終わり次第この内容を確認します。"
+            "すぐ止めたいときは「停止」と返信してください（グループでは @ を付けてください）。"
         ),
         "live_joined_line": (
             "🔁 進行中のバックグラウンド会話の続きで処理します（残り {n} 件実行中）"

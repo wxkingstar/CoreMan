@@ -93,6 +93,16 @@ async def test_runs_in_its_own_session_and_replies_in_private_chat(db_engine, db
     assert not view["reply"].endswith("✅ 回复已生成")
 
 
+async def test_development_mode_is_ignored_in_its_own_session(db_engine, db_session):
+    bot, _, client = await _setup(db_session)
+    bot.dev_mode = True
+    row, _ = await _create(db_session, client)
+    await _trigger_sent(db_session, row)
+    body = (await _run(db_engine, await _claim(db_session))).requests[0]
+    assert "worktree" not in body
+    assert "# Read-only Code" in str(body) and "# Development Mode" not in str(body)
+
+
 async def test_member_is_resolved_by_unique_email_prefix(db_session):
     _, _, client = await _setup(db_session)
     with pytest.raises(TokenError) as unknown:
