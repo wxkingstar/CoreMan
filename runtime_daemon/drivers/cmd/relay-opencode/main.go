@@ -274,6 +274,9 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"system_mcp_v1":           true,
 			"resume_fallback_v1":      true,
 			"session_fork_v1":         true,
+			// 1.x has no server a running turn takes messages through.
+			"turn_steer_v1":       v2(),
+			"turn_steer_media_v1": v2(),
 		},
 	})
 }
@@ -328,6 +331,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", chatCompletionsHandler)
+	mux.HandleFunc("/steer", steerHandler)
 	mux.HandleFunc("/v1/models", modelsHandler)
 	mux.HandleFunc("/v1/stats", statsHandler)
 	mux.HandleFunc("/health", healthHandler)

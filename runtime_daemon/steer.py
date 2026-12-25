@@ -1,4 +1,4 @@
-"""中途插话（驱动的 POST /steer）：给会话正在跑的那一轮补一句话。放行哪些后端与请求体的检查。"""
+"""中途插话（驱动的 POST /steer）：给会话正在跑的那一轮补一句话。请求体的检查。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import re
 from . import live
 
 PATH = ("POST", "/steer")
-PROVIDERS = frozenset({"claude", "codex", "antigravity"})
 STEER_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 MAX_TEXT_CHARS = 100_000
 PARTS = ("text", "image_url", "file_url")

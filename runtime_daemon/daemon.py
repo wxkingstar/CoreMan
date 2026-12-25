@@ -136,6 +136,8 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "turn_steer_v1",
+        "turn_steer_media_v1",
     ),
     "antigravity": (
         "feishu_personal_tools_v1",
@@ -1881,7 +1883,7 @@ class Daemon:
         )
         # 后台阶段会话只有 claude 驱动有。
         live_path = (method, path) in live.PATHS and provider == "claude"
-        steer_path = (method, path) == steer.PATH and provider in steer.PROVIDERS
+        steer_path = (method, path) == steer.PATH
         if not (session_events or live_path or steer_path) and (method, path) not in {
             ("GET", "/health"),
             ("GET", "/v1/models"),
