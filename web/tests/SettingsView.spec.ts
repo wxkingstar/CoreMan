@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const { serverSettings } = vi.hoisted(() => ({
   serverSettings: {
     bootstrap_admin_enabled: true, feishu_login_enabled: true, wecom_login_enabled: true, default_model: 'vllm/claude-sonnet-4-6', default_verbosity_level: 1,
-    default_effort_level: null, session_ttl_hours: 72, jwt_issuer: 'coreman',
+    default_effort_level: null, session_ttl_hours: 72, max_context_tokens: 500000, jwt_issuer: 'coreman',
     max_concurrent_tasks: 30, fast_lane_slots: 2, card_icon_url: 'https://cdn.example.com/i.png', wecom_qr_provisioning_enabled: true,
     group_observe_threshold: 0.3, group_observe_quiet_seconds: 8, group_observe_max_wait_seconds: 60, group_observe_bot_streak_limit: 6, busy_confirm_minutes: 10, auto_switch_mode: 'observe', work_task_notifier_bot_id: '',
     prompt_org_context: '旧背景', prompt_security_policy: '安全策略', prompt_codex_contract: 'codex 契约', prompt_runtime_mode: '运行模式',
@@ -41,7 +41,7 @@ describe('SettingsView', () => {
     for (const k of ['bootstrap', 'feishu-login', 'wecom-login', 'session-ttl', 'jwt-issuer', 'prompt-security_policy']) {
       expect(wrapper.get(`[data-test="${k}"]`).find('.is-disabled').exists()).toBe(true)
     }
-    for (const k of ['max-concurrent', 'prompt-runtime_tail']) {
+    for (const k of ['max-concurrent', 'max-context-tokens', 'prompt-runtime_tail']) {
       expect(wrapper.get(`[data-test="${k}"]`).find('.is-disabled').exists()).toBe(false)
     }
     expect(wrapper.find('[data-test="notification-settings"]').exists()).toBe(false)
@@ -132,6 +132,29 @@ describe('SettingsView', () => {
     await wrapper.get('[data-test="save"]').trigger('click')
     await flushPromises()
     expect(settings.update).toHaveBeenCalledWith({ auto_switch_mode: 'on' })
+  })
+
+  it('shows the per-session context limit and lets it be changed or cleared to unlimited', async () => {
+    vi.mocked(settings.update).mockClear()
+    const wrapper = mount(SettingsView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const item = wrapper.get('[data-test="max-context-tokens"]')
+    expect(item.text()).toContain(i18n.global.t('settings.maxContextTokensHint'))
+    const input = item.get('input')
+    expect(input.attributes('placeholder')).toBe(i18n.global.t('settings.maxContextTokensPlaceholder'))
+    expect((input.element as HTMLInputElement).value).toBe('500000')
+    const number = item.findComponent({ name: 'ElInputNumber' })
+    number.vm.$emit('update:modelValue', 400000)
+    await flushPromises()
+    await wrapper.get('[data-test="save"]').trigger('click')
+    await flushPromises()
+    expect(settings.update).toHaveBeenCalledWith({ max_context_tokens: 400000 })
+    number.vm.$emit('update:modelValue', null)
+    await flushPromises()
+    await wrapper.get('[data-test="save"]').trigger('click')
+    await flushPromises()
+    expect(settings.update).toHaveBeenLastCalledWith({ max_context_tokens: null })
+    wrapper.unmount()
   })
 
   it('shows organization background outside the collapsed sections and lets it be cleared', async () => {

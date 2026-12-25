@@ -137,6 +137,8 @@ class ChatRequest:
     # 外部模型供应商本轮配置（slug / protocol / base_url / api_key / model_id / extra_headers）。
     # 由平台在派发前解析，按轮随请求下发，密钥不落盘、不进日志。
     provider_config: dict[str, Any] | None = None
+    # 全局「单会话上下文上限」（Token）：订阅模型与外部自定义模型统一下发；None 表示不限制。
+    max_context_tokens: int | None = None
 
     def __post_init__(self) -> None:
         # 沙箱与转录交接成对出现：只有一个，说明调用方拼错了。
@@ -155,7 +157,7 @@ class ChatRequest:
         """拼出 POST /v1/chat/completions 的请求体。
 
         `max_turns` 仅 claude backend 携带；`effort`、`env_vars`、`resume_fallback`、
-        `fork_session_id` 非空才带，
+        `fork_session_id`、`max_context_tokens` 非空才带，
         `worktree`、`sandbox` 为真才带（后者连同 `transcript`）；`session_id` 原样透传（cron 与
         体检传空字符串）；`state_mirror` 不为 None 且不是沙箱里的一轮才带。
         """
@@ -178,6 +180,8 @@ class ChatRequest:
             body["fork_session_id"] = self.fork_session_id
         if self.effort:
             body["effort"] = self.effort
+        if self.max_context_tokens is not None and self.max_context_tokens > 0:
+            body["max_context_tokens"] = self.max_context_tokens
         if self.env_vars:
             body["env_vars"] = dict(self.env_vars)
         if self.worktree:

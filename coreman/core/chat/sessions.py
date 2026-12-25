@@ -180,6 +180,42 @@ async def settle_carry(
     )
 
 
+async def rollover_context_limit(
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    session_key: str,
+    relay_session_id: uuid.UUID,
+) -> bool:
+    """单会话上下文达到上限：把会话键换到新的 relay 会话，记下原会话供下一轮续接。
+
+    只动此刻仍指向 `relay_session_id` 的那一行（这一轮期间可能被清掉或切换过）。原会话记进
+    沿革、`inherited_from` 指向它，下一轮开轮时自动走现有续接机制（换底座有摘要用摘要，
+    同底座用 carried_context 原文）；首轮成功收尾后由 `settle_carry` 清掉。
+
+    保留 `local_day`（个人助理主会话的每日换新仍按它判断），也保留 `switch_notice`
+    （额度/自动切换换了模型的提醒仍由这一轮或下一轮说出）。新会话还没聊过：分叉、状态镜像
+    与引用任务记号都不再适用，与换新会话的其余路径一致。
+    """
+    row = await session.get(
+        ChatSession, (bot_id, session_key), populate_existing=True, with_for_update=True
+    )
+    if row is None or row.relay_session_id != relay_session_id:
+        return False
+    entry = {"id": str(row.relay_session_id), "backend": row.backend}
+    earlier = [item for item in (row.lineage or []) if item.get("id") != entry["id"]]
+    row.inherited_from = row.relay_session_id
+    row.relay_session_id = uuid.uuid4()
+    row.lineage = [*earlier, entry][-LINEAGE_MAX:]
+    row.forked_from = None
+    row.mirrored_session_id = None
+    row.rebound_from = None
+    row.api_tasks_loaded = None
+    row.handoff_summary, row.handoff_summary_for = None, None
+    await session.flush()
+    return True
+
+
 async def mark_switch_notice(session: AsyncSession, bot_id: uuid.UUID, model: str) -> None:
     """自动切换换了这位员工的模型：它的每个会话下一条成功的回复末尾各说一次换成了哪个模型。"""
     await session.execute(
