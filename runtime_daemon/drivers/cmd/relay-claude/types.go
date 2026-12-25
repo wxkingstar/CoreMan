@@ -143,13 +143,15 @@ func assistantMessageContext(message json.RawMessage) int {
 	return msg.Usage.InputTokens + msg.Usage.CacheReadInputTokens + msg.Usage.CacheCreationInputTokens
 }
 
-// lastAssistantContext returns the context occupancy of the last assistant
-// message in events, never the sum of every step (tool calls each resend the
-// growing context, so summing would over-report by a multiple).
+// lastAssistantContext returns the context occupancy of the last main-chain
+// assistant message in events, never the sum of every step (tool calls each
+// resend the growing context, so summing would over-report by a multiple).
+// Subagent messages (parent_tool_use_id set) describe another context and are
+// skipped.
 func lastAssistantContext(events []claudeEvent) int {
 	used := 0
 	for i := range events {
-		if events[i].Type != "assistant" {
+		if events[i].Type != "assistant" || events[i].ParentToolUseID != "" {
 			continue
 		}
 		if v := assistantMessageContext(events[i].Message); v > 0 {

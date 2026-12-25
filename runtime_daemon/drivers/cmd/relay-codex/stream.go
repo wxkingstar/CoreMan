@@ -629,7 +629,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 		usage.ContextTokens, _ = rolloutContextUse(rolloutPath(thread))
 	}
 	actualModel := turn.model(thread, readRolloutTail(thread))
-	ensureCompaction(threadIDSeen, workingDir, model, input.SystemPrompt, input.MaxContextTokens)
+	ensureCompaction(thread, workingDir, model, input.SystemPrompt, input.MaxContextTokens)
 	if rebuilt && !input.Carried {
 		body = staleThreadNotice + body
 	}

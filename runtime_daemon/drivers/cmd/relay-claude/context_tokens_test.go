@@ -34,6 +34,24 @@ func TestStreamReportsLastAssistantContextTokens(t *testing.T) {
 	}
 }
 
+func TestStreamIgnoresSubagentAssistantContextTokens(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tr := newSSETranslator("chatcmpl-ctx-sub", 1, "m", "", identityMeter{}, "")
+	for _, line := range []string{
+		`{"type":"assistant","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":20,"output_tokens":5},"content":[{"type":"text","text":"main"}]}}`,
+		// A subagent's own request runs in a separate context and arrives
+		// after the main answer; it must not replace x_context_tokens.
+		`{"type":"assistant","parent_tool_use_id":"toolu_sub","message":{"usage":{"input_tokens":9000,"cache_read_input_tokens":8000,"output_tokens":5},"content":[{"type":"text","text":"subagent"}]}}`,
+		`{"type":"result","subtype":"success","usage":{"input_tokens":10,"output_tokens":5}}`,
+	} {
+		tr.feed(rec, rec, line, true)
+	}
+	u := tr.StreamUsage()
+	if u == nil || u.ContextTokens != 30 {
+		t.Fatalf("usage = %+v, want main-chain x_context_tokens 30 (not subagent 17000)", u)
+	}
+}
+
 func TestBufferedStreamReportsLastAssistantContextTokens(t *testing.T) {
 	writeFakeClaude(t, `echo '{"type":"system","subtype":"init"}'
 echo '{"type":"assistant","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":200,"cache_creation_input_tokens":50,"output_tokens":10},"content":[{"type":"text","text":"step"}]}}'

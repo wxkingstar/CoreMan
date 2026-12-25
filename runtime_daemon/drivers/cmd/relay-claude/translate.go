@@ -163,7 +163,9 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 	if rateLimits.observe(event.RateLimitInfo) {
 		t.sawRateLimit = true
 	}
-	if event.Type == "assistant" {
+	// A subagent's assistant messages report the subagent's own context, not
+	// the main session's; only main-chain messages may update x_context_tokens.
+	if event.Type == "assistant" && event.ParentToolUseID == "" {
 		if used := assistantMessageContext(event.Message); used > 0 {
 			t.lastContextTokens = used
 		}

@@ -118,6 +118,19 @@ func TestStreamTranslatesRecordedTurn(t *testing.T) {
 	}
 }
 
+func TestTurnTokensKeepsLastNonZeroContext(t *testing.T) {
+	var tokens turnTokens
+	first := &opencodeTokens{Input: 100}
+	first.Cache.Read = 50
+	first.Cache.Write = 10
+	tokens.add(&opencodePart{Tokens: first})
+	// A trailing empty step_finish must not wipe the last real context.
+	tokens.add(&opencodePart{Tokens: &opencodeTokens{}})
+	if tokens.lastContext != 160 {
+		t.Fatalf("lastContext = %d, want 160", tokens.lastContext)
+	}
+}
+
 func TestStreamErrorEventFailsTurn(t *testing.T) {
 	fakeOpencode(t, `/bin/cat >/dev/null
 echo '{"type":"error","sessionID":"ses_b","error":{"name":"APIError","data":{"message":"Go usage limit reached"}}}'

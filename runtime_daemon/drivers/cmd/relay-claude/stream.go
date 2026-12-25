@@ -370,7 +370,9 @@ processLines:
 		if rateLimits.observe(event.RateLimitInfo) {
 			sawRateLimit = true
 		}
-		if event.Type == "assistant" {
+		// Subagent messages carry parent_tool_use_id and their own context;
+		// never let them overwrite the main session's x_context_tokens.
+		if event.Type == "assistant" && event.ParentToolUseID == "" {
 			if used := assistantMessageContext(event.Message); used > 0 {
 				lastContextTokens = used
 			}
