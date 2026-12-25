@@ -74,7 +74,7 @@ from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks import tools as work_task_tools
 from coreman.runtime.worker.assistant_bot_help import AssistantBotHelpHandler
 from coreman.runtime.worker.assistant_cold_start import AssistantColdStartHandler
-from coreman.runtime.worker.chat import solo
+from coreman.runtime.worker.chat import feishu_docs, solo
 from coreman.runtime.worker.chat_handler import ChatTaskHandler
 from tests.api.test_feishu_personal import setup as feishu_setup
 from tests.api.test_wecom_personal import bind as wecom_bind
@@ -1024,6 +1024,16 @@ async def test_open_mounts_what_the_table_says(world, name):
     assert (work_task_tools.CHAT_POLICY in turn.system) is in_conversation
 
 
+async def runs_on(w: World, task: Task, backend: str) -> None:
+    """把这位员工换到另一种运行时上，节点的能力位照旧全开。"""
+    bot = await w.session.get(Bot, task.bot_id)
+    relay = await w.session.get(RelayServer, bot.relay_server_id)
+    node = await w.session.get(RuntimeNode, relay.runtime_node_id)
+    node.capabilities = {**node.capabilities, backend: node.capabilities["claude"]}
+    relay.model_provider = backend
+    await w.session.commit()
+
+
 @pytest.mark.parametrize(
     ("backend", "every_turn"),
     [("claude", False), ("opencode", False), ("codex", True), ("antigravity", True)],
@@ -1032,12 +1042,7 @@ async def test_lead_rules_reach_the_model_on_every_backend(world, backend, every
     """牵头的规则：每轮重发 system prompt 的后端只写在那里。Codex 只在新建、压缩会话时读，
     Antigravity 只在新建会话时送一次：每轮写进本轮块，不能只靠开头那一份。"""
     handler, task = await lead(world)
-    bot = await world.session.get(Bot, task.bot_id)
-    relay = await world.session.get(RelayServer, bot.relay_server_id)
-    node = await world.session.get(RuntimeNode, relay.runtime_node_id)
-    node.capabilities = {**node.capabilities, backend: node.capabilities["claude"]}
-    relay.model_provider = backend
-    await world.session.commit()
+    await runs_on(world, task, backend)
 
     turn = await open_turn(world, handler, task)
     rules = group_dispatch.LEAD_POLICY.strip()
@@ -1054,6 +1059,76 @@ async def test_lead_rules_go_along_when_a_turn_joins_a_running_process(world):
     turn = await open_turn(world, handler, task)
     assert "live_join" in (await running(world, task.id)).payload
     assert group_dispatch.LEAD_POLICY.strip() in turn.turn
+
+
+@pytest.mark.parametrize("backend", ["claude", "opencode", "codex", "antigravity"])
+async def test_a_led_task_sends_one_system_prompt_on_every_kind_of_turn(world, backend):
+    """牵头的会话里几种轮次交替着来：平台叫它接着排、群里有人说话、讨论汇总。system prompt 变一次，
+    整段对话历史就要重新算一遍缓存，所以各种轮次逐字一样，只在某些轮次才有的规则写进本轮块。"""
+    row, user, said = await led(world)
+    bot = await world.session.get(Bot, row.assignee_bot_id)
+    bot.verbosity_level = 1
+    await runs_on(world, said, backend)
+
+    async def heard(dedupe: str, **how: Any) -> None:
+        await group_dispatch.hand_off(
+            world.session,
+            row,
+            event_id=said.inbound_event_id,
+            requester_pid="human",
+            dedupe=dedupe,
+            **how,
+        )
+
+    async def called(silent: bool) -> None:
+        await execute.start(
+            world.session,
+            row,
+            bot=bot,
+            trigger="resume",
+            triggered_by={"name": "平台"},
+            silent=silent,
+        )
+
+    turns: dict[str, Opened] = {}
+    for name, queue in {
+        "平台叫它接着排": lambda: called(True),
+        "群里有人 @ 它": lambda: heard("at"),
+        "群里有人说话，没 @ 它": lambda: heard("heard", silent=True),
+        "讨论汇总": lambda: heard("talk", discussion=[str(user.id)]),
+        "讨论汇总，不出声": lambda: heard("quiet-talk", discussion=[str(user.id)], silent=True),
+    }.items():
+        await queue()
+        handler, task = await work_turn(world, row)
+        turns[name] = await open_turn(world, handler, task)
+        await tasks.finish(world.session, task.id, status="succeeded")
+        await world.session.commit()
+
+    system = turns["群里有人 @ 它"].system
+    for name, turn in turns.items():
+        assert turn.system.splitlines() == system.splitlines(), name
+    # 常有人在群里说话：群文档的规则常驻；代表人同意以他的身份操作文档少见，用得上的那一轮才带。
+    assert feishu_docs.RULES.strip() in system
+    granted = "# 以本人身份操作飞书（本任务）"
+    assert granted not in system
+    assert {name for name, turn in turns.items() if granted in turn.turn} == {"平台叫它接着排"}
+
+
+@pytest.mark.parametrize(
+    ("name", "heading", "in_turn"),
+    [
+        ("group", "# 群里的飞书文档", False),
+        ("task_group", "# 群里的飞书文档", True),
+        ("task_private", "# 以本人身份操作飞书（本任务）", True),
+    ],
+)
+async def test_rules_only_some_task_turns_need_go_into_the_turn_block(
+    world, name, heading, in_turn
+):
+    """任务会话里这些工具只在某些轮次才挂：规则随那一轮带。平常的群聊每轮都挂，写在稳定段。"""
+    handler, task = await SCENES[name](world)
+    turn = await open_turn(world, handler, task)
+    assert (heading in turn.system, heading in turn.turn) == (not in_turn, in_turn)
 
 
 @pytest.mark.parametrize("build", [asst_visitor, asst_stranger])

@@ -1,7 +1,7 @@
 """AI 员工的任务工具：列出派给自己的任务、领取开工、读一个任务；私聊里还能提议建任务。
 
-挂法：借业务系统 MCP 的通用挂载（`COREMAN_SYSTEM_MCPS`，服务名 `system_coreman_tasks`），
-令牌放在 `BOT_TOKEN_COREMAN_TASKS`，不用改运行时驱动。令牌里是这一轮的队列任务 id、执行员工、
+挂法：借业务系统 MCP 的通用挂载（`COREMAN_SYSTEM_MCPS`，服务名 `system_<MOUNT_KEY>`），
+令牌放在 `BOT_TOKEN_<MOUNT_KEY>`，不用改运行时驱动。令牌里是这一轮的队列任务 id、执行员工、
 触发人（对话里叫它的人或定时任务的执行人）、轮次类型，以及这一轮是不是私聊（含单人群）。
 私聊的对话回合另有 `find_assignees`、`create_task`：建任务要先经私聊里的人在确认卡上点确认。
 个人助理不接任务，只在所有者和它的私聊里有这两个工具。
@@ -11,6 +11,7 @@ docs/superpowers/specs/2026-11-29-private-chat-create-task.md。
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 import uuid
@@ -45,7 +46,6 @@ from coreman.core.work_tasks.service import (
     start_refusal,
 )
 
-MOUNT_KEY = "coreman_tasks"
 API_PATH = "/api/runtime/work-tasks/mcp"
 AAD = "coreman.work_tasks.capability.v1"
 # 端点每次还核对这一轮仍在跑，令牌可以活得比最长的一轮久。
@@ -307,6 +307,25 @@ def definitions(
             for name, text in runtime_switch.DESCRIPTIONS.items()
         ]
     return listed
+
+
+def _mount_key() -> str:
+    """服务名里带上全部工具定义的摘要：Claude 和 Codex 把加载过的工具说明记在会话里，续聊时不更新，
+    开着的任务会话会接着照旧说明做；服务名变了就当成新工具重新加载。
+
+    按全部工具算，不按这一轮列出的算：同一个版本里各种轮次是同一个名字。
+    """
+    every = [
+        definitions(private=True, dispatcher=True, chat=True),
+        definitions(private=True),
+        agent_tools.DESCRIPTIONS,
+        agent_tools.SCHEMAS,
+    ]
+    text = json.dumps(every, sort_keys=True, ensure_ascii=False)
+    return f"coreman_tasks_{hashlib.sha256(text.encode()).hexdigest()[:8]}"
+
+
+MOUNT_KEY = _mount_key()
 
 
 _PRIORITY = case((WorkTask.priority == "urgent", 0), (WorkTask.priority == "high", 1), else_=2)

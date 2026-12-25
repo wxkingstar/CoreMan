@@ -125,8 +125,9 @@ _LINKED = re.compile(r"\[(T-\d+)\]\([^)]*\)")
 _MISSING = re.compile(r"^(?:T-\d+\s*)?还缺[:：]\s*(.+)$")
 _PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 PR_LIMIT = 5
-# 每轮都重发 system prompt 的后端。别的续聊时送不到：Codex 只在新建、压缩会话时读（还没升级的
-# 驱动压缩完整份都没了），Antigravity 中途变了也只提醒模型去读一次文件。
+# 每轮都重发 system prompt 的后端（Claude 靠驱动关掉它的提示词快照；还没升级的节点续聊时用的仍是
+# 会话第一轮那份，压缩后才换）。别的续聊时送不到：Codex 只在新建、压缩会话时读（还没升级的驱动
+# 压缩完整份都没了），Antigravity 中途变了也只提醒模型去读一次文件。
 RESENDS_SYSTEM_PROMPT = ("claude", "opencode")
 # 牵头的任务在任务说明里只提一句，规则全文另外给（见 `lead_rules`）。
 LEAD_NOTE = "这件事由你牵头，照「牵头一件事」的规则推进。"
@@ -773,6 +774,9 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
         "要简短精要：直接给结论和必要的信息，一般不超过三五行；"
         "不写「我看一下」这类开场白，不复述过程，不解释后续怎么找你。"
     )
+    if ctx.task.payload.get("work_silent") and is_lead(row):
+        # system prompt 和出声的轮次是同一份，里面写着卡片格式：没人看的一轮用不上。
+        reply += "只写纯文字，不用卡片块。"
     if row.tracked:
         link = task_link(row.code, ctx.public_base_url)
         reply += (
