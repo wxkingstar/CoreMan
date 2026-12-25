@@ -83,6 +83,7 @@ From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with t
 
 ### Fixed
 
+- Stopping a Claude AI employee now also stops the command it is running. The driver killed Claude as soon as the interrupted turn's result arrived, before Claude had stopped the command, which then ran to its end on the node. The driver now gives Claude up to 5 seconds to exit by itself, and kills it after that. Runtime nodes need an upgrade. No database migration.
 - Images, files and quoted replies really go into the running turn now. The platform did not know the capability `turn_steer_media_v1` that runtime nodes report and dropped it, so these messages kept queueing. No node upgrade is needed beyond the one for follow-ups.
 - The progress of a turn no longer stops in the middle of a sentence while a long command runs. Text and steps that arrived within half a second of the last update were only shown with the next output of the AI; they are now shown within about a second.
 - Console pages can no longer be embedded in another page. They are now sent with `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, because one click on a task card is enough to run what it asks for. A deployment that shows the console inside an iframe has to open it in its own window instead. API responses are unchanged.
