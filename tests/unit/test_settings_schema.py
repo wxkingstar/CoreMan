@@ -22,6 +22,7 @@ def test_patch_partial_and_bounds() -> None:
         "default_verbosity_level",
         "default_effort_level",
         "session_ttl_hours",
+        "max_context_tokens",
         "jwt_issuer",
         "max_concurrent_tasks",
         "fast_lane_slots",
@@ -67,6 +68,29 @@ def test_concurrency_keys() -> None:
     }
     with pytest.raises(ValidationError):
         SettingsPatch(max_concurrent_tasks=0)
+
+
+def test_max_context_tokens_defaults_to_unlimited_and_validates_range() -> None:
+    from coreman.core.settings_schema import normalized_context_limit
+
+    assert SETTING_DEFAULTS["max_context_tokens"] is None
+    assert SettingsPatch(max_context_tokens=16000).changes() == {"max_context_tokens": 16000}
+    assert SettingsPatch(max_context_tokens=2_000_000).changes() == {
+        "max_context_tokens": 2_000_000
+    }
+    assert SettingsPatch(max_context_tokens=None).changes() == {"max_context_tokens": None}
+    for bad in (15999, 2_000_001, 0, -1):
+        with pytest.raises(ValidationError):
+            SettingsPatch(max_context_tokens=bad)
+    with pytest.raises(ValidationError):
+        SettingsPatch(max_context_tokens="400000")  # type: ignore[arg-type]
+    assert normalized_context_limit(None) is None
+    assert normalized_context_limit(0) is None
+    assert normalized_context_limit(-5) is None
+    assert normalized_context_limit(True) is None
+    assert normalized_context_limit("400000") is None
+    assert normalized_context_limit(400000) == 400000
+    assert normalized_context_limit(400000.0) == 400000
 
 
 def test_card_icon_url_accepts_https_or_empty() -> None:

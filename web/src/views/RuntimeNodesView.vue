@@ -541,7 +541,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                   </div>
                   <small>{{ row.capabilities[backend.model_provider]?.detail || backend.health_detail }}</small>
                   <RuntimeProviderBindings
-                    v-if="canManage"
+                    v-if="canManage && (row.capabilities[backend.model_provider]?.installed || (backend.provider_bindings?.length ?? 0) > 0)"
                     :backend="backend"
                     :node="row"
                     :providers="externalProviders"

@@ -39,7 +39,7 @@ func cleanEnv(extra map[string]string) []string {
 		if providerTurn && (strings.HasPrefix(e, "CLAUDE_CODE_OAUTH_TOKEN=") || strings.HasPrefix(e, "ANTHROPIC_")) {
 			continue
 		}
-		if !strings.HasPrefix(e, "CLAUDECODE=") && !strings.HasPrefix(e, "COREMAN_CA_FILE=") && !strings.HasPrefix(e, "COREMAN_COLLABORATION_") && !strings.HasPrefix(e, "COREMAN_BOT_HELP_") && !strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") && !strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") && !strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") && !strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") && !strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") {
+		if !strings.HasPrefix(e, "CLAUDECODE=") && !strings.HasPrefix(e, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=") && !strings.HasPrefix(e, "COREMAN_CA_FILE=") && !strings.HasPrefix(e, "COREMAN_COLLABORATION_") && !strings.HasPrefix(e, "COREMAN_BOT_HELP_") && !strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") && !strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") && !strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") && !strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") && !strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") {
 			env = append(env, e)
 		}
 	}
@@ -733,6 +733,9 @@ func runClaudeAttempt(args []string, prompt, workingDir string, envVars map[stri
 			}
 			if eu := effectiveUsage(&event); eu != nil {
 				usage = openai.BuildUsageInfo(eu.InputTokens, eu.OutputTokens, eu.CacheReadInputTokens, eu.CacheCreationInputTokens)
+				if usage != nil {
+					usage.ContextTokens = lastAssistantContext(events)
+				}
 				rawUsage = eu
 				costUSD = event.TotalCostUSD
 			}

@@ -359,6 +359,8 @@ export interface SettingsOut extends PromptSettings, Partial<AssistantPlatformSe
   default_verbosity_level: number
   default_effort_level: EffortLevel | null
   session_ttl_hours: number
+  /** 全局单会话上下文上限（Token）；null 表示不限制，订阅模型与外部自定义模型统一生效。 */
+  max_context_tokens: number | null
   jwt_issuer: string
   /** 全局并发闸门：worker 同时在跑的任务上限，其中 fast 车道独占的名额。 */
   max_concurrent_tasks: number

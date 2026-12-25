@@ -129,7 +129,7 @@ func buildTurnConfig(req *openai.ChatCompletionRequest, systemFile string) (stri
 		cfg.MCP[name] = server
 	}
 	if provider := req.ProviderConfig; provider != nil {
-		cfg.Provider = opencodeProviderConfig(provider)
+		cfg.Provider = opencodeProviderConfig(provider, req.MaxContextTokens)
 	}
 
 	data, _ := json.Marshal(cfg)

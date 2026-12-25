@@ -82,6 +82,10 @@ type codexInput struct {
 	// reaches the new thread, so the answer must not claim the conversation
 	// record is gone.
 	Carried bool
+	// MaxContextTokens is the platform's context cap for this turn (0 = unset).
+	// A thread whose latest rollout use reaches it compacts even when that is
+	// below the model window's share.
+	MaxContextTokens int
 }
 
 // buildCodexInput converts the high-level OpenAI request into a fully-resolved
@@ -89,7 +93,7 @@ type codexInput struct {
 // for this session, we send only the *latest* user message instead of the
 // full history — codex retains conversational state server-side.
 func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, sessionDir string) codexInput {
-	out := codexInput{}
+	out := codexInput{MaxContextTokens: req.MaxContextTokens}
 
 	// `exec` is the non-interactive entrypoint. Resume routes through the
 	// `resume` subcommand which takes an explicit thread id.
