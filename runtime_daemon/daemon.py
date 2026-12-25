@@ -145,6 +145,7 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "turn_steer_v1",
     ),
 }
 CONTROL_LEASE_SECONDS = 40.0
