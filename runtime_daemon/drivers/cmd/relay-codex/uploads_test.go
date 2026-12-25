@@ -12,14 +12,12 @@ import (
 // thread remembers, when a later turn without attachments goes back to it.
 func TestLaterTurnStillReadsAnEarlierAttachment(t *testing.T) {
 	withSessionState(t)
-	fakeCodex(t, `/bin/cat >/dev/null
-echo '{"type":"thread.started","thread_id":"t-uploads"}'
+	fakeCodex(t, strings.Replace(appServerStub(resumeAs("t-uploads"), turnBegun+`
 for f in .relay_uploads/s-uploads/codex-img-*.png; do
   if [ -s "$f" ]; then found=ORIGINAL-READABLE; else found=ORIGINAL-MISSING; fi
 done
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"'"$found"'"}}'
-echo '{"type":"turn.completed"}'
-`)
+say '{"method":"item/completed","params":{"threadId":"t-uploads","item":{"type":"agentMessage","id":"a","text":"'"$found"'"}}}'
+say '{"method":"turn/completed","params":{"threadId":"t-uploads","turn":{"id":"u1","status":"completed"}}}'`), "fresh-thread", "t-uploads", 1))
 	work := t.TempDir()
 	turn := func(content any) string {
 		body, err := json.Marshal(map[string]any{

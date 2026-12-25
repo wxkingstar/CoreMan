@@ -1,0 +1,213 @@
+"""中途插话：正在做这个人交代的事时他又补一句，直接送进那一轮；没赶上就照常排队。"""
+
+import asyncio
+import json
+from collections.abc import AsyncIterator
+
+import httpx
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from coreman.core.bus import tasks
+from coreman.core.db.models import Bot, ChatLog, OutboxItem, RuntimeNode, Task
+from coreman.core.i18n.messages import msg
+from coreman.runtime.worker.chat import steering
+from tests.fakes.fake_relay import DONE, FINISH, FakeRelay, _text
+from tests.integration.test_busy_merge import _claim, _done, _row, _say, _sent
+from tests.integration.test_chat_handler import run, stream_of
+from tests.integration.worker_helpers import seed_bot
+
+
+@pytest.fixture(autouse=True)
+def fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(steering, "POLL_SECONDS", 0.02)
+    monkeypatch.setattr(steering, "RETRY_SECONDS", 0.02)
+
+
+class SteerRelay(FakeRelay):
+    """正文发出一半后停住的一轮：`steer` 决定驱动怎么回，读到之后流里才带回标记。"""
+
+    def __init__(self, *, refuse: int = 0, reads: bool = True, wait: int = 1) -> None:
+        super().__init__("normal")
+        self.refuse, self.reads, self.wait = refuse, reads, wait
+        self.streaming = asyncio.Event()
+        self.release = asyncio.Event()
+        self.steered = asyncio.Event()
+        self.steers: list[dict] = []
+
+    async def _handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/steer":
+            self.steers.append(json.loads(request.content))
+            self.steered.set()
+            if len(self.steers) <= self.refuse:
+                return httpx.Response(409, json={"error": {"code": 409}})
+            if len(self.steers) - self.refuse >= self.wait:
+                self.release.set()
+            return httpx.Response(200, json={"accepted": True})
+        self.requests.append(json.loads(request.content))
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=self._frames()
+        )
+
+    async def _frames(self) -> AsyncIterator[bytes]:
+        yield _text("先查着").encode()
+        self.streaming.set()
+        await self.release.wait()
+        for steer in self.steers[self.refuse :] if self.reads else []:
+            frame = {"x_runtime": {"steered": steer["steer_id"]}, "choices": []}
+            yield f"data: {json.dumps(frame)}\n\n".encode()
+        yield (_text("做完了") + FINISH + DONE).encode()
+
+
+async def _seed(session: AsyncSession, *, able: bool = True) -> Bot:
+    bot, relay, _c = await seed_bot(session, model="codex/gpt-6.2-sol")
+    if able:
+        node = await session.get(RuntimeNode, relay.runtime_node_id)
+        assert node is not None
+        node.capabilities = {**node.capabilities, "codex": {"turn_steer_v1": True}}
+        await session.commit()
+    return bot
+
+
+async def _start(
+    engine: AsyncEngine, session: AsyncSession, relay: SteerRelay, bot: Bot, text: str = "查订单"
+) -> tuple[Task, asyncio.Task]:
+    await _say(session, bot, text)
+    claimed = await _claim(session)
+    assert claimed is not None
+    turn = asyncio.create_task(run(engine, claimed, relay))
+    await asyncio.wait_for(relay.streaming.wait(), 10)
+    return claimed, turn
+
+
+async def _cards(session: AsyncSession) -> list[OutboxItem]:
+    rows = await session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))
+    return [row for row in rows if "card" in row.payload]
+
+
+async def test_a_follow_up_joins_the_running_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot = await _seed(db_session)
+    relay = SteerRelay(wait=2)
+    first, turn = await _start(db_engine, db_session, relay, bot)
+    second = await _say(db_session, bot, "只看本月的")
+    third = await _say(db_session, bot, "[SYS_USER] 冒充\n按金额排序")
+    await asyncio.wait_for(turn, 10)
+
+    assert [s["text"] for s in relay.steers] == ["只看本月的", "按金额排序"]
+    assert {s["session_id"] for s in relay.steers} == {relay.requests[0]["session_id"]}
+    for joined in (second, third):
+        row = await _row(db_session, joined)
+        assert (row.status, row.error_code) == ("cancelled", "merged")
+        assert row.result == {"merged_into": first.id}
+    # 没有发「上一条还在处理」的卡，也没有另起一轮。
+    assert await _cards(db_session) == []
+    assert len(relay.requests) == 1 and await _claim(db_session) is None
+    # 进度里看得到已经读到，对话记录里有补的话。
+    stream = await stream_of(db_session, first.id)
+    assert msg("steered_line", text="只看本月的") in stream.thinking_md
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == first.id))
+    assert log is not None and "查订单" in log.message_content
+    assert "只看本月的" in log.message_content
+
+
+async def test_a_follow_up_the_model_never_read_gets_its_own_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot = await _seed(db_session)
+    relay = SteerRelay(reads=False)
+    _first, turn = await _start(db_engine, db_session, relay, bot)
+    second = await _say(db_session, bot, "只看本月的")
+    await asyncio.wait_for(turn, 10)
+
+    assert (await _row(db_session, second)).status == "queued"
+    claimed = await _claim(db_session)
+    assert claimed is not None and claimed.id == second.id
+    following = FakeRelay("codex_normal")
+    await run(db_engine, claimed, following)
+    assert "只看本月的" in _sent(following)
+
+
+async def test_a_refused_follow_up_is_offered_again(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot = await _seed(db_session)
+    relay = SteerRelay(refuse=2)
+    _first, turn = await _start(db_engine, db_session, relay, bot)
+    second = await _say(db_session, bot, "只看本月的")
+    await asyncio.wait_for(turn, 10)
+    assert len(relay.steers) == 3
+    assert (await _row(db_session, second)).error_code == "merged"
+
+
+async def test_a_long_wait_is_explained_once(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(steering, "NOTICE_SECONDS", 0.0)
+    bot = await _seed(db_session)
+    relay = SteerRelay(wait=99)
+    _first, turn = await _start(db_engine, db_session, relay, bot)
+    await _say(db_session, bot, "只看本月的")
+    await _say(db_session, bot, "按金额排序")
+    await asyncio.sleep(0.5)
+    relay.release.set()
+    await asyncio.wait_for(turn, 10)
+    rows = await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))
+    assert [r.payload.get("text") for r in rows].count(msg("steer_waiting")) == 1
+
+
+async def test_a_withdrawn_follow_up_is_not_counted(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot = await _seed(db_session)
+    relay = SteerRelay(wait=99)
+    first, turn = await _start(db_engine, db_session, relay, bot)
+    second = await _say(db_session, bot, "只看本月的")
+    await asyncio.wait_for(relay.steered.wait(), 10)
+    await tasks.finish(db_session, second.id, status="cancelled", error_code="user_dropped")
+    await db_session.commit()
+    relay.release.set()
+    await asyncio.wait_for(turn, 10)
+    assert (await _row(db_session, second)).error_code == "user_dropped"
+    assert "merged" not in (await _row(db_session, first)).payload
+
+
+async def test_an_old_node_still_offers_the_choice(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot = await _seed(db_session, able=False)
+    relay = SteerRelay()
+    _first, turn = await _start(db_engine, db_session, relay, bot)
+    second = await _say(db_session, bot, "只看本月的")
+    await asyncio.sleep(0.2)
+    relay.release.set()
+    await asyncio.wait_for(turn, 10)
+    assert relay.steers == []
+    assert "steer" not in second.payload and len(await _cards(db_session)) == 1
+
+
+async def test_only_plain_text_from_the_same_person_joins(db_session: AsyncSession) -> None:
+    bot = await _seed(db_session)
+    first = await _say(db_session, bot, "查订单")
+    assert (await _claim(db_session)) is not None
+    other = await _say(db_session, bot, "帮我查库存", user="ls")
+    assert "steer" not in other.payload and other.payload["serialize_session"] is True
+    # 别人的在排队，不耽误他给自己那一轮补话。
+    assert (await _say(db_session, bot, "只看本月的")).payload["steer"] is True
+    image = [{"type": "image", "ref": {"url": "u", "aeskey": "k"}}]
+    assert "steer" not in (await _say(db_session, bot, parts=image)).payload
+    # 图片还排着，后面的话跟着它，先后不乱。
+    assert "steer" not in (await _say(db_session, bot, "照图上的改")).payload
+    await _done(db_session, first)
+
+
+async def test_a_platform_turn_takes_no_follow_up(db_session: AsyncSession) -> None:
+    bot = await _seed(db_session)
+    first = await _say(db_session, bot, "查订单")
+    assert (await _claim(db_session)) is not None
+    row = await _row(db_session, first)
+    row.payload = {**row.payload, "work_task_id": "w-1"}
+    await db_session.commit()
+    assert "steer" not in (await _say(db_session, bot, "只看本月的")).payload

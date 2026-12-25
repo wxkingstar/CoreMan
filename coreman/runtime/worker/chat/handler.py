@@ -50,6 +50,14 @@ from coreman.runtime.worker.replies import reply_once
 STOPPED = "这一轮还没开始就被停掉了"
 
 
+def _with_steered(pre: Prepared, said: list[str]) -> Prepared:
+    """做到一半时补的话接在提问后面，对话记录里才看得到。"""
+    if not said or pre.content is None:
+        return pre
+    text = "\n\n".join([pre.content.text, *said])
+    return replace(pre, content=replace(pre.content, text=text))
+
+
 class ChatTaskHandler(
     IntakeStage,
     SessionSwitchStage,
@@ -85,7 +93,7 @@ class ChatTaskHandler(
                     break
                 pre = await self._resend_live(ctx, pre, outcome.live_conflict)
                 outcome = await self._converse(ctx, pre)
-            await self._finalize(ctx, pre, outcome)
+            await self._finalize(ctx, _with_steered(pre, outcome.steered), outcome)
         finally:
             await offer
 

@@ -71,6 +71,7 @@ type codexInput struct {
 	IsResume  bool              // true = `codex exec resume <thread_id>` pattern
 	ImagePath []string          // images to attach via -i (collected from latest user message)
 	Env       map[string]string // literal env values of project MCP servers
+	App       *appTurn          // set when the turn runs through `codex app-server`
 	// SystemPrompt is the turn's system messages, also in Args as
 	// developer_instructions. A compaction of the thread needs them again.
 	SystemPrompt string
@@ -229,6 +230,9 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 			"-c", `web_search="disabled"`, "-c", "features.hooks=false",
 			"-c", "features.plugins=false", "-c", "features.apps=false")
 	} else {
+		// A managed assistant stays on exec: app-server has no
+		// --ignore-user-config / --ignore-rules.
+		out.App = newAppTurn(req, model, threadID)
 		mcpArgs, mcpEnv := projectMCP(req.WorkingDir, req.EnvVars)
 		out.Args = append(out.Args, mcpArgs...)
 		out.Env = mcpEnv
@@ -414,6 +418,36 @@ func (t *tailBuffer) String() string {
 	return string(t.buf)
 }
 
+// tailStderr logs a child's stderr and keeps its tail; done ends with the pipe.
+func tailStderr(pipe io.Reader, envExtra map[string]string) (*tailBuffer, *sync.WaitGroup) {
+	stderr := &tailBuffer{limit: stderrTailBytes}
+	done := &sync.WaitGroup{}
+	done.Add(1)
+	go func() {
+		defer done.Done()
+		s := bufio.NewScanner(pipe)
+		// An oversized line must not end the scan early: the pipe would stop
+		// draining and a child blocked writing stderr never exits.
+		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		private := openai.PersonalPrivate(envExtra)
+		for s.Scan() {
+			line := openai.RedactCollaborationToken(s.Text(), envExtra)
+			// The in-memory tail keeps the real text so a personal turn can
+			// still spot a missing rollout; only the log gets the preview.
+			stderr.add(line)
+			if private {
+				line = openai.PrivateContentPreview(line, 0, true)
+			}
+			log.Printf("codex stderr: %s", line)
+		}
+		if err := s.Err(); err != nil {
+			log.Printf("codex stderr scanner error: %v", err)
+			io.Copy(io.Discard, pipe) //nolint:errcheck // backstop drain
+		}
+	}()
+	return stderr, done
+}
+
 // launchCodex starts a `codex` subprocess and returns line channels. lines
 // carries stdout JSONL events; the channel closes after Wait. waitErr blocks
 // until the process has been reaped and returns cmd.Wait()'s error — because
@@ -422,6 +456,9 @@ func (t *tailBuffer) String() string {
 // and returns the last stderrTailBytes of stderr. envExtra is merged into the
 // inherited environment minus codex bookkeeping vars.
 func launchCodex(input codexInput, workingDir string, envExtra map[string]string) (*exec.Cmd, <-chan string, func() error, func() string, error) {
+	if input.App != nil {
+		return launchAppTurn(input, workingDir, envExtra)
+	}
 	cmd := exec.Command("codex", input.Args...)
 	// Own process group so KillGroup can reap the whole tree (node wrapper +
 	// native codex binary) instead of orphaning the native child.
@@ -447,31 +484,7 @@ func launchCodex(input codexInput, workingDir string, envExtra map[string]string
 		return nil, nil, nil, nil, fmt.Errorf("failed to start codex: %v", err)
 	}
 
-	stderr := &tailBuffer{limit: stderrTailBytes}
-	var stderrDone sync.WaitGroup
-	stderrDone.Add(1)
-	go func() {
-		defer stderrDone.Done()
-		s := bufio.NewScanner(stderrPipe)
-		// An oversized line must not end the scan early: the pipe would stop
-		// draining and a child blocked writing stderr never exits.
-		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		private := openai.PersonalPrivate(envExtra)
-		for s.Scan() {
-			line := openai.RedactCollaborationToken(s.Text(), envExtra)
-			// The in-memory tail keeps the real text so a personal turn can
-			// still spot a missing rollout; only the log gets the preview.
-			stderr.add(line)
-			if private {
-				line = openai.PrivateContentPreview(line, 0, true)
-			}
-			log.Printf("codex stderr: %s", line)
-		}
-		if err := s.Err(); err != nil {
-			log.Printf("codex stderr scanner error: %v", err)
-			io.Copy(io.Discard, stderrPipe) //nolint:errcheck // backstop drain
-		}
-	}()
+	stderr, stderrDone := tailStderr(stderrPipe, envExtra)
 
 	lines := make(chan string, 128)
 	waitDone := make(chan struct{})

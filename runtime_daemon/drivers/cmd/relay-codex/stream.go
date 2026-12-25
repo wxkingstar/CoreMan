@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -73,7 +74,7 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input codexInp
 
 	if !ok {
 		log.Printf("Streaming not supported by ResponseWriter")
-		proc.KillGroup(cmd)
+		killCodex(cmd)
 		for range lines {
 		}
 		return
@@ -102,7 +103,7 @@ probe:
 			flusher.Flush()
 			continue
 		case <-r.Context().Done():
-			proc.KillGroup(cmd) // client gone before first byte: nothing to harvest
+			killCodex(cmd) // client gone before first byte: nothing to harvest
 			for range lines {
 			} // wait for the old process before releasing the session
 			return
@@ -301,6 +302,11 @@ probe:
 		case "turn.started":
 			// no-op
 
+		case steeredEvent:
+			frame, _ := json.Marshal(map[string]any{"x_runtime": map[string]string{"steered": ev.Item.ID}, "choices": []any{}})
+			fmt.Fprintf(w, "data: %s\n\n", frame)
+			flusher.Flush()
+
 		case "item.started", "item.updated":
 			emitToolStart(ev.Item)
 			planDelta(ev.Item)
@@ -485,13 +491,17 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 		return
 	}
 
-	// Note: WatchDisconnect captures the ORIGINAL lines channel; after a
+	// Note: the disconnect watcher captures the ORIGINAL lines channel; after a
 	// new-thread relaunch the handler itself keeps ranging over the new channel
 	// until the killed process closes it, so the producer never wedges. The
 	// current child is published atomically so the watcher always signals it.
 	var current atomic.Pointer[exec.Cmd]
 	current.Store(cmd)
-	defer proc.WatchDisconnect(r.Context(), current.Load, lines)()
+	stopWatching := context.AfterFunc(r.Context(), func() {
+		killCodex(current.Load())
+		proc.DrainLines(lines)
+	})
+	defer stopWatching()
 
 	var (
 		fullText      strings.Builder
@@ -572,8 +582,8 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 
 		// Zero parseable output: same dead-thread signature as the stream
 		// path (codex exit=1, stdout empty, error only on stderr). BUT a client
-		// disconnect produces the SAME signature via WatchDisconnect's
-		// KillGroup — that must NOT forget a valid binding nor relaunch an
+		// disconnect produces the SAME signature via the disconnect
+		// watcher — that must NOT forget a valid binding nor relaunch an
 		// unwatched orphan run (CODEX review C1).
 		werr := waitErr()
 		if r.Context().Err() != nil {
@@ -593,7 +603,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 			current.Store(cmd)
 			if r.Context().Err() != nil {
 				// The watcher may already have fired for the previous child.
-				proc.KillGroup(cmd)
+				killCodex(cmd)
 				for range lines {
 				}
 				return
@@ -732,7 +742,7 @@ func abortCodexAndHarvest(cmd *exec.Cmd, lines <-chan string, model, sessionID s
 	if cmd != nil && cmd.Process != nil {
 		log.Printf("[CODEX ABORT] client disconnected, SIGINT process group pid=%d (session_id=%s)", cmd.Process.Pid, sessionID)
 	}
-	proc.InterruptGroup(cmd)
+	interruptCodex(cmd)
 	{
 		deadline := time.NewTimer(8 * time.Second)
 		defer deadline.Stop()
@@ -740,7 +750,7 @@ func abortCodexAndHarvest(cmd *exec.Cmd, lines <-chan string, model, sessionID s
 			select {
 			case <-deadline.C:
 				log.Printf("[CODEX ABORT] harvest window expired for session_id=%s, killing process group", sessionID)
-				proc.KillGroup(cmd)
+				killCodex(cmd)
 				for range lines {
 				}
 				return
