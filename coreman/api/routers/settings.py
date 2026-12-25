@@ -72,8 +72,9 @@ async def _view(
 
 
 def _check_not_null(changes: dict[str, Any]) -> None:
-    """只有 default_effort_level 的缺省值本来就是 null，别的键置空会被读取方当成「有值且为
-    None」：bootstrap_admin_enabled=null 会绕过下面的登录守卫把所有人挡在门外。"""
+    """只有 default_effort_level 和 max_context_tokens 的缺省值本来就是 null（可清空回不限制），
+    别的键置空会被读取方当成「有值且为 None」：bootstrap_admin_enabled=null 会绕过下面的登录
+    守卫把所有人挡在门外。"""
     blank = [k for k, v in changes.items() if v is None and SETTING_DEFAULTS[k] is not None]
     if blank:
         raise ApiError(422, 422, "设置项不能置空：" + "、".join(blank))

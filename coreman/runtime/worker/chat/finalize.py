@@ -50,6 +50,7 @@ from coreman.core.relay.labels import load_nodes, relay_label, signed_in
 from coreman.core.relay.observations import HealthObservation, provider_failure, save_health
 from coreman.core.relay.quota import parse_quota, save_quota
 from coreman.core.runtime_nodes.transport import RuntimeQueueTimeout
+from coreman.core.settings_schema import normalized_context_limit
 from coreman.core.wecom.cards import (
     choice_card,
     make_choice_prefix,
@@ -348,6 +349,7 @@ class FinalizeStage(ChatStageBase):
         pre.writer.thinking.add_end(msg("thinking_end", ctx.locale))
         supervisor = pre.supervisor
         elapsed = int(ctx.clock() - pre.started_clock)
+        rolled_over = False
         # 收尾的第一件事是抢终态：守卫没过说明 reaper 已经替这个任务写过终态、也已经告诉过
         # 用户「异常中断」。那时候再推送、再改写终稿、再补一条 chat_log，用户会收到两份自相
         # 矛盾的回答，管理台也会多一条假成功记录——所以就此收手，一个字都不再落。
@@ -605,6 +607,31 @@ class FinalizeStage(ChatStageBase):
                     session_key=intake.session_key,
                     relay_session_id=pre.info.relay_session_id,
                 )
+            # 单会话上下文达到上限：本轮成功结束、驱动上报了实际单次上下文占用且配置了上限时，
+            # 给会话键换一个新的 relay 会话并记下原会话；下一轮自动走现有续接机制（换底座用
+            # handoff_summary，其余用 carried_context 带最近的对话）。
+            if (
+                owned
+                and verdict.log_status == "success"
+                and out.context_tokens is not None
+                and out.context_tokens > 0
+            ):
+                limit = normalized_context_limit(
+                    await ctx.settings_store.get("max_context_tokens", default=None)
+                )
+                if limit is not None and out.context_tokens >= limit:
+                    rolled_over = await sessions.rollover_context_limit(
+                        session,
+                        bot_id=intake.bot.id,
+                        session_key=intake.session_key,
+                        relay_session_id=pre.info.relay_session_id,
+                    )
+                    if rolled_over:
+                        ctx.log.info(
+                            "context_limit_rollover",
+                            context_tokens=out.context_tokens,
+                            max_context_tokens=limit,
+                        )
             # 这一轮有没有被节点确认做状态镜像：和上一轮不一样才写（开关关着时两边都是否，不写）。
             # 沙箱里的帧不可信，按没有算。没收到节点首帧（runtime_seat_id 空）的轮次不知道镜像
             # 还在不在，不写。记不上不能影响这一轮的收尾，所以单独放进保存点。
@@ -665,6 +692,7 @@ class FinalizeStage(ChatStageBase):
         else:
             verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
         verdict = await self._attach_files(ctx, pre, verdict, out)
+        verdict = self._context_limit_notice(ctx, pre, verdict, rolled_over)
         from coreman.core.api_tasks.service import parse_client_session_key
 
         if parse_client_session_key(pre.intake.session_key) is not None and verdict.final_text:
@@ -907,6 +935,25 @@ class FinalizeStage(ChatStageBase):
             )
             await session.commit()
         return replace(verdict, final_text=text)
+
+    def _context_limit_notice(
+        self, ctx: TaskContext, pre: Prepared, verdict: Verdict, rolled_over: bool
+    ) -> Verdict:
+        """上下文到上限、已给下一轮换新会话：本轮给用户的回复末尾说一句。
+
+        不出声或交给平台解析的轮次（子任务、协作 helper、静默业务任务）不加，免得污染终稿格式。
+        """
+        structured = ctx.task.payload.get("collaboration_phase") == "helper" or bool(
+            ctx.task.payload.get("work_silent") or ctx.task.payload.get(SILENT_KEY)
+        )
+        if not rolled_over or pre.supervisor.silent or structured:
+            return verdict
+        note = "\n\n" + msg("context_limit_rollover_notice", ctx.locale)
+        done = msg("done_suffix", ctx.locale)
+        text = verdict.final_text
+        if text.endswith(done):
+            return replace(verdict, final_text=text[: -len(done)] + note + done)
+        return replace(verdict, final_text=text + note)
 
     async def _notify_long_task(
         self,

@@ -329,6 +329,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         # 额度用完时自动换运行时（全平台自动切换为「开」时）。
         "auto_switch_continuing": "额度用完了，正在换一个运行时接着做",
         "auto_switch_model_changed": "额度原因，已改用 {model} 接着处理",
+        "context_limit_rollover_notice": "对话上下文已达上限，下轮将自动整理要点并开启新会话",
         "auto_switch_waiting_at": ("各运行时的额度都用完了，预计 {time} 恢复后自动继续，不用重发"),
         "auto_switch_waiting_in": (
             "各运行时的额度都用完了，预计 {duration} 后恢复并自动继续，不用重发"
@@ -955,6 +956,9 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "auto_switch_continuing": "利用枠を使い切りました。別のランタイムに切り替えて続けます",
         "auto_switch_model_changed": "利用枠の都合により、{model} に切り替えて続けています",
+        "context_limit_rollover_notice": (
+            "会話のコンテキストが上限に達したため、次のターンで要点を自動整理して新しいセッションを開始します"
+        ),
         "auto_switch_waiting_at": (
             "すべてのランタイムの利用枠を使い切りました。{time} ごろ回復したら自動で続けます。"
             "再送は不要です"

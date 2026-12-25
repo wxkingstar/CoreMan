@@ -108,8 +108,26 @@ func TestStreamTranslatesRecordedTurn(t *testing.T) {
 	if usage.PromptTokensDetails == nil || usage.PromptTokensDetails.CachedTokens != 1792+4992 || usage.PromptTokensDetails.CacheCreationTokens != 10 {
 		t.Fatalf("details=%+v", usage.PromptTokensDetails)
 	}
+	// x_context_tokens is the LAST step's single-request occupancy, not the
+	// sum of both steps (3053+1792 + 162+4992+10).
+	if usage.ContextTokens != 162+4992+10 {
+		t.Fatalf("x_context_tokens = %d, want last step %d", usage.ContextTokens, 162+4992+10)
+	}
 	if got := bindings.Get("client-1"); got != "ses_a" {
 		t.Fatalf("binding=%q", got)
+	}
+}
+
+func TestTurnTokensKeepsLastNonZeroContext(t *testing.T) {
+	var tokens turnTokens
+	first := &opencodeTokens{Input: 100}
+	first.Cache.Read = 50
+	first.Cache.Write = 10
+	tokens.add(&opencodePart{Tokens: first})
+	// A trailing empty step_finish must not wipe the last real context.
+	tokens.add(&opencodePart{Tokens: &opencodeTokens{}})
+	if tokens.lastContext != 160 {
+		t.Fatalf("lastContext = %d, want 160", tokens.lastContext)
 	}
 }
 

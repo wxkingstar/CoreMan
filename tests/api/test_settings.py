@@ -288,3 +288,38 @@ async def test_ai_committee_reads_all_and_writes_all_but_admin_only_keys(
         assert "只有平台管理员能修改" in refused.json()["message"]
     after = (await client.get("/api/admin/settings")).json()["data"]
     assert after["session_ttl_hours"] == 72 and after["max_concurrent_tasks"] == 12
+
+
+async def test_max_context_tokens_can_be_set_cleared_and_audited(
+    admin_client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    before = (await admin_client.get("/api/admin/settings")).json()["data"]
+    assert before["max_context_tokens"] is None
+    r = await admin_client.put("/api/admin/settings", json={"max_context_tokens": 400000})
+    assert r.status_code == 200 and r.json()["data"]["max_context_tokens"] == 400000
+    r = await admin_client.put("/api/admin/settings", json={"max_context_tokens": None})
+    assert r.status_code == 200 and r.json()["data"]["max_context_tokens"] is None
+    for bad in (15999, 2_000_001, "400000", 400000.5):
+        assert (
+            await admin_client.put("/api/admin/settings", json={"max_context_tokens": bad})
+        ).status_code == 422
+    audits = (
+        await db_session.scalars(
+            select(AuditLog).where(AuditLog.action == "settings.update").order_by(AuditLog.id)
+        )
+    ).all()
+    assert [item.diff for item in audits] == [
+        {"max_context_tokens": [None, 400000]},
+        {"max_context_tokens": [400000, None]},
+    ]
+
+
+async def test_ai_committee_can_write_max_context_tokens(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="ai_committee")
+    r = await client.put("/api/admin/settings", json={"max_context_tokens": 320000})
+    assert r.status_code == 200 and r.json()["data"]["max_context_tokens"] == 320000
+    assert (
+        await client.put("/api/admin/settings", json={"max_context_tokens": None})
+    ).status_code == 200

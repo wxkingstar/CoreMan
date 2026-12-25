@@ -124,6 +124,20 @@ def test_usage_without_details_and_negative_clamp() -> None:
     ) == [UsageEvent(0, 1, 9, 0)]
 
 
+def test_usage_reads_x_context_tokens_only_when_positive_integer() -> None:
+    p = SseParser("claude")
+    usage = {"prompt_tokens": 30000, "completion_tokens": 20, "x_context_tokens": 8000}
+    assert p.feed_line(chunk(None, usage=usage)) == [UsageEvent(30000, 20, 0, 0, 8000)]
+    for bad in (0, -1, "8000", None, True, 8000.5):
+        parser = SseParser("claude")
+        assert parser.feed_line(
+            chunk(
+                None,
+                usage={"prompt_tokens": 5, "completion_tokens": 1, "x_context_tokens": bad},
+            )
+        ) == [UsageEvent(5, 1, 0, 0)]
+
+
 def test_relay_error_and_codex_markers() -> None:
     p = SseParser("claude")
     ev = p.feed_line(

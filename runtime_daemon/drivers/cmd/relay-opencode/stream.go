@@ -98,7 +98,11 @@ func (t *turn) usage(model string) *openai.UsageInfo {
 	u := t.tokens
 	stats.Record(model, u.input, u.output, u.cacheWrite, u.cacheRead, u.cost)
 	log.Printf("Token usage: model=%s input=%d output=%d cache_read=%d cache_write=%d (opencode)", model, u.input, u.output, u.cacheRead, u.cacheWrite)
-	return openai.BuildUsageInfo(u.input, u.output, u.cacheRead, u.cacheWrite)
+	out := openai.BuildUsageInfo(u.input, u.output, u.cacheRead, u.cacheWrite)
+	if out != nil {
+		out.ContextTokens = u.lastContext
+	}
+	return out
 }
 
 func bindSession(sessionID, opencodeSession string) error {

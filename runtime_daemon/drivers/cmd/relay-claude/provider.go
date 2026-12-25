@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -48,6 +49,43 @@ func hasClaudeProviderEnv(extra map[string]string) bool {
 		return false
 	}
 	return extra["ANTHROPIC_BASE_URL"] != "" || extra["ANTHROPIC_AUTH_TOKEN"] != ""
+}
+
+// claudeAutoCompactPct converts the platform's max_context_tokens into Claude
+// Code's native auto-compact percentage. Claude Code's window is 200K on the
+// standard models and 1M on the long-window ones; a percentage derived from the
+// wrong base would either never fire or fire far too early. Without a reliable
+// window size we only handle caps below 200K against the 200K base; larger caps
+// are left to the platform's x_context_tokens hard backstop instead.
+func claudeAutoCompactPct(maxContextTokens int) int {
+	if maxContextTokens <= 0 || maxContextTokens >= 200000 {
+		return 0
+	}
+	pct := maxContextTokens * 100 / 200000
+	if pct < 20 {
+		pct = 20
+	}
+	if pct > 95 {
+		pct = 95
+	}
+	return pct
+}
+
+// claudeContextEnv returns a copy of env with CLAUDE_AUTOCOMPACT_PCT_OVERRIDE
+// set from max_context_tokens, or removed when this turn sets no usable cap, so
+// a stale value can never survive into the child process.
+func claudeContextEnv(env map[string]string, maxContextTokens int) map[string]string {
+	out := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		if k == "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE" {
+			continue
+		}
+		out[k] = v
+	}
+	if pct := claudeAutoCompactPct(maxContextTokens); pct > 0 {
+		out["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = strconv.Itoa(pct)
+	}
+	return out
 }
 
 // cleanupBox lets the turn handler defer cleanup while ownership moves to a

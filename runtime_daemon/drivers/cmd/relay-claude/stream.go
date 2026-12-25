@@ -318,6 +318,7 @@ func handleBufferedStreamResponse(w http.ResponseWriter, r *http.Request, args [
 	var streamDeltaSent bool
 	var finalUsage *openai.UsageInfo
 	var actualModel string
+	var lastContextTokens int
 	sawResult := false
 	sawRateLimit := false
 
@@ -368,6 +369,13 @@ processLines:
 		noteTurnEvent(sessionID, &event)
 		if rateLimits.observe(event.RateLimitInfo) {
 			sawRateLimit = true
+		}
+		// Subagent messages carry parent_tool_use_id and their own context;
+		// never let them overwrite the main session's x_context_tokens.
+		if event.Type == "assistant" && event.ParentToolUseID == "" {
+			if used := assistantMessageContext(event.Message); used > 0 {
+				lastContextTokens = used
+			}
 		}
 
 		if event.Type == "stream_event" && event.Event != nil {
@@ -545,6 +553,9 @@ processLines:
 			}
 			if eu := effectiveUsage(&event); eu != nil {
 				finalUsage = openai.BuildUsageInfo(eu.InputTokens, eu.OutputTokens, eu.CacheReadInputTokens, eu.CacheCreationInputTokens)
+				if finalUsage != nil {
+					finalUsage.ContextTokens = lastContextTokens
+				}
 				// V1 每请求进程：按实际消费模型归属（A4）；下游 usage chunk 仍用聚合值。
 				stats.RecordTurn(model, perModelCounts(&event, model))
 				log.Printf("Token usage: model=%s input=%d output=%d cache_read=%d cache_create=%d cost=$%.4f (per-model attribution, models=%d)",

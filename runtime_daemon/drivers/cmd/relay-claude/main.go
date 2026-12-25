@@ -211,6 +211,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	if req.ProviderConfig != nil {
 		envVars = claudeProviderEnv(envVars, req.ProviderConfig)
 	}
+	envVars = claudeContextEnv(envVars, req.MaxContextTokens)
 	sessionID := req.SessionID
 	sessionStore.LogRequest(sessionID, &req)
 

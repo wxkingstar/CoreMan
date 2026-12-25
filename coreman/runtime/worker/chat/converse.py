@@ -329,6 +329,8 @@ class ConverseStage(ChatStageBase):
         elif isinstance(event, UsageEvent):
             out.usage_events += 1
             out.usage = event
+            if event.context_tokens is not None:
+                out.context_tokens = event.context_tokens
         elif isinstance(event, RateLimitEvent):
             out.rate_limits = {**event.data, "seat_id": out.runtime_seat_id}
         elif isinstance(event, AskUserQuestionEvent):
