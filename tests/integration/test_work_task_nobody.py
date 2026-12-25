@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import event, func, select, update
 from structlog.testing import capture_logs
 
 from coreman.core.bus import tasks
@@ -28,7 +28,8 @@ from coreman.core.db.models import (
     WorkTaskSignal,
 )
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, nobody, service
+from coreman.core.work_tasks import cards, execute, flow, nobody, results, service
+from coreman.runtime.worker.chat import work
 from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_patrol import _finish_runs, _use
@@ -194,9 +195,19 @@ async def _shipping(w: World) -> None:
     """平台正在替人合并：问合并的那一件，和不在等它的牵头的事，都不算没人管。"""
     root = await w.task(status="in_progress", assignee_bot_id=w.lead.id)
     await w.task(
-        waiting_on={"kind": "ship", "state": "merging"},
+        waiting_on={"kind": "ship", "state": "merging", "queued_at": w.now.isoformat()},
         parent_id=root.id,
         root_id=root.id,
+        assignee_bot_id=None,
+        assignee_user_id=w.bob.id,
+    )
+
+
+async def _shipping_waits_for_him(w: World) -> None:
+    """替他合并时停下等他填令牌：在他手里，多久都不算平台卡住。"""
+    since = (w.now - timedelta(days=5)).isoformat()
+    await w.task(
+        waiting_on={"kind": "ship", "state": "token", "queued_at": since},
         assignee_bot_id=None,
         assignee_user_id=w.bob.id,
     )
@@ -272,6 +283,17 @@ async def _told_in_the_chat(w: World) -> None:
     await w.turn_of(row, payload={"work_silent": False})
 
 
+async def _told_in_the_group_long_ago(w: World) -> None:
+    """群里等他回话 8 天，出站记录清掉了；其间任务上又记过一笔，看着像刚停下的。"""
+    await w.task(
+        waiting_on=HUMAN,
+        dispatcher_bot_id=w.lead.id,
+        platform="feishu",
+        chat_id="oc_1",
+        tracked=True,
+    )
+
+
 async def _stopped_subtask(w: World) -> None:
     """员工拆出来的子任务卡住了：算有了结果，交给上级安排，它自己不算没人管。"""
     parent = await w.task(status="in_progress")
@@ -327,6 +349,22 @@ async def _feishu_grant(w: World) -> None:
     row.waiting_on = {"kind": "feishu_grant", "grant_id": str(grant.id)}
 
 
+async def _child_with_a_card(w: World) -> None:
+    """等的几件都停下等人了，但人手里的卡、表单还能办：办完还会有结果。"""
+    for given in (_write_card, _credential_form):
+        await given(w)
+    children = list(await w.db.scalars(select(WorkTask).where(WorkTask.status == "waiting")))
+    ask = w.ask("accept")
+    children.append(
+        await w.task(waiting_on=HUMAN, ask=ask, assignee_bot_id=None, assignee_user_id=w.bob.id)
+    )
+    await w.outbox(f"work-task:{children[-1].id}:ask:{ask['id']}")
+    for child in children:
+        root = await w.task(waiting_on={"kind": "task", "codes": [child.code]})
+        child.parent_id, child.root_id = root.id, root.id
+        child.requester_bot_id = w.lead.id
+
+
 async def _runtime(w: World) -> None:
     await w.task(waiting_on={**HUMAN, "auto": {"on": "runtime", "at": w.now.isoformat()}})
 
@@ -349,7 +387,7 @@ async def _quota(w: World) -> None:
 
 
 async def _node(w: World) -> None:
-    at = (w.now - 2 * LONG).isoformat()
+    at = (w.now - 7 * LONG).isoformat()
     await w.task(waiting_on={"kind": "retry", "reason": "offline", "at": at, "node_id": "n"})
 
 
@@ -400,6 +438,7 @@ FINE: list[Callable[[World], Awaitable[None]]] = [
     _just_moved,
     _paused,
     _shipping,
+    _shipping_waits_for_him,
     _to_be_started,
     _in_a_persons_hands,
     _private_card,
@@ -408,11 +447,13 @@ FINE: list[Callable[[World], Awaitable[None]]] = [
     _in_review,
     _old_card,
     _told_in_the_group,
+    _told_in_the_group_long_ago,
     _told_in_the_chat,
     _stopped_subtask,
     _write_card,
     _credential_form,
     _feishu_grant,
+    _child_with_a_card,
     _runtime,
     _ci,
     _merge_card,
@@ -467,11 +508,39 @@ async def test_each_kind_of_nobody(world: World) -> None:
     await left("retry_overdue", waiting_on={"kind": "retry", "resume_at": ago})
     await left("approval_overdue", waiting_on={"kind": "approval", "approval": {"next_at": ago}})
     await left("wake_overdue", waiting_on={"kind": "task", "codes": [], "wake_at": ago})
+    # 平台自己有时限（合并最多重试一天、等节点最多六小时），远远超过了还停着就是平台没管到。
+    days = (w.now - timedelta(days=4)).isoformat()
+    await left("ship_overdue", waiting_on={"kind": "ship", "queued_at": days})
+    await left("node_overdue", waiting_on={"kind": "retry", "reason": "offline", "at": days})
+    in_group = await left(
+        "no_card",
+        waiting_on=HUMAN,
+        dispatcher_bot_id=w.lead.id,
+        platform="feishu",
+        chat_id="oc_1",
+        tracked=True,
+    )
+    await w.outbox(f"work-task:{in_group.id}:progress", _progress={"attn": ["wait:等他回话"]})
+    # 之后更新过、上面没有这句了；换下来的那张只剩一句话，不算进展卡。
+    await w.outbox(f"work-task:{in_group.id}:progress:u:1", _progress={"attn": []})
+    await w.outbox(f"work-task:{in_group.id}:progress:stub:1", _progress_stub=True)
     done = await left("children_done")
     child = await w.task(status="done", parent_id=done.id, root_id=done.id)
     done.waiting_on = {"kind": "task", "codes": [child.code]}
     stuck = await left("children_stuck")
     child = await left("nobody", status="in_progress", parent_id=stuck.id, root_id=stuck.id)
+    stuck.waiting_on = {"kind": "task", "codes": [child.code]}
+    # 等的那件停下了、没有谁手里有卡：要上级安排，不会自己有结果。
+    done = await left("children_done")
+    child = await w.task(
+        waiting_on=HUMAN, parent_id=done.id, root_id=done.id, requester_bot_id=w.lead.id
+    )
+    done.waiting_on = {"kind": "task", "codes": [child.code]}
+    # 他手里本来有卡，后来不能点了。
+    stuck = await left("children_stuck")
+    child = await left(
+        "no_card", ask=w.ask(), waiting_on=HUMAN, parent_id=stuck.id, root_id=stuck.id
+    )
     stuck.waiting_on = {"kind": "task", "codes": [child.code]}
 
     assert await w.reasons() == expect
@@ -519,6 +588,103 @@ async def test_an_approval_card_sent_privately_is_not_nobody(world: World) -> No
     assert await world.reasons() == {}
     await world.db.execute(update(OutboxItem).values(status="skipped"))
     assert await world.reasons() == {row.code: "no_card"}
+
+
+async def test_a_colleague_who_answered_later_still_holds_his_card(
+    db_session: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """他在卡上写「下午给你」，牵头的看过、没另作安排：等的还是他，卡也还能点。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    made = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "create_task",
+        {
+            "title": "提供样本",
+            "brief": "脱敏字段",
+            "assignee": {"type": "human", "id": str(bob.id)},
+            "human_only": "要他本人联系",
+        },
+    )
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    before = child.ask
+    await execute.answer(
+        db_session,
+        child,
+        bob,
+        ask_id=child.ask["id"],
+        option="other",
+        text="下午给你",
+        channel="feishu",
+    )
+    await db_session.flush()
+    await flow.settle(
+        db_session, child, before_ask=before, before_status="todo", actor_id=bob.id, base_url=BASE
+    )
+    await _finish_runs(db_session, row)
+    results.forget(row, [child.code])  # 交给它看过了
+    row.status, row.waiting_on = "in_progress", None
+    await work._lead_continues(db_session, row, None, "先等他", utcnow(), BASE)
+    await _finish_runs(db_session, row)
+    assert row.waiting_on["codes"] == [child.code] and flow.settled(child)
+    later = utcnow() + timedelta(minutes=5)
+    assert await nobody.find(db_session, later) == []
+
+    await db_session.execute(update(OutboxItem).values(status="failed"))
+    found = {left.code: left.reason for left in await nobody.find(db_session, later)}
+    assert found == {row.code: "children_stuck", child.code: "no_card"}
+
+
+@pytest.mark.parametrize("ref", ["bot_help:9", "human_help:9"])
+async def test_waiting_for_help_recorded_automatically(world: World, ref: str) -> None:
+    """在任务会话里找人帮忙，账本把求助记成它的子任务：等回复几小时是正常的。"""
+    w = world
+    row = await w.task(status="in_progress")
+    turn = await w.turn_of(row, "running", heartbeat_at=w.now)
+    help_row = await w.task(
+        status="in_progress",
+        parent_id=row.id,
+        root_id=row.id,
+        origin_ref=ref,
+        requester_bot_id=w.worker.id,
+        assignee_bot_id=w.lead.id,
+    )
+    await w.db.commit()
+    assert (await _use(w.db, row, w.worker, turn, "wait_for", {}))["ok"]
+    assert row.waiting_on["codes"] == [help_row.code]
+    turn.status = "succeeded"
+    row.updated_at = w.now - LONG
+    assert await w.reasons() == {}
+
+    help_row.status = "done"
+    assert await w.reasons() == {row.code: "children_done"}
+
+
+async def test_the_outbox_is_read_once_for_all_groups(world: World, db_engine: Any) -> None:
+    """进展卡在出站表里没有索引可用，一遍只扫一次，和等人的事有几件无关。"""
+    w = world
+    for _ in range(3):
+        root = await w.task(
+            waiting_on=HUMAN,
+            dispatcher_bot_id=w.lead.id,
+            platform="feishu",
+            chat_id="oc_1",
+            tracked=True,
+        )
+        await w.outbox(f"work-task:{root.id}:progress", _progress={"attn": ["wait:等他回话"]})
+    seen: list[str] = []
+
+    def note(conn: Any, cursor: Any, statement: str, *rest: Any) -> None:
+        seen.append(statement)
+
+    event.listen(db_engine.sync_engine, "before_cursor_execute", note)
+    try:
+        assert await w.reasons() == {}
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", note)
+    assert sum("FROM outbox" in statement for statement in seen) == 1
 
 
 async def _signals(w: World) -> list[WorkTaskSignal]:

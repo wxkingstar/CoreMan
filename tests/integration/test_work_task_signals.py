@@ -29,6 +29,7 @@ from coreman.core.work_tasks import (
     github_hooks,
     judging,
     patrol,
+    results,
     service,
     signal_report,
     signals,
@@ -238,6 +239,93 @@ async def test_children_count_from_when_the_last_one_was_done(world: World) -> N
     assert woke.occurred_at == done.created_at
 
 
+@pytest.mark.parametrize(
+    ("wake_on", "ended", "minutes"),
+    [
+        # 有一件就该交：等得最久的那件说了算。
+        ("any", ("done", "done"), 50),
+        # 说好等齐的：最后一件有结果才该交。
+        ("all", ("done", "done"), 5),
+        # 说好等齐，但有一件没做成：那时就该交了。
+        ("all", ("cancelled", "done"), 50),
+        ("all", ("done", "cancelled"), 5),
+    ],
+)
+async def test_children_handed_back_together(
+    world: World, wake_on: str, ended: tuple[str, str], minutes: int
+) -> None:
+    """几件一起交回时，记的是「该交了」的那一刻，不会被后来的一件盖掉。"""
+    w = world
+    children = [await w.child(), await w.child()]
+    w.row.waiting_on = {**(w.row.waiting_on or {}), "wake_on": wake_on}
+    for child in children:
+        await _finish_runs(w.db, child)
+        await _age(w.db, child, 100)
+    await w.forget()
+    now = utcnow()
+    for child, status, ago in zip(children, ended, (50, 5), strict=True):
+        child.status = status
+        done = service.add_event(
+            w.db,
+            child,
+            kind="completed",
+            actor_type="bot",
+            actor_id=str(w.worker.id),
+            human_text="好",
+        )
+        await w.db.flush()
+        done.created_at = now - timedelta(minutes=ago)
+    results.store(w.row, children[0].code)
+    await w.db.flush()
+    await flow.resume_parent(w.db, w.row.id, base_url="", child=children[1])
+    [woke] = await w.signals("wake")
+    assert woke.source == "child" and woke.occurred_at == now - timedelta(minutes=minutes)
+
+
+async def test_a_result_nobody_waited_for_counts_on_its_own(world: World) -> None:
+    """说好等齐的那几件之外、存着没交的一件：它有结果时就该交了。"""
+    w = world
+    stray, waited = await w.child(), await w.child()
+    assert w.row.waiting_on is not None
+    w.row.waiting_on = {**w.row.waiting_on, "codes": [waited.code], "wake_on": "all"}
+    await w.forget()
+    now = utcnow()
+    for child, ago in ((stray, 40), (waited, 5)):
+        await _finish_runs(w.db, child)
+        await _age(w.db, child, 100)
+        child.status = "done"
+        done = service.add_event(
+            w.db, child, kind="completed", actor_type="bot", actor_id="x", human_text="好"
+        )
+        await w.db.flush()
+        done.created_at = now - timedelta(minutes=ago)
+        results.store(w.row, child.code)
+    await w.db.flush()
+    await flow.resume_parent(w.db, w.row.id, base_url="", child=waited)
+    [woke] = await w.signals("wake")
+    assert woke.occurred_at == now - timedelta(minutes=40)
+
+
+async def test_failing_to_tell_when_it_happened_does_not_stop_the_wake(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = world
+    child = await w.child()
+    await _finish_runs(w.db, child)
+    await w.forget()
+    before = await w.turns()
+
+    async def broken(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(signals, "_ended", broken)
+    child.status = "done"
+    await w.db.flush()
+    await flow.resume_parent(w.db, w.row.id, base_url="", child=child)
+    await w.db.commit()
+    assert await w.turns() == before + 1
+
+
 async def test_quota_counts_from_the_promised_time(world: World) -> None:
     w = world
     await _finish_runs(w.db, w.row)
@@ -391,6 +479,94 @@ async def test_a_stalled_child_skips_the_old_question(due: World) -> None:
     old, new = await due.signals("judge")
     assert (old.route, old.note, old.model) == ("direct", "stalled", None)
     assert (new.route, new.note) == ("shadow", "yes")
+
+
+async def test_a_wake_that_keeps_failing_is_not_asked_about_again(due: World) -> None:
+    """叫不起来的（代表人停用了）巡检每 30 秒又来一遍：10 分钟里只另问一次、只记一次。"""
+    db = due.db
+    child = await db.scalar(select(WorkTask).where(WorkTask.parent_id == due.row.id))
+    await _age(db, due.row, 40)
+    await _age(db, child, 40)
+    await db.execute(
+        update(User).where(User.id == due.row.principal_user_id).values(status="disabled")
+    )
+    await db.commit()
+    db.expire_all()
+    await due.forget()
+    asked: list[str] = []
+
+    class Counting(Model):
+        async def should_interject(
+            self, state: dict[str, Any], *, instruction: str = ""
+        ) -> Decision:
+            asked.append(instruction)
+            return await super().should_interject(state, instruction=instruction)
+
+    now = utcnow()
+    for i in range(10):
+        assert await patrol.tick(db, now + timedelta(seconds=30 * i), Counting(0.9)) == 0
+    assert asked.count(judging.SHADOW_INSTRUCTION) == 1
+    assert len(await due.signals("judge")) == 2
+    await patrol.tick(db, now + patrol.STEP, Counting(0.9))
+    assert asked.count(judging.SHADOW_INSTRUCTION) == 2
+    assert len(await due.signals("judge")) == 4
+
+
+async def test_what_people_wrote_is_neither_sent_nor_kept(due: World) -> None:
+    """人写的话只说有过、什么时候，原文不发给判断模型、也不留下来；引着他的话的系统经过一样。"""
+    db, row = due.db, due.row
+    child = await db.scalar(select(WorkTask).where(WorkTask.parent_id == row.id))
+    words = "示例口令-123"
+    said = [
+        service.human_event(db, child, due.alice, "comment", f"alice：先用 {words}"),
+        service.human_event(db, child, due.alice, "answer", f"alice回复：{words}"),
+        service.add_event(
+            db,
+            row,
+            kind="comment",
+            actor_type="system",
+            actor_id=None,
+            human_text=f"发起人改过原消息，以这版为准：{words}",
+            detail={"edited": "om_1"},
+        ),
+        service.add_event(
+            db,
+            child,
+            kind="github",
+            actor_type="system",
+            actor_id=None,
+            human_text=f"{words}（不是成员）在 PR 上留言",
+            detail={"outsider": True},
+        ),
+    ]
+    await db.flush()
+    for event in said:
+        event.created_at = utcnow() - timedelta(minutes=12)
+    db.add(
+        WorkTaskRun(
+            work_task_id=row.id,
+            bot_id=due.lead.id,
+            chat_task_id=due.turn.id,
+            session_key=due.turn.session_key,
+            trigger="patrol",
+            status="done",
+            started_at=utcnow() - timedelta(minutes=30),
+        )
+    )
+    model = Model(0.1, 0.1)
+    await db.commit()
+    await patrol.tick(db, utcnow(), model)
+    seen = model.seen["shadow"]
+    assert words not in json.dumps(seen, ensure_ascii=False)
+    assert [fact["what"] for fact in seen["new_facts"]][:3] == [
+        "发起人改了或撤回了原消息",
+        "有人答复了",
+        "有人补充了一句",
+    ]
+    [told] = seen["children"]
+    assert told["last_action"] == {"what": "有人答复了", "minutes_ago": 12}
+    for signal in await due.signals("judge"):
+        assert words not in json.dumps(signal.snapshot, ensure_ascii=False)
 
 
 async def test_a_failure_while_recording_does_not_change_the_decision(

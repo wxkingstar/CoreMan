@@ -8,6 +8,7 @@
 `work_task_nobody`；同一件事同一个原因 24 小时内只记一次。
 
 看得出来的才说没人管：私聊、群里的卡发出去满 7 天出站记录就清掉了，查不到不等于没发，这样的不算。
+平台自己做的（合并、发布、等节点恢复）也有个很宽的上限，超过了算没人管。
 """
 
 from __future__ import annotations
@@ -38,7 +39,16 @@ from coreman.core.db.models import (
 )
 from coreman.core.feishu_docs.confirm import KIND as GROUP_WRITE_KIND
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import cards, expiry, flow, github_hooks, progress, service, signals
+from coreman.core.work_tasks import (
+    cards,
+    expiry,
+    flow,
+    github_hooks,
+    progress,
+    service,
+    signals,
+    wakeups,
+)
 from coreman.core.work_tasks import waits as waits_mod
 from coreman.core.work_tasks.service import KEPT, clip
 
@@ -56,6 +66,9 @@ QUEUED_MAX = timedelta(minutes=30)
 WRITING = timedelta(hours=1)
 # 发出去的卡，出站记录留 7 天：再早的查不到，不算没发。
 CARD_KEPT = timedelta(days=6)
+# 平台自己有时限的（合并最多重试一天、等节点最多 6 小时），远远超过了还停着，就是平台没管到。
+SHIP_MAX = timedelta(days=3)
+NODE_MAX = timedelta(days=1)
 
 REASONS = {
     "nobody": "没有在跑，也没在等任何事",
@@ -69,9 +82,11 @@ REASONS = {
     "grant_gone": "飞书授权卡已经不能点了",
     "ci_overdue": "等 CI 超过了时限",
     "retry_overdue": "过了说好自动接着做的时间",
+    "node_overdue": "等运行节点恢复等了一天以上",
+    "ship_overdue": "平台合并、发布做了三天还没结果",
     "approval_overdue": "过了说好复查审批的时间",
     "wake_overdue": "过了约好的叫醒时间",
-    "children_done": "等的子任务都有结果了，没有交回",
+    "children_done": "等的子任务都有结果或停下了，没人接着安排",
     "children_stuck": "等的子任务都没人管",
 }
 
@@ -171,6 +186,14 @@ async def find(session: AsyncSession, now: datetime) -> list[Left]:
     return out
 
 
+def _on_a_person(row: WorkTask) -> bool:
+    """停下等人的一件，人手里有能办的：答了卡、点了确认、填了表单，它还会接着有结果。"""
+    waiting = row.waiting_on or {}
+    return bool((row.ask or {}).get("to_user_id")) or any(
+        waiting.get(key) for key in ("write_card", "credential", "auto")
+    )
+
+
 class _Look:
     """看一遍要用的：开着的任务、它们的上级，和各自的那几轮。"""
 
@@ -181,17 +204,28 @@ class _Look:
         for row in rows:
             if row.parent_id is not None:
                 self.under.setdefault(row.parent_id, []).append(row)
+        # 任务 → 自动记在它下面、还开着的求助（见 ledger）：不单独看，原处在跟。
+        self.helping: dict[int, set[str]] = {}
         # 任务 → 它跑过的几轮（tasks.id），最新的在最后。
         self.turns: dict[int, list[int]] = {}
         self.open: dict[int, list[Any]] = {}
         self.background: set[tuple[uuid.UUID, str]] = set()
         self.known: dict[int, str] = {}
+        self.cards: dict[int, list[str]] | None = None
 
     async def load(self) -> None:
         roots = {row.root_id for row in self.rows.values() if row.root_id} - set(self.rows)
         self.roots = dict(self.rows)
         for root in await self.session.scalars(select(WorkTask).where(WorkTask.id.in_(roots))):
             self.roots[root.id] = root
+        for parent_id, code in await self.session.execute(
+            select(WorkTask.parent_id, WorkTask.code).where(
+                WorkTask.parent_id.in_(self.rows),
+                WorkTask.origin_ref.is_not(None),
+                WorkTask.status.in_(WORK_TASK_OPEN),
+            )
+        ):
+            self.helping.setdefault(parent_id, set()).add(code)
         for row_id, turn_id in await self.session.execute(
             select(WorkTaskRun.work_task_id, WorkTaskRun.chat_task_id)
             .where(WorkTaskRun.work_task_id.in_(self.rows))
@@ -266,8 +300,13 @@ class _Look:
     def _shipping(self, row: WorkTask) -> bool:
         """平台正在合并、发布它，或它下面的一件：有了结果平台交回。"""
         if progress.shipping(row):
-            return True
+            return not self._ship_late(row)
         return any(self._shipping(child) for child in self.under.get(row.id, []))
+
+    def _ship_late(self, row: WorkTask) -> str:
+        if progress._on_him(row):
+            return ""  # 停下等他填令牌、到发布服务那边确认
+        return self._late((row.waiting_on or {}).get("queued_at"), "ship_overdue", SHIP_MAX)
 
     def _turn(self, turn: Any) -> str:
         if turn.status == "queued":
@@ -293,7 +332,12 @@ class _Look:
             found.append(await self._person(row, root, waiting))
         if kind == "retry":
             # 等节点的没有定时间：恢复了、换了节点就接着做，一直没恢复的平台会停下来找人。
-            found.append(self._late(waiting.get("resume_at"), "retry_overdue"))
+            if wakeups.waiting_node(row):
+                found.append(self._late(waiting.get("at"), "node_overdue", NODE_MAX))
+            else:
+                found.append(self._late(waiting.get("resume_at"), "retry_overdue"))
+        elif kind == "ship":
+            found.append(self._ship_late(row))
         elif kind == service.APPROVAL:
             at = (waiting.get(service.APPROVAL) or {}).get("next_at")
             found.append(self._late(at, "approval_overdue"))
@@ -319,18 +363,20 @@ class _Look:
             pending = [
                 child
                 for child in self.under.get(row.id, [])
-                if child.code in codes and not flow.settled(child)
+                if child.code in codes and (not flow.settled(child) or _on_a_person(child))
             ]
-            if not pending:
+            if self.helping.get(row.id, set()) & set(codes):
+                found.append("")
+            elif not pending:
                 found.append("children_done")
             else:
                 stuck = [bool(await self.at(child)) for child in pending]
                 found.append("children_stuck" if all(stuck) else "")
         return found
 
-    def _late(self, raw: Any, reason: str) -> str:
+    def _late(self, raw: Any, reason: str, after: timedelta = GRACE) -> str:
         at = parse_time(raw)
-        return reason if at is not None and self.now - at > GRACE else ""
+        return reason if at is not None and self.now - at > after else ""
 
     # ---- 人手里 ----
 
@@ -349,27 +395,37 @@ class _Look:
                 OutboxItem.status.in_(("pending", "sending", "sent")),
             )
         )
-        if sent is not None or f"ask:{ask.get('id')}" in await self._drawn(root):
+        if sent is not None or f"ask:{ask.get('id')}" in (await self._drawn(root) or []):
             return ""
         return "no_card"
 
-    async def _drawn(self, root: WorkTask) -> list[str]:
-        """群里那张进展卡上现在画着哪些要人处理的（见 progress.render）。"""
-        key = progress._key(root)
-        attn = await self.session.scalar(
-            select(OutboxItem.payload["_progress"]["attn"])
+    async def _drawn(self, root: WorkTask) -> list[str] | None:
+        """群里那张进展卡上现在画着哪些要人处理的（见 progress.render）；查不到卡返回空值。"""
+        if self.cards is None:
+            self.cards = await self._progress_cards()
+        return self.cards.get(root.id)
+
+    async def _progress_cards(self) -> dict[int, list[str]]:
+        """各件事最新的进展卡。按前缀找键用不上索引，要扫一遍出站表：一次取齐，先只看键，
+        挑出最新的几张再读卡片内容。"""
+        root_id = func.split_part(OutboxItem.dedupe_key, ":", 2)
+        latest = (
+            select(func.max(OutboxItem.id))
             .where(
-                or_(
-                    OutboxItem.dedupe_key == key,
-                    OutboxItem.dedupe_key.startswith(f"{key}:", autoescape=True),
-                ),
+                # 更新、重发的后面还有一段；换下来只剩一句话的（stub）不算。
+                OutboxItem.dedupe_key.like("work-task:%:progress%"),
+                OutboxItem.dedupe_key.not_like("%:stub:%"),
                 OutboxItem.status.in_(("pending", "sending", "sent")),
-                OutboxItem.payload.has_key("_progress"),
+                root_id.in_([str(root) for root in self.roots]),
             )
-            .order_by(OutboxItem.id.desc())
-            .limit(1)
+            .group_by(root_id)
         )
-        return list(attn or [])
+        rows = await self.session.execute(
+            select(root_id, OutboxItem.payload["_progress"]["attn"]).where(
+                OutboxItem.id.in_(latest)
+            )
+        )
+        return {int(root): list(attn) for root, attn in rows if attn is not None}
 
     async def _person(self, row: WorkTask, root: WorkTask, waiting: dict[str, Any]) -> str:
         """停下等人、没有要他答的问题：等他点确认卡、填表单、在对话里回一句。"""
@@ -382,11 +438,13 @@ class _Look:
             return "" if await self._filling(turns) else "credential_gone"
         if row.assignee_bot_id is None or service.bot_subtask(row):
             return ""  # 人自己的事；或员工拆出来的，停下就是有了结果，由上级接着安排
+        if progress.group_root(row):
+            # 什么时候停下的没有记：查不到进展卡，可能是发得早、出站记录清掉了，不算没发。
+            drawn = await self._drawn(root)
+            said = f"wait:{clip(str(waiting.get('human_text') or '等你处理'), progress.LINE_MAX)}"
+            return "" if drawn is None or said in drawn else "no_card"
         if self.now - row.updated_at > CARD_KEPT:
             return ""
-        if progress.group_root(row):
-            said = f"wait:{clip(str(waiting.get('human_text') or '等你处理'), progress.LINE_MAX)}"
-            return "" if said in await self._drawn(root) else "no_card"
         # 不在群里的：那一轮的回复发到了他的对话里，他看得到；不出声的一轮谁都没告诉。
         silent = await self.session.scalar(
             select(Task.payload["work_silent"].astext).where(Task.id == (turns or [0])[-1])

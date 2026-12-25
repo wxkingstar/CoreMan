@@ -174,7 +174,7 @@ COLUMN_REFERENCES = {
     "coreman/core/work_tasks/judging.py": 2,
     # 没人管的事：进展卡上画着哪些要人处理的，和那一轮出不出声；
     # 都是任务平台写的明文键，不属于个人助理
-    "coreman/core/work_tasks/nobody.py": 3,
+    "coreman/core/work_tasks/nobody.py": 2,
     # 本人点击的文件确认卡，只用明文记账键 _feishu_message_id 匹配送达记录。
     "coreman/runtime/worker/browser_file_cards.py": 1,
     # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录

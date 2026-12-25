@@ -24,6 +24,7 @@ from coreman.core.work_tasks import (
     execute,
     progress,
     results,
+    signals,
     stand_in,
     turns,
     waits,
@@ -482,6 +483,7 @@ async def _hand_back(
         note += "\n\n" + await _held_note(session, held)
     as_user, instead = await _as_answerer(session, parent, bot, children)
     awaited = awaits_children(parent) and head != UNWAITED[0]
+    due_back = await signals.due_back(session, parent, children)
     try:
         async with session.begin_nested():
             _handed(parent, [str(c.code) for c in children])
@@ -493,6 +495,7 @@ async def _hand_back(
                 triggered_by={"children": [c.code for c in children]},
                 note=note + instead,
                 as_user=as_user,
+                happened_at=due_back,
                 # 从群里发起的事：接着做的这一轮不往群里发消息，群里看那张进展卡（见 progress）。
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=not awaited,

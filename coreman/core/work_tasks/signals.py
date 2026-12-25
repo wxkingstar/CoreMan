@@ -105,7 +105,8 @@ async def woke(
     async with _aside(session, "wake"):
         at = now()
         if happened_at is None and trigger == "resume":
-            happened_at = await _children_done(session, triggered_by.get("children") or [])
+            ended = await _ended(session, triggered_by.get("children") or [])
+            happened_at = min(ended.values(), default=None)
         await session.execute(
             insert(WorkTaskSignal).values(
                 work_task_id=row.id,
@@ -123,14 +124,36 @@ async def woke(
 # ---- 事情是什么时候发生的 ----------------------------------------------------------------------
 
 
-async def _children_done(session: AsyncSession, codes: list[str]) -> datetime | None:
-    """交回的这几件子任务里，最后一件有结果的时刻。"""
-    at: datetime | None = await session.scalar(
-        select(func.max(WorkTaskEvent.created_at))
+async def _ended(session: AsyncSession, codes: list[str]) -> dict[str, datetime]:
+    """这几件子任务各是什么时候有结果的。"""
+    rows = await session.execute(
+        select(WorkTask.code, func.max(WorkTaskEvent.created_at))
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(WorkTask.code.in_(codes), WorkTaskEvent.kind.not_in(results._CHATTER))
+        .group_by(WorkTask.code)
     )
-    return at
+    return {code: at for code, at in rows}
+
+
+async def due_back(
+    session: AsyncSession, parent: WorkTask, children: list[WorkTask]
+) -> datetime | None:
+    """这几件一起交回上级，是什么时候就该交的：有一件有结果就该交，取最早的一件；说好等齐的
+    （`wake_on=all`）几件都做完才该交，取最晚的一件，里面有没做成的从那一件算（见 flow._ready）。
+
+    要在改动上级在等的之前调用。算不出来返回空，不影响交回。
+    """
+    async with _aside(session, "wake"):
+        waiting = waits.current(parent)
+        together = (waiting.get("codes") or []) if waiting.get("wake_on") == "all" else []
+        ended = await _ended(session, [str(child.code) for child in children])
+        at_once = [
+            ended[child.code]
+            for child in children
+            if child.code in ended and (child.code not in together or child.status != "done")
+        ]
+        return min(at_once) if at_once else max(ended.values(), default=None)
+    return None
 
 
 async def ci_done(session: AsyncSession, waits_: Iterable[dict[str, Any]]) -> datetime | None:

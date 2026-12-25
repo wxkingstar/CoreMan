@@ -4,7 +4,7 @@
 有没有新的事」。两边的回答记在同一件任务、同一个发生时刻下，攒够了再比（见 signal_report）。
 
 新问法的调用在原来的判断有了结论之后另起一个，不等它；巡检看完这一遍再收，出错、超时都不影响巡检。
-没配判断模型时不问，只记一条「没配」。
+没配判断模型时不问，只记一条「没配」。同一件事 10 分钟内只问一次、记一次。
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
     WorkTaskRun,
+    WorkTaskSignal,
 )
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.work_tasks import progress, service, signals, view
@@ -121,8 +122,17 @@ class Round:
         tap: _Tap | None,
         needed: bool,
     ) -> None:
-        from coreman.core.work_tasks.patrol import JUDGE_THRESHOLD  # 它引用本模块
+        from coreman.core.work_tasks.patrol import JUDGE_THRESHOLD, STEP  # 它引用本模块
 
+        last = await session.scalar(
+            select(func.max(WorkTaskSignal.occurred_at)).where(
+                WorkTaskSignal.work_task_id == row.id, WorkTaskSignal.kind == "judge"
+            )
+        )
+        if last is not None and self._now - last < STEP:
+            # 正常最少隔这么久才复盘一次：刚问过又来，是没叫起来（代表人停用这些），巡检每一遍
+            # 都会重来。不跟着反复问、反复记。
+            return
         base = {
             "work_task_id": row.id,
             "kind": "judge",
@@ -170,6 +180,18 @@ class Round:
 
 
 # ---- 新问法看到的事实 --------------------------------------------------------------------------
+
+
+# 人写的话不发给判断模型、也不留下来：只说有过这么一回事。
+_BY_PEOPLE = {"comment": "有人补充了一句", "answer": "有人答复了"}
+
+
+def _what(kind: str, actor_type: str, text: str, detail: dict[str, Any] | None) -> str:
+    if actor_type == "human":
+        return _BY_PEOPLE.get(kind, "有人处理了一下")
+    if any(key in (detail or {}) for key in ("edited", "recalled")):
+        return "发起人改了或撤回了原消息"  # 系统记的，但引着他的原话（见 sources）
+    return text
 
 
 def _minutes(now: datetime, at: datetime | None) -> int | None:
@@ -233,10 +255,12 @@ async def _children(
             turn["queued"] = True
         else:
             turn |= {"running": True, "since": started, "plan": plan, "activity": activity or {}}
+    from coreman.core.work_tasks.patrol import _OURS  # 它引用本模块
+
     latest: dict[int, WorkTaskEvent] = {}
     for event in await session.scalars(
         select(WorkTaskEvent)
-        .where(WorkTaskEvent.work_task_id.in_([child.id for child in children]))
+        .where(WorkTaskEvent.work_task_id.in_([child.id for child in children]), _OURS)
         .distinct(WorkTaskEvent.work_task_id)
         .order_by(WorkTaskEvent.work_task_id, WorkTaskEvent.id.desc())
     ):
@@ -267,7 +291,9 @@ def _child(
         what = str(activity.get("label") or "")
     else:
         acted = event.created_at if event is not None else None
-        what = event.human_text if event is not None else ""
+        what = ""
+        if event is not None:
+            what = _what(event.kind, event.actor_type, event.human_text, event.agent_detail)
     until = liveness.parse_time(activity.get("until") or waiting.get("resume_at"))
     plan = turn.get("plan") or []
     return {
@@ -300,7 +326,12 @@ async def _facts(
 
     rows = await session.execute(
         select(
-            WorkTask.code, WorkTaskEvent.kind, WorkTaskEvent.human_text, WorkTaskEvent.created_at
+            WorkTask.code,
+            WorkTaskEvent.kind,
+            WorkTaskEvent.actor_type,
+            WorkTaskEvent.human_text,
+            WorkTaskEvent.agent_detail,
+            WorkTaskEvent.created_at,
         )
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
@@ -314,6 +345,11 @@ async def _facts(
         .limit(FACTS_MAX)
     )
     return [
-        {"task": code, "kind": kind, "what": clip(text, 120), "minutes_ago": _minutes(now, at)}
-        for code, kind, text, at in rows
+        {
+            "task": code,
+            "kind": kind,
+            "what": clip(_what(kind, actor_type, text, detail), 120),
+            "minutes_ago": _minutes(now, at),
+        }
+        for code, kind, actor_type, text, detail, at in rows
     ]
