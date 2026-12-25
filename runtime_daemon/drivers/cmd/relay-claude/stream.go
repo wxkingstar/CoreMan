@@ -201,6 +201,9 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, args []string,
 // running hands the process to the live registry (see live.go).
 func handleStreamResponseLive(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string, live *liveStart) {
 	lines, ready, handle := startClaudeStreamOpts(args, prompt, workingDir, envVars, live != nil)
+	if live != nil {
+		defer registerSteer(sessionID, handle)()
+	}
 
 	flusher, heartbeatTicker, ok := sseHandshake(w, ready, handle, lines)
 	if !ok {
@@ -220,7 +223,8 @@ func handleStreamResponseLive(w http.ResponseWriter, r *http.Request, args []str
 
 	var frames *taskFrames
 	if live != nil {
-		frames = newTaskFrames(handle.current().tasks)
+		t.proc = handle.current()
+		frames = newTaskFrames(t.proc.tasks)
 		defer frames.stop()
 	}
 
@@ -254,10 +258,15 @@ processLines:
 		}
 
 		if live != nil {
-			if typ, _ := lineHead(line); typ == "result" && handle.current().takeResult() {
+			var d resultDecision
+			if typ, _ := lineHead(line); typ == "result" {
+				d = t.proc.takeResult()
+			}
+			t.more = d.more
+			if d.open && !d.more {
 				// The turn is over but background tasks still run: answer now
 				// and leave the process to the session's background phase.
-				p := handle.current()
+				p := t.proc
 				tasks, _ := p.tasks.snapshot()
 				w.Write(runtimeFrame("background", map[string]any{"tasks": tasksOrEmpty(tasks), "deadline": live.deadline}))
 				flusher.Flush()

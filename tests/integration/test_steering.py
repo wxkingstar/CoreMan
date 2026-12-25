@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import tasks
+from coreman.core.chat import steering as core_steering
 from coreman.core.db.models import Bot, ChatLog, OutboxItem, RuntimeNode, Task
 from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.chat import steering
@@ -211,3 +212,15 @@ async def test_a_platform_turn_takes_no_follow_up(db_session: AsyncSession) -> N
     row.payload = {**row.payload, "work_task_id": "w-1"}
     await db_session.commit()
     assert "steer" not in (await _say(db_session, bot, "只看本月的")).payload
+
+
+async def test_a_claude_turn_takes_it_on_feishu_only(db_session: AsyncSession) -> None:
+    """Claude 只有能进后台阶段的一轮收得下插话，企微没有这种一轮：照旧发选择卡。"""
+    bot, relay, _c = await seed_bot(db_session)
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    node.capabilities = {**node.capabilities, "claude": {"turn_steer_v1": True}}
+    await db_session.commit()
+    assert bot.platform == "wecom" and not await core_steering.supported(db_session, bot, relay)
+    bot.platform = "feishu"
+    assert await core_steering.supported(db_session, bot, relay)

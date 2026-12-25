@@ -31,14 +31,29 @@ type claudeProc struct {
 	stdinClosed bool
 	// closing makes the next result close stdin whatever runs (interrupt).
 	closing bool
-	// decisions holds, per result line not yet taken by the consumer,
-	// whether stdin stayed open after it (the process went on living).
-	decisions []bool
+	// decisions holds one entry per result line not yet taken by the
+	// consumer.
+	decisions []resultDecision
+	// turnOpen: a chat is being answered, so the turn takes more messages.
+	turnOpen bool
+	// sent lists the messages written after the first one (see steer.go).
+	sent []*sentMessage
 	// exitedOpen: the process exited while stdin was still open (a crash,
 	// not the end we asked for).
 	exitedOpen bool
 	exitErr    error
 	exited     chan struct{}
+}
+
+// resultDecision is what one result line means for the process.
+type resultDecision struct {
+	// open: stdin stayed open after it (the process went on living).
+	open bool
+	// more: messages were still unread, so the CLI goes on with a turn that
+	// answers them and the chat is not over.
+	more bool
+	// unjoined: among them is the message of the chat that joined the process.
+	unjoined bool
 }
 
 var errStdinClosed = errors.New("claude stdin is closed")
@@ -84,6 +99,7 @@ func (p *claudeProc) interrupt() error {
 	p.mu.Lock()
 	p.closing = true
 	p.mu.Unlock()
+	p.withdraw()
 	return p.control(map[string]any{"subtype": "interrupt"})
 }
 
@@ -128,6 +144,8 @@ func (p *claudeProc) observe(line string) bool {
 			RequestID string `json:"request_id"`
 			Error     string `json:"error"`
 		} `json:"response"`
+		UUID      string `json:"uuid"`
+		IsReplay  bool   `json:"isReplay"`
 		RequestID string `json:"request_id"`
 		Request   struct {
 			Subtype string `json:"subtype"`
@@ -157,12 +175,30 @@ func (p *claudeProc) observe(line string) bool {
 		if isTaskEventSubtype(head.Subtype) {
 			p.tasks.observe([]byte(line))
 		}
+	case "user":
+		if head.IsReplay {
+			p.mu.Lock()
+			p.markReadLocked(head.UUID)
+			p.mu.Unlock()
+		}
 	case "result":
 		p.mu.Lock()
-		if !p.stdinClosed && (p.closing || len(p.tasks.running()) == 0) {
-			p.closeStdinLocked()
+		d := resultDecision{}
+		if !p.stdinClosed && !p.closing {
+			unread := p.unreadLocked()
+			d.more = len(unread) > 0
+			for _, m := range unread {
+				d.unjoined = d.unjoined || m.steerID == ""
+			}
 		}
-		p.decisions = append(p.decisions, !p.stdinClosed)
+		if !d.more {
+			p.turnOpen = false
+			if !p.stdinClosed && (p.closing || len(p.tasks.running()) == 0) {
+				p.closeStdinLocked()
+			}
+		}
+		d.open = !p.stdinClosed
+		p.decisions = append(p.decisions, d)
 		p.mu.Unlock()
 	}
 	return true
@@ -180,15 +216,16 @@ func controlRefusal(requestID, subtype string) []byte {
 }
 
 // takeResult returns, for the next result line the consumer reached, whether
-// the process stays alive after it (background phase).
-func (p *claudeProc) takeResult() bool {
+// the process stays alive after it (background phase) and whether the chat
+// goes on.
+func (p *claudeProc) takeResult() resultDecision {
 	if p == nil || p.stdin == nil {
-		return false
+		return resultDecision{}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.decisions) == 0 {
-		return !p.stdinClosed
+		return resultDecision{open: !p.stdinClosed}
 	}
 	d := p.decisions[0]
 	p.decisions = p.decisions[1:]

@@ -7,7 +7,7 @@ import re
 from . import live
 
 PATH = ("POST", "/steer")
-PROVIDERS = frozenset({"codex"})
+PROVIDERS = frozenset({"claude", "codex"})
 STEER_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 MAX_TEXT_CHARS = 100_000
 # 驱动等 CLI 答复最多 10 秒。

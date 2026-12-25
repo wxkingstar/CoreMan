@@ -264,6 +264,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"wecom_personal_tools_v1": true,
 			// Session history omits env vars, so the session owner may view it.
 			"owner_session_view_v1": true,
+			// POST /steer adds a message to the session's running turn.
+			"turn_steer_v1": true,
 			// The business system catalog MCP (coreman_systems) can be mounted.
 			"systems_catalog_v1": true,
 			// Business systems served as MCP servers (system_<key>) can be mounted.
@@ -356,6 +358,7 @@ func main() {
 	mux.HandleFunc("/live/stop_task", liveStopTaskHandler)
 	mux.HandleFunc("/live/close", liveCloseHandler)
 	mux.HandleFunc("/live/list", liveListHandler)
+	mux.HandleFunc("/steer", steerHandler)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")

@@ -110,6 +110,7 @@ DRIVER_CAPABILITIES = {
         "system_mcp_v1",
         "session_fork_v1",
         "tool_trace_v1",
+        "turn_steer_v1",
     ),
     "codex": (
         "feishu_personal_tools_v1",

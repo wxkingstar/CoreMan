@@ -52,8 +52,13 @@ def joinable(task: Task) -> bool:
 
 
 async def supported(session: AsyncSession, bot: Bot, relay: RelayServer | None) -> bool:
-    """这位员工此刻的节点能不能中途插话。个人助理的一轮另起沙箱跑，不支持。"""
+    """这位员工此刻的节点能不能中途插话。个人助理的一轮另起沙箱跑，不支持。
+
+    Claude 只有能进后台阶段的一轮收得下（进程的输入一直开着），那只在飞书上有。
+    """
     if relay is None or relay.runtime_node_id is None or is_assistant(bot):
+        return False
+    if relay.model_provider == "claude" and bot.platform != "feishu":
         return False
     node = await session.get(RuntimeNode, relay.runtime_node_id)
     capability = ((node.capabilities if node else None) or {}).get(relay.model_provider) or {}

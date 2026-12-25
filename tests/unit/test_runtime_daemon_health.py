@@ -285,7 +285,7 @@ def test_both_drivers_declare_additive_personal_tools():
     for provider in module.PROVIDERS:
         assert "session_fork_v1" in module.DRIVER_CAPABILITIES[provider]
         steers = "turn_steer_v1" in module.DRIVER_CAPABILITIES[provider]
-        assert steers is (provider == "codex")
+        assert steers is (provider in ("claude", "codex"))
 
 
 @pytest.mark.parametrize("advertised", [None, "true", True])
