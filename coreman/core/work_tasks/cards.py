@@ -56,7 +56,6 @@ from coreman.core.work_tasks.service import (
     NEEDS_TEXT,
     OTHER,
     OWNER_KINDS,
-    WATCH_AGAIN,
     bot_subtask,
     clip,
     name_of,
@@ -393,7 +392,7 @@ def ask_elements(
     elif ask.get("release"):
         elements += release_elements(ask["release"])
     if seen := watch_lines(ask):
-        # 上线后盯什么、盯下来怎样，都是员工写的字。
+        # 上线后盯什么，是员工写的字。
         said = "\n".join(f"**{one['label']}**：{_plain(one['text'])}" for one in seen)
         elements.append({"tag": "markdown", "content": said})
     if ask.get("follow"):
@@ -461,8 +460,6 @@ def ask_elements(
             choices.append(submit(OTHER, "提问", False))
     if ask.get("acceptance") is not None:
         hint = "哪里不对"
-    if ask.get("watched"):
-        hint = f"哪里有问题，或{WATCH_AGAIN}要看什么"
     if ask.get("kind") in OWNER_KINDS:
         hint = f"选「{reasons}」时写给对方的话" if texted else "说明（可选）"
     # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
@@ -477,9 +474,7 @@ def ask_elements(
         elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
         return elements
     if words and not doing:
-        label = {"其他": "提交", "有话要问": "提问", WATCH_AGAIN: WATCH_AGAIN}.get(
-            other_label(row, ask), "有问题"
-        )
+        label = {"其他": "提交", "有话要问": "提问"}.get(other_label(row, ask), "有问题")
         body.append(_side_by_side([entry, submit(OTHER, label, False)], weights=[3, 1]))
     elif ask.get("kind") in OWNER_KINDS:
         body.insert(0, entry)

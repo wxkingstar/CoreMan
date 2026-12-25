@@ -359,8 +359,10 @@ DESCRIPTIONS = {
         "（不能是写这个 PR 的）去测试环境复测；它提交通过后平台自动接着上线，不用再问人。"
         "watch 可选（你牵头的开发类任务）：要做线上验收的仓库上线后，派 AI 员工去盯正式环境时填，"
         "写 look 看什么日志数据、before 上线前的数值、normal 正常范围、visits 要看到多少次真实访问"
-        "（按平时的访问量定）、rollback 什么情况退回；发布卡上写过的不用重写（写 {}）。"
-        "它看够了平台请需求负责人确认收尾，结果交回你；中间约时间再看的不占名额。"
+        "（按平时的访问量定）、per_day 平时每天多少次真实访问、rollback 什么情况退回；"
+        "发布卡上写过的不用重写（写 {}）。"
+        "它看够了结论交回你，由你收尾，不用请需求负责人确认；"
+        "什么时候再看由平台按访问量定，中间不占名额。"
         "派给同事的 brief 整段显示在他的卡上：开头就写要他做什么，链接写全。"
         f"步骤多、要分几段做时填 phase（≤{PHASE_MAX} 字，如「退货联调」），"
         "同一阶段的步骤在任务页上排在一起。"
@@ -411,9 +413,9 @@ DESCRIPTIONS = {
         "线上验收提交结论：verdict 写 ok（正常）、abnormal（有异常）或 short（没看够、没查全）；"
         f"expected 预期 ≤{watch.FIELD_MAX} 字，actual 实际看到多少次访问、什么数值"
         f" ≤{watch.ACTUAL_MAX} 字，unchecked 没查到什么（short 必填）。只写真的查到的。"
-        "提交后用 submit_result 交付：ok、short 平台发收尾确认卡给需求负责人，"
-        "abnormal 直接交回牵头的调度员处理。还没看够、也没到最长时间的先不交，"
-        "用 wait_for 写 wake_at 约下次再看。"
+        "提交后用 submit_result 交付，结论交回牵头的调度员，由它收尾或处理。"
+        "还没看够、也没到最长时间的先不交，"
+        "用 wait_for 写 seen，平台按访问量定什么时候再看。"
     ),
     "ask_human": (
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
@@ -492,7 +494,7 @@ DESCRIPTIONS = {
         "涉及钱、表结构改动这些要他看着卡点的照常发卡。"
         "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         "点了同意会发到正式环境、仓库又要做线上验收的（平台会告诉你），带 watch 写明上线后盯什么"
-        "（look、before、normal、visits、rollback）；只影响后台的写 skip=backstage，"
+        "（look、before、normal、visits、per_day、rollback）；只影响后台的写 skip=backstage，"
         "开关关着、站点没开放的写 skip=no_traffic，都要写 reason。会显示在卡上。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，"
@@ -994,6 +996,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "properties": {
             "wake_on": {"type": "string", "enum": ["all", "any"]},
             "wake_at": _STR,
+            "seen": {
+                "type": "integer",
+                "description": "只在做线上验收、还没看够时写：上线到现在看到多少次真实访问",
+            },
             "drop_ci": {"type": "boolean"},
             "drop_card": {"type": "boolean"},
             "events": {
@@ -1284,8 +1290,7 @@ async def _check_room(
         if child.assignee_bot_id
         # 停在等人批准、处理的员工没在干活。
         and not (child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human")
-        # 交了结论等人确认的、约好时间再看线上的也没在干活。
-        and child.status != "review"
+        # 约好时间再看线上的也没在干活。
         and not watch.waiting(child)
     ]
     if len(working) >= MAX_OPEN_CHILDREN:
@@ -2442,9 +2447,12 @@ async def submit_result(
         )
     if not missing and watch.owes_verdict(row):
         raise Invalid(
-            "这是线上验收：先用 submit_watch 提交结论，再交付；还没看够的用 wait_for 写 wake_at "
-            "约下次再看，查不了的用 report_stuck 说明缺什么"
+            "这是线上验收：先用 submit_watch 提交结论，再交付；还没看够的用 wait_for 写 seen，"
+            "平台定什么时候再看，查不了的用 report_stuck 说明缺什么"
         )
+    if not missing and watch.of(row):
+        # 结论照提交的原样交回牵头的，由它定能不能收尾。
+        output = f"{watch.told(row)}\n\n{output}"
     if not batch and not missing:
         # 按批交付的带到下一批去，缺东西停下的还没交付：都先不收。
         await trial_env.close_unanswered(session, row, me, base_url)
@@ -2588,7 +2596,7 @@ async def _wait_for(
     from coreman.core.work_tasks import flow
 
     pending = [c for c in children if not flow.settled(c)]
-    wake_at = _wake_at(row, (args or {}).get("wake_at"))
+    wake_at = _next_look(row, args or {}) or _wake_at(row, (args or {}).get("wake_at"))
     queued = row.status == "waiting" and (row.waiting_on or {}).get("kind") == "queue"
     wake_on = (args or {}).get("wake_on")
     if wake_on not in (None, "all", "any"):
@@ -2671,11 +2679,25 @@ async def _not_handed_back(
     return [c for c in codes if c not in still]
 
 
+def _next_look(row: WorkTask, args: dict[str, Any]) -> datetime | None:
+    """线上验收还没看够：什么时候再看由平台按访问量定。"""
+    if not watch.of(row):
+        if args.get("seen") is not None:
+            raise Invalid("seen 只在做线上验收时写")
+        return None
+    if args.get("seen") is None and args.get("wake_at") in (None, ""):
+        return None
+    try:
+        return watch.next_look(row, args.get("seen"))
+    except watch.Refused as exc:
+        raise Invalid(str(exc)) from None
+
+
 def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
     """到点叫醒：只给牵头的事（平台巡检到点叫醒它），要带时区、在将来、不超过 7 天。"""
     if raw in (None, ""):
         return None
-    if not watch.of(row) and (not is_lead(row) or row.parent_id is not None):
+    if not is_lead(row) or row.parent_id is not None:
         raise Invalid("wake_at 只能用在你牵头的事上")
     try:
         at = datetime.fromisoformat(str(raw))
@@ -2688,10 +2710,6 @@ def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
         raise Invalid("wake_at 要在将来")
     if at - now > WAKE_MAX:
         raise Invalid("wake_at 最多 7 天以后")
-    if watch.of(row) and at > (last := watch.deadline(row)):
-        if last <= now:
-            raise Invalid("这次线上验收到最长时间了：用 submit_watch 交结论，还不够的写 short")
-        raise Invalid(f"线上验收最晚看到 {last.isoformat(timespec='minutes')}：wake_at 写到那之前")
     return at.astimezone(UTC)
 
 

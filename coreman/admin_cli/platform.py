@@ -2067,7 +2067,7 @@ def register_repo_gates(sub: Any) -> None:
         "--watch-live",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="上线后要不要做线上验收：盯正式环境的日志和数据，再请需求负责人确认收尾。"
+        help="上线后要不要做线上验收：盯正式环境的日志和数据，看够了调度员再收尾。"
         "面向外部用户、有真实流量的仓库打开；不写保持原来登记的",
     )
     leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
