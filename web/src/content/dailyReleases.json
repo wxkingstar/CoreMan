@@ -1,5 +1,227 @@
 [
   {
+    "date": "2026-12-25",
+    "title": "点一次同意 AI 就接着做到上线，合并上线只认放行人的卡，停下来一定有人知道 等 27 项更新",
+    "items": [
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "清理代码、测试与文档中的公司和个人相关信息",
+        "prs": [
+          798
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "同一个冲突只提醒一次，默认分支再往前走不重复叫醒调度员",
+        "prs": [
+          860
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "暂停期间的 GitHub 动静只记不叫，攒到继续的那一轮一起交",
+        "prs": [
+          861
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "tasks",
+        "text": "任务推进不再出现空档：事件更快、等待不丢、断了自动重来",
+        "prs": [
+          862
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "点一次同意 AI 就接着做到上线，合并上线只认放行人的卡，停下来一定有人知道",
+        "prs": [
+          863
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "文件存放规则说明 tmp/ 是旧位置，任务结束前存好要留的文件",
+        "prs": [
+          864
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "导入席位密钥时带上 active 字段",
+        "prs": [
+          865
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "上线后，已经开着的会话也用新规则、新工具说明",
+        "prs": [
+          866
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "任务有动静马上推进，凑在一起只叫一轮；同意合并后改口的不再照旧合并",
+        "prs": [
+          867
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "平台令牌没有权限看的检查，写明没核对",
+        "prs": [
+          868
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "合并卡、发布卡也写出员工写的说明",
+        "prs": [
+          870
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "不再提醒看不到 Actions 以外的检查",
+        "prs": [
+          871
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "做到一半时补的话直接送进正在跑的那一轮",
+        "prs": [
+          872
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "业务系统派来的 API 任务不按开发模式跑",
+        "prs": [
+          873
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "做完一轮保留进程，接着说时更早回答",
+        "prs": [
+          874
+        ]
+      },
+      {
+        "type": "new",
+        "area": "feishu",
+        "text": "飞书上的 Claude 员工也支持中途插话",
+        "prs": [
+          875
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "牵头的调度员可以把补充转给正在做的子任务",
+        "prs": [
+          876
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "干活时补的话直接进正在跑的那一轮",
+        "prs": [
+          877
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "图片、文件、引用回复也能中途插话",
+        "prs": [
+          878
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "补的话还没读到可以马上停下改；问「到哪了」平台直接回进度",
+        "prs": [
+          879
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "干活时补的话直接进正在跑的那一轮",
+        "prs": [
+          880
+        ]
+      },
+      {
+        "type": "new",
+        "area": "assistant",
+        "text": "个人助理干活时补的话也直接进正在跑的那一轮",
+        "prs": [
+          881
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "心跳停了的节点不再把额度记到旧账号上",
+        "prs": [
+          882
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "console",
+        "text": "管理台页面禁止被内嵌",
+        "prs": [
+          883
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "拦截新写入的公司名和公司邮箱",
+        "prs": [
+          884
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "图片、文件和引用真的能中途插话；长命令期间进度不再停在半句",
+        "prs": [
+          885
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "停止 Claude 时把正在跑的命令一起停掉",
+        "prs": [
+          886
+        ]
+      }
+    ]
+  },
+  {
     "date": "2026-12-24",
     "title": "点一次同意，平台以他的身份合并并发布上线 等 22 项更新",
     "items": [
