@@ -39,6 +39,7 @@ from runtime_daemon import (
     live,
     pkill_guard,
     scratch,
+    steer,
     worktree,
 )
 from runtime_daemon import state_mirror as mirror_module
@@ -120,6 +121,7 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "turn_steer_v1",
     ),
     "opencode": (
         "feishu_personal_tools_v1",
@@ -1867,7 +1869,8 @@ class Daemon:
         )
         # 后台阶段会话只有 claude 驱动有。
         live_path = (method, path) in live.PATHS and provider == "claude"
-        if not (session_events or live_path) and (method, path) not in {
+        steer_path = (method, path) == steer.PATH and provider in steer.PROVIDERS
+        if not (session_events or live_path or steer_path) and (method, path) not in {
             ("GET", "/health"),
             ("GET", "/v1/models"),
             ("GET", "/v1/stats"),
@@ -1888,6 +1891,8 @@ class Daemon:
                 raise AssistantOnlyRefused(refused)
         if live_path:
             return live.validate(path, data)
+        if steer_path:
+            return steer.validate(data)
         if path == "/v1/chat/completions":
             if "assistant_extensions" in data and data.get("sandbox") is not True:
                 raise ValueError("受管助理必须在沙箱中运行")
@@ -1964,6 +1969,9 @@ class Daemon:
             if (command["method"], command["path"]) in live.PATHS:
                 # 后台阶段的观察与控制：不记在途对话（会话本身已按后台会话计数）。
                 await self.execute_live(command, data, frames)
+                return
+            if (command["method"], command["path"]) == steer.PATH:
+                await self.execute_steer(provider, data, frames)
                 return
             configured_dir = data.pop("configured_dir", "")
             # 会话状态镜像的要求只给守护进程看，不转给驱动。
@@ -2204,6 +2212,36 @@ class Daemon:
                 )
                 async for part in response.aiter_bytes():
                     await frames.add(part)
+        await frames.finish()
+
+    async def execute_steer(self, provider: str, data: dict, frames: FrameBatcher) -> None:
+        """给会话正在跑的那一轮补一句话。那一轮可能还在换代前的旧驱动上，按它登记的代次转发；
+        本机没有这个会话在跑的一轮就回 404，平台把这句话留给下一轮。"""
+        gen = next(
+            (
+                info["driver_gen"]
+                for info in list(self.task_info.values())
+                if info.get("provider") == provider
+                and info.get("session_id") == data["session_id"]
+                and "driver_gen" in info
+            ),
+            None,
+        )
+        if gen is None:
+            await frames.add(status_code=404, content_type="application/json")
+            await frames.finish()
+            return
+        async with httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(uds=str(self.socket_path(provider, gen))),
+            base_url="http://runtime",
+            timeout=steer.TIMEOUT,
+        ) as local:
+            response = await local.post(steer.PATH[1], json=data)
+        await frames.add(
+            response.content,
+            status_code=response.status_code,
+            content_type=response.headers.get("content-type", "application/json"),
+        )
         await frames.finish()
 
     async def driver_gen_for(self, provider: str, session_id: str) -> int:
@@ -2563,7 +2601,7 @@ class Daemon:
                     )
             return result
         for command in result["commands"]:
-            if (command.get("method"), command.get("path")) in live.PATHS:
+            if (command.get("method"), command.get("path")) in live.PATHS | {steer.PATH}:
                 self.live_calls.add(command["id"])
             self.tasks[command["id"]] = asyncio.create_task(self.execute(command))
         return result

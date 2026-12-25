@@ -261,12 +261,8 @@ func TestCompactionGetsTheTurnsSystemPrompt(t *testing.T) {
 		for name, used := range map[string][2]int{"before the turn": {400000, 80000}, "after the turn": {80000, 400000}} {
 			t.Run(fmt.Sprintf("stream=%v %s", stream, name), func(t *testing.T) {
 				withSessionState(t)
-				fakeCodex(t, `/bin/cat >/dev/null
-echo '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":'"$USED"'},"model_context_window":475000}}}' >> "$ROLLOUT"
-echo '{"type":"thread.started","thread_id":"t-prompt"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}'
-echo '{"type":"turn.completed"}'
-`)
+				fakeCodex(t, appServerStub(resumeAs("t-prompt"), `echo '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":'"$USED"'},"model_context_window":475000}}}' >> "$ROLLOUT"
+`+answerOn("t-prompt", "answer")))
 				t.Setenv("ROLLOUT", writeContextRollout(t, "t-prompt", used[0], 475000))
 				t.Setenv("USED", strconv.Itoa(used[1]))
 				var prompts []string

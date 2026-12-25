@@ -136,6 +136,8 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/chat/api.py": 1,  # session.scalar
     "coreman/runtime/worker/chat/feishu_quote.py": 2,  # session.scalar
     "coreman/runtime/worker/chat/queued_batch.py": 1,  # 显式还原
+    "coreman/core/chat/steering.py": 1,  # 显式还原；中途插话，个人助理不支持
+    "coreman/runtime/worker/chat/steering.py": 1,  # 同上
     "coreman/runtime/worker/chat/lead_in.py": 1,  # 显式还原；@ 之前刚发的附件消息
     "coreman/runtime/worker/chat/wecom_personal.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/choice_flow.py": 1,  # session.scalar
@@ -281,6 +283,9 @@ COLUMN_REFERENCES = {
     "coreman/runtime/worker/chat/feishu_quote.py": 4,  # 两处取值后 open_value，两处明文键过滤
     # 等确认的消息到期收卡：只取下划线开头的明文键（消息编号），按 card.task_id 的明文镜像筛
     "coreman/runtime/worker/chat/queued_batch.py": 2,
+    # 中途插话：明文键 platform_user_id
+    "coreman/core/chat/steering.py": 1,
+    "coreman/runtime/worker/chat/steering.py": 1,
     "coreman/runtime/worker/choice_flow.py": 1,  # card.task_id 的明文镜像
 }
 # 文件 → 提到内容列的裸 SQL 条数。

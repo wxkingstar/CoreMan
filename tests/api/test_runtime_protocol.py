@@ -363,6 +363,7 @@ async def test_heartbeat_preserves_personal_mode_capability_and_clears_on_omissi
         "resume_fallback_v1",
         "system_mcp_v1",
         "tool_trace_v1",
+        "turn_steer_v1",
     )
     for declared in (dict.fromkeys(flags, True), {}):
         response = await client.post(

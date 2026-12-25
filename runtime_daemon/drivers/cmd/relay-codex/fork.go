@@ -84,6 +84,7 @@ func forkInput(in codexInput) codexInput {
 		args[1] = "fork"
 	}
 	in.Args = args
+	in.App = nil
 	return in
 }
 

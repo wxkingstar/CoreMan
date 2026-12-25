@@ -11,7 +11,7 @@ import (
 )
 
 func TestCodexRequestLogsOmitMessagesByDefault(t *testing.T) {
-	fakeCodex(t, "/bin/cat >/dev/null\necho '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ANSWER-MARKER\"}}'\necho '{\"type\":\"turn.completed\"}'\n")
+	fakeCodex(t, appServerStub("", answerOn("fresh-thread", "ANSWER-MARKER")))
 	withSessionState(t)
 	t.Setenv("RELAY_DEBUG", "")
 	var buf bytes.Buffer
