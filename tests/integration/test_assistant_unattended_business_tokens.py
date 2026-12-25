@@ -25,6 +25,7 @@ from coreman.core.db.models import (
     RelayServer,
     RuntimeNode,
 )
+from coreman.core.work_tasks import tools as work_task_tools
 from coreman.runtime.worker.assistant_approvals import AssistantApprovalResultHandler
 from coreman.runtime.worker.assistant_cold_start import AssistantColdStartHandler
 from coreman.runtime.worker.chat import credentials
@@ -101,9 +102,12 @@ async def test_owner_turn_uses_only_platform_mounts(
     )
     env = (await sent(db_engine, task, ChatTaskHandler()))["env_vars"]
     # 所有者本人在场的私聊另挂任务工具（只有建任务的那两个，见 work_tasks/tools）。
-    assert tokens(env) == {"BOT_TOKEN_COREMAN_TASKS"}
+    assert tokens(env) == {system_access.token_env_var(work_task_tools.MOUNT_KEY)}
     assert live_mounts(env) == [
-        {"key": "coreman_tasks", "url": "http://localhost/api/runtime/work-tasks/mcp"},
+        {
+            "key": work_task_tools.MOUNT_KEY,
+            "url": "http://localhost/api/runtime/work-tasks/mcp",
+        },
     ]
     assert "SHOP_REGION" not in env
     assert await issues(db_session) == 0
