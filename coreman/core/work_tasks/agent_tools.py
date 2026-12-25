@@ -360,7 +360,7 @@ DESCRIPTIONS = {
         "watch 可选（你牵头的开发类任务）：要做线上验收的仓库上线后，派 AI 员工去盯正式环境时填，"
         "写 look 看什么日志数据、before 上线前的数值、normal 正常范围、visits 要看到多少次真实访问"
         "（按平时的访问量定）、rollback 什么情况退回；发布卡上写过的不用重写（写 {}）。"
-        "它看够了平台请需求负责人确认收尾，结果交回你；中间约时间再看的不占名额。"
+        "它看够了结论交回你，由你收尾，不用请需求负责人确认；中间约时间再看的不占名额。"
         "派给同事的 brief 整段显示在他的卡上：开头就写要他做什么，链接写全。"
         f"步骤多、要分几段做时填 phase（≤{PHASE_MAX} 字，如「退货联调」），"
         "同一阶段的步骤在任务页上排在一起。"
@@ -411,8 +411,8 @@ DESCRIPTIONS = {
         "线上验收提交结论：verdict 写 ok（正常）、abnormal（有异常）或 short（没看够、没查全）；"
         f"expected 预期 ≤{watch.FIELD_MAX} 字，actual 实际看到多少次访问、什么数值"
         f" ≤{watch.ACTUAL_MAX} 字，unchecked 没查到什么（short 必填）。只写真的查到的。"
-        "提交后用 submit_result 交付：ok、short 平台发收尾确认卡给需求负责人，"
-        "abnormal 直接交回牵头的调度员处理。还没看够、也没到最长时间的先不交，"
+        "提交后用 submit_result 交付，结论交回牵头的调度员，由它收尾或处理。"
+        "还没看够、也没到最长时间的先不交，"
         "用 wait_for 写 wake_at 约下次再看。"
     ),
     "ask_human": (
@@ -1284,8 +1284,7 @@ async def _check_room(
         if child.assignee_bot_id
         # 停在等人批准、处理的员工没在干活。
         and not (child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human")
-        # 交了结论等人确认的、约好时间再看线上的也没在干活。
-        and child.status != "review"
+        # 约好时间再看线上的也没在干活。
         and not watch.waiting(child)
     ]
     if len(working) >= MAX_OPEN_CHILDREN:
@@ -2445,6 +2444,9 @@ async def submit_result(
             "这是线上验收：先用 submit_watch 提交结论，再交付；还没看够的用 wait_for 写 wake_at "
             "约下次再看，查不了的用 report_stuck 说明缺什么"
         )
+    if not missing and watch.of(row):
+        # 结论照提交的原样交回牵头的，由它定能不能收尾。
+        output = f"{watch.told(row)}\n\n{output}"
     if not batch and not missing:
         # 按批交付的带到下一批去，缺东西停下的还没交付：都先不收。
         await trial_env.close_unanswered(session, row, me, base_url)

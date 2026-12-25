@@ -248,11 +248,8 @@ APPROVE_OPTIONS = [
     _DECLINE,
 ]
 REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label": "退回"}]
-# 线上验收（见 watch）记在任务 `delivery` 的这个键里；它的验收卡是收尾确认，「其他」是再盯一段。
+# 线上验收（见 watch）记在任务 `delivery` 的这个键里。
 WATCH = "watch"
-WATCH_OPTIONS = [{"key": "pass", "label": "确认收尾"}, {"key": "reject", "label": "有问题"}]
-WATCH_AGAIN = "再盯一段"
-WATCH_SHORT = "线上还没看够、没查全，等你定收尾还是再盯一段"
 # 后面有安排给 AI 员工的事时（见 aftercare.offer）：「通过」会带着一起开工，另给这一项。只记在
 # `follow` 里、不存进选项（见 `options_of`）：旧版不认识它，会当成退回。
 PASS_ONLY = {"key": "pass_only", "label": "通过，后续先不做"}
@@ -700,12 +697,9 @@ def closing(row: WorkTask, ask: dict[str, Any]) -> list[str]:
 
 
 def watch_lines(ask: dict[str, Any]) -> list[dict[str, str]]:
-    """卡上写的线上验收：发布卡写上线后盯什么（或为什么不做），收尾确认卡写预期和实际看到的。"""
+    """卡上写的线上验收：发布卡写上线后盯什么，或为什么不做。"""
     from coreman.core.work_tasks.watch import SKIPS
 
-    if seen := ask.get("watched"):
-        shown = (("预期", "expected"), ("实际", "actual"), ("没查到的", "unchecked"))
-        return [{"label": label, "text": seen[key]} for label, key in shown if seen.get(key)]
     plan = ask.get(WATCH)
     if not plan:
         return []
@@ -722,8 +716,6 @@ def watch_lines(ask: dict[str, Any]) -> list[dict[str, str]]:
 def other_label(row: WorkTask, ask: dict[str, Any]) -> str:
     if ask.get("acceptance") is not None:
         return "有问题"
-    if ask.get("watched"):
-        return WATCH_AGAIN
     return "有话要问" if ask.get("kind") == ACCEPT and not bot_subtask(row) else "其他"
 
 
@@ -792,21 +784,6 @@ def review_times() -> dict[str, Any]:
 
 
 def ask_review(row: WorkTask, to_user_id: uuid.UUID, result: str) -> dict[str, Any]:
-    watched = (row.delivery or {}).get(WATCH) or {}
-    if watched.get("verdict"):
-        seen = {key: watched.get(key) or "" for key in ("expected", "actual", "unchecked")}
-        return {
-            **make_ask(
-                kind="review",
-                to_user_id=to_user_id,
-                question=clip(f"上线后看过了：{result}。确认收尾吗？", SUMMARY_MAX),
-                options=WATCH_OPTIONS,
-            ),
-            **review_times(),
-            "watched": seen,
-            # 没看够的不自动通过（见 review_pass.blocked）：一发出来就写明。
-            **({"held": WATCH_SHORT} if watched["verdict"] == "short" else {}),
-        }
     ask = make_ask(
         kind="review",
         to_user_id=to_user_id,
@@ -1413,10 +1390,6 @@ async def answer(
         return result
     if option == OTHER and kind == "review" and row.assignee_bot_id is not None:
         # AI 员工交付的事验收时写了自己的话：交回它按这句处理，处理完再交付验收。
-        if ask.get("watched"):
-            from coreman.core.work_tasks import watch
-
-            watch.again(row)
         row.ask, row.closed_at, row.waiting_on = None, None, None
         row.status = "todo"
         result.remark_note = f"{who}：{text}"
@@ -1478,12 +1451,6 @@ async def answer(
     elif kind == "review":
         if option in ("pass", PASS_ONLY["key"]):
             finish(row, "")
-        elif ask.get("watched"):
-            # 线上有问题：看的那位只读，修不了，交回牵头的调度员去处理。
-            from coreman.core.work_tasks import watch
-
-            watch.problem(row)
-            finish(row, f"{who}说线上有问题：{text}")
         else:
             row.ask, row.closed_at, row.waiting_on = None, None, None
             if row.assignee_user_id:
