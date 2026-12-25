@@ -698,7 +698,7 @@ def closing(row: WorkTask, ask: dict[str, Any]) -> list[str]:
 
 def watch_lines(ask: dict[str, Any]) -> list[dict[str, str]]:
     """卡上写的线上验收：发布卡写上线后盯什么，或为什么不做。"""
-    from coreman.core.work_tasks.watch import SKIPS
+    from coreman.core.work_tasks.watch import SKIPS, enough_in
 
     plan = ask.get(WATCH)
     if not plan:
@@ -706,7 +706,10 @@ def watch_lines(ask: dict[str, Any]) -> list[dict[str, str]]:
     if skip := plan.get("skip"):
         return [{"label": "上线后不做线上验收", "text": f"{SKIPS[skip]}。{plan['reason']}"}]
     return [
-        {"label": "上线后盯", "text": f"{plan['look']}，看到 {plan['visits']} 次真实访问为止"},
+        {
+            "label": "上线后盯",
+            "text": f"{plan['look']}，看到 {plan['visits']} 次真实访问为止{enough_in(plan)}",
+        },
         {"label": "上线前", "text": plan["before"]},
         {"label": "正常", "text": plan["normal"]},
         {"label": "什么情况退回", "text": f"{plan['rollback']}（退回卡会发给放行人点）"},

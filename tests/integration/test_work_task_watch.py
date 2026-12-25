@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -30,6 +30,7 @@ PLAN = {
     "before": "每小时 2 条报错",
     "normal": "每小时不超过 5 条",
     "visits": 200,
+    "per_day": 480,
     "rollback": "报错超过每小时 20 条",
 }
 DONE = {"result": "退货改成两步提交，已经上线", "output": "o/r#7", "digest": "两步提交"}
@@ -160,17 +161,36 @@ async def test_skipping_is_written_into_the_result(dev: Dev, skip: str, said: st
     assert said in f"{dev.row.summary}{(dev.row.ask or {}).get('question', '')}"
 
 
-async def test_it_looks_again_at_the_time_it_set(dev: Dev):  # noqa: F811
+async def _again(dev: Dev, child: WorkTask, seen: int) -> datetime:  # noqa: F811
+    """这次没看够：返回平台定的下次的时间。"""
+    made = await _by(dev, child, "wait_for", {"seen": seen})
+    assert "error" not in made, made
+    await _turn_ends(dev.db, child, dev.staff[0], dev.turn, f"看到 {seen} 次，还不够")
+    assert child.status == "waiting" and watch.waiting(child)
+    return datetime.fromisoformat(child.waiting_on["wake_at"])
+
+
+def _ago(child: WorkTask, hours: float) -> None:
+    """当作 `hours` 小时以前上线的。"""
+    since = (utcnow() - timedelta(hours=hours)).isoformat()
+    child.delivery = {**child.delivery, "watch": {**watch.of(child), "since": since}}
+
+
+def _hours(at: datetime) -> float:
+    return (at - utcnow()).total_seconds() / 3600
+
+
+async def test_the_platform_sets_when_to_look_again(dev: Dev):  # noqa: F811
     await _gate(dev)
     await _live(dev, PR)
     child = await _send(dev)
-    late = (utcnow() + timedelta(days=4)).isoformat()
-    refused = await _by(dev, child, "wait_for", {"wake_at": late})
-    assert refused["error"] and "最晚看到" in refused["message"]
-    at = utcnow() + timedelta(hours=5)
-    assert "error" not in await _by(dev, child, "wait_for", {"wake_at": at.isoformat()})
-    await _turn_ends(dev.db, child, dev.staff[0], dev.turn, "先看到 40 次，晚点再看")
-    assert child.status == "waiting" and watch.waiting(child)
+    # 什么时候再看不由它定；看够了的不用再等。
+    for args, why in (({"wake_at": utcnow().isoformat()}, "seen"), ({"seen": 200}, "交结论")):
+        refused = await _by(dev, child, "wait_for", args)
+        assert refused["error"] and why in refused["message"]
+    # 每天 480 次，还差 160 次：8 小时，多留两成。
+    at = await _again(dev, child, 40)
+    assert _hours(at) == pytest.approx(9.6, abs=0.1)
     # 在等时间：不算没人管，也不为它复盘。
     assert await patrol._with_human(dev.db, child)
     found = await nobody.find(dev.db, utcnow() + timedelta(hours=1))
@@ -180,6 +200,34 @@ async def test_it_looks_again_at_the_time_it_set(dev: Dev):  # noqa: F811
     await dev.db.refresh(child)
     assert child.waiting_on["kind"] == "queue" and not watch.waiting(child)
     assert await watch.tick(dev.db, at + timedelta(minutes=2)) == 0
+
+    # 之后按上线后实际的速度算：10 小时看到 100 次，再要 10 小时，多留两成。
+    await _working(dev, child)
+    _ago(child, 10)
+    assert _hours(await _again(dev, child, 100)) == pytest.approx(12, abs=0.1)
+    # 一次都没有的，隔的时间翻倍；最多看 4 次，到了就要交结论。
+    await _working(dev, child)
+    _ago(child, 20)
+    assert _hours(await _again(dev, child, 0)) == pytest.approx(20, abs=0.1)
+    await _working(dev, child)
+    refused = await _by(dev, child, "wait_for", {"seen": 150})
+    assert refused["error"] and "最后一次" in refused["message"]
+
+
+async def test_busy_pages_are_checked_soon_and_quiet_ones_no_later_than_the_limit(dev: Dev):  # noqa: F811
+    await _gate(dev)
+    await _live(dev, PR)
+    busy = await _send(dev, {**PLAN, "per_day": 48000})
+    assert _hours(await _again(dev, busy, 0)) == pytest.approx(0.5, abs=0.05)
+    quiet = await _send(dev, {**PLAN, "per_day": 67})
+    assert _hours(await _again(dev, quiet, 0)) == pytest.approx(72, abs=0.1)
+
+
+async def test_a_plan_nobody_can_finish_is_refused():
+    with pytest.raises(watch.Refused, match="把 visits 写小"):
+        watch.plan({**PLAN, "per_day": 60})
+    with pytest.raises(watch.Refused, match="per_day"):
+        watch.plan({**PLAN, "per_day": None})
 
 
 async def test_too_little_traffic_is_for_the_lead_to_decide(dev: Dev):  # noqa: F811
@@ -256,7 +304,10 @@ async def test_the_release_card_shows_the_plan(db_session, monkeypatch: pytest.M
     assert refused["error"] and "带 watch 写明盯什么" in refused["message"]
     question = await case.ask({**release, "watch": PLAN})
     shown = str(cards.ask_elements(question, question.ask))
-    assert "看到 200 次真实访问为止" in shown and "报错超过每小时 20 条" in shown
+    assert (
+        "看到 200 次真实访问为止（平时每天约 480 次，约 10 小时看够）" in shown
+        and "报错超过每小时 20 条" in shown
+    )
     await _click(db_session, question, case.bob, "release_ok")
     await case.tick(10)
     case.github.finish(43)
