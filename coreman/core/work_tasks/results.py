@@ -23,6 +23,8 @@ from coreman.core.work_tasks.service import KEPT, name_of
 UNSEEN = "unseen_children"
 WORDS = "unseen_words"
 KEYS = (UNSEEN, WORDS)
+# 已经有结果的先交这一次，不管它是不是说了等齐；其余的照它说的等。交出去就去掉。
+HAND_NOW = "hand_now"
 WORD_MAX = 4000
 STOPPED = "带着下面这些的那一轮没做完就停下了（可能又变了，先看现在的状态）：\n"
 # 它这一轮用工具读过的子任务，记在那一轮的运行记录上：编号 → 读的时候那件事最新一条经过。
@@ -68,6 +70,14 @@ def store(row: WorkTask, code: str) -> None:
 def forget(row: WorkTask, codes: Iterable[str]) -> None:
     gone = set(codes)
     _write(row, UNSEEN, [c for c in stored(row) if c not in gone])
+
+
+def hand_now(row: WorkTask, wanted: bool = True) -> None:
+    data = {k: v for k, v in (row.delivery or {}).items() if k != HAND_NOW}
+    if wanted:
+        data[HAND_NOW] = True
+    if data != (row.delivery or {}):
+        row.delivery = data
 
 
 def say(row: WorkTask, child: WorkTask, user: User, text: str) -> None:

@@ -38,8 +38,8 @@ from coreman.core.db.models import (
 )
 from coreman.core.feishu_docs.confirm import KIND as GROUP_WRITE_KIND
 from coreman.core.systems_catalog import confirm
-from coreman.core.work_tasks import later, one_by_one, progress, waits, wakeups
-from coreman.core.work_tasks.service import add_event, clip, name_of
+from coreman.core.work_tasks import handover, later, one_by_one, progress, waits, wakeups
+from coreman.core.work_tasks.service import HELD, add_event, clip, name_of
 
 TRIGGER = "expired"
 SESSION_PREFIX = work_session_key("")
@@ -215,6 +215,12 @@ async def _tell(
         human_text=clip(said, 200),
         detail={"keys": [item.key for item in items]},
     )
+    if row.assignee_bot_id is None and row.assignee_user_id and row.status in HELD:
+        # 整件事已经转给人负责：没有员工可叫，告诉他；交回 AI 员工时一起交。暂停着的只留着。
+        later.keep(row, f"{TRIGGER}:{items[0].key}", f"{said}。还需要就重新提交、重新请他处理。")
+        if not progress.is_paused(row):
+            await handover.tell_news(session, row, said, items[0].key, base_url)
+        return 0
     if not live:
         return 0
     note = (

@@ -10,7 +10,16 @@ from sqlalchemy import select
 
 from coreman.core.db.models import RepoGate, User, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import delivery, flow, merge_review, service
+from coreman.core.work_tasks import (
+    cards,
+    delivery,
+    flow,
+    handover,
+    merge_review,
+    progress,
+    service,
+    ship,
+)
 from tests.integration.test_work_task_acceptance import (  # noqa: F401  dev 是夹具
     CARD,
     FIRST,
@@ -162,8 +171,8 @@ async def test_what_someone_found_wrong_has_to_be_settled(
     dev: Dev,  # noqa: F811
     settled: str,
 ):
-    """请了几个人验，一个说有问题：别人通过了不算他也通过。他复验过、负责人看过、附了他的原话，
-    或写明不归这次改的，才能问合并。"""
+    """请了几个人验，一个说有问题：别人通过了不算他也通过。他复验过、负责人在卡上点了通过、附了他的
+    原话，才能问合并；员工不能自己记免验收绕过去，要负责人看过。"""
     carol, dave = await _person(dev.db, "carol"), await _person(dev.db, "dave")
     mine, hers = await dev.ask(), await dev.ask(to_user_id=str(carol.id))
     await dev.click(mine, dev.alice)
@@ -179,14 +188,17 @@ async def test_what_someone_found_wrong_has_to_be_settled(
         await dev.click(await dev.ask(to_user_id=str(carol.id)), carol)
     elif settled == "owner":
         await dev.click(await dev.ask(), dev.alice)
-    else:
-        by = (
-            {"waived": True, "note": "少的那列另开 PR 做"}
-            if settled == "waived"
-            else {"approver_id": str(carol.id), "note": "carol：我看错了，这一版没问题"}
-        )
+    elif settled == "noted":
+        by = {"approver_id": str(carol.id), "note": "carol：我看错了，这一版没问题"}
         noted = await dev.use("record_stage", {"stage": "accepted", "url": PR, **by})
         assert noted.get("ok"), noted
+    else:
+        by = {"waived": True, "note": "少的那列另开 PR 做"}
+        noted = await dev.use("record_stage", {"stage": "accepted", "url": PR, **by})
+        assert noted["error"] and said in noted["message"] and "负责人" in noted["message"]
+        assert (await dev.merge())["error"]
+        # 技术负责人在验收卡上点通过，同样算数。
+        await dev.click(await dev.ask(to_user_id=str(dev.bob.id)), dev.bob)
     assert (await dev.merge()).get("code")
 
 
@@ -240,6 +252,75 @@ async def test_the_owner_who_is_asked_to_merge_settles_it(
     await dev.db.commit()
     refused = await dev.merge()
     assert refused["error"] and "导出还是少一列" in refused["message"], refused
+
+
+async def _on_the_list(dev: Dev, *people: User) -> None:  # noqa: F811
+    """这个仓库登记的放行人。"""
+    dev.db.add(RepoGate(repo="o/r", kind="internal", approvers=[one.id for one in people]))
+    await dev.db.commit()
+
+
+async def _merge_card(dev: Dev) -> WorkTask:  # noqa: F811
+    asked = await dev.merge()
+    assert asked.get("code"), asked
+    question = await dev.db.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    assert question is not None
+    return question
+
+
+async def test_someone_else_on_the_list_cannot_settle_what_was_wrong(
+    dev: Dev,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """卡是问需求负责人的，有人说过有问题由他定；名单里另一位点了不算，卡上写明是谁说的。"""
+    carol, dave = await _person(dev.db, "carol"), await _person(dev.db, "dave")
+    await _on_the_list(dev, dev.alice, dave, dev.bob)
+    await dev.click(await dev.ask(), dev.alice)
+    await _wrong(dev, await dev.ask(to_user_id=str(carol.id)), carol, "导出还是少一列")
+    question = await _merge_card(dev)
+    assert question.assignee_user_id == dev.alice.id
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "有人验收时说有问题" in shown and "导出还是少一列" in shown
+
+    async def able(*_: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(ship, "able", able)
+    with pytest.raises(service.WorkTaskError) as exc:
+        await dev.click(question, dave, merge_review.APPROVE["key"])
+    assert "carol在" in exc.value.message and "导出还是少一列" in exc.value.message
+    # 换成他点也不行；技术负责人、需求负责人能定。
+    with pytest.raises(service.WorkTaskError, match="导出还是少一列"):
+        await handover.hand_over(
+            dev.db, question, dev.alice, service.Assignee("human", dave.id), base_url=BASE
+        )
+    await dev.click(question, dev.bob, merge_review.APPROVE["key"])
+    assert progress.shipping(question)
+
+
+@pytest.mark.parametrize("checked", [False, True])
+async def test_a_merge_card_that_stands_in_for_acceptance_is_not_passed_on(
+    dev: Dev,  # noqa: F811
+    checked: bool,
+):
+    """合并卡问的是需求负责人、还没有单独验收过：他点同意同时算验收。换给名单里别的人，那个人点不了，
+    换的时候就说明先请他验收；已经验收过的照常换。"""
+    dave = await _person(dev.db, "dave")
+    await _on_the_list(dev, dev.alice, dave)
+    if checked:
+        await dev.click(await dev.ask(), dev.alice)
+    question = await _merge_card(dev)
+    to = service.Assignee("human", dave.id)
+    if not checked:
+        with pytest.raises(service.WorkTaskError) as exc:
+            await handover.hand_over(dev.db, dev.row, dev.alice, to, base_url=BASE)
+        assert "不能换成dave" in exc.value.message and "请他先验收" in exc.value.message
+        assert question.ask["to_user_id"] == str(dev.alice.id)
+        return
+    await handover.hand_over(dev.db, dev.row, dev.alice, to, base_url=BASE)
+    await dev.db.commit()
+    await dev.click(question, dave, merge_review.APPROVE["key"])
+    assert question.status == "done"
 
 
 @pytest.mark.parametrize("why", ["wrong", "older"])

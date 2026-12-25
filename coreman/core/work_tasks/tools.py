@@ -37,6 +37,7 @@ from coreman.core.work_tasks import (
 from coreman.core.work_tasks.service import (
     WorkTaskError,
     add_event,
+    borrows,
     drive,
     name_of,
     readable,
@@ -388,6 +389,8 @@ async def start_task(
         if refusal is not None:
             results.append({"code": code, "started": False, "reason": refusal})
             continue
+        # 还没开工的谁都能叫（见 start_refusal）；做到一半叫它接着做的，和补话一样看权限。
+        borrowed = {} if cron or row.claimed_at is None else await borrows(session, row, actor)
         try:
             async with session.begin_nested():
                 if not cron:
@@ -414,7 +417,7 @@ async def start_task(
                     row,
                     bot=bot,
                     trigger=capability.kind,
-                    triggered_by=triggered_by,
+                    triggered_by={**triggered_by, **borrowed},
                     note=str(args.get("note") or "")[:NOTE_LIMIT],
                 )
         except WorkTaskError as exc:

@@ -472,6 +472,8 @@ class SchedulerService(Service):
             nudges,
             patrol,
             pr_watch,
+            reach,
+            review_pass,
             waiting_digest,
         )
 
@@ -497,7 +499,10 @@ class SchedulerService(Service):
             ("ledger", lambda session, now: ledger.sync(session, now)),
             ("due", lambda session, now: due.tick(session, now, base_url)),
             ("due_asks", lambda session, now: due.remind_asks(session, now, self._cipher)),
-            ("auto_pass", lambda session, now: due.auto_pass(session, now, base_url)),
+            # 验收快到期的提醒、到期自动通过（要读 GitHub）。
+            ("auto_pass", lambda session, now: review_pass.tick(session, now, base_url)),
+            # 任务卡对方收不到（发卡的员工对他不可见）：换调度员补发，再不行就说出来。
+            ("reach", lambda session, now: reach.tick(session, now, base_url)),
             ("patrol", patrolled),
             # 等你处理的消息流卡片、每天 10 点发给被等的人的汇总卡：都不用模型。
             ("nudges", lambda session, now: nudges.pending_tick(session, now)),
@@ -541,7 +546,13 @@ class SchedulerService(Service):
                 external_key=settings.external_jwt_key,
                 providers=settings.business_token_providers,
             )
-            return await github_hooks.tick(session, now, github_hooks.config(), issuance=issuance)
+            return await github_hooks.tick(
+                session,
+                now,
+                github_hooks.config(),
+                issuance=issuance,
+                base_url=settings.public_base_url,
+            )
 
         while not self._stop.is_set():
             if self.is_leader:

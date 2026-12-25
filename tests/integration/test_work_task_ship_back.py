@@ -80,7 +80,9 @@ async def test_an_older_version_can_be_asked_for(
     out = await _tool(case, BACK)
     question = await _question(case, out)
     shown = str(cards.ask_elements(question, question.ask))
-    assert f"→ `prod`，版本 `{V7}`" in shown and "同意发布" in str(question.ask["options"])
+    assert f"→ `prod`（正式环境），版本 `{V7}`" in shown and "同意上线（正式环境）" in str(
+        question.ask["options"]
+    )
     if reads:
         assert f"**注意：这是回滚**（线上 `{V8}` → `{V7}`），会撤下 1 个 PR" in shown
         assert "修按钮" in shown and "卡上已标明是回滚" in out["release_plan"]

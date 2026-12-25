@@ -26,7 +26,14 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from coreman.core.db.models import WorkTask
-from coreman.core.work_tasks.service import KEPT, STUCK_TEXT_MAX, SUMMARY_MAX, ask_to, clip
+from coreman.core.work_tasks.service import (
+    KEPT,
+    STUCK_TEXT_MAX,
+    SUMMARY_MAX,
+    ask_to,
+    clip,
+    holds,
+)
 
 WAKE_ZONE = ZoneInfo("Asia/Shanghai")
 # 停下来等人时发的卡：批准、处理、指定处理人。验收、接不接的卡不算，另排一轮就作废。
@@ -39,6 +46,8 @@ PARTS = ("codes", "wake_on", "wake_at", "ci", "ci_more", "events")
 # 不然已经交出去的说明等摆回来时又会再交一遍。
 _TURNS = "turns"
 APPROVAL = "approval"
+# 由人负责期间还替它看着的 `events`，放在 `delivery` 里。
+HELD_EVENTS = "held_events"
 # 平台替人合并完、交回牵头的员工时跟着说的一句。
 AFTER_MERGE = "要等测试环境发布完再验证的，用 wait_for 的 events 登记 deployed，不要隔一会儿来看"
 
@@ -52,6 +61,11 @@ def card(row: WorkTask) -> bool:
         and ask.get("kind") in _CARDS
         and bool(ask.get("to_user_id"))
     )
+
+
+def closed_to_others(row: WorkTask) -> bool:
+    """手里的卡让别的事叫不起它：等批准的要等他点，验收、确认这些另排一轮就作废。"""
+    return bool(row.ask) and (holds(row) or not card(row))
 
 
 def answered_by(row: WorkTask, user_id: Any) -> bool:
@@ -202,6 +216,18 @@ def stop_for(row: WorkTask, waiting: dict[str, Any]) -> None:
     row.waiting_on = aside(current(row), {**waiting, APPROVAL: asked} if asked else waiting)
 
 
+def owe(row: WorkTask, code: str) -> None:
+    """这件子任务有了结果、它却没说要等：和还在等的放在一起，轮到它时交回；其余的等齐还是有一件就叫，
+    照旧。停在等批准、暂停、等额度这些地方的收进 `kept`，在等的那一样不动。"""
+    waiting, parts = row.waiting_on or {}, _parts(row)
+    parts["codes"] = [*(c for c in parts.get("codes") or [] if c != code), code]
+    if not _nested(waiting) and (waiting["kind"] != "human" or (card(row) and not holds(row))):
+        _put(row, parts)
+        return
+    outer = {k: v for k, v in waiting.items() if k not in (*PARTS, KEPT)}
+    row.waiting_on = aside(parts, outer)
+
+
 def drop(
     row: WorkTask,
     *,
@@ -224,6 +250,26 @@ def drop(
 def put_events(row: WorkTask, waiting: list[dict[str, Any]]) -> None:
     """`events` 换成这几样，别的在等的不动。"""
     _put(row, {**_parts(row), "events": waiting})
+
+
+def hold_events(row: WorkTask, waiting: list[dict[str, Any]]) -> None:
+    """整件事转给人负责了：它用 `events` 在等的事接着看，有了结果告诉他（见 awaits）；交回 AI 员工
+    开工时再接着等（见 `take_events`）。空列表是没有要看的了。"""
+    data = {k: v for k, v in (row.delivery or {}).items() if k != HELD_EVENTS}
+    if waiting or data != (row.delivery or {}):
+        row.delivery = {**data, HELD_EVENTS: waiting} if waiting else data
+
+
+def held_events(row: WorkTask) -> list[dict[str, Any]]:
+    return list((row.delivery or {}).get(HELD_EVENTS) or [])
+
+
+def take_events(row: WorkTask) -> None:
+    """交回 AI 员工开工了：由人负责期间还没等到的，接着替它等。"""
+    if left := held_events(row):
+        hold_events(row, [])
+        mine = events(row.waiting_on)
+        put_events(row, [*mine, *(e for e in left if e["key"] not in {m["key"] for m in mine})])
 
 
 def _parts(row: WorkTask) -> dict[str, Any]:

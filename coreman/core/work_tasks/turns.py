@@ -43,7 +43,7 @@ from coreman.core.work_tasks.service import name_of, now
 
 # 重来的一轮，说明开头固定是这句：做过的写操作可能已经生效，先核对再动手。
 INTERRUPTED = "上一轮中断了，先核对上次做到哪，再接着做。"
-KEPT_HEAD = "暂停时停下的那一轮还没做完，它原来的说明（先核对做到哪，没做的接着做）：\n"
+KEPT_HEAD = "之前停下的那一轮还没做完，它原来的说明（先核对做到哪，没做的接着做）：\n"
 NOTE_LIMIT = 20000
 KEPT_LIMIT = 10000
 # 平台自动接着做的几种触发方式（见 `wakeups`）。

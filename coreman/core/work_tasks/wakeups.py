@@ -418,6 +418,8 @@ async def check_now(session: AsyncSession, root_id: int, now: datetime) -> list[
                 WorkTask.waiting_on["kind"].astext == service.APPROVAL,
             )
             .order_by(WorkTask.id)
+            # 锁住再改：人同时点了暂停的，别把他的暂停盖回等审批。
+            .with_for_update()
         )
     )
     for row in rows:

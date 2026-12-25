@@ -31,13 +31,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import SYNTHETIC_PREFIX, WORK_SYNTHETIC_PREFIX, reply_to
 from coreman.core.api_tasks.service import feishu_user_id
-from coreman.core.bus import outbox
-from coreman.core.chat.liveness import clock
+from coreman.core.bus import outbox, tasks
+from coreman.core.chat.liveness import clock, escape_markdown
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
+    BackgroundRun,
     Bot,
     InboundEvent,
     OutboxItem,
+    Task,
     User,
     WorkTask,
     WorkTaskEvent,
@@ -52,6 +54,8 @@ from coreman.core.work_tasks.service import (
     clip,
     is_notice,
     name_of,
+    question_of,
+    rings,
 )
 
 ASK_PREFIX = "[问题]"
@@ -80,8 +84,64 @@ def is_paused(row: WorkTask) -> bool:
     return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "paused"
 
 
+async def pause_note(session: AsyncSession, root: WorkTask) -> str:
+    """暂停之后什么停了、什么没停：只停牵头的那一轮，员工手上正在做的那一轮会做完；平台已经触发的
+    发布、正在做的那一步也停不下来。"""
+    # ship 引用本模块。
+    from coreman.core.work_tasks import ship
+
+    keys = list(
+        await session.scalars(
+            select(func.concat("work:", WorkTask.code)).where(
+                WorkTask.root_id == root.id,
+                WorkTask.id != root.id,
+                WorkTask.assignee_bot_id.is_not(None),
+                WorkTask.status.in_(WORK_TASK_OPEN),
+            )
+        )
+    )
+    # 排着、在跑的回合，和说完一句、后台命令还没跑完的。
+    turns = select(Task.session_key).where(Task.session_key.in_(keys), Task.status.in_(tasks.OPEN))
+    behind = select(BackgroundRun.session_key).where(
+        BackgroundRun.session_key.in_(keys), BackgroundRun.state == "running"
+    )
+    doing = len(set(await session.scalars(turns.union(behind)))) if keys else 0
+    shipping = await session.scalars(
+        select(WorkTask.waiting_on)
+        .where(
+            WorkTask.root_id == root.id,
+            WorkTask.status == "waiting",
+            WorkTask.waiting_on["kind"].astext == "ship",
+        )
+        .order_by(WorkTask.id)
+    )
+    parts = ["不再派新活、不合并、不发布"]
+    if doing:
+        parts.append(f"正在做的 {doing} 件会把手上这一轮做完，做完不往下推")
+    batches = await session.scalar(
+        select(func.count())
+        .select_from(WorkTask)
+        .where(
+            WorkTask.root_id == root.id,
+            WorkTask.status == "waiting",
+            WorkTask.waiting_on["kind"].astext == "writes",
+        )
+    )
+    if batches:
+        parts.append("平台在测试系统里整批执行的写操作做完手上这一项就停")
+    parts += [line for raw in shipping if (line := ship.unstoppable(raw, datetime.now(UTC)))]
+    return "；".join(parts)
+
+
 def _key(root: WorkTask) -> str:
     return f"work-task:{root.id}:progress"
+
+
+async def _posted(session: AsyncSession, root: WorkTask) -> bool:
+    """已经发过进展卡：之后一直跟着更新，不停在旧的样子上。"""
+    return bool(
+        await session.scalar(select(OutboxItem.id).where(OutboxItem.dedupe_key == _key(root)))
+    )
 
 
 def is_question(row: WorkTask) -> bool:
@@ -152,7 +212,7 @@ async def _latest(session: AsyncSession, child: WorkTask, now: datetime) -> str:
 
 
 def held_by_person(row: WorkTask) -> bool:
-    """在成员手里还没交付：等他接手，或他接了正在处理。这时没有 AI 员工在跑，算在等人。"""
+    """在成员手里还没交付：等他点头或动手，或他自己正在做。这时没有 AI 员工在跑，算在等人。"""
     return row.assignee_user_id is not None and row.status in ("todo", "in_progress")
 
 
@@ -162,9 +222,22 @@ def shipping(row: WorkTask) -> bool:
 
 
 def _on_him(row: WorkTask) -> bool:
-    """平台替他合并、发布时停下来等他本人：填 GitHub 令牌，或到发布服务那边确认。"""
+    """平台替他合并、发布时停下来等人：填 GitHub 令牌、到发布服务确认，或发布在等别人确认。"""
     waiting = row.waiting_on or {}
-    return waiting.get("state") == "token" or "confirm_at" in (waiting.get("memo") or {})
+    return (
+        waiting.get("state") == "token"
+        or "confirm_at" in (waiting.get("memo") or {})
+        or _blocked(row) is not None
+    )
+
+
+def _blocked(row: WorkTask) -> dict[str, Any] | None:
+    """发布被拦住、在等别人确认（见 `ship_wait`）；正在再发一次的时候不算。"""
+    waiting = row.waiting_on or {}
+    memo = waiting.get("memo") or {}
+    if "paused" in waiting or "run" in memo:
+        return None
+    return memo.get("blocked")
 
 
 def step_kind(child: WorkTask, asked: list[str]) -> str:
@@ -212,6 +285,11 @@ async def _line_text(
             return clip(f"⏹ 不用{who}回答了：{question}", LINE_MAX)
         if shipping(child):
             waiting = child.waiting_on or {}
+            if blocked := _blocked(child):
+                # 在等什么、等谁是运行里的原文：链接接在后面，不能被截断。
+                line = clip(f"🟡 {who} 同意了：{question}", 60) + " → 发布在等："
+                line += escape_markdown(clip(str(blocked["text"]), LINE_MAX))
+                return line + (f" · [运行记录]({blocked['url']})" if blocked.get("url") else "")
             mark = "🟡" if _on_him(child) else "⏳"
             doing = str(waiting.get("human_text") or "平台正在处理")
             return clip(f"{mark} {who} 同意了：{question} → {doing}", LINE_MAX)
@@ -235,7 +313,8 @@ async def _line_text(
     if child.status == "review":
         return clip(f"🟡 {head}，等验收", LINE_MAX)
     if child.status == "todo" and child.assignee_user_id:
-        return clip(f"🟡 等 **{who}** 接手：{child.title}", LINE_MAX)
+        what = "批准" if (child.ask or {}).get("proposal") else "做"
+        return clip(f"🟡 等 **{who}** {what}：{child.title}", LINE_MAX)
     if held_by_person(child):
         text = clip(f"🟡 **{who}** 处理中：{child.title}", LINE_MAX)
         return f"{text} · {since} 开始"
@@ -348,8 +427,8 @@ def _bar(done: int, total: int) -> str:
 
 
 async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Rendered | None:
-    """按此刻的状态画卡；根任务下面什么都没有时返回 None（没有可列的，不发卡）。"""
-    from coreman.core.work_tasks import cards
+    """按此刻的状态画卡；根任务下面什么都没有、也没在问人时返回 None（没有可列的，不发卡）。"""
+    from coreman.core.work_tasks import aftercare, cards
 
     children = list(
         await session.scalars(
@@ -358,7 +437,13 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             .order_by(WorkTask.id)
         )
     )
-    if not children and (root.assignee_bot_id is None or _led(root)):
+    if (
+        not children
+        and (root.assignee_bot_id is None or _led(root))
+        and not root.ask  # 问的人在群里时不另发私聊卡，不画在这里他就看不到
+        and not await _posted(session, root)
+        and not await aftercare.offered(session, root)  # 「全部开工」要有地方点
+    ):
         return None
     bot_id = sender_id(root)
     now = datetime.now(UTC)
@@ -387,8 +472,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             steps_done += 1
             finished.append(text)
         else:
-            if child.status == "in_progress" and child.assignee_user_id:
-                # 接了之后「要你做的」不再画在这张卡上，留一个打开它的链接。
+            if child.status == "in_progress" and child.assignee_user_id and not child.ask:
+                # 早先接下的事没有卡：「要你做的」不在这张卡上，留一个打开它的链接。
                 text += f" · [要做什么]({cards.task_url(base_url, child.code)})"
             doing.append(text)
     closed = root.status in ("done", "cancelled")
@@ -416,12 +501,15 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         person = name_of(await session.get(User, uuid.UUID(to))) if to else ""
         if found is None:
             # 被问的人不在这个群：问题私聊发给他了，这里只写在等谁。
-            line = f"🟡 等 **{person}** {awaited(ask)}（已私信）：{ask.get('question')}"
+            text = item.title if ask.get("own") else question_of(ask)
+            line = f"🟡 等 **{person}** {awaited(ask)}（已私信）：{text}"
             private.append(clip(line, LINE_MAX))
             continue
         mention, people = found
         allowed = await cards.answerers(session, ask, people, principal)
-        attn.append(f"ask:{ask.get('id')}")
+        if rings(ask):
+            # 他说了自己做的：卡上留着「已完成」，不为它把卡挪到最新、再 @ 他一次。
+            attn.append(f"ask:{ask.get('id')}")
         questions.append((item, ask, mention, allowed))
     # 都是问同一个人：在「现在要你定」那一行点一次名，不在每个问题前面重复。
     one = questions[0][2] if len({q[2] for q in questions}) == 1 else ""
@@ -446,7 +534,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         who = found[0] if found else f"**{name_of(await session.get(User, owner))}**"
         text = clip(str(waiting.get("human_text") or "等你处理"), LINE_MAX)
         attn.append(f"wait:{text}")
-        need.append({"tag": "markdown", "content": f"{who} {text}（在群里回复就行）"})
+        # 写操作的确认卡只认点击，在群里回复不算。
+        how = "请在确认卡上点" if waiting.get("write_card") else "在群里回复就行"
+        need.append({"tag": "markdown", "content": f"{who} {text}（{how}）"})
     if root.status == "done":
         attn.append("done")
 
@@ -483,10 +573,11 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
                 {"tag": "markdown", "content": f"没做完的和后来报的，接着在 {link} 里做。"}
             )
         # 交付后的安排：都已分流成任务、验收或知会，这里列出去向。完整汇报留在任务页。
-        from coreman.core.work_tasks import aftercare
-
         if lines := aftercare.lines(await aftercare.view(session, root), base_url):
             elements.append({"tag": "markdown", "content": "\n".join(["**交付后的安排**", *lines])})
+        if left := await aftercare.offered(session, root):
+            elements.append(aftercare.start_button(root, len(left)))
+            attn.append("follow")
     elif root.summary:
         elements.append({"tag": "markdown", "content": f"**目标**：{root.summary}"})
     stage = delivery.line(root)
@@ -533,7 +624,11 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     url = f"{base_url.rstrip('/')}/work-tasks/{root.code}"
     elements.append({"tag": "markdown", "content": f"[在任务页查看 {root.code}]({url})"})
     paused = is_paused(root)
-    if root.status in ("todo", "in_progress", "waiting") and root.assignee_bot_id is not None:
+    if paused:
+        note = await pause_note(session, root)
+        elements.append({"tag": "markdown", "content": f"**已暂停**：{note}"})
+    # 由人负责的那件没有「暂停」（他自己在做），叫调度员暂停过的要能在这里继续。
+    if root.status in ("todo", "in_progress", "waiting") and (root.assignee_bot_id or paused):
         verb, label = ("resume", "继续推进") if paused else ("pause", "暂停")
         elements.append(
             {
@@ -646,7 +741,7 @@ def _overflow_card(
         elements.append(
             {
                 "tag": "div",
-                "text": {"tag": "plain_text", "content": clip(ask["question"], 60) + count},
+                "text": {"tag": "plain_text", "content": clip(question_of(ask), 60) + count},
             }
         )
     action = "作答" if any(not ask.get("notice") for _, ask in asks) else "查看"
@@ -843,9 +938,9 @@ async def refresh(
         if not await session.scalar(
             select(WorkTask.id).where(WorkTask.parent_id == root.id).limit(1)
         ):
-            # 一位员工直接办的事：顺利办完的不发卡（回复里就有结果），停下来等人时才发，
-            # 之后原地更新到办完。
-            if root.status != "waiting":
+            # 一位员工直接办的事：顺利办完的不发卡（回复里就有结果），停下来等人、卡上有要人点的
+            # 才发，之后原地更新到办完。
+            if root.status != "waiting" and not root.ask and "follow" not in rendered.attn:
                 return
         await post(_key(root))
         return

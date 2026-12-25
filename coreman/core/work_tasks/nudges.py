@@ -1,6 +1,6 @@
 """不靠模型的即时提醒：「等你处理」消息流卡片。
 
-调度员牵头的事在群里的进展卡上问了谁（问题、批准、要不要接、待验收），那个人的消息列表里
+调度员牵头的事在群里的进展卡上问了谁（问题、批准、要他做的事、待验收），那个人的消息列表里
 这个群的那张消息流卡片改成「等你处理」，点开定位到进展卡。一个问题只提醒一次，之后还没回的
 进每天 10 点的汇总卡（见 `waiting_digest`）；暂停的事不提醒。卡片由飞书网关写（`_pending_feed`）。
 
@@ -25,7 +25,7 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.work_tasks import progress
-from coreman.core.work_tasks.service import ask_to, clip, parent_open
+from coreman.core.work_tasks.service import ask_to, clip, parent_open, question_of, rings
 
 # 回头看多久以内发出的「等你处理」「待确认」卡片。
 CLEAR_LOOKBACK = timedelta(days=7)
@@ -68,8 +68,8 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
     roots: dict[int, WorkTask | None] = {}
     for row in asks:
         to = ask_to(row)
-        if to is None or row.root_id is None:
-            continue
+        if to is None or row.root_id is None or not rings(row.ask):
+            continue  # 他说了自己做的，不再提醒他看卡
         if row.root_id not in roots:
             roots[row.root_id] = await session.get(WorkTask, row.root_id)
         root = roots[row.root_id]
@@ -83,7 +83,7 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
         pid = await feishu_user_id(session, to)
         if not mid or not pid:
             continue
-        question = str((row.ask or {}).get("question") or row.title)
+        question = question_of(row.ask or {}) or row.title
         active.add((str(root.chat_id), pid))
         made = await outbox.add(
             session,
@@ -179,6 +179,9 @@ async def _waiting_tick(session: AsyncSession, active: set[tuple[str, str]]) -> 
         if root.ask or not progress.group_root(root) or root.dispatcher_bot_id is None:
             continue
         waiting = root.waiting_on or {}
+        if waiting.get("write_card"):
+            # 要点的是写操作的确认卡，它自己有提醒；「等你处理」点进去是没有按钮的进展卡。
+            continue
         raw = waiting.get("user_id") or root.principal_user_id
         to = uuid.UUID(str(raw)) if raw else None
         mid = await card_message_id(session, root)

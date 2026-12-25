@@ -7,8 +7,10 @@
 - 是他本人点的：AI 员工常用真人的 GitHub 令牌评审，批准那一刻正有以他的身份在跑的一轮的不算；
 - 批准之后，他没有再在 PR 上说过话，也没有别人的话还没人看过：平台不判断说的是不是「先别合」，请他
   看着卡再点一次；
-- 批准之后，这个 PR 没有在卡上答过：他后来说先不合的不能拿更早的批准顶，同意过的由 carry 看能不能
-  沿用。
+- 批准之后，这个 PR 没有在卡上答过，也没有为它发过卡、没人点就收掉的：他后来说先不合的不能拿更早
+  的批准顶，同意过的由 carry 看能不能沿用；
+- 他点得了这张卡：验收、有人说的问题都了结了（见 `ship.unready`）；
+- 卡上没有专门写给他看的（见 `SHOWN`）：在 GitHub 上批准的人没看过这些，请他看着卡点。
 """
 
 from __future__ import annotations
@@ -40,6 +42,9 @@ log = get_logger(__name__)
 PAGE = 100
 # 算表态的几种；只写意见的（commented）不算。
 DECIDED = ("approved", "changes_requested", "dismissed")
+# 卡上写给放行人看、PR 上看不到或要他单独留意的：涉及钱和价格、表结构改动、没有人验收、有人说有
+# 问题、他上次同意之后又变了的。带着其中一样的一律照常发卡。
+SHOWN = ("money", "migrations", "waived", "disputed", "changed")
 
 
 @dataclass(frozen=True)
@@ -102,7 +107,14 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review
 
 
 async def _answered_since(session: AsyncSession, top: WorkTask, url: str, at: datetime) -> bool:
-    """批准（`at`）之后，这个 PR 在卡上又答过；或最近一次点了同意、后来在发布服务那边拒绝了。"""
+    """批准（`at`）之后，这个 PR 在卡上又答过，或发过卡、没人点就收掉了；或最近一次点了同意、后来在
+    发布服务那边拒绝了。"""
+
+    def same(card: dict[str, Any]) -> bool:
+        return merge_review.same_pr(str(card.get("pr_url") or ""), url)
+
+    if await ship.unclicked(session, top, "merge", same, WorkTaskEvent.created_at >= at):
+        return True
     events = await session.scalars(
         select(WorkTaskEvent)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
@@ -115,7 +127,7 @@ async def _answered_since(session: AsyncSession, top: WorkTask, url: str, at: da
     )
     for event in events:
         for did, card, _ in ship.answered(event.agent_detail):
-            if did == "merge" and merge_review.same_pr(str(card.get("pr_url") or ""), url):
+            if did == "merge" and same(card):
                 return event.created_at >= at or await ship.void(session, event)
     return False
 
@@ -173,7 +185,7 @@ async def _approver(
     """已经批准了当前提交、能放行的人，和那个提交。"""
     url = str(card.get("pr_url") or "")
     parsed = github_hooks.parse_pr(url)
-    if parsed is None or card.get("merged"):
+    if parsed is None or card.get("merged") or any(card.get(key) for key in SHOWN):
         return None
     head = str(card.get("head") or "") or await _head(session, *parsed)
     if not head:
@@ -200,7 +212,7 @@ async def _approver(
             user is None
             or review.at is None
             or not ship.permitted(top, ask, user.id)
-            or delivery.acceptance_gap(top, user.id, url, head, bool(card.get("light")))
+            or await ship.unready(session, top, user.id, {"merge": {**card, "head": head}})
             or not await ship.able(session, ask, "merge", user)
             or await pr_talk.acting(session, top, user.id, review.at)
             or await _answered_since(session, top, url, review.at)

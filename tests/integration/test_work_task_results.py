@@ -562,7 +562,14 @@ async def test_stuck_and_waiting_in_one_turn_both_count(db_session, monkeypatch,
             s.db, s.row, bot=s.lead, trigger="patrol", triggered_by={}, note="又一轮", silent=True
         )
     made = await _call(
-        s, "report_stuck", reason="要人定域名", handler_id=str(s.bob.id), human_only="要他拍板"
+        s,
+        "report_stuck",
+        reason="要人定域名",
+        handler_id=str(s.bob.id),
+        human_only="要他拍板",
+        human_reason="account",
+        todo="定下用哪个域名",
+        where="域名管理页",
     )
     assert made["ok"], made
     await _ends(s, turn, f"{s.row.code} 卡住了：要人定域名")
@@ -597,7 +604,15 @@ async def test_an_employee_stuck_while_waiting_goes_back_to_the_lead(db_session,
     await _opens(s, turn)
     s.turn = turn
     await _wait_ci(s)
-    made = await _call(s, "report_stuck", reason="缺仓库权限", human_only="要管理员开通")
+    made = await _call(
+        s,
+        "report_stuck",
+        reason="缺仓库权限",
+        human_only="要管理员开通",
+        human_reason="account",
+        todo="开通仓库权限",
+        where="仓库设置页",
+    )
     assert made["ok"], made
     await _ends(s, turn, f"{child.code} 卡住了：缺仓库权限")
     assert flow.settled(child) and child.waiting_on["ci"]["pr_url"] == PR
@@ -699,10 +714,13 @@ async def test_one_result_wakes_the_lead_by_default(db_session, monkeypatch, how
     s = await _ready(db_session, monkeypatch, "A", "B")
     await _call(s, "wait_for", **({"wake_on": "any"} if how == "any" else {}))
     if how == "old":
-        # 之前登记的没有写：也按有一件就叫。
+        # 旧版本登记的没有写，那时约定的是等齐：都有了结果才交，一件不少。
         s.row.waiting_on = {k: v for k, v in s.row.waiting_on.items() if k != "wake_on"}
     await _finish_runs(s.db, s.row)
     await _child_done(s, s.children[0])
+    if how == "old":
+        assert await _turns(s.db, s.row) == [] and "wake_on" not in s.row.waiting_on
+        await _child_done(s, s.children[1])
     assert REPORT in _notes(await _turns(s.db, s.row))
 
 

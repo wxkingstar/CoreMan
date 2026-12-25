@@ -61,7 +61,7 @@ from tests.integration.test_work_task_ship_github import (
 
 WEB_REPO, WEB = "https://github.com/o/web", "https://github.com/o/web/pull/7"
 NEXT = "b" * 40
-WEB_ITEM = {"pr_url": WEB, "report_commit": HEAD}
+WEB_ITEM = {"pr_url": WEB, "report_commit": HEAD, "touches_money": False}
 BOTH = {**MERGE_CARD, "more": [WEB_ITEM]}
 SHIP_BOTH = {"release_repo": "https://github.com/o/r", "more": [{"release_repo": WEB_REPO}]}
 MORE = f"release_repo 是 {WEB_REPO}"
@@ -148,7 +148,7 @@ async def test_one_approval_merges_all_then_ships_in_order(
     (second,) = merge["more"]
     assert (second["pr_url"], second["preview_url"]) == (WEB, PREVIEW)
     assert second["report_url"] == REPORT and second["release"]["repo"] == "web"
-    assert question.ask["options"][0]["label"] == "同意，合并并上线"
+    assert question.ask["options"][0]["label"] == "同意，合并并上线（正式环境）"
     monkeypatch.setattr(cards, "close_ask", close)
 
     # web 的检查还没跑完：两个都不合并。
@@ -182,8 +182,8 @@ async def test_one_approval_merges_all_then_ships_in_order(
     assert closed[-1].split("\n") == [
         "r：平台已以bob的身份合并（提交 ccccccc）",
         "web：平台已以bob的身份合并（提交 ddddddd）",
-        f"r：平台已以bob的身份发布到 sand（版本 {TAG}）",
-        f"web：平台已以bob的身份发布到 sand（版本 {web.tag}）",
+        f"r：平台已以bob的身份发布到 sand（版本 {TAG}）；没能核对这次还带了哪些",
+        f"web：平台已以bob的身份发布到 sand（版本 {web.tag}）；没能核对这次还带了哪些",
     ]
     # 经过里每一条都看得出是哪个仓库。
     assert [text for text in await _told(case, "stage") if "平台看到的" in text] == [
@@ -314,7 +314,9 @@ async def test_failure_halfway_stops_the_rest_and_goes_on_later(
     case.github.fail(42, "Migrate", "lock timeout")
     await case.tick(10)
     assert first.status == "done" and _writes(case.github, "/dispatches") == ["o/r"]
-    assert first.summary.startswith("同意，合并并上线；r、web 已合并，r：sand 发布没成功")
+    assert first.summary.startswith(
+        "同意，合并并上线（正式环境）；r、web 已合并，r：sand 发布没成功"
+    )
     assert await _told(case, "deploy") == ["r：sand 环境发布没成功"]
     note = await case.note()
     assert (
@@ -389,24 +391,95 @@ async def test_merge_only_says_how_to_release_them_later(
     assert _stages(case.row)[-1] == "merged"
 
 
+CANARY = [{**PROD, "env": "canary"}, PROD]
+
+
 async def test_repos_with_different_environments(db_session, monkeypatch: pytest.MonkeyPatch):
-    """两个仓库先发的环境不一样：只合并时写明分两张卡问；有一个后面还有环境，就不算批准上线。"""
-    case, web = await _repos(db_session, monkeypatch, [SAND], [{**PROD, "env": "canary"}, PROD])
+    """一个后面还有环境，另一个一步就到正式环境：后一个这次只合并，卡上写明；只合并时写明各怎么发。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND], CANARY)
     question = await case.ask(BOTH)
-    assert question.ask["options"][0]["label"] == "同意，合并并发布"
+    assert question.ask["options"][0]["label"] == "同意，合并并发布到 canary"
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "r 先只合并，等 web 发正式时一起发" in shown
+    assert "都合并、构建好后一起发布：web 到 `canary`；r 只合并" in shown
     await _click(db_session, question, case.bob, "merge_ok")
     await case.tick()
-    assert (
-        "要发布时用发布卡（release_env=sand、release_repo=https://github.com/o/r；"
-        f"另一张 release_env=canary、release_repo={WEB_REPO}）问" in await case.note()
-    )
+    note = await case.note()
+    assert f"release_env=canary、release_repo={WEB_REPO}）问" in note
+    assert "r 先只合并了、还没发布：等 web 发正式时一起发" in note
 
     for github in (case.github, web):
         github.pr.update(state="open", merged=False)
     await _click(db_session, await case.ask({**BOTH, "recheck": True}), case.bob, "ship_ok")
     await case.tick()
-    assert _writes(case.github, "/dispatches") == ["o/r"]
+    assert _writes(case.github, "/dispatches") == ["o/web"]
     assert "release_approved" not in _stages(case.row)
+
+
+async def test_the_held_repo_goes_out_with_the_official_release(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """先只合并了的，另一个发到前面的环境后写明下一张正式发布卡要带上它、排在最后；没带上的提醒。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND, PROD], [{**SAND, "env": "online"}])
+    await case.approve(BOTH, "ship_ok")
+    await case.tick()
+    case.github.finish(42)
+    await case.tick(10)
+    assert _writes(case.github, "/dispatches") == ["o/r"]
+    note = await case.note()
+    ask = (
+        "发布卡（release_env=prod、release_repo=https://github.com/o/r、"
+        f"more 里依次是 release_repo={WEB_REPO}、release_env=online）"
+    )
+    assert f"过了用{ask}问" in note and "web 之前先只合并了，这次一起发、排在最后" in note
+
+    release = {"release_repo": "https://github.com/o/r", "release_env": "prod"}
+    out = await _tool(case, release)
+    assert "web：之前先只合并了、等着一起发正式，这张卡没带上" in out["left_out"]
+    more = [{"release_repo": WEB_REPO, "release_env": "online"}]
+    question = await _question(case, await _tool(case, {**release, "more": more}))
+    assert question.ask["options"][0]["label"] == "同意上线（正式环境）"
+    await _click(db_session, question, case.bob, "release_ok")
+    await case.tick(10)
+    case.github.finish(43)
+    await case.tick(10)
+    assert _writes(case.github, "/dispatches") == ["o/r", "o/r", "o/web"]
+
+
+async def test_the_last_only_repo_is_not_released_with_an_earlier_environment(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """都合并了再问发布的也一样：一步就到正式环境的不和别的仓库的前面环境放在一张发布卡上。"""
+    case, _ = await _repos(db_session, monkeypatch, [SAND, PROD], [SAND])
+    await case.approve(BOTH, "merge_ok")
+    await case.tick()
+    out = await _tool(case, {**SHIP_BOTH, "release_env": "sand"})
+    assert "web：没放到卡上，它只有正式环境，等 r 发正式时一起发" in out["left_out"]
+    card = (await _question(case, out)).ask["release"]
+    assert card["repo"] == "r" and "more" not in card
+
+
+async def test_a_mixed_card_sent_before_the_upgrade_does_no_more_than_its_button(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """以前发出去的卡按钮写的是「合并并发布」：点了以后，一步就到正式环境的那个也只合并。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND, PROD], [SAND])
+    question = await case.ask(BOTH)
+    merge = merge_review.each(question.ask["merge"])
+    held = merge[1].pop("held")
+    merge[1]["release"] = {k: v for k, v in held.items() if k not in ("why", "after")}
+    for card in merge:
+        card.pop("migrations", None)
+        card.pop("migrations_unknown", None)
+    options = [{"key": "ship_ok", "label": "同意，合并并发布到 sand"}]
+    question.ask = {**question.ask, "merge": merge_review.together(merge), "options": options}
+    await db_session.commit()
+    await _click(db_session, question, case.bob, "ship_ok")
+    await case.tick()
+    assert web.pr["merged"] and _writes(case.github, "/dispatches") == ["o/r"]
+    # 再问它上线时，这次的点击不算同意过。
+    release = {"release_repo": WEB_REPO, "release_env": "sand"}
+    assert "skipped" not in await _tool(case, release)
 
 
 async def test_repo_without_release_steps_is_only_merged(
@@ -415,8 +488,10 @@ async def test_repo_without_release_steps_is_only_merged(
     """有的仓库没登记发布步骤：它只合并，登记了的接着发；没登记的不算上线了。"""
     case, _ = await _repos(db_session, monkeypatch, [SAND], [])
     question = await case.ask(BOTH)
-    assert question.ask["options"][0]["label"] == "同意，合并并发布到 sand"
-    assert "r 到 `sand`；web 只合并" in str(cards.ask_elements(question, question.ask))
+    assert question.ask["options"][0]["label"] == "同意，合并并上线（正式环境）"
+    assert "一起上线：r 到 `sand`（正式环境）；web 只合并" in str(
+        cards.ask_elements(question, question.ask)
+    )
     await service.answer(
         db_session, question, case.bob, ask_id=question.ask["id"], option="ship_ok"
     )
@@ -766,7 +841,10 @@ async def test_environment_already_carrying_the_change_is_left_out(
     await _record_release(case, web)
     out = await _tool(case, args)
     assert out["skipped"] == "released" and _stages(case.row)[-1] == "released", out
-    assert [line.split("：")[0] for line in out["next"].split("\n")] == ["r", "web"]
+    *lines, way_out = out["next"].split("\n")
+    assert [line.split("：")[0] for line in lines] == ["r", "web"]
+    # 平台会看错：查到线上其实没有的，写明怎么照常发卡。
+    assert "release_evidence" in way_out
 
 
 async def test_merged_and_already_released_is_left_out_of_a_merge_card(
@@ -847,7 +925,10 @@ async def test_every_pr_needs_its_own_acceptance(db_session, monkeypatch: pytest
     [
         ({"more": "web"}, "more 是其余的 PR 或仓库，每项是一个对象"),
         ({"more": [WEB_ITEM] * repo_card.CARD_MAX}, "一张卡最多放 8 个，多的另发一张"),
-        ({"more": [{"pr_url": PR, "report_commit": HEAD}]}, "同一个 PR 在一张卡上只能放一次"),
+        (
+            {"more": [{"pr_url": PR, "report_commit": HEAD, "touches_money": False}]},
+            "同一个 PR 在一张卡上只能放一次",
+        ),
         ({"more": [{"release_repo": WEB_REPO, "release_env": "sand"}]}, "要么都问合并"),
         ({"more": [{"report_commit": HEAD}]}, "要么都问合并"),
         ({"pr_url": "", "more": [WEB_ITEM]}, "要么都问合并"),
@@ -989,7 +1070,7 @@ async def test_card_shows_each_repo_with_its_own_links(db_session, monkeypatch: 
     assert texts[1].startswith(f"**1. r**　[t]({PR})　提交 `aaaaaaa`")
     # 标题是别人写的：不当链接、标签。
     assert "**2. web**　[改‹b›【页面】(https://evil.example.com)]" in texts[2]
-    assert "等每个都能合并了才开始），都合并、构建好后依次发布到 `sand`" in texts[-1]
+    assert "等每个都能合并了才开始），都合并、构建好后依次上线到 `sand`（正式环境）" in texts[-1]
     # 预览、报告是同一个：只放一个按钮。
     assert str(parts).count(PREVIEW) == 1 and str(parts).count(REPORT) == 1
 
@@ -1015,6 +1096,17 @@ async def test_a_long_card_still_fits(db_session, monkeypatch: pytest.MonkeyPatc
     merge = {"pr_url": WEB, "title": "改" * 200, "head": HEAD, "release": {**release, "last": True}}
     parts = cards.merge_elements(merge_review.together([merge] * repo_card.CARD_MAX))
     assert str(parts).count(f"还有 {40 - each} 个没列出") == repo_card.CARD_MAX
+    assert len(json.dumps(parts, ensure_ascii=False).encode()) < MAX_BYTES
+
+    # 每个都带着很多表结构改动、主干构建没过、上次同意之后又变了的也放得下。
+    noted = {"prs": [{"number": n, "title": "改" * 80, "url": WEB} for n in range(1, 41)]}
+    broken = {"sha": MERGED, "note": "主干构建没过：" + "image、" * 20}
+    release |= {"schema": noted, "broken": broken, "last": True}
+    parts = cards.release_elements(merge_review.together([release] * repo_card.CARD_MAX))
+    assert len(json.dumps(parts, ensure_ascii=False).encode()) < MAX_BYTES
+    merge = {**merge, "migrations": [f"db/migrations/{n}.sql" for n in range(40)]}
+    merge |= {"changed": "改了 " + "app/x.py、" * 20, "release": release}
+    parts = cards.merge_elements(merge_review.together([merge] * repo_card.CARD_MAX))
     assert len(json.dumps(parts, ensure_ascii=False).encode()) < MAX_BYTES
 
 

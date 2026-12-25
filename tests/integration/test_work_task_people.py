@@ -407,16 +407,16 @@ async def test_reopening_a_persons_task_asks_him_again(db_session, monkeypatch):
     s.row = row
     await s.db.commit()
     assert await _reopen(s, reason="少盘了一层") == ""
-    assert row.status == "todo" and row.ask["to_user_id"] == str(s.bob.id)
-    assert "少盘了一层" in row.ask["said"]
+    assert row.status == "in_progress" and row.ask["to_user_id"] == str(s.bob.id)
+    assert "少盘了一层" in row.ask["said"] and service.rings(row.ask)
     card = await s.db.scalar(
         select(OutboxItem).where(OutboxItem.dedupe_key == f"work-task:{row.id}:ask:{row.ask['id']}")
     )
     assert card is not None and card.target["user_id"] == "ou_bob"
-    # 他自己重开自己手上的：接着做，不用问他接不接。
+    # 他自己重开自己手上的：接着做，留一张带「已完成」的卡，不用提醒他。
     row.status, row.ask = "done", None
     await _reopen(s, s.bob)
-    assert row.status == "in_progress" and row.ask is None
+    assert row.status == "in_progress" and not service.rings(row.ask)
 
 
 async def _ask(s, user) -> WorkTask:
@@ -434,18 +434,15 @@ async def _ask(s, user) -> WorkTask:
     return await s.db.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
 
 
-async def test_reopening_a_question_asks_it_again(db_session, monkeypatch):
+async def test_a_question_is_not_reopened(db_session, monkeypatch):
+    """问人的问题答完了要由员工再问一次：重开不会留下一件没有卡、点不掉的事。"""
     s = await _lead(db_session, monkeypatch)
     s.row = await _ask(s, s.bob)
-    first = dict(s.row.ask)
     service.finish(s.row, "用蓝色")
     await s.db.commit()
-    await _reopen(s, s.bob, reason="设计稿改了")  # 他想改自己答过的
-    ask = s.row.ask
-    assert s.row.status == "todo" and ask["id"] != first["id"]
-    for key in ("question", "options", "why", "context", "to_user_id"):
-        assert ask[key] == first[key]
-    assert ask.get("deciders") == first.get("deciders")
+    with pytest.raises(service.WorkTaskError, match="再问一次"):
+        await _reopen(s, s.bob, reason="设计稿改了")
+    assert s.row.status == "done"
 
 
 # ---- 评论 ----------------------------------------
@@ -940,6 +937,9 @@ DELIVERED = {
     "digest": "差 3 单",
 }
 STUCK = {"reason": "没有导出权限，要管理员开通", "human_only": "只有管理员有权限"}
+STUCK["human_reason"] = "account"
+STUCK["todo"] = "开通导出权限"
+STUCK["where"] = "权限管理页"
 
 
 async def _then_a_word(s, body: str, said: str = "辛苦了，今天能弄完吗") -> Task:
@@ -1270,19 +1270,6 @@ async def test_cancelling_the_whole_thing_waits_for_the_merge(db_session, monkey
     child.waiting_on = {**child.waiting_on, "state": "token"}  # 停下来等他本人的可以
     await service.cancel(s.db, s.row, s.alice, "不做了")
     assert s.row.status == "cancelled"
-
-
-async def test_a_question_under_a_finished_parent_is_not_asked_again(db_session, monkeypatch):
-    s = await _lead(db_session, monkeypatch)
-    root = s.row
-    s.row = await _ask(s, s.bob)
-    service.finish(s.row, "用蓝色")
-    service.finish(root, "做完了")
-    s.row.principal_user_id = s.alice.id
-    await s.db.commit()
-    assert root.code in await _reopen(s, reason="想改")
-    assert s.row.ask is None
-    assert root.code in (await _events(s, "start_failed"))[-1].human_text
 
 
 async def test_an_old_card_running_out_does_not_end_the_wait_for_material(db_session, monkeypatch):

@@ -2,7 +2,8 @@
 
 阶段：开发 → 开 PR → 测试环境验证 → 需求方验收 → 批准合并 → 已合并 → 批准发布 → 已上线。
 做这件事的 AI 员工（牵头的调度员和接子任务的员工）用 `record_stage` 记；验收和批准两步要写明
-拍板人，平台核对他在这件事里确实回答过问题（`ask_human`）。需求方验收在分支环境上做，过了才能
+拍板人：验收核对他在这件事里确实回答过问题（`ask_human`），批准合并、批准发布只认合并卡、发布卡
+上点的同意（同一个 PR，或同一个仓库、同一个环境，之后没有改口）。需求方验收在分支环境上做，过了才能
 问合并：用验收卡（`ask_human` 带 acceptance）问需求负责人，或报这个问题的人，他点通过平台自动记
 （技术负责人答也算数）；没有东西可看的，员工写明理由自己定免验收。小改动走轻量通道（见
 `merge_review.light_diff`）时，技术负责人在 diff 卡上点同意同时算验收。
@@ -17,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -199,6 +201,26 @@ def _covered(root: WorkTask, pr_url: str, head: str) -> tuple[dict[str, Any], st
     return next(exact, found[0] if found else None)
 
 
+def _source(root: WorkTask, entry: dict[str, Any]) -> dict[str, Any]:
+    """这条验收最初是哪一条：沿用来的（见 `_carry`）按时间找回被沿用的那次。"""
+    at = entry.get("passed_at")
+    history = (root.delivery or {}).get("history") or []
+    same = (h for h in history if h.get("stage") == "accepted" and at and h.get("at") == at)
+    return next(same, entry)
+
+
+def waived(root: WorkTask, pr_url: str, head: str) -> str:
+    """这个 PR 的这个提交没有人验收过、是员工自己定的免验收：返回理由；有人验过的是空。"""
+    found = [
+        entry
+        for entry, before in _passes(root, pr_url)
+        if not before or not head or _same_commit(before, head)
+    ]
+    if not found or not all(entry.get("waived") for entry in found):
+        return ""
+    return str(_source(root, found[0]).get("note") or "") or "没有写"
+
+
 WAIVE = (
     "他没东西可看的（纯技术改动），你自己定免验收：不填 approver_id，带 waived=true，note 写明理由"
 )
@@ -227,11 +249,20 @@ def _missing(root: WorkTask, pr_url: str, head: str) -> str:
     )
 
 
-async def disputed(session: AsyncSession, root: WorkTask, pr_url: str) -> str:
-    """有人在验收卡上说这个 PR 有问题，之后他没有复验通过，负责人也没有通过：写明是谁、怎么办，没有
-    是空。每个人只看他最近答的那张；别人通过了不算他也通过。"""
+def settlers(root: WorkTask) -> set[str]:
+    """别人说有问题的，由谁拿主意：需求负责人、技术负责人。"""
+    settle = {*gate.requirement_owners(root), _owner(root, "tech")} - {""}
+    # 群里调度出来、没有负责人的事：发起人、代表人就是拿主意的人。
+    return settle or {str(root.requester_user_id), str(root.principal_user_id)}
+
+
+async def complaints(
+    session: AsyncSession, root: WorkTask, pr_url: str, *, since: datetime | None = None
+) -> str:
+    """有人在验收卡上说这个 PR 有问题，之后他没有复验通过，负责人也没有通过：谁在哪里说了什么，没有
+    是空。每个人只看他最近答的那张；别人通过了不算他也通过。`since`：只看这之后答的。"""
     key, first = merge_review.pr_key(pr_url), _first_pr(root)
-    settle = {*gate.requirement_owners(root), _owner(root, "tech")}
+    settle = settlers(root)
     passes = [entry for entry, _ in _passes(root, pr_url)]
     seen: set[uuid.UUID | None] = set()
     wrong = []
@@ -239,18 +270,35 @@ async def disputed(session: AsyncSession, root: WorkTask, pr_url: str) -> str:
         if card.user_id in seen or key not in (card.heads or {first or key: ""}):
             continue
         seen.add(card.user_id)
+        if since is not None and card.at <= since:
+            continue
         if card.chosen != OTHER or any(
             datetime.fromisoformat(entry.get("passed_at") or entry["at"]) > card.at
-            and (entry.get("waived") or entry.get("approver_id") in {*settle, str(card.user_id)})
+            and (
+                entry.get("approver_id") == str(card.user_id)
+                # 别人替他通过的，只认负责人自己在卡上点的，不认员工手记的；免验收也不算。
+                or (entry.get("approver_id") in settle and _source(root, entry).get("by") == "平台")
+            )
             for entry in passes
         ):
             continue
         who = name_of(await session.get(User, card.user_id))
         wrong.append(f"{who}在 {card.code} 里写的「{clip(card.text, NOTE_MAX)}」")
+    return "；".join(wrong)
+
+
+async def disputed(
+    session: AsyncSession, root: WorkTask, pr_url: str, *, since: datetime | None = None
+) -> str:
+    """有人说这个 PR 有问题、还没了结（见 `complaints`）：写给员工看，是谁说的、怎么办。"""
+    wrong = await complaints(session, root, pr_url, since=since)
     return (
-        f"验收时说有问题、还没有复验通过的：{'；'.join(wrong)}。改好了再发一张验收卡请他复验；"
-        "说的不是这个 PR 的，用 record_stage 记 accepted：url 写它、approver_id 填他、note 附原话；"
-        "不归这次改的（另开 PR 做），记免验收：waived=true，note 写明他说了什么、怎么安排"
+        f"验收时说有问题、还没有复验通过的：{wrong}。改好了再发一张验收卡请他复验"
+        "（他后来在群里说过现在可以了的，用 record_stage 记 accepted：approver_id 填他、"
+        "note 附原话）；"
+        "他没回、说的不是这个 PR、不归这次改的（另开 PR 做），都不能自己记免验收：用 ask_human 带 "
+        "acceptance=true 请需求负责人或技术负责人看，context 写明他说了什么、怎么安排，"
+        "负责人在卡上点了通过再问合并"
         if wrong
         else ""
     )
@@ -555,9 +603,75 @@ async def _accepting(
         unseen := [key for key in heads or {} if not any(c is None or key in c for c in asked)]
     ):
         raise WorkTaskError(422, f"没有用验收卡请他验过 {_short(unseen)}：先发一张给他")
+    if by.get("waived"):
+        for key in heads or {}:
+            link = f"https://github.com/{key.replace('#', '/pull/')}"
+            if wrong := await disputed(session, root, link):
+                raise WorkTaskError(422, wrong)
     if not note and (doubt := _doubt(cards, heads)):
         raise WorkTaskError(422, doubt)
     return {**by, **_seen(root.delivery or {}, heads)}
+
+
+# 看着像预发、测试的环境名：没登记发布步骤的仓库，只问过这种环境时不能当成批准了发正式。
+_BEFORE_LIVE = re.compile(r"test|dev|stag|pre|sand|uat|qa|beta|gray", re.I)
+
+
+async def _release_env(session: AsyncSession, root: WorkTask, repo: str, given: str) -> str:
+    """记批准发布说的是这个仓库的哪个环境：登记了发布步骤的是最后一个（前面的不用记）。"""
+    from coreman.core.work_tasks import carry  # carry 引用本模块
+
+    found = await gate.lookup(session, repo)
+    names = [str(step["env"]) for step in (found.releases if found else None) or []]
+    if names:
+        if given and given != names[-1]:
+            raise WorkTaskError(
+                422, f"{repo} 发到 {names[-1]} 才记批准发布：发到 {given} 的不用记，点了同意就去发"
+            )
+        return names[-1]
+    if given:
+        return given
+    envs = [
+        env for env in await carry.release_envs(session, root, repo) if not _BEFORE_LIVE.search(env)
+    ]
+    if len(envs) > 1:
+        raise WorkTaskError(422, f"{repo} 问过 {'、'.join(envs)}：release_env 写明是哪个环境")
+    return envs[0] if envs else ""
+
+
+async def _release_approver(
+    session: AsyncSession, root: WorkTask, args: dict[str, Any], url: str
+) -> tuple[User, dict[str, Any]]:
+    """批准发布只认发布卡（或选了合并并上线的合并卡）上点的同意：同一个仓库、同一个环境，能放行的人
+    点的，之后没有改口。返回点的人和写进记录的环境；没有就抛 422。"""
+    from coreman.core.work_tasks import carry  # carry 引用本模块
+
+    named = gate.normalize(url)
+    fallback = [gate.normalize(str((root.delivery or {}).get("pr_url") or ""))]
+    repos = [named] if named else (pending_release(root) or fallback)
+    chosen, envs = [], {}
+    for repo in repos:
+        env = await _release_env(session, root, repo, str(args.get("release_env") or "").strip())
+        given = await carry.approved_release(session, root, repo, env) if env else None
+        if given is None or given.user.status != "active":
+            where = f"{repo or '这个仓库'} 发到 {env or '正式环境'}"
+            raise WorkTaskError(
+                422,
+                f"没有查到{where}的同意：批准发布只认这个仓库、这个环境的发布卡（或选了合并并上线的"
+                "合并卡）上放行人点的，后来改口的、之后又合并了别的 PR 的也不算；他在群里说的、"
+                "在别的卡上答的都不算。用 ask_human 带 release_repo、release_env 发发布卡，"
+                "他点了同意平台自己去发、自动记好。有人已经自己在 GitHub 上发了的也这样问一次，"
+                "平台核对到线上已经包含就直接记已上线、不发卡",
+            )
+        chosen.append(given.user)
+        envs[repo] = env
+    asked = str(args.get("approver_id") or "")
+    who = next((user for user in chosen if str(user.id) == asked), None)
+    if who is None and asked:
+        raise WorkTaskError(422, f"approver_id 填错了：发布卡上点同意的是{name_of(chosen[-1])}")
+    who = who or chosen[-1]
+    only = list(envs.items())
+    return who, {"env": only[0][1]} if len(only) == 1 else {"envs": envs}
 
 
 async def record(
@@ -641,13 +755,14 @@ async def record(
                     )
                     data["accepted_by"] = str(who.id)
     if stage in APPROVALS:
-        who = await approver(session, root, args.get("approver_id"))
-        if who is None:
-            raise WorkTaskError(
-                422,
-                "approver_id 要是在这件事里用 ask_human 问过、而且回答了的同事；"
-                "先用合并卡、发布卡问，有人同意后再记",
-            )
+        if stage == "release_approved":
+            who, where = await _release_approver(session, root, args, url)
+            entry.update(where)
+        else:
+            # 上面核对过：是他在这个 PR 的合并卡上点的。
+            who = await session.get(User, uuid.UUID(str(args["approver_id"])))
+        if who is None or who.status != "active":
+            raise WorkTaskError(422, "approver_id 对应的同事已停用：重新发合并卡、发布卡问")
         entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
         data[f"{stage}_by"] = str(who.id)
     if stage == "merged":

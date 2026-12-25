@@ -111,6 +111,7 @@ async def test_other_keeps_the_question_with_a_new_card(
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
@@ -131,5 +132,5 @@ async def test_other_keeps_the_question_with_a_new_card(
         for c in row_.get("columns", [])
         if c["elements"][0].get("tag") == "button"
     ]
-    # 「接受」「拒绝」并排，输入框旁边的按钮叫「提交」。
-    assert labels == ["接受", "拒绝", "提交"]
+    # 「已完成」「交给 AI 试试」「不该我做」并排，输入框旁边的按钮叫「提交」。
+    assert labels == ["已完成", "交给 AI 试试", "不该我做", "提交"]

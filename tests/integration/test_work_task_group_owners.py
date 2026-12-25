@@ -95,6 +95,7 @@ async def test_lead_hears_who_is_waited_on(db_session, monkeypatch: pytest.Monke
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     note = await dispatch._waiting_notes(db_session, row, [str(alice.id)])
@@ -120,6 +121,7 @@ async def test_lead_resolves_a_person_task_answered_another_way(
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     to_bot = await _use(
@@ -170,6 +172,7 @@ async def test_other_on_an_agent_handed_task_goes_back_to_the_lead(
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     await _use(db_session, row, lead, cipher, turn, "wait_for", {})
@@ -177,7 +180,7 @@ async def test_other_on_an_agent_handed_task_goes_back_to_the_lead(
     assert child.ask["kind"] == "accept"
     before = child.status
     await _finish_runs(db_session, row)  # 那一轮结束了，之后她才答
-    # 她没点「接受」，选「其他」说已经给了：交回调度员判断，问题还留着，之后照样可以接。
+    # 她没点「已完成」，选「其他」说已经给了：交回调度员判断，问题还留着，之后照样可以点。
     await execute.answer(
         db_session,
         child,
@@ -582,6 +585,7 @@ async def test_discussion_resolves_only_what_its_speakers_owed(
             "brief": "x",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     talk = await _discussion(db_session, row, bob, [bob])
@@ -829,6 +833,9 @@ async def test_discussion_readonly_check_needs_no_confirmation(
     assert not queued.payload.get("work_silent")
     assert queued.payload["work_triggered_by"]["act_as"] == str(alice.id)
     assert "只读" in queued.payload["work_note"] and "banner" in queued.payload["work_note"]
+    # 报告人确认了也不能发布：那一步只认卡。
+    assert "改配置或发布的" not in queued.payload["work_note"]
+    assert "合并、发布只用合并卡、发布卡" in queued.payload["work_note"]
 
     from types import SimpleNamespace
 
@@ -857,8 +864,8 @@ async def test_an_answer_the_lead_was_not_waiting_for_still_goes_back(
         turn,
         "ask_human",
         {
-            "question": "合 master 吗？",
-            "options": ["合"],
+            "question": "按新口径吗？",
+            "options": ["按"],
             "context": "x",
             "must": "only_he",
             "to_user_id": str(alice.id),

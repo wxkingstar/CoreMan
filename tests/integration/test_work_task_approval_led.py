@@ -371,10 +371,15 @@ async def test_the_dispatcher_cannot_propose_a_merge_to_a_person(db_session):
     assert later["error"] == "invalid_arguments" and "ask_human" in later["message"]
 
 
-async def test_work_given_straight_to_an_employee_can_still_ask_to_merge(db_session):
+async def test_work_given_straight_to_an_employee_cannot_merge_on_a_plain_card(db_session):
+    """没有调度员牵头的也一样：普通批准卡不核对放行人，合并、发布要它自己发合并卡、发布卡。"""
     lead, helper, alice, root = await _setup(db_session, source="web")
     turn = await _lead_turn(db_session, root, lead)
-    assert (await _use(db_session, root, lead, turn, "request_approval", MERGE)).get("ok")
+    refused = await _use(db_session, root, lead, turn, "request_approval", MERGE)
+    assert refused["error"] == "invalid_arguments"
+    assert "ask_human" in refused["message"] and "pr_url" in refused["message"]
+    note = await _note(db_session, root, lead, alice.id)
+    assert "ask_human" in note and "release_repo" in note and "打字" in note
 
 
 async def _note(db_session, row, bot, user_id) -> str:
@@ -405,8 +410,8 @@ async def test_a_subtask_hands_a_merge_back_unless_the_card_was_already_approved
         turn,
         "ask_human",
         {
-            "question": "合并退货页改动？",
-            "options": ["同意合并", "先不合并"],
+            "question": "退货页的列按哪个口径？",
+            "options": ["按新口径", "按旧口径"],
             "context": "背景",
             "must": "only_he",
         },
@@ -472,6 +477,16 @@ async def test_an_approval_never_covers_merging(db_session):
         "把新镜像发到预发",
         "触发 web 的正式发布流程",
         "deploy web to production",
+        "把 PR #12 合进 master",
+        "把这个分支并入主干",
+        "合 PR #12",
+        "把退货修复上线",
+        "发正式",
+        "把退货页上到生产环境",
+        "推生产",
+        "退货页投产",
+        "核对 PR #12 后合并",
+        "检查通过后发布到正式环境",
     ],
 )
 def test_actions_that_merge_or_release_code(action: str):
@@ -493,6 +508,16 @@ def test_actions_that_merge_or_release_code(action: str):
         "发布一篇公告",
         "删掉测试库 12 条记录",
         "重跑正式环境昨天失败的对账任务",
+        "核对 PR #12 的发布结果",
+        "核对线上发布结果",
+        "解决 PR #12 的合并冲突",
+        "盯发布",
+        "盯 PR #12 发布到正式环境",
+        "合并表格里的单元格",
+        "把两个 PR 合并成一个",
+        "写 PR #12 的发布说明",
+        "在线上发布 12 件商品",
+        "综合上个月的改动写周报",
     ],
 )
 def test_actions_that_do_not_ship_code(action: str):

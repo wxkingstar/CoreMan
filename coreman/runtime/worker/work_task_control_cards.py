@@ -14,11 +14,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.bus import tasks
-from coreman.core.chat.dispatch import work_session_key
-from coreman.core.db.models import Bot, InboundEvent, Task, User, WorkTask, WorkTaskMessage
+from coreman.core.db.models import Bot, InboundEvent, User, WorkTask, WorkTaskMessage
 from coreman.core.work_tasks import (
-    execute,
+    control,
     github_hooks,
     progress,
     service,
@@ -76,23 +74,6 @@ async def _after_recall(
     return "work_task_resumed"
 
 
-async def _lock_turns(session: AsyncSession, work_task_id: int) -> None:
-    """先锁它没做完的几轮、再锁任务：和一轮收尾同一个顺序，同时发生时不会互相等。"""
-    row = await session.get(WorkTask, work_task_id)
-    if row is None or row.assignee_bot_id is None:
-        return
-    await session.execute(
-        select(Task.id)
-        .where(
-            Task.bot_id == row.assignee_bot_id,
-            Task.session_key == work_session_key(row.code),
-            Task.status.in_(tasks.OPEN),
-        )
-        .order_by(Task.id)
-        .with_for_update(key_share=True)
-    )
-
-
 async def pause(session: AsyncSession, row: WorkTask, user: User, *, reason: str) -> None:
     """停掉执行员工正在跑的那一轮，任务停在「已暂停」；没做完的说明留到继续那一轮。
 
@@ -100,21 +81,7 @@ async def pause(session: AsyncSession, row: WorkTask, user: User, *, reason: str
     """
     assert row.assignee_bot_id is not None
     await turns.keep_open(session, row, turns.parked(row))
-    live = await session.scalars(
-        select(Task.id).where(
-            Task.bot_id == row.assignee_bot_id,
-            Task.session_key == work_session_key(row.code),
-            Task.status.in_(tasks.OPEN),
-        )
-    )
-    for turn_id in live:
-        await tasks.request_cancel(session, turn_id, reason)
-    from coreman.core.chat import background_runs
-
-    # 说完一句、后台任务还在跑的那一轮：后台阶段一并关掉。
-    await background_runs.close_for_session(
-        session, row.assignee_bot_id, work_session_key(row.code), "user"
-    )
+    await stop.stop_turns(session, row, reason)
     row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": f"{name_of(user)}暂停了"})
     row.status = "waiting"
     add_event(
@@ -141,16 +108,17 @@ async def handle(
         return "ignored"
     if ctx.task.kind != "card_action" or inbound.kind != "card_action" or inbound.bot_id != bot.id:
         return "ignored"
-    if verb == "pause":
-        await _lock_turns(session, int(raw))
-    elif verb == sources.CHOICE_DROP:
+    if verb in ("pause", sources.CHOICE_DROP):
         code = await session.scalar(select(WorkTask.code).where(WorkTask.id == int(raw)))
         await stop.lock_turns(session, code or "")
     row = await session.get(WorkTask, int(raw), with_for_update=True, populate_existing=True)
     user = await clicker(session, inbound)
     if row is None or user is None or row.chat_id != inbound.chat_id:
         return "ignored"
-    if not service.can_manage(row, user) or row.assignee_bot_id is None:
+    held = row.assignee_bot_id is None
+    if not service.can_manage(row, user) or (
+        held and not (verb == "resume" and progress.is_paused(row))
+    ):
         return "not_allowed"
     if row.status not in ("todo", "in_progress", "waiting"):
         return "expired"
@@ -166,50 +134,17 @@ async def handle(
     else:
         if not progress.is_paused(row):
             return "expired"
-        worker = await session.get(Bot, row.assignee_bot_id)
-        if worker is None:
+        worker = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
+        if worker is None and not held:
             return "ignored"
-        add_event(
-            session,
-            row,
-            kind="comment",
-            actor_type="human",
-            actor_id=str(user.id),
-            human_text=f"{name_of(user)}让这件事继续推进",
-            detail={"paused": False},
-        )
-        if service.holds(row):
-            # 暂停前在等人批准：那张卡仍有效，接着等他，点了才交回员工，暂停期间 GitHub 上的
-            # 动静也到那时一起交。
-            service.wait_on_ask(row)
-            github_hooks.keep_wakes(row)
-            await progress.refresh(session, row, base_url=ctx.public_base_url)
-            return "work_task_resumed"
-        if row.assignee_bot_id != row.dispatcher_bot_id and row.origin_event_id is not None:
-            # 交给员工直接办的事：交回它接着做，回复照常挂在群里原来那条消息下面。
-            note = f"{name_of(user)}在进展卡上点了「继续推进」：接着把这件事做完。"
-            kept = github_hooks.take_wakes(row)
-            await sources.hand_back(session, row, row.origin_event_id, note, kept=kept)
-            await progress.refresh(session, row, base_url=ctx.public_base_url)
-            return "work_task_resumed"
-        before = row.delivery
-        failed = waits.keep(row, {"kind": "paused", "human_text": "没能继续，请再点一次"})
-        note = f"{name_of(user)}在进展卡上点了「继续推进」：看一下各件事的状态，接着往下推。"
-        kept = github_hooks.take_wakes(row)
         try:
-            async with session.begin_nested():
-                await execute.start(
-                    session,
-                    row,
-                    bot=worker,
-                    trigger="patrol",
-                    triggered_by={"resumed_by": str(user.id)},
-                    note=note + kept,
-                    silent=row.requester_bot_id is not None or progress.group_root(row),
-                    said=turns.news(kept),
-                )
-        except WorkTaskError:
-            row.waiting_on, row.delivery = failed, before
+            if worker is None:
+                control.resume_held(session, row, user)
+            else:
+                await control.resume(session, row, user, worker, where="进展卡")
+        except WorkTaskError as exc:
+            said = service.clip(f"没能继续：{exc.message}", 60)
+            row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": said})
             return "work_task_resume_failed"
         result = "work_task_resumed"
     await progress.refresh(session, row, base_url=ctx.public_base_url)

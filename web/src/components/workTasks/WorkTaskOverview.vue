@@ -19,7 +19,7 @@ import { formatClock } from '@/utils/format'
 
 const props = defineProps<{ detail: WorkTaskDetail }>()
 const emit = defineEmits<{
-  answered: [code: string, detail: WorkTaskDetail]; start: []
+  answered: [code: string, detail: WorkTaskDetail]; start: []; follow: []
 }>()
 const { t } = useI18n()
 const router = useRouter()
@@ -45,7 +45,7 @@ const stateText = computed(() => t(`workTasks.overview.states.${view.value.state
  */
 const showNow = computed(() => {
   const d = props.detail
-  if (d.status === 'shadow') return true
+  if (d.status === 'shadow' || d.can_resume) return true
   if (closed.value || view.value.asks.length) return false
   return !(d.agent.waiting_on?.kind === 'task' && view.value.doing.length)
 })
@@ -235,6 +235,19 @@ async function copyDrive(): Promise<void> {
           {{ t('workTasks.wake') }}
         </el-button>
       </span>
+      <span
+        v-else-if="detail.can_resume"
+        class="drive-actions"
+      >
+        <el-button
+          type="primary"
+          size="small"
+          data-test="resume-paused"
+          @click="emit('start')"
+        >
+          {{ t('workTasks.resumePaused') }}
+        </el-button>
+      </span>
     </div>
 
     <div
@@ -318,6 +331,7 @@ async function copyDrive(): Promise<void> {
             :code="ask.code"
             :ask="ask"
             :on-behalf="!ask.mine"
+            :running="ask.code === detail.code ? detail.running_descendants : undefined"
             @answered="d => emit('answered', ask.code, d)"
           />
           <p
@@ -363,6 +377,19 @@ async function copyDrive(): Promise<void> {
             </div>
           </li>
         </ul>
+        <div
+          v-if="view.follow?.length && detail.can_manage"
+          class="follow"
+        >
+          <el-button
+            type="primary"
+            size="small"
+            data-test="start-follow-ups"
+            @click="emit('follow')"
+          >
+            {{ t('workTasks.startFollowUps', { n: view.follow.length }) }}
+          </el-button>
+        </div>
       </section>
 
       <section
@@ -618,6 +645,7 @@ async function copyDrive(): Promise<void> {
 .group, .group > ul { display: contents; }
 .group > .label { grid-column: 1 / -1; margin: 20px 0 2px; }
 .group:first-child > .label { margin-top: 0; }
+.follow { grid-column: 1 / -1; margin-top: 6px; }
 .row {
   display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: baseline;
   list-style: none; padding: 9px 10px; margin: 0 -10px; border-radius: 8px; cursor: pointer;

@@ -693,12 +693,18 @@ def _keep(row: WorkTask, now: datetime, key: str, note: str) -> None:
     row.delivery = {**data, "github_wake": [*rest, {**last, "await": key}]}
 
 
+_HELD = and_(WorkTask.status.in_(service.HELD), WorkTask.delivery.has_key(waits.HELD_EVENTS))
 _TOP = and_(WorkTask.status == "waiting", WorkTask.waiting_on.has_key("events"))
 _PAUSED = and_(
     WorkTask.status == "waiting",
     WorkTask.waiting_on["kind"].astext == "paused",
     WorkTask.waiting_on[KEPT].has_key("events"),
 )
+
+
+def _watching(row: WorkTask) -> list[dict[str, Any]]:
+    """替它看着的：它自己在等的，和由人负责、还没重新开工时接着看的。"""
+    return waits.held_events(row) or waits.events(row.waiting_on)
 
 
 async def tick(
@@ -708,7 +714,7 @@ async def tick(
     rows = list(
         await session.scalars(
             select(WorkTask)
-            .where(or_(_TOP, _PAUSED))
+            .where(or_(_TOP, _PAUSED, _HELD))
             .order_by(WorkTask.id)
             .execution_options(populate_existing=True)
         )
@@ -729,7 +735,7 @@ async def tick(
         if row is None or (not progress.is_paused(row) and await patrol.running(session, row)):
             return 0
         marks, looked = _marks(row), []
-        for event in waits.events(row.waiting_on):
+        for event in _watching(row):
             if event["key"] in _recorded(row):
                 continue
             mark = dict(marks.get(event["key"]) or {})
@@ -738,13 +744,22 @@ async def tick(
             if not progress.is_paused(row) and mark.pop("paused", None):
                 mark["told_at"] = now.isoformat()  # 停着的时间不算进「一直没动静」
             looked.append((event, mark, await look.see(event, mark)))
-        row = await one_by_one.lock(session, row_id, or_(_TOP, _PAUSED))
+        row = await one_by_one.lock(session, row_id, or_(_TOP, _PAUSED, _HELD))
         if row is None:
             return 0
-        waiting = waits.events(row.waiting_on)
+        waiting = _watching(row)
         # 这期间重新登记过、不等了的，这次看到的不算数。
         looked = [each for each in looked if each[0] in waiting]
         fresh = {event["key"]: mark for event, mark, _ in looked}
+        if waits.held_events(row):
+            # 由人负责着：告诉他（见 github_hooks 的 `_tell_holders`），交回 AI 员工时也交给它。
+            over = [(event, seen) for event, _, seen in looked if seen is not None]
+            left = [event for event in waiting if event not in [gone for gone, _ in over]]
+            waits.hold_events(row, left)
+            _remember(row, left, fresh)
+            for _, each in over:
+                github_hooks._queue(row, now, f"{HEAD}\n{each.note}", human=each.line)
+            return 0
         if progress.is_paused(row):
             _remember(row, waiting, {key: {**mark, "paused": True} for key, mark in fresh.items()})
             for event, _, seen in looked:

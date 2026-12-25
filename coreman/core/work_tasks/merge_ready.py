@@ -293,9 +293,16 @@ def _wait(
                 "card": pending["id"],
             }
         )
-    left = {**left, "codes": codes, "wake_on": "any" if codes else None}
+    left = {**left, "codes": codes, "wake_on": _wakes_on(left, codes)}
     row.waiting_on = waits.shape(waits.with_cis(left, prs)) or None
     row.status, row.ask = "waiting", row.ask if waits.card(row) else None
+
+
+def _wakes_on(left: dict[str, Any], codes: list[str]) -> str | None:
+    """等检查的同时也等着子任务：有一件有结果就交回它。它明确说过要等齐的照旧等齐。"""
+    if not codes:
+        return None
+    return left.get("wake_on") if left.get("codes") else "any"
 
 
 def _unwait(row: WorkTask, pending_id: str) -> None:
@@ -511,6 +518,8 @@ def _void(
             now,
             f"检查过了平台自动发合并卡的登记作废了（{prs}）：{why}。"
             "还要合并的，重新用 ask_human 问。",
+            human=f"原来等检查都过了平台自动发合并卡（{prs}），现在作废了：{why}。"
+            "要合并的，交回 AI 员工重新问，或你自己在 GitHub 上合并",
         )
 
 
@@ -599,9 +608,7 @@ async def _send(
     code = str(got["code"])
     left = waits.current(asker)
     codes = [*(left.get("codes") or []), code]
-    asker.waiting_on = waits.shape(
-        {**left, "codes": codes, "wake_on": left.get("wake_on") or "any"}
-    )
+    asker.waiting_on = waits.shape({**left, "codes": codes, "wake_on": _wakes_on(left, codes)})
     asker.status = "waiting"
     said = "沿用他之前的同意，平台接着做" if got.get("skipped") else "平台自动发了合并卡"
     add_event(

@@ -777,9 +777,12 @@ async def test_an_employee_that_only_answered_goes_on_waiting(db_session, monkey
 
 
 DONE = {"result": "改好了", "output": "x", "digest": "y"}
-STUCK = {"reason": "没权限", "human_only": "account"}
+STUCK = {"reason": "没权限", "human_only": "account", "human_reason": "account"}
+STUCK["todo"] = "开通权限"
+STUCK["where"] = "权限管理页"
 APPROVE = {"action": "清理测试数据", "scope": "测试库", "impact": "无", "rollback": "恢复备份"}
 APPROVE["verify"] = "看表里没有测试数据"
+APPROVE["ships_code"] = False
 
 
 @pytest.mark.parametrize(

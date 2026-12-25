@@ -85,7 +85,7 @@ async def test_it_cannot_deliver_over_what_it_has_not_seen(db_session, monkeypat
         await s.db.commit()
     if how == "tool":
         refused = await _call(s, "submit_result", result="好了", output="o", digest="d", report="r")
-        assert refused["error"] == "invalid_arguments" and child.code in refused["message"]
+        assert refused["error"] == "unseen_results" and child.code in refused["message"]
         # 结果当场给它看；人说的话要以他的身份另起一轮，只说一声。
         assert (REPORT in refused["message"]) == (what == "result")
         await _ends(s, turn, "先看新来的。")
@@ -498,7 +498,14 @@ async def test_being_stuck_does_not_hide_the_approval(db_session, monkeypatch, f
     """等审批时又报了卡住：卡照发，审批有了结果也照样叫它；哪个先来都行。"""
     s = await _in_a_turn_while_waiting_for_an_approval(db_session, monkeypatch)
     made = await _call(
-        s, "report_stuck", reason="要人定域名", handler_id=str(s.bob.id), human_only="要他拍板"
+        s,
+        "report_stuck",
+        reason="要人定域名",
+        handler_id=str(s.bob.id),
+        human_only="要他拍板",
+        human_reason="account",
+        todo="定下用哪个域名",
+        where="域名管理页",
     )
     assert made["ok"], made
     await _ends(s, s.turn, f"{s.row.code} 卡住了：要人定域名")

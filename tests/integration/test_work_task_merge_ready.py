@@ -83,6 +83,7 @@ def _args(s, **more: Any) -> dict[str, Any]:
         "preview_url": "https://r-1.dev.example.com",
         "report_url": "https://files.example.com/review-7.html",
         "report_commit": HEAD,
+        "touches_money": False,
         **more,
     }
 
@@ -256,7 +257,12 @@ async def test_one_of_several_prs_holds_the_card_and_all_of_them_are_kept(db_ses
     }
     await s.db.commit()
     hub.checks = {HEAD: [check("unit", "failure", 5)], NEW_HEAD: [check()]}
-    second = {"pr_url": PR8, "report_url": "https://files.example.com/8", "report_commit": NEW_HEAD}
+    second = {
+        "pr_url": PR8,
+        "report_url": "https://files.example.com/8",
+        "report_commit": NEW_HEAD,
+        "touches_money": False,
+    }
     out = await _held(s, more=[second])
     assert "#8" in out["next"]
     hub.checks[HEAD] = [check("unit", "success", 6)]
@@ -657,7 +663,12 @@ async def _asks_two_and_he_says(s, option: str, text: str = "") -> WorkTask:
         "history": [*s.row.delivery["history"], {"stage": "accepted"}],
     }
     await s.db.commit()
-    second = {"pr_url": PR8, "report_url": "https://files.example.com/8", "report_commit": NEW_HEAD}
+    second = {
+        "pr_url": PR8,
+        "report_url": "https://files.example.com/8",
+        "report_commit": NEW_HEAD,
+        "touches_money": False,
+    }
     out = await _ask(s, more=[second])
     assert out.get("code") and "skipped" not in out, out
     (card,) = await _questions(s)
@@ -837,7 +848,12 @@ async def test_one_of_two_prs_being_merged_does_not_drop_the_other(db_session, m
     assert (await _ask(s)).get("code")
     (first,) = await _questions(s)
     hub.checks[NEW_HEAD] = [check("unit", None, 5)]
-    second = {"pr_url": PR8, "report_url": "https://files.example.com/8", "report_commit": NEW_HEAD}
+    second = {
+        "pr_url": PR8,
+        "report_url": "https://files.example.com/8",
+        "report_commit": NEW_HEAD,
+        "touches_money": False,
+    }
     assert (await _ask(s, more=[second]))["skipped"] == "checks"
     await _finish_runs(s.db, s.row)
     steps = [{"do": "merge", "card": {"pr_url": PR}}]

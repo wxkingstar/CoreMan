@@ -2,7 +2,7 @@
 
 - 改了标题、说明、背景与要求、截止时间，或传了附件：叫执行员工接着做，说明里写清改了什么。
   同一个人接连改、接连传的合成一轮：那一轮排在 `GATHER` 以后，等着的时候还能往里并（见 folding）。
-- 重开：当场开工，不用再点一次「开工」；接手的是人就重新发一张卡问他。
+- 重开：当场开工，不用再点一次「开工」；接手的是人的，卡重新回到他手上（见 `service.reopen`）。
 - 暂停中、停着等额度或等人办一件有时限的事时只记，跟着之后那一轮一起交（见 later）。
 
 谁改的就以谁的身份做，和补充一样（见 `execute.resume`）；管不了这件事的人传的附件只记在经过里。
@@ -21,12 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import work_session_key
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask, WorkTaskEvent
+from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask
 from coreman.core.work_tasks import (
     execute,
     flow,
     folding,
-    gate,
     later,
     progress,
     results,
@@ -43,8 +42,6 @@ OLD_MAX = 200
 NEW_MAX = 600
 # 员工停下来要材料时，`waiting_on` 里给人看的那句的开头（见 worker 的 `settle_turn`）。
 WANTS = "等补充："
-# 重新问的卡上背景放多少字，和 ask_human 发的一样。
-CONTEXT_MAX = 300
 STATED = {"title": "标题", "summary": "一句话说明", "brief": "背景与要求"}
 
 
@@ -287,19 +284,11 @@ def _gathered_by(user: User) -> tuple[Any, ...]:
 
 
 async def reopened(session: AsyncSession, row: WorkTask, user: User, reason: str) -> str:
-    """重开之后：AI 员工当场接着做，接手的是人就重新发卡问他。返回没能开工的原因，开成了是空串。"""
+    """重开之后：AI 员工当场接着做。返回没能开工的原因，开成了是空串。"""
     parent = await session.get(WorkTask, row.parent_id) if row.parent_id else None
     why = ""
     if parent is not None and parent.status not in WORK_TASK_OPEN:
         why = f"上级任务 {parent.code} 已结束，没人等这件的结果"
-    if why and progress.is_question(row):
-        _not_started(session, row, why)
-        return why
-    if row.assignee_user_id is not None:
-        # 他自己重开自己手上的事，不用再问他接不接；重开他答过的问题是要重新答。
-        if row.assignee_user_id != user.id or progress.is_question(row):
-            await _ask_again(session, row, user, reason)
-        return ""
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None:
         return ""
@@ -327,58 +316,16 @@ async def reopened(session: AsyncSession, row: WorkTask, user: User, reason: str
     if why:
         # 开不了：留着等人叫它，任务页上有「开工」。
         row.start_mode = "manual"
-        _not_started(session, row, why)
+        add_event(
+            session,
+            row,
+            kind="start_failed",
+            actor_type="system",
+            actor_id=None,
+            human_text=clip(f"重开后没有自动开工：{why}", 200),
+            detail={"reason": why},
+        )
     return why
-
-
-def _not_started(session: AsyncSession, row: WorkTask, why: str) -> None:
-    add_event(
-        session,
-        row,
-        kind="start_failed",
-        actor_type="system",
-        actor_id=None,
-        human_text=clip(
-            f"重开后没有{'重新问他' if progress.is_question(row) else '自动开工'}：{why}", 200
-        ),
-        detail={"reason": why},
-    )
-
-
-async def _ask_again(session: AsyncSession, row: WorkTask, user: User, reason: str) -> None:
-    """接手的是别人：重开前的卡已经收了，重新发一张要他做的。
-
-    问人的问题按原来的问法再问一遍。合并卡、发布卡、验收卡说的是当时那几个提交，照旧发会让他
-    点到过时的东西：不发，停在他手里，由牵头的员工重新问。
-    """
-    assert row.assignee_user_id is not None
-    if not progress.is_question(row):
-        row.status = "todo"
-        row.ask = service.ask_accept(row, row.assignee_user_id, name_of(user), reason.strip())
-        return
-    asked = await session.scalar(
-        select(WorkTaskEvent.agent_detail)
-        .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == "asked")
-        .order_by(WorkTaskEvent.id.desc())
-        .limit(1)
-    )
-    if not asked or any(asked.get(key) for key in ("merge", "release", "acceptance", "notice")):
-        return
-    ask = service.make_ask(
-        kind="question",
-        to_user_id=row.assignee_user_id,
-        question=str(asked["question"]),
-        options=[o for o in asked.get("options") or [] if o != service.FORWARD],
-        why=str(asked.get("why") or ""),
-    )
-    if items := asked.get("items"):
-        ask["items"], ask["options"] = items, [dict(service.ITEMS_OPTION)]
-    ask["options"] = [*ask["options"], dict(service.FORWARD)]
-    ask["context"] = clip(" ".join(str(asked.get("context") or "").split()), CONTEXT_MAX)
-    root = await session.get(WorkTask, row.root_id) if row.root_id else None
-    if decide := gate.deciders(root):
-        ask["deciders"] = decide
-    row.status, row.ask = "todo", ask
 
 
 # ---- 一轮收尾时后面又排着一轮 ---------------------

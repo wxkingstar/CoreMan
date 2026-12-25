@@ -18,6 +18,8 @@
   的发布成功只存着，跟着下一轮一起交。
 
 人暂停了的事照常记，不叫牵头的员工：要说的话攒着，和继续的那一轮一起交给它（见 `take_wakes`）。
+整件事转交给人负责的一样攒着，交回 AI 员工时一起交；检查没过、冲突、有人评论这些没有 AI 员工
+处理了，另外私聊告诉他（见 `_tell_holders`）。
 叫不起来的（代表人、员工停用了等）隔 1、5、15 分钟再试，还不行就留着，等下次因为别的原因开工时
 一起交，并告诉负责的人（见 `_missed`）。
 
@@ -34,7 +36,7 @@ import re
 import uuid
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -61,6 +63,7 @@ from coreman.core.work_tasks import (
     delivery,
     execute,
     flow,
+    handover,
     merge_review,
     one_by_one,
     patrol,
@@ -392,23 +395,38 @@ async def _repo_roots(session: AsyncSession, repo: str, *, merged: bool = False)
     ]
 
 
-def _queue(root: WorkTask, now: datetime, note: str, **marks: Any) -> None:
+def _queue(root: WorkTask, now: datetime, note: str, *, human: str = "", **marks: Any) -> None:
     """记一句要告诉牵头员工的话：它这一轮没在跑时一并叫醒它（见 `_lead_wakes`）。
 
     `marks`：PR 上的动静另外记下的（见 pr_news），这样的话调用方已经限过长；其中 `quiet` 的不为它
     单独叫醒，跟着下一轮一起交。
+
+    `human`：整件事由人负责、没有 AI 员工可叫时，私聊告诉他的那一句（见 `_tell_holders`）；不写的
+    不用他处理，只留着交回 AI 员工时一起交。
     """
     data = dict(root.delivery or {})
     wakes = [
         *(data.get("github_wake") or []),
-        {"at": now.isoformat(), "note": note if marks else clip(note, 1000), **marks},
+        {
+            "at": now.isoformat(),
+            "note": note if marks else clip(note, 1000),
+            **marks,
+            **({"human": human} if human else {}),
+        },
     ]
-    # 冲突只说一次，暂停、叫不起来又可能很久：这期间的都留着；停下的那一轮的说明、等到了的事也
-    # 不能挤掉。
+    # 冲突只说一次，暂停、由人负责、叫不起来又可能很久：这期间的都留着；停下的那一轮的说明、
+    # 等到了的事也不能挤掉。
     said = ("tries", "turn", "await")
-    keep = progress.is_paused(root) or any(key in w for w in wakes for key in said)
+    keep = _saves(root) or any(key in w for w in wakes for key in said)
     data["github_wake"] = wakes if keep else wakes[-WAKES_MAX:]
     root.delivery = data
+
+
+def _saves(root: WorkTask) -> bool:
+    """这时说了也没有 AI 员工听：人暂停着，由人负责着，或刚交回它、还没开工。话都留着。"""
+    return progress.is_paused(root) or (
+        root.status in WORK_TASK_OPEN and (root.assignee_bot_id is None or root.status == "todo")
+    )
 
 
 def _take(root: WorkTask, lead: str) -> str:
@@ -456,12 +474,13 @@ def _notes(wakes: list[dict[str, Any]]) -> str:
     return "\n\n".join(reversed(kept))
 
 
-def take_wakes(root: WorkTask) -> str:
-    """暂停之后继续：取走攒着的话，返回接在继续那一轮的说明后面的一段，不再单独叫一轮。
+def take_wakes(root: WorkTask, during: str = "暂停期间") -> str:
+    """暂停之后继续、由人负责的交回 AI 员工：取走攒着的话，返回接在那一轮的说明后面的一段，不再
+    单独叫一轮。
 
     没有攒着的返回空串。调用方已锁住这一行；那一轮没排成的，要把 `delivery` 改回去。
     """
-    return _take(root, "暂停期间 GitHub 上有这些动静")
+    return _take(root, f"{during} GitHub 上有这些动静")
 
 
 async def with_missed(session: AsyncSession, row: WorkTask, note: str) -> str:
@@ -1727,7 +1746,8 @@ async def _on_workflow_run(
         )
         # 没人在等的发布成功只记下来，跟着下一轮一起交。
         quiet = ok and not await _expected(session, root, env)
-        _queue(root, now, note, **({"quiet": True} if quiet else {}))
+        marks: dict[str, Any] = {"quiet": True} if quiet else {}
+        _queue(root, now, note, **marks)
     return f"deploy {env}: {told} task(s)" if told else f"deploy {env}: no task"
 
 
@@ -1902,9 +1922,8 @@ async def _mergeable(
                 row.delivery = data
                 return 0
             row.delivery = data
-            _, new = await pr_news.call_maker(
-                session, row, pr_state.State(url, head, conflict=True), now
-            )
+            state_now = pr_state.State(url, head, conflict=True)
+            _, new = await pr_news.call_maker(session, row, state_now, now)
             return int(new)
         if pr.get("mergeable") and key in told:
             data["conflict_heads"] = {k: v for k, v in told.items() if k != key}
@@ -1915,7 +1934,7 @@ async def _mergeable(
 
 
 def _wakeable(row: WorkTask, now: datetime) -> bool:
-    if progress.is_paused(row) or results.on_a_click(row) or (holds(row) and kept(row)):
+    if _saves(row) or results.on_a_click(row) or (holds(row) and kept(row)):
         # 人暂停了、停着等人点卡，或继续后还在等人批准：话留着，和之后那一轮一起交。
         return False
     if row.status in ("todo", "review"):
@@ -1958,11 +1977,44 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
     return await one_by_one.each(session, ids, "wake", one)
 
 
+async def _tell_holders(session: AsyncSession, now: datetime, base_url: str) -> None:
+    """整件事由人负责着，没有 AI 员工可叫：攒着的这些里要人知道的，私聊告诉他一次。话仍留着，交回
+    AI 员工时一起交。暂停着的等继续了再说；换了人负责的，告诉新的那位。"""
+    if not base_url:
+        return
+    held = (
+        WorkTask.assignee_bot_id.is_(None),
+        WorkTask.assignee_user_id.is_not(None),
+        WorkTask.status.in_(service.HELD),
+        WorkTask.delivery.has_key("github_wake"),
+    )
+    ids = list(await session.scalars(select(WorkTask.id).where(*held).order_by(WorkTask.id)))
+    await session.commit()
+
+    async def one(row_id: int) -> int:
+        row = await one_by_one.lock(session, row_id, *held)
+        if row is None or progress.is_paused(row):
+            return 0
+        who, data = str(row.assignee_user_id), dict(row.delivery or {})
+        wakes = data["github_wake"]
+        new = [wake for wake in wakes if wake.get("holder") != who and wake.get("human")]
+        if not new:
+            return 0
+        said = "\n".join(dict.fromkeys(clip(wake["human"], 600) for wake in new))
+        await handover.tell_news(session, row, said, f"{who}:{new[-1]['at']}", base_url)
+        told = [{**wake, "holder": who} if wake in new else wake for wake in wakes]
+        row.delivery = {**data, "github_wake": told}
+        return 0
+
+    await one_by_one.each(session, ids, "tell_holders", one)
+
+
 async def tick(
     session: AsyncSession,
     now: datetime,
     cfg: Config,
     http: httpx.AsyncClient | None = None,
+    base_url: str = "",
     issuance: Issuance | None = None,
 ) -> int:
     """处理新收到的事件、检查等 CI 和等别的事（见 awaits）的任务、冲突检查、叫醒牵头员工。
@@ -1974,6 +2026,7 @@ async def tick(
     from coreman.core.work_tasks import awaits, merge_ready, pr_news, pr_talk
 
     client = http or httpx.AsyncClient(timeout=TIMEOUT)
+    cfg = replace(cfg, base_url=base_url or cfg.base_url)
     try:
         handled = await _events(session, now, cfg, client)
         count = await pr_news.look(session, now, cfg, client)
@@ -1985,6 +2038,7 @@ async def tick(
         count += await awaits.tick(session, now, cfg, client)
         count += await pr_news.deliver(session, now)
         count += await _lead_wakes(session, now, cfg)
+        await _tell_holders(session, now, cfg.base_url)
     finally:
         if http is None:
             await client.aclose()

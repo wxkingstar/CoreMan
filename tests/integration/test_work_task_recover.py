@@ -37,6 +37,7 @@ from coreman.core.work_tasks import (
     patrol,
     recover,
     service,
+    stop,
     turns,
     wakeups,
 )
@@ -1173,7 +1174,7 @@ async def test_pausing_and_settling_a_turn_do_not_deadlock(
     async def pause() -> str:
         await locked.wait()
         async with factory() as session:
-            await work_task_control_cards._lock_turns(session, ids[0])
+            await stop.lock_turns(session, code)
             paused = await session.get(
                 WorkTask, ids[0], with_for_update=True, populate_existing=True
             )

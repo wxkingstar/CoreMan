@@ -576,7 +576,7 @@ def _files(*items: tuple[str, int, str]) -> list[dict[str, Any]]:
 
 
 COPY_CHANGE = _files(("web/src/i18n/zh.ts", 2, "-  save: '保存',\n+  save: '保存修改',"))
-LIGHT_CARD = {"pr_url": PR, "light": True}
+LIGHT_CARD = {"pr_url": PR, "light": True, "touches_money": False}
 
 
 async def test_light_lane_rules_are_judged_from_the_real_diff(monkeypatch: pytest.MonkeyPatch):

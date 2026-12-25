@@ -40,7 +40,9 @@ from tests.integration.test_work_task_waits import (
 )
 
 BLUE = "按钮改成蓝色"
-STUCK = {"reason": "要人定域名", "human_only": "要他拍板"}
+STUCK = {"reason": "要人定域名", "human_only": "要他拍板", "human_reason": "account"}
+STUCK["todo"] = "定下用哪个域名"
+STUCK["where"] = "域名管理页"
 REMARK = "这里少了判空"
 
 

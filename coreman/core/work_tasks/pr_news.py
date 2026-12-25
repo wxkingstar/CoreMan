@@ -150,25 +150,31 @@ async def tell(
     *,
     lead: str,
     what: str,
+    human: str = "",
     head: str = "",
     quiet: bool = False,
     must: bool = False,
 ) -> WorkTask | None:
     """告诉做这个 PR 的员工（`note`）；没有能接的就告诉牵头的员工（`lead`）。返回告诉了哪件子任务，
     None 是牵头的。调用方已锁住顶层任务。`quiet`：只存着，跟着下一轮交，不叫醒。`must`：别人正在等
-    同一个结论也要告诉它。"""
-    child = await maker(session, root, url)
+    同一个结论也要告诉它。`human`：整件事由人负责时告诉他的一句，交给员工处理的也告诉。"""
+    child, marks = await maker(session, root, url), _marks(what, url, head, quiet)
     if child is None:
         said = lead if is_lead(root) else note  # 没有牵头的员工：这件事就是它自己在做
-        github_hooks._queue(root, now, said[:NOTE_MAX], **_marks(what, url, head, quiet))
+        github_hooks._queue(root, now, said[:NOTE_MAX], human=human, **marks)
         return None
+    if human and root.assignee_bot_id is None:
+        to = await named(session, child)
+        did = f"{human}。已交给{to}处理"
+        github_hooks._queue(root, now, did, human=did, **{**marks, "quiet": True})
     data = dict(root.delivery or {})
     entry = {
         "at": now.isoformat(),
         "to": child.code,
         "note": note[:NOTE_MAX],
         "lead": lead[:NOTE_MAX],
-        **_marks(what, url, head, quiet),
+        **marks,
+        **({"human": human} if human else {}),
         **({"must": True} if must else {}),
     }
     kept = [*(data.get(NEWS) or []), entry]
@@ -276,7 +282,8 @@ async def call_maker(
             "看一下它改了什么、卡在哪：换个办法、换人，或问人，不要让它照原样再修。"
         )
         marks = _marks(what, state.url, state.head, False)
-        github_hooks._queue(root, now, note[:NOTE_MAX], **marks)
+        said_so = f"PR {state.url} {wrong(state)}，{human}"
+        github_hooks._queue(root, now, note[:NOTE_MAX], human=said_so, **marks)
         return child, True
     if stubborn:
         facts += f"最近已经修了 {FIXES_MAX} 次还没过：先停下想想，换个办法，拿不准的去问人"
@@ -289,6 +296,7 @@ async def call_maker(
         f"你做的 {facts}{did}，都在原来的 PR 上追加提交；推完用 wait_for_ci 等结果。"
         "确认和这次改动无关的，写明依据交回，不要硬改。PR 没有新提交之前不再提醒。",
         lead=f"{facts}{NOBODY}：派员工在原来的 PR 上{did}，再问合并。PR 没有新提交之前不再提醒。",
+        human=f"PR {state.url} {wrong(state)}，处理好才能合并",
         what=what,
         head=state.head,
         must=must or asking,
@@ -646,7 +654,8 @@ def _to_lead(root: WorkTask, entries: list[dict[str, Any]], now: datetime) -> No
     _drop(root, entries)
     for entry in entries:
         marks = {key: entry[key] for key in ("what", "pr", "head", "quiet") if key in entry}
-        github_hooks._queue(root, now, str(entry["lead"]), **marks)
+        said = str(entry.get("human") or "")
+        github_hooks._queue(root, now, str(entry["lead"]), human=said, **marks)
 
 
 def _link(entry: dict[str, Any]) -> str:

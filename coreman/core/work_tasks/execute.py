@@ -50,6 +50,7 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
 # 恢复或升级、人存好了凭证），见 wakeups。feishu：人点了「以你的身份操作飞书文档」的卡片（同意、
 # 不同意或过期），见 feishu_access。approved：人点了「同意，交给 AI 做」（见 approval）。
+# try_ai：派给人的事他点了「交给 AI 试试」（见 service._try_ai）。
 # batch：上一批交付了，没做完的和新报的接着开下一批（见 batches）。
 # edited：人在任务页改了要求、传了附件（见 people）；expired：该他点的卡、该他填的表单过期了，
 # 没人处理（见 expiry）。
@@ -78,6 +79,7 @@ TRIGGERS = (
     "batch",
     "edited",
     "expired",
+    "try_ai",
 )
 # 不需要「待领取」状态就能开工的触发方式。
 _RESTART = (
@@ -146,6 +148,9 @@ async def start(
         raise WorkTaskError(409, f"{row.code} 是自动记下的记录，不能领取")
     if row.assignee_bot_id != bot.id:
         raise WorkTaskError(403, f"{row.code} 不是派给「{bot.name}」的任务")
+    if progress.is_paused(row):
+        # 明确要求继续的（见 control.resume）先清掉暂停再来：到这里还暂停着的都不算。
+        raise WorkTaskError(409, f"{row.code} 暂停着：要接着做，先在进展卡或任务页上点「继续推进」")
     if trigger in _RESTART:
         if row.status in ("shadow", "done", "cancelled"):
             raise WorkTaskError(409, f"{row.code} 已结束")
@@ -259,7 +264,10 @@ async def start(
     ):
         row.platform, row.chat_id = "feishu", chat_id
     if row.claimed_at is None:
+        from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
         row.claimed_at = now()
+        await aftercare.due_from_start(session, row)
     row.closed_at = None
     if (trigger in _SPOKEN and waits.answered_by(row, triggered_by.get("user_id"))) or (
         trigger == "runtime" and "auto" in (row.waiting_on or {})
@@ -267,6 +275,7 @@ async def start(
         row.ask = None  # 他自己开口了，或卡上说的缺的命令现在有了：不用再点
     if trigger == "approval":
         waits.checking(row)
+    waits.take_events(row)
     if service.holds(row):
         # 批准卡仍有效，点了才交回它做；这一轮只处理叫醒它的那件事。
         service.wait_on_ask(row)
@@ -286,9 +295,13 @@ async def start(
         "resume": f"等的事有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
         "approved": f"{who}同意了，{bot.name}正在以{who}的身份做",
-        "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下",
+        # 没有写名字的：平台说子任务上的卡没送到人手里（见 reach）。
+        "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下"
+        if who
+        else f"子任务上有卡没送到人手里，交回{bot.name}看一下",
         "ci": f"CI 有结果了，{bot.name}接着做",
         "github": f"GitHub 有新动静，{bot.name}接着推",
+        "retest": f"合并后要安排复测，{bot.name}接着推",
         "quota": f"额度恢复，{bot.name}自动接着做",
         "retry": f"上一轮中断，{bot.name}自动接着做",
         "runtime": f"运行节点可用了，{bot.name}自动接着做",
@@ -299,6 +312,7 @@ async def start(
         "batch": f"接着上一批，{bot.name}开始这一批",
         "edited": f"{who}在任务页改了要求或传了附件，{bot.name}接着做",
         "expired": f"发出去的卡片或表单过期了，{bot.name}接着做",
+        "try_ai": f"{who}交给{bot.name}做，以{who}的身份做",
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None and trigger != "approved":
         line += f"，以{name_of(as_user)}的身份做"
@@ -411,11 +425,27 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
     """人在任务页上叫 AI 员工开工或接着做：和在对话里叫它一样，以叫的人的身份做。
 
     它在等子任务时，能管这件事的人也能叫它看一下：交回它，等不等由它决定。
+    人暂停了的，能管这件事的人在这里点就是明确要继续，和进展卡上的「继续推进」一样。
     开不了工时抛 `WorkTaskError`（例如他没私聊过这位员工、结果没处回报），任务原样不动。
     """
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
-    if bot is None:
+    paused = progress.is_paused(row)
+    if bot is None and not (paused and row.assignee_bot_id is None):
         raise WorkTaskError(409, f"{row.code} 没有派给 AI 员工")
+    if paused:
+        # control 引用本模块。
+        from coreman.core.work_tasks import control
+
+        if not service.can_manage(row, user):
+            raise WorkTaskError(
+                403, f"{row.code} 暂停着，只有发起人、代表人、验收人或管理员能让它继续"
+            )
+        if bot is None:
+            control.resume_held(session, row, user)
+        else:
+            await control.resume(session, row, user, bot, where="任务页")
+        return
+    assert bot is not None
     refusal = service.start_refusal(row, user, bot)
     if refusal is not None:
         raise WorkTaskError(403, refusal)
@@ -425,6 +455,7 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
             403, f"{row.code} 在等子任务的结果，只有发起人、代表人、验收人或管理员能叫它看一下"
         )
     note = await waiting_note(session, row, f"{name_of(user)}在任务页叫你看一下。") if wake else ""
+    borrowed = await service.borrows(session, row, user) if row.claimed_at is not None else {}
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id
     service.drive(row, user.id)
@@ -435,7 +466,7 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
                 row,
                 bot=bot,
                 trigger="web",
-                triggered_by={"user_id": str(user.id), "name": name_of(user)},
+                triggered_by={"user_id": str(user.id), "name": name_of(user), **borrowed},
                 note=note,
                 wake=wake,
             )
@@ -645,6 +676,7 @@ async def answer(
             "claimed_at",
         )
     }
+    follow = [x["code"] for x in (row.ask or {}).get("follow") or []]
     result = await service.answer(
         session,
         row,
@@ -657,6 +689,10 @@ async def answer(
         notes=notes,
         assignee=assignee,
     )
+    if follow and option == "pass" and row.status == "done":
+        from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
+        await aftercare.start_all(session, row, user, follow)
     if result.changed_note is not None:
         from coreman.core.work_tasks import flow  # flow 引用本模块
 
@@ -697,14 +733,16 @@ async def answer(
                 human_text=f"没能自动交回{bot.name}重做：{exc.message}",
                 detail={"reason": exc.message, "note": note},
             )
-    if result.resume_note is not None:
+    resume_note = result.resume_note if result.try_note is None else result.try_note
+    if resume_note is not None:
         try:
             await _hand_back(
                 session,
                 row,
                 user,
-                result.resume_note,
+                resume_note,
                 approved=result.approved is not None,
+                trying=result.try_note is not None,
                 answered=True,
             )
         except WorkTaskError as exc:
@@ -726,7 +764,7 @@ async def answer(
                 actor_type="system",
                 actor_id=None,
                 human_text=f"没能交给 AI 员工接着做：{exc.message}",
-                detail={"reason": exc.message, "note": result.resume_note},
+                detail={"reason": exc.message, "note": resume_note},
             )
 
 
@@ -764,7 +802,9 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) ->
     返回交回了没有。
     """
     try:
-        await _hand_back(session, row, user, note)
+        await _hand_back(
+            session, row, user, note, borrowed=await service.borrows(session, row, user)
+        )
     except WorkTaskError:
         return False
     return True
@@ -777,11 +817,15 @@ async def _hand_back(
     note: str,
     *,
     approved: bool = False,
+    trying: bool = False,
     answered: bool = False,
+    borrowed: dict[str, str] | None = None,
 ) -> None:
     """`resume` 的本体，交不回去时抛 `WorkTaskError`。
 
     `approved`：他点了「同意，交给 AI 做」：这一轮一定以他的身份做，代表人锁定时也一样。
+    `trying`：他点了「交给 AI 试试」，同样以他的身份做。
+    `borrowed`：他没有权限推进这件事时的记号（见 `service.borrows`）。
     `answered`：他答了卡片。卡发出去之后员工可能又被别的事叫起来一轮，正在排队或在跑：
     照样交回，排在那一轮后面。
     """
@@ -796,7 +840,9 @@ async def _hand_back(
         and not progress.is_paused(row)
     )
     if row.assignee_bot_id is None or not (
-        service.wakeable(row, user) or working or (approved and service.not_started(row))
+        service.wakeable(row, user)
+        or working
+        or ((approved or trying) and service.not_started(row))
     ):
         raise WorkTaskError(409, "任务现在不在等人")
     bot = await session.get(Bot, row.assignee_bot_id)
@@ -811,12 +857,17 @@ async def _hand_back(
     silent = row.requester_bot_id is not None
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id, row.delivery
-    instead = await stand_in.needed(session, row, bot, user) if answered and not approved else ""
+    his = approved or trying  # 只能以他自己的身份做，起不来就把卡放回去
+    instead = await stand_in.needed(session, row, bot, user) if answered and not his else ""
     if not instead:
         service.drive(row, user.id)
     note += instead
-    # 暂停过、继续后一直在等他答复：暂停期间 GitHub 上的动静和这一轮一起交。
-    kept = github_hooks.take_wakes(row) if github_hooks.kept(row) else ""
+    kept = ""
+    if github_hooks.kept(row):
+        # 暂停过、继续后一直在等他答复：暂停期间 GitHub 上的动静和这一轮一起交。
+        kept = github_hooks.take_wakes(row)
+    elif trying:
+        kept = github_hooks.take_wakes(row, "由人负责期间")
     note += kept
     try:
         async with session.begin_nested():
@@ -824,12 +875,16 @@ async def _hand_back(
                 session,
                 row,
                 bot=bot,
-                trigger="approved" if approved else "comment",
-                triggered_by={"user_id": str(user.id), "name": name_of(user)},
+                trigger="approved" if approved else "try_ai" if trying else "comment",
+                triggered_by={
+                    "user_id": str(user.id),
+                    "name": name_of(user),
+                    **(borrowed or {}),
+                },
                 note=note,
                 silent=silent,
                 wake=True,  # 能不能叫上面已经核对过
-                as_user=user if approved and row.principal_user_id != user.id else None,
+                as_user=user if his and row.principal_user_id != user.id else None,
                 said=turns.news(kept),
             )
     except WorkTaskError:

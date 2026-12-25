@@ -24,15 +24,19 @@ from coreman.core.work_tasks import (
     execute,
     progress,
     results,
+    review_pass,
     stand_in,
+    trial_env,
     turns,
     waits,
 )
 from coreman.core.work_tasks.service import (
+    ACCEPT,
     PLAN_BRIEF_PREFIX,
     WorkTaskError,
     add_event,
     ask_to,
+    clip,
     current_line,
     holds,
     human_event,
@@ -53,9 +57,17 @@ CHANGED = (
 
 
 def settled(row: WorkTask) -> bool:
-    """子任务有没有结果：完成、取消，或停下来等人（卡住、被拒）。等人批准的不算（见 holds）。"""
-    return row.status in ("done", "cancelled") or (
-        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "human" and not holds(row)
+    """子任务有没有结果：完成、取消，或停下来等人（卡住、被拒）。等人批准的不算（见 holds）。
+
+    只问要不要清理的不用等，也当它有结果了（见 trial_env）。"""
+    return (
+        row.status in ("done", "cancelled")
+        or trial_env.cleanup(row)
+        or (
+            row.status == "waiting"
+            and (row.waiting_on or {}).get("kind") == "human"
+            and not holds(row)
+        )
     )
 
 
@@ -63,10 +75,29 @@ def waiting_for_children(row: WorkTask) -> bool:
     return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"
 
 
+def has_result(row: WorkTask) -> bool:
+    """有结果可以交回上级：不用等、却还没人答的清理问题（见 `settled`）没有。"""
+    return settled(row) and not (trial_env.cleanup(row) and row.status in WORK_TASK_OPEN)
+
+
+async def shown(session: AsyncSession, row: WorkTask, chat_task_id: int) -> list[str]:
+    """这一轮要交付时才给它看的那几件（见 `show_first`）。"""
+    found = await session.scalars(
+        select(WorkTaskEvent.agent_detail).where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.chat_task_id == chat_task_id,
+            WorkTaskEvent.kind == "comment",
+            WorkTaskEvent.agent_detail.has_key("shown"),
+        )
+    )
+    return [code for detail in found for code in (detail or {})["shown"]]
+
+
 def _handed(row: WorkTask, codes: list[str]) -> None:
     """这几件的结果交回了：不再等，其余的子任务、CI、约好的时间照旧等（见 waits）。"""
     waits.drop(row, codes=codes)
     results.forget(row, codes)
+    results.hand_now(row, False)
 
 
 def awaits_children(row: WorkTask) -> bool:
@@ -105,8 +136,8 @@ async def settle(
         base_url=base_url,
     )
     if before_settled is None:
-        before_settled = _was_settled(before_status, row)
-    if row.parent_id and settled(row) and not before_settled:
+        before_settled = _was_settled(before_status, row, before_ask)
+    if row.parent_id and has_result(row) and not before_settled:
         await resume_parent(session, row.parent_id, base_url=base_url, child=row)
     elif row.parent_id and holds(row) and not (before_ask or {}).get("holds"):
         # 这件刚停下等人批准：别的都有结果了就先交回上级；上级写明要等齐的，也马上告诉它一声。
@@ -118,8 +149,12 @@ async def settle(
     await group_manage.mark_finished(session, row, before_status)
 
 
-def _was_settled(before_status: str, row: WorkTask) -> bool:
+def _was_settled(before_status: str, row: WorkTask, before_ask: dict[str, Any] | None) -> bool:
     # 之前就有结果（例如已完成或停下等人的子任务又被评论）：不再重复交回上级。
+    if before_ask and before_ask.get("kind") == ACCEPT:
+        # 派给他的卡一直留着：先写了一句话，后来又写了一句，或点了「不该我做」「交给 AI 试试」，
+        # 都是新的结果。
+        return bool((row.ask or {}).get("id") == before_ask.get("id"))
     return before_status == row.status and before_status in ("done", "cancelled", "waiting")
 
 
@@ -133,6 +168,12 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
         who = name_of(await session.get(User, child.assignee_user_id))
     status = {"done": "完成", "cancelled": "取消"}.get(child.status, "停下来等人")
     lines = [f"### {child.code} {child.title}（{who}，{status}）", f"结果：{child.summary or '—'}"]
+    if child.status == "done" and await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(WorkTaskEvent.work_task_id == child.id, WorkTaskEvent.kind == "review_auto_pass")
+        .limit(1)
+    ):
+        lines.append(f"没人验收，到期自动通过：{review_pass.MEANING}")
     if child.status == "waiting":
         lines.append(f"卡在：{(child.waiting_on or {}).get('human_text') or ''}")
     if (child.brief or "").startswith(PLAN_BRIEF_PREFIX):
@@ -154,7 +195,17 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
             # ship：合并卡、发布卡点了同意后平台合并、发布的结果（见 ship）。
             # need_confirm：停下等确认的那一轮也带回复，不然交回的是更早一轮的旧细节。
             WorkTaskEvent.kind.in_(
-                ("answer", "done", "delivered", "submitted", "failed", "need_confirm", "ship")
+                (
+                    "answer",
+                    "done",
+                    "delivered",
+                    "submitted",
+                    "failed",
+                    "need_confirm",
+                    "ship",
+                    # 派给人的事他点了「交给 AI 试试」，交回拆活的调度员安排。
+                    "accept_try_ai",
+                )
             ),
         )
         .order_by(WorkTaskEvent.id.desc())
@@ -183,7 +234,7 @@ async def unfinished(session: AsyncSession, row: WorkTask) -> list[str]:
     return [str(c.code) for c in rows if is_lead(row) or not settled(c)]
 
 
-async def unseen(session: AsyncSession, row: WorkTask) -> list[WorkTask]:
+async def unshown(session: AsyncSession, row: WorkTask) -> list[WorkTask]:
     """有了结果、它这一轮还没看到的子任务：看过之前不算交付。"""
     codes = None if results.leads(row) else list(waits.current(row).get("codes") or [])
     unread = await results.unread(session, row, codes)
@@ -192,7 +243,7 @@ async def unseen(session: AsyncSession, row: WorkTask) -> list[WorkTask]:
     rows = await session.scalars(
         select(WorkTask).where(WorkTask.code.in_(unread)).order_by(WorkTask.id)
     )
-    return [c for c in rows if settled(c)]
+    return [c for c in rows if has_result(c)]
 
 
 async def doable(
@@ -208,6 +259,30 @@ async def doable(
 async def show(session: AsyncSession, children: list[WorkTask]) -> str:
     """这几件的结果，写给它看的那一段。"""
     return turns.fit("\n\n".join([await _child_result(session, c) for c in children]), NOTE_LIMIT)
+
+
+async def show_first(
+    session: AsyncSession, row: WorkTask, children: list[WorkTask], chat_task_id: int
+) -> str:
+    """它要交付、有结果还没看到：当场给它看，不再等着交回。经过里记一笔，这一轮断了重来也看得到。"""
+    codes = [str(child.code) for child in children]
+    said = "；".join(f"{child.code} 的结果：{child.summary or '—'}" for child in children)
+    add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="system",
+        actor_id=None,
+        human_text=clip(said, 200),
+        detail={"shown": codes},
+        chat_task_id=chat_task_id,
+    )
+    for child in children:
+        await results.mark_read(session, chat_task_id, child)
+    if not results.leads(row):
+        # 不牵头的没有另外存，还在等的里面就算没交；牵头的等这一轮正常结束再去掉（见 drop_read）。
+        _handed(row, codes)
+    return await show(session, children)
 
 
 async def still_open(session: AsyncSession, row: WorkTask) -> list[str]:
@@ -236,7 +311,7 @@ async def _tell_held(session: AsyncSession, parent: WorkTask, child: WorkTask) -
     waiting = waits.current(parent)
     if (
         not awaits_children(parent)
-        or waiting.get("wake_on") != "all"
+        or waiting.get("wake_on") == "any"
         or child.code not in (waiting.get("codes") or [])
         or await results.busy(session, parent)
     ):
@@ -332,11 +407,28 @@ async def resume_parent(
     held: WorkTask | None = None,
 ) -> None:
     """`child`：刚有了结果的子任务；`held`：刚停下请人批准的。"""
-    parent = await session.get(WorkTask, parent_id, with_for_update=True)
+    # 调用方可能没锁着读过它：锁住重读，人刚点了暂停、取消的以他为准。
+    parent = await session.scalar(
+        select(WorkTask)
+        .where(WorkTask.id == parent_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if parent is not None and parent.assignee_bot_id is None and child is not None:
+        # 整件事已经转交给人负责：没有 AI 员工接着推，告诉他。
+        from coreman.core.work_tasks import handover  # handover 引用本模块
+
+        await handover.tell_holder(session, parent, child, base_url)
     if parent is None or parent.assignee_bot_id is None:
         return
     if results.leads(parent):
         await _tell_lead(session, parent, child, held)
+        return
+    if child is not None and await _ship_missed(session, parent, child):
+        waits.owe(parent, child.code)
+        results.hand_now(parent)
+        if _takes_now(parent):
+            await _hand_back(session, parent, [child], UNWAITED[0])
         return
     if not awaits_children(parent):
         return
@@ -357,7 +449,7 @@ async def _ready(session: AsyncSession, parent: WorkTask) -> tuple[list[WorkTask
     """现在该交回的几件，和在等的里面还没结果的几件。
 
     有一件有结果就交。写明 wake_on=all 的，做完了的要等齐；有失败、卡住、取消、要人确认的，或有
-    没在等、存下来的，马上交。
+    没在等、存下来的，马上交；它说要等时已经有结果的也先交这一次（见 `results.hand_now`）。
     """
     waiting = waits.current(parent)
     codes, lead = list(waiting.get("codes") or []), is_lead(parent)
@@ -380,7 +472,7 @@ async def _ready(session: AsyncSession, parent: WorkTask) -> tuple[list[WorkTask
     ready = [
         c
         for c in rows
-        if settled(c)
+        if has_result(c)
         and (
             c.code in unread
             or (c.code not in kept and not (lead and await results.handed(session, parent, c)))
@@ -388,10 +480,13 @@ async def _ready(session: AsyncSession, parent: WorkTask) -> tuple[list[WorkTask
     ]
     pending = [c for c in rows if c.code in codes and not settled(c)]
     left = [c for c in pending if not (lead and holds(c))]
-    urgent = any(c.code not in codes or c.status != "done" for c in ready) or (
-        lead and any(holds(c) for c in pending)
+    urgent = (
+        any(c.code not in codes or c.status != "done" for c in ready)
+        or (lead and any(holds(c) for c in pending))
+        or bool((parent.delivery or {}).get(results.HAND_NOW))
     )
-    if left and waiting.get("wake_on") == "all" and not urgent:
+    # 默认写明 any。没写的是旧版本写下的，那时默认等齐。
+    if left and waiting.get("wake_on") != "any" and not urgent:
         return [], pending
     return ready, pending
 
@@ -526,12 +621,36 @@ async def _hand_back(
         )
 
 
+async def _ship_missed(session: AsyncSession, parent: WorkTask, child: WorkTask) -> bool:
+    """直接派给员工的事：它问的合并、发布有了结果，它却没说在等。没有调度员巡检兜底，不交这个
+    结果就再没人知道：当成在等的（见 `waits.owe`），此刻接得了就交（见 `_takes_now`），接不了的它
+    下一轮结束时交。"""
+    from coreman.core.work_tasks import ship
+
+    return (
+        parent.parent_id is None
+        and parent.status in ("in_progress", "waiting")
+        and child.code not in (waits.current(parent).get("codes") or [])
+        and await ship.asked(session, child)
+    )
+
+
+def _takes_now(parent: WorkTask) -> bool:
+    """不牵头的此刻能不能单独排一轮交给它：正在做、刚排上，在等别的子任务、CI，或手里有没答的卡（那
+    张卡照样能点）。带着卡停在等重来、等额度这些地方的不算：叫起来也是白跑一轮，还占掉每天能重来的
+    次数；停着等人批准、填凭证的也不算。"""
+    kind = (parent.waiting_on or {}).get("kind")
+    if parent.status == "in_progress" or kind in ("queue", "task", "ci"):
+        return True
+    return kind == "human" and waits.card(parent) and not holds(parent)
+
+
 async def hand_back_changed(
     session: AsyncSession, child: WorkTask, user: User, changes: str
 ) -> None:
     """他改了调度员先定下的事（见 service.is_notice）：交回调度员照着改。
 
-    上级任务上也记一笔：暂停着、或它自己有卡在等人时先不叫醒，下一轮从「经过」里看得到。
+    上级任务上也记一笔：暂停着、或它自己的卡让它叫不起来时先不叫醒，下一轮从「经过」里看得到。
     按批交付过的，交给正开着的那一批。
     """
     from coreman.core.work_tasks import batches
@@ -548,7 +667,7 @@ async def hand_back_changed(
         f"{name_of(user)}改了先定下的事（{child.code}）：{question}",
         {"text": changes, "child": child.code},
     )
-    if not (progress.is_paused(parent) or parent.ask):
+    if not (progress.is_paused(parent) or waits.closed_to_others(parent)):
         await _hand_back_unwaited(session, parent, child, CHANGED)
 
 

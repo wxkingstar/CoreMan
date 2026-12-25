@@ -70,6 +70,9 @@ class Context:
     # None = any), and whether those run at once as the member without a card (`silent`).
     caller_writes: frozenset[str] | None = None
     silent_writes: bool = False
+    # A work task's turn acting as the member (`work_writes.direct`): writes to test systems, and
+    # writes listed on an approval card he clicked, run without another card.
+    in_work: bool = False
     # A personal assistant's turn with the owner absent (`kinds.unattended`): reads only.
     owner_absent: bool = False
     # Owner absent, but the turn may submit approvals (`approvals.proxied.may_stage`): writes to
@@ -315,12 +318,18 @@ def unavailable(system: BusinessSystem) -> dict[str, Any]:
     }
 
 
-def no_system(key: str) -> dict[str, Any]:
-    return {
-        "error": "system_not_available",
-        "system": key,
-        "message": "本轮没有这个业务系统的访问权限。不带参数调用 systems_browse 查看可用系统。",
-    }
+# 缺授权时：说清找谁开。以前员工会改成请同事手工造数据、代为操作，绕了远路还要人动手。
+ASK_ADMIN = (
+    "做任务时用 report_stuck 写明请平台管理员给哪位 AI 员工开哪个系统（要写就写明「允许写入」），"
+    "不要改成请同事造数据或代为操作。"
+)
+
+
+def no_system(ctx: Context, key: str) -> dict[str, Any]:
+    message = "本轮没有这个业务系统的访问权限。不带参数调用 systems_browse 查看可用系统。"
+    if not (ctx.anonymous or ctx.own_agent):
+        message += f"确实要用的，由平台管理员在 AI 员工的「系统权限」里添加。{ASK_ADMIN}"
+    return {"error": "system_not_available", "system": key, "message": message}
 
 
 def operation_not_found(system: BusinessSystem, operation_id: str) -> dict[str, Any]:

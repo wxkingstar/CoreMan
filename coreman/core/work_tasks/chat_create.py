@@ -333,4 +333,4 @@ async def done_line(session: AsyncSession, row: WorkTask, failed: str = "") -> s
             f"或跟{who}说「开工 {row.code}」。",
             200,
         )
-    return f"已建好，已请{who}确认接受。"
+    return f"已建好，卡片已发给{who}，他做完点「已完成」。"

@@ -96,6 +96,7 @@ async def test_human_held_work_is_not_chased(db_session, monkeypatch: pytest.Mon
             "brief": "确认口径",
             "assignee": {"type": "human", "id": str(bob.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     assert made.get("code"), made
@@ -131,8 +132,8 @@ async def test_ai_child_waiting_on_a_person_is_not_chased(
         turn,
         "ask_human",
         {
-            "question": "现在发正式吗？",
-            "options": ["同意", "先不"],
+            "question": "旧配置还留着吗？",
+            "options": ["留着", "删掉"],
             "context": "改动已通过检查，只改一行配置",
             "to_user_id": str(bob.id),
         },

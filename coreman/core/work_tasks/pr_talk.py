@@ -308,6 +308,7 @@ async def _tell(
         "和这件事的要求对不上、你定不了的，写明交回去。没对应到平台成员的人提的，先看该不该改。"
         "是你自己之前发的（用的可能是别人的账号），不用处理，也不要再回复。",
         lead=f"{facts}{pr_news.NOBODY}：该改的派员工在原来的 PR 上改，要负责人定的去问他。",
+        human=f"PR {url} 上有人说了话：\n{_lines(people)}" if people else "",
         what="talk",
         quiet=not people,
     )
