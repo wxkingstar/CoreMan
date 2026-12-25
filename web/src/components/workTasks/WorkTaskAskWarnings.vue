@@ -19,6 +19,7 @@ const lines = computed(() => {
     merge?.migrations?.length && t('workTasks.askMigrations', { files: merge.migrations.join('、') }),
     merge?.money && t(held ? 'workTasks.askMoneyOnly' : 'workTasks.askMoney', { note: merge.money }),
     held?.why === 'with' && t('workTasks.askHeld', { repo: held.repo, after: (held.after ?? []).join('、') }),
+    held?.why === 'wait' && t('workTasks.askHeldWait', { repo: held.repo, reason: held.wait ?? '' }),
     release?.broken && t('workTasks.askBroken', { note: release.broken.note }),
     release?.retest && t('workTasks.askRetest', { note: release.retest }),
   ].filter((line): line is string => !!line)

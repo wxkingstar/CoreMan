@@ -115,6 +115,8 @@ async def blocked(session: AsyncSession, row: WorkTask) -> str:
     root = await delivery.root_of(session, row)
     if progress.is_paused(root):
         return PAUSED
+    if ((row.delivery or {}).get(service.WATCH) or {}).get("verdict") == "short":
+        return service.WATCH_SHORT
     tree = await view.subtree(session, row)
     for child in tree[1:]:
         # 收尾会把下面还开着的一起取消：不能在平台合并、发布到一半时停掉它。

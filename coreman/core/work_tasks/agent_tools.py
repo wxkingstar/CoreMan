@@ -51,6 +51,7 @@ from coreman.core.work_tasks import (
     github_hooks,
     group_create,
     group_manage,
+    holds,
     live_check,
     merge_ready,
     merge_review,
@@ -62,6 +63,7 @@ from coreman.core.work_tasks import (
     ship,
     trial_env,
     waits,
+    watch,
 )
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
@@ -355,6 +357,10 @@ DESCRIPTIONS = {
         "要他定、要他回答的也不派任务，用 ask_human 问。"
         "verifies 可选：只在平台叫你安排上线前复测时填，写它给的那个编号，派一位 AI 员工"
         "（不能是写这个 PR 的）去测试环境复测；它提交通过后平台自动接着上线，不用再问人。"
+        "watch 可选（你牵头的开发类任务）：要做线上验收的仓库上线后，派 AI 员工去盯正式环境时填，"
+        "写 look 看什么日志数据、before 上线前的数值、normal 正常范围、visits 要看到多少次真实访问"
+        "（按平时的访问量定）、rollback 什么情况退回；发布卡上写过的不用重写（写 {}）。"
+        "它看够了平台请需求负责人确认收尾，结果交回你；中间约时间再看的不占名额。"
         "派给同事的 brief 整段显示在他的卡上：开头就写要他做什么，链接写全。"
         f"步骤多、要分几段做时填 phase（≤{PHASE_MAX} 字，如「退货联调」），"
         "同一阶段的步骤在任务页上排在一起。"
@@ -393,6 +399,21 @@ DESCRIPTIONS = {
         "通过后平台自动把这次合并上线，不再问人：只写你在测试环境真的看到的，没测全、环境打不开、"
         "版本不对的不能写通过。只认一次，提交后用 submit_result 交付；测不了的不要提交，"
         "用 report_stuck 说明。"
+    ),
+    "hold_release": (
+        "查出一个仓库发正式必须先等另一个 PR 上线（先发了线上会出错，如页面要等接口）时登记："
+        "repo 是要等的仓库，needs_pr 是要先上线的 PR 链接，needs_env 是它要到的正式环境"
+        f"（登记过发布步骤的可以不填），why ≤{holds.WHY_MAX} 字写为什么、先发了会怎样。"
+        "登记后所有任务问这个仓库的正式发布，平台都先不发，它上线了自动解除；"
+        "不用等了的带 lift 写原因解除。没有开关、真的会出错才登记，只是最好一起上的不用。"
+    ),
+    "submit_watch": (
+        "线上验收提交结论：verdict 写 ok（正常）、abnormal（有异常）或 short（没看够、没查全）；"
+        f"expected 预期 ≤{watch.FIELD_MAX} 字，actual 实际看到多少次访问、什么数值"
+        f" ≤{watch.ACTUAL_MAX} 字，unchecked 没查到什么（short 必填）。只写真的查到的。"
+        "提交后用 submit_result 交付：ok、short 平台发收尾确认卡给需求负责人，"
+        "abnormal 直接交回牵头的调度员处理。还没看够、也没到最长时间的先不交，"
+        "用 wait_for 写 wake_at 约下次再看。"
     ),
     "ask_human": (
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
@@ -470,6 +491,9 @@ DESCRIPTIONS = {
         "登记的放行人本人已经在 GitHub 上批准了当前提交的，当作他同意合并（只合并），不再发卡；"
         "涉及钱、表结构改动这些要他看着卡点的照常发卡。"
         "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
+        "点了同意会发到正式环境、仓库又要做线上验收的（平台会告诉你），带 watch 写明上线后盯什么"
+        "（look、before、normal、visits、rollback）；只影响后台的写 skip=backstage，"
+        "开关关着、站点没开放的写 skip=no_traffic，都要写 reason。会显示在卡上。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，"
         "验收和只填 settled 的不算）；合并卡、发布卡都不算在里面。"
@@ -526,6 +550,8 @@ DESCRIPTIONS = {
         "（显示在卡上），后面每件一行：谁报的、PR、做到哪、下一步。平台把这一批记成完成，"
         "在这个群里接着开下一批交给你；开着的子任务、问题、没合并的 PR 和附件一起带过去，"
         "不用取消、也不用等它们。"
+        "watch_skip 可选（你牵头的开发类任务）：要做线上验收的仓库这次不做时写 skip 和 reason，"
+        "backstage 是只影响后台，no_traffic 是还没有流量（先派人确认过现有功能没有新增报错）。"
     ),
     "handoff_task": (
         "把当前任务整件转交给另一位 AI 员工：to_bot_id，reason ≤80 字给人看，handoff 交接包"
@@ -734,6 +760,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "type": "string",
                 "description": "平台叫你安排上线前复测时：它给的那个编号，可选",
             },
+            "watch": {
+                "type": "object",
+                "properties": watch.PLAN_SCHEMA,
+                "additionalProperties": False,
+                "description": "派的是线上验收时：盯什么",
+            },
             "proposal": approval.PROPOSAL_SCHEMA,
             **by_hand.SCHEMAS,
             "on_behalf_of": {
@@ -750,6 +782,29 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {"passed": {"type": "boolean"}, "evidence": _STR},
         "required": ["passed", "evidence"],
+        "additionalProperties": False,
+    },
+    "hold_release": {
+        "type": "object",
+        "properties": {
+            "repo": _STR,
+            "needs_pr": _STR,
+            "needs_env": _STR,
+            "why": _STR,
+            "lift": {"type": "string", "description": "不用等了时：为什么"},
+        },
+        "required": ["repo", "needs_pr"],
+        "additionalProperties": False,
+    },
+    "submit_watch": {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": list(watch.VERDICTS)},
+            "expected": _STR,
+            "actual": _STR,
+            "unchecked": _STR,
+        },
+        "required": ["verdict", "expected", "actual"],
         "additionalProperties": False,
     },
     "ask_human": {
@@ -801,6 +856,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 },
             },
             "recheck": {"type": "boolean"},
+            "watch": {
+                "type": "object",
+                "properties": {**watch.PLAN_SCHEMA, **watch.SKIP_SCHEMA},
+                "additionalProperties": False,
+                "description": "发到正式环境时：上线后盯什么，或为什么不做线上验收",
+            },
             "items": {
                 "type": "array",
                 "maxItems": ITEMS_MAX,
@@ -903,6 +964,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "missing": _STR,
             "next_batch": _STR,
+            "watch_skip": {
+                "type": "object",
+                "properties": watch.SKIP_SCHEMA,
+                "required": ["skip", "reason"],
+                "additionalProperties": False,
+            },
             "artifacts": {
                 "type": "array",
                 "items": {
@@ -1110,10 +1177,11 @@ def definitions(
     discussion: bool = False,
     ci: bool = False,
     verify: bool = False,
+    watching: bool = False,
 ) -> list[dict[str, Any]]:
     """列给这一轮的工具：讨论汇总那一轮只有 `DISCUSSION_TOOLS`，其余轮次没有 propose_plan；
     `ci`：平台收 GitHub webhook 时才有 wait_for_ci；`verify`：这一件是上线前的复测时才有
-    submit_verification。"""
+    submit_verification；`watching`：这一件是线上验收时才有 submit_watch。"""
     return [
         {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
         for name in DESCRIPTIONS
@@ -1121,6 +1189,7 @@ def definitions(
         and (group_lead or name not in GROUP_TOOLS)
         and (ci or name != "wait_for_ci")
         and (verify or name != "submit_verification")
+        and (watching or name != "submit_watch")
     ]
 
 
@@ -1215,6 +1284,9 @@ async def _check_room(
         if child.assignee_bot_id
         # 停在等人批准、处理的员工没在干活。
         and not (child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human")
+        # 交了结论等人确认的、约好时间再看线上的也没在干活。
+        and child.status != "review"
+        and not watch.waiting(child)
     ]
     if len(working) >= MAX_OPEN_CHILDREN:
         raise WorkTaskError(409, f"AI 员工同时在做的子任务最多 {MAX_OPEN_CHILDREN} 个")
@@ -1412,6 +1484,9 @@ async def create_task(
         except ValueError:
             raise Invalid("due_at 要是 ISO 8601 时间") from None
     tested = await _to_retest(session, row, args.get("verifies"), kind)
+    watching = args.get("watch") is not None
+    if watching:
+        _to_watch(row, kind, tested)
     await _check_room(session, tested or row, person=kind == "human")
     child = _child(tested or row, me, title=title, summary=summary, brief=brief)
     lent = False
@@ -1444,6 +1519,12 @@ async def create_task(
             except retest.Refused as exc:
                 raise Invalid(str(exc)) from None
         else:
+            if watching:
+                try:
+                    await watch.begin(session, row, child, args["watch"])
+                except watch.Refused as exc:
+                    raise Invalid(str(exc)) from None
+                brief = child.brief
             child.assignee_bot_id, child.start_mode = bot.id, "auto"
             session.add(child)
             await session.flush()
@@ -1547,6 +1628,13 @@ async def create_task(
             "next": f"{who}去复测了，通过后平台自动接着上线；没有别的要做就 wait_for",
         }
     return {"code": child.code, "assignee": who, "next": "派完要等的，调用 wait_for 后结束这一轮"}
+
+
+def _to_watch(row: WorkTask, kind: Any, tested: WorkTask | None) -> None:
+    if not is_lead(row) or row.parent_id is not None or row.goal_kind != "development":
+        raise Invalid("watch 只用在你牵头的开发类任务上")
+    if kind != "bot" or tested is not None:
+        raise Invalid("线上验收派给 AI 员工（assignee.type=bot），不和 verifies 一起用")
 
 
 async def _to_retest(session: AsyncSession, row: WorkTask, code: Any, kind: Any) -> WorkTask | None:
@@ -1845,6 +1933,13 @@ async def ask_human(
         tech = str(((top.owners or {}).get("tech") or {}).get("id") or "")
         if tech and tech != str(person.id):
             raise Invalid("轻量通道的 diff 卡要问技术负责人（to_user_id 填他）")
+    watched = None
+    if card and top is not None and leading and row.goal_kind == "development":
+        try:
+            repos = await watch.on_card(session, card.action, card.cards)
+            watched = watch.for_card(args.get("watch"), repos)
+        except watch.Refused as exc:
+            raise Invalid(str(exc)) from None
     checked: dict[str, Any] = {}
     if card and card.action == "merge" and top is not None:
         checked = await merge_ready.hold(session, row, top, me, card, args)
@@ -1895,6 +1990,8 @@ async def ask_human(
             else ship.release_options(asking["release"])
         )
         child.ask.update(asking)
+        if watched:
+            child.ask[task_service.WATCH] = watched
     elif accepting:
         child.ask.update({"acceptance": seen, "options": [dict(ACCEPTED)]})
     elif items:
@@ -1971,6 +2068,7 @@ async def ask_human(
             **({"must": must} if must else {}),
             **({"acceptance": seen} if accepting else {}),
             **({"notice": True} if notice else {}),
+            **({task_service.WATCH: watched} if watched else {}),
             **asking,
         },
     )
@@ -2221,6 +2319,30 @@ async def submit_verification(
         raise Invalid(str(exc)) from None
 
 
+def submit_watch(row: WorkTask, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return watch.submit(row, args)
+    except watch.Refused as exc:
+        raise Invalid(str(exc)) from None
+
+
+async def _watched(
+    session: AsyncSession, row: WorkTask, raw: Any, *, batch: bool
+) -> list[dict[str, Any]]:
+    """牵头的开发类任务交付前：要做线上验收的都派了人看、或写明了不做。返回不做的。"""
+    if not is_lead(row) or row.parent_id is not None or row.goal_kind != "development":
+        if raw:
+            raise Invalid("watch_skip 只用在你牵头的开发类任务上")
+        return []
+    try:
+        left, skips = await watch.owed(session, row, raw)
+    except watch.Refused as exc:
+        raise Invalid(str(exc)) from None
+    if left:
+        raise Invalid(watch.owed_text(left, batch=batch))
+    return skips
+
+
 async def submit_result(
     session: AsyncSession,
     row: WorkTask,
@@ -2261,6 +2383,14 @@ async def submit_result(
             "身份做），拿到发布记录和线上版本号后用 record_stage 记 released，再交付。"
             "这一批原来要做的都上线了、剩下的是后来新报的，带 next_batch 按批交付"
         )
+    skips = (
+        await _watched(session, row, args.get("watch_skip"), batch=bool(batch))
+        if not args.get("missing")
+        else []
+    )
+    if skips:
+        note = watch.skip_note(skips)
+        result = clip(result, SUMMARY_MAX - len(note)) + note
     if not batch and progress.group_root(row) and is_lead(row):
         # 牵头的事还有问题挂在群里的卡上没人答：这时交付，卡片变成「已完成」，问题和按钮就没了。
         # 只问要不要清理的不算：没人答就留着，不为它挡着交付。
@@ -2310,6 +2440,11 @@ async def submit_result(
             "这是上线前的复测：先用 submit_verification 提交通过没有，再交付；"
             "测不了的不要交付，用 report_stuck 说明卡在哪"
         )
+    if not missing and watch.owes_verdict(row):
+        raise Invalid(
+            "这是线上验收：先用 submit_watch 提交结论，再交付；还没看够的用 wait_for 写 wake_at "
+            "约下次再看，查不了的用 report_stuck 说明缺什么"
+        )
     if not batch and not missing:
         # 按批交付的带到下一批去，缺东西停下的还没交付：都先不收。
         await trial_env.close_unanswered(session, row, me, base_url)
@@ -2327,6 +2462,7 @@ async def submit_result(
             "report": report,
             "aftercare": after,
             "missing": missing,
+            **({"watch_skip": skips} if skips else {}),
             # 交付时合并了哪些：这一轮结束时还是这些，这一批才算完（见 batches.unsettled）。
             **({"next_batch": batch, "merged": sorted(delivery.merged_prs(row))} if batch else {}),
         },
@@ -2539,7 +2675,7 @@ def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
     """到点叫醒：只给牵头的事（平台巡检到点叫醒它），要带时区、在将来、不超过 7 天。"""
     if raw in (None, ""):
         return None
-    if not is_lead(row) or row.parent_id is not None:
+    if not watch.of(row) and (not is_lead(row) or row.parent_id is not None):
         raise Invalid("wake_at 只能用在你牵头的事上")
     try:
         at = datetime.fromisoformat(str(raw))
@@ -2552,6 +2688,10 @@ def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
         raise Invalid("wake_at 要在将来")
     if at - now > WAKE_MAX:
         raise Invalid("wake_at 最多 7 天以后")
+    if watch.of(row) and at > (last := watch.deadline(row)):
+        if last <= now:
+            raise Invalid("这次线上验收到最长时间了：用 submit_watch 交结论，还不够的写 short")
+        raise Invalid(f"线上验收最晚看到 {last.isoformat(timespec='minutes')}：wake_at 写到那之前")
     return at.astimezone(UTC)
 
 
@@ -3482,6 +3622,13 @@ async def invoke(
                 # 这一行的最近进展、后面的步骤都画在群里的清单上。
                 await progress.refresh(session, row, base_url=base_url)
                 return updated
+            if name == "submit_watch":
+                return submit_watch(row, args)
+            if name == "hold_release":
+                try:
+                    return await holds.change(session, row, me, args)
+                except holds.Refused as exc:
+                    raise Invalid(str(exc)) from None
             if name == "submit_verification":
                 return await submit_verification(session, row, me, args)
             if name == "submit_result":

@@ -33,6 +33,7 @@ from coreman.core.work_tasks import (
     group_manage,
     retest,
     tools,
+    watch,
 )
 
 router = APIRouter(tags=["work-tasks"])
@@ -116,6 +117,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 discussion=(task.payload or {}).get("work_mode") == DISCUSSION,
                 ci=_webhook_on(request),
                 verify=await retest.assigned(session, current),
+                watching=bool(watch.of(current)),
             )
             if current
             else []

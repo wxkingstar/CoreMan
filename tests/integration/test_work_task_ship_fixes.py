@@ -110,7 +110,10 @@ async def test_fixes_are_merged_in_order_and_released_once(
     history = case.row.delivery["history"]
     assert [h["url"] for h in history if h["stage"] == "merged"] == [WEB, WEB_8, PR]
     assert _merged_at(case.row) == (WEB_8, SHA_8) and _stages(case.row)[-1] == "released"
-    assert "web、r：线上版本已核对，包含这次合并：不用再派人核对，直接交付" in await case.note()
+    assert (
+        "web、r：线上版本已核对，包含这次合并：版本不用再派人核对，派人在正式环境看一次效果，正常就交付"
+        in await case.note()
+    )
 
 
 async def test_one_repo_is_asked_about_and_released_as_one(

@@ -64,6 +64,8 @@ class RepoGateIn(BaseModel):
     note: str = Field(default="", max_length=200)
     # 按先后登记的发布步骤；不传就保持原来的（旧版命令行整条覆盖时不会清掉）。
     releases: list[RepoReleaseIn] | None = Field(default=None, max_length=5)
+    # 上线后要不要做线上验收；同样不传就保持原来的。
+    watch_live: bool | None = None
 
     @field_validator("approvers")
     @classmethod
@@ -86,6 +88,7 @@ def _snapshot(row: RepoGate) -> dict[str, Any]:
         "approvers": [str(uid) for uid in row.approvers or []],
         "note": row.note,
         "releases": row.releases or [],
+        "watch_live": bool(row.watch_live),
     }
 
 
@@ -111,6 +114,7 @@ async def _out(session: AsyncSession, rows: list[RepoGate]) -> list[dict[str, An
             ],
             "note": row.note,
             "releases": row.releases or [],
+            "watch_live": bool(row.watch_live),
             "updated_by": str(row.updated_by) if row.updated_by else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         }
@@ -147,6 +151,8 @@ async def upsert_repo_gate(
         raise ApiError(422, 422, "放行人里有不存在的用户")
     if name == gate.DEFAULT and body.releases:
         raise ApiError(422, 422, "默认那一条管的是没登记的仓库，不能登记发布步骤")
+    if name == gate.DEFAULT and body.watch_live:
+        raise ApiError(422, 422, "默认那一条管的是没登记的仓库，线上验收要在具体的仓库上打开")
     row = await session.get(RepoGate, name)
     before = _snapshot(row) if row is not None else {}
     if row is None:
@@ -157,6 +163,8 @@ async def upsert_repo_gate(
     row.note = body.note
     if body.releases is not None:
         row.releases = [item.saved() for item in body.releases]
+    if body.watch_live is not None:
+        row.watch_live = body.watch_live
     row.updated_by = actor.id
     row.updated_at = datetime.now(UTC)
     await record_audit(

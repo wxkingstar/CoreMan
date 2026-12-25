@@ -388,9 +388,11 @@ export interface RepoGateApprover { id: string; name: string; active: boolean }
 export interface RepoRelease { env: string; workflow: string; inputs: Record<string, string>; migrate_inputs?: Record<string, string>; verify?: boolean }
 export interface RepoGateOut {
   repo: string; kind: RepoGateKind; approvers: RepoGateApprover[]; note: string; releases: RepoRelease[]
+  /** 上线后要不要做线上验收。 */
+  watch_live: boolean
   updated_by: string | null; updated_at: string | null
 }
-export interface RepoGateIn { kind: RepoGateKind; approvers: string[]; note: string; releases: RepoRelease[] }
+export interface RepoGateIn { kind: RepoGateKind; approvers: string[]; note: string; releases: RepoRelease[]; watch_live: boolean }
 
 // ---- 公告 ----
 

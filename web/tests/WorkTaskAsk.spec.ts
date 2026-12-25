@@ -44,6 +44,26 @@ describe('WorkTaskAsk', () => {
     expect(lines[4].text()).toBe('你确认后马上请张三确认合并。')
   })
 
+  it('合并卡写明谁验收通过、为什么先只合并；没有记录的旧卡不写', () => {
+    const merge = {
+      pr_url: 'https://github.com/example-org/web/pull/7', accepted: [{ who: '李明', at: '2026-01-05T02:00:00Z' }],
+      held: { repo: 'web', env: 'prod', why: 'wait', wait: '要先等接口上线' },
+    }
+    const wrapper = mountIt({ ask: ask({ merge }) })
+    expect(wrapper.get('[data-test="ask-merge-accepted"]').text()).toMatch(/^已验收：李明 .+ 通过$/)
+    expect(wrapper.text()).toContain('web 先只合并，不上线：要先等接口上线')
+    const old = mountIt({ ask: ask({ merge: { pr_url: merge.pr_url } }) })
+    expect(old.find('[data-test="ask-merge-accepted"]').exists()).toBe(false)
+  })
+
+  it('线上验收：发布卡、收尾确认卡逐项写清楚', () => {
+    const watch = [{ label: '预期', text: '每小时不超过 5 条报错' }, { label: '实际', text: '看到 230 次访问，1 条报错' }]
+    const shown = mountIt({ ask: ask({ watch }) }).get('[data-test="ask-watch"]')
+    expect(shown.findAll('dt').map(d => d.text())).toEqual(['预期', '实际'])
+    expect(shown.text()).toContain('看到 230 次访问')
+    expect(mountIt({ ask: ask({ watch: [] }) }).find('[data-test="ask-watch"]').exists()).toBe(false)
+  })
+
   it('列表里的紧凑卡、没有全文的旧数据，仍显示截断的那一行', () => {
     for (const wrapper of [mountIt({ compact: true }), mountIt({ ask: ask({ context_full: '' }) })]) {
       expect(wrapper.find('[data-test="ask-context-full"]').exists()).toBe(false)

@@ -98,3 +98,20 @@ async def test_repo_gates_release_steps(cli, db_session):  # noqa: F811
     assert (await cli(*base, "--release", "sand=a.yml", "--no-releases"))[0] == 1
     assert (await cli(*base, "--no-releases"))[0] == 0
     assert await db_session.scalar(select(RepoGate.releases)) == []
+
+
+async def test_repo_gates_watch_live(cli, db_session):  # noqa: F811
+    await add_user(db_session, "ops", "ai_committee")
+    await add_user(db_session, "alice")
+    base = (
+        "repo-gates", "set", "example-org/web-app", "--kind", "external",
+        "--approver", "alice", "--as", "ops",
+    )  # fmt: skip
+    code, out, err = await cli(*base, "--watch-live")
+    assert code == 0 and "上线后要做线上验收" in out, err
+    # 不写保持原来的，写 --no-watch-live 才关。
+    assert "上线后要做线上验收" in (await cli(*base))[1]
+    assert "线上验收" in (await cli("repo-gates", "list", "--as", "ops"))[1]
+    code, out, _ = await cli(*base, "--no-watch-live")
+    assert code == 0 and "上线后要做线上验收" not in out
+    assert await db_session.scalar(select(RepoGate.watch_live)) is False

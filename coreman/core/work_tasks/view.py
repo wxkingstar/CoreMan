@@ -132,6 +132,7 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "held": review_pass.PARKED if ask.get("parked") else ask.get("held") or "",
         "merge": ask.get("merge"),
         "release": ask.get("release"),
+        "watch": service.watch_lines(ask),
         "acceptance": ask.get("acceptance") is not None,
         "notice": service.is_notice(row),
         "options": service.options_of(row, ask),

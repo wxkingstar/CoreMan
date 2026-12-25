@@ -60,7 +60,9 @@ export interface WorkTaskAskMerge {
   /** 仓库登记了发布步骤：点一次同意，合并后接着发到这个环境；直接上线的列出一起上线的改动。 */
   release?: { env: string; plan?: WorkTaskReleasePlan; verify?: boolean } & WorkTaskReleaseWarnings
   /** 登记了发布步骤、但这次只合并：表结构改动（schema）、涉及钱和价格（money）的另外问，或等别的仓库发正式时一起发（with）。 */
-  held?: { repo: string; env: string; why: 'schema' | 'money' | 'with'; after?: string[] }
+  held?: { repo: string; env: string; why: 'schema' | 'money' | 'with' | 'wait'; after?: string[]
+    /** wait：要等别的 PR 先上线，等什么。 */
+    wait?: string }
   /** 涉及钱、价格、预约报价的一句说明；不涉及是空的，以前的卡没有。 */
   money?: string
   /** 改到的数据库迁移文件；没能读到改了哪些文件的写 migrations_unknown。 */
@@ -70,6 +72,8 @@ export interface WorkTaskAskMerge {
   changed?: string
   /** 不是合进默认分支的 PR：合进哪个分支。合并后不会上线。 */
   into?: string
+  /** 谁在什么时候验收通过的：平台按验收记录写。 */
+  accepted?: { who: string; at: string }[]
   /** 发卡前已经合并了，只差发布。 */
   merged?: boolean
   /** 一张卡问几个 PR 时的其余 PR，按要做的顺序。 */
@@ -130,6 +134,8 @@ export interface WorkTaskAsk {
   auto_pass_at?: string | null; held?: string
   /** 点了这几个选项这件事就结束、下面没结束的一并取消。 */
   closes?: string[]
+  /** 线上验收：发布卡写上线后盯什么（或为什么不做），收尾确认卡写预期和实际看到的。 */
+  watch?: { label: string; text: string }[]
   /** 验收卡：选项是「验收通过」，不通过的写哪里有问题。 */
   acceptance?: boolean
   /** 调度员先定下、不等人答的：每条默认是它定的那样，还能改。 */

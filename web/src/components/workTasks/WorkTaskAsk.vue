@@ -119,6 +119,10 @@ const autoPass = computed(() => {
   return held ? t('workTasks.autoPassHeld', { reason: held }) : t('workTasks.autoPass', { at: formatClock(at) })
 })
 
+function acceptedBy(merge: WorkTaskAskMerge): string {
+  return (merge.accepted ?? []).map(one => `${one.who} ${formatClock(one.at)}`).join('、')
+}
+
 const contextLines = computed(() => {
   if (props.compact || !props.ask.context_full) return []
   return props.ask.context_full
@@ -245,6 +249,19 @@ async function submit(option: string): Promise<void> {
         <dd>{{ line.text }}</dd>
       </template>
     </dl>
+    <dl
+      v-if="ask.watch?.length"
+      class="task-ask-proposal"
+      data-test="ask-watch"
+    >
+      <template
+        v-for="line in ask.watch"
+        :key="line.label"
+      >
+        <dt>{{ line.label }}</dt>
+        <dd>{{ line.text }}</dd>
+      </template>
+    </dl>
     <div
       v-if="ask.proposal?.writes?.length"
       class="task-ask-writes"
@@ -304,6 +321,10 @@ async function submit(option: string): Promise<void> {
         data-test="ask-merge-repo"
       >
         <strong v-if="several">{{ n + 1 }}. {{ prNames[n] }}</strong>
+        <strong
+          v-if="merge.accepted?.length"
+          data-test="ask-merge-accepted"
+        >{{ t('workTasks.mergeAccepted', { who: acceptedBy(merge) }) }}</strong>
         <a
           :href="merge.pr_url"
           target="_blank"

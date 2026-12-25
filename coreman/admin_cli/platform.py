@@ -2063,6 +2063,13 @@ def register_repo_gates(sub: Any) -> None:
         "（只登记一个环境的仓库默认先复测）",
     )
     p.add_argument("--no-releases", action="store_true", help="清掉登记的发布步骤")
+    p.add_argument(
+        "--watch-live",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="上线后要不要做线上验收：盯正式环境的日志和数据，再请需求负责人确认收尾。"
+        "面向外部用户、有真实流量的仓库打开；不写保持原来登记的",
+    )
     leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
 
 
@@ -2122,6 +2129,7 @@ async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("类型", "kind"),
                 ("放行人", repo_gate_approvers),
                 ("发布步骤", repo_gate_releases),
+                ("线上验收", lambda row: "做" if row.get("watch_live") else ""),
                 ("备注", "note"),
                 ("更新时间", "updated_at"),
             ],
@@ -2142,6 +2150,8 @@ async def repo_gates_set(c: AdminClient, args: argparse.Namespace) -> int:
     body: dict[str, Any] = {"kind": args.kind, "approvers": approvers, "note": args.note}
     if releases or args.no_releases:
         body["releases"] = releases
+    if args.watch_live is not None:
+        body["watch_live"] = args.watch_live
     data = await c.request("PUT", repo_gate_path(args.repo), body=body)
     if args.json:
         output.dump(data)
@@ -2149,6 +2159,8 @@ async def repo_gates_set(c: AdminClient, args: argparse.Namespace) -> int:
         print(f"已登记 {data['repo']}（{data['kind']}），放行人：{repo_gate_approvers(data)}")
         if steps := repo_gate_releases(data):
             print(f"点同意后平台发布：{steps}")
+        if data.get("watch_live"):
+            print("上线后要做线上验收")
     return 0
 
 

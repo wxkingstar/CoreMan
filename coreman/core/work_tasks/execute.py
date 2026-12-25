@@ -56,6 +56,7 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # lead_note：它正在做，牵头的调度员转来补充（见 lead_note）。
 # try_ai：派给人的事他点了「交给 AI 试试」（见 service._try_ai）。
 # batch：上一批交付了，没做完的和新报的接着开下一批（见 batches）。
+# watch：线上验收约好再看的时间到了（见 watch）。
 # edited：人在任务页改了要求、传了附件（见 people）；expired：该他点的卡、该他填的表单过期了，
 # 没人处理（见 expiry）。
 # 不出声的复查（见 start 的 `quiet`）：排的那一轮记在 payload 上，收尾时据此决定要不要补一句。
@@ -85,6 +86,7 @@ TRIGGERS = (
     "expired",
     "try_ai",
     "lead_note",
+    "watch",
 )
 # 不需要「待领取」状态就能开工的触发方式。
 _RESTART = (
@@ -100,6 +102,7 @@ _RESTART = (
     "approval",
     "edited",
     "expired",
+    "watch",
 )
 # 这几种是人开口（或存好了凭证）叫它接着做：开口的正是手里那张卡问的人，就当他答了。
 _SPOKEN = ("chat", "web", "comment", "credential")
@@ -309,6 +312,7 @@ async def start(
         "subtask": f"{bot.name}接手",
         "resume": f"等的事有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
+        "watch": f"到了约好的时间，{bot.name}再看一次线上",
         "approved": f"{who}同意了，{bot.name}正在以{who}的身份做",
         # 没有写名字的：平台说子任务上的卡没送到人手里（见 reach）。
         "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下"

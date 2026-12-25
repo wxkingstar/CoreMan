@@ -76,6 +76,7 @@ from coreman.core.work_tasks import (
     unsettled,
     waits,
     wakeups,
+    watch,
 )
 from coreman.core.work_tasks.service import WorkTaskError, name_of, to_review
 from coreman.runtime.worker.chat.inbound import joined_text, message_type_of
@@ -684,6 +685,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             batches.TRIGGER,
             people.TRIGGER,
             "expired",
+            watch.TRIGGER,
         ):
             lines.append(extra)
         elif discussing(ctx):
@@ -2087,7 +2089,7 @@ async def _settle_turn(
         if check is not None:
             aftercare.to_check(row, check, result)
             kind = "delivered"
-        elif row.review_required and not batch:
+        elif row.review_required and not batch and not await watch.confirmed(session, row):
             to_review(row, result)
             kind = "delivered"
         else:

@@ -335,6 +335,8 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
     )
     question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
     assert [o["key"] for o in question.ask["options"]] == ["merge_ok", "forward"]
+    (passed,) = question.ask["merge"].pop("accepted")
+    assert passed["who"] == "alice"
     assert question.ask["merge"] == {
         "pr_url": PR,
         "preview_url": PREVIEW,

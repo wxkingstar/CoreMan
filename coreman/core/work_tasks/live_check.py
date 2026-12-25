@@ -272,7 +272,10 @@ async def note_online(
         elif unfinished:
             rest = f"还有 {'、'.join(unfinished)} 没有上线，接着推进{delivery.BY_BATCH}"
         else:
-            rest = "平台已记「已上线」。还有别的环境要发的照常问；都上线了就交付"
+            rest = (
+                "平台已记「已上线」。还有别的环境要发的照常问；"
+                "都上线了，派人在正式环境看一次效果，正常就交付"
+            )
         lines.append(f"{env} 环境已经包含这次的改动{where}，不用再发：{rest}")
     done = bool(there) and not unfinished
     if done:
