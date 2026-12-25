@@ -1095,6 +1095,12 @@ class RuntimeAgent(Agent):
             return status
         return None
 
+    def codex_limits(self, env: dict[str, str] | None = None) -> dict:
+        """带上读额度时登录的账号：平台按它记账，不靠可能已经过期的心跳。"""
+        account = login_account("codex", {}, env)
+        limits = super().codex_limits(env)
+        return {**limits, "account": account} if account else limits
+
     def probe_rate_limits(self, *, standby: bool = True) -> None:
         with self.daemon.driver_lock:
             generation = self.daemon.driver_gen[self.provider]
