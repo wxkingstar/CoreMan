@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -172,8 +173,9 @@ class Platform:
             if not isinstance(url, str) or not url.startswith(("https://", "http://")):
                 raise Failed("invalid part url")
             try:
+                # 用文件对象才会一小块一小块地发：整段 bytes 一次发完，要赶在连接超时（10 秒）之内。
                 response = self.agent.http.put(
-                    url, data=chunk, timeout=(10, 600), allow_redirects=False
+                    url, data=io.BytesIO(chunk), timeout=(10, 600), allow_redirects=False
                 )
             except OSError as exc:
                 error = type(exc).__name__

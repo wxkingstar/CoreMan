@@ -95,3 +95,32 @@ def test_background_fetch_reports_failure_and_removes_partial_file(tmp_path):
         time.sleep(0.05)
     assert state["error"] and not state["done"]
     assert not dest.exists()
+
+
+def wait_fetch(dest):
+    for _ in range(200):
+        state = direct_transfer.status(dest)
+        if state["error"] or state["done"]:
+            return state
+        time.sleep(0.05)
+    raise AssertionError("拉取没有结束")
+
+
+def test_background_fetch_resumes_after_the_source_restarts(source, tmp_path):
+    cap = source.capability()
+    pack = pack_file(tmp_path, 4096)
+    dest = tmp_path / "dest"
+    dest.write_bytes(pack.read_bytes()[:1000])
+    args = (cap["address"], TOKEN, cap["fingerprint"], 4096, dest)
+    # 源节点刚重启：下载口没开，拉不到；留着已经拉到的。
+    direct_transfer.start_fetch(*args, keep=True, resume=True)
+    assert wait_fetch(dest)["error"] and dest.stat().st_size == 1000
+    assert source.serving(TOKEN, pack) is False
+    assert source.serve(TOKEN, pack) and source.serving(TOKEN, pack) is True
+    direct_transfer.start_fetch(*args, keep=True, resume=True)
+    assert wait_fetch(dest)["done"] and dest.read_bytes() == pack.read_bytes()
+
+
+def test_status_says_when_the_target_restarted_during_the_fetch(tmp_path):
+    state = direct_transfer.status(tmp_path / "never-started")
+    assert state["restarted"] is True and state["error"] and not state["done"]

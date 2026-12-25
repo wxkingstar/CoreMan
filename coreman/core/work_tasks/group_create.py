@@ -25,7 +25,7 @@ from coreman.core.feishu_apps import management
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import chat_create, execute, flow, service
+from coreman.core.work_tasks import chat_create, execute, flow, gate, service
 from coreman.core.work_tasks.cards import task_url
 from coreman.core.work_tasks.chat_create import PRIORITY_LABELS, Draft, _retry
 from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, name_of
@@ -63,10 +63,15 @@ POLICY = """
 # Starting a task group from this private chat
 You coordinate work across AI employees and colleagues. When the person describes a piece of
 work that needs several people or AI employees, propose a task group with create_task_group
-instead of create_task. When one AI employee can do it alone, use create_task assigned to that
-employee and also pass tech_owner and goal_kind (decided as below): the card then lets the person
-choose between starting it right away in their private chat with the employee and starting it in
-a new task group led by you. Do not ask them in chat whether they want a group; the card asks.
+instead of create_task. When the person asks for a group in their own words (such as 建群 or
+拉群), always use create_task_group, even if one AI employee can do all of it: they have already
+chosen, so do not offer the choice again. That request stands for the piece of work they are
+describing, also when its details only come in a later message.
+When one AI employee can do it alone and the person has not said whether they want a group, use
+create_task assigned to that employee and also pass tech_owner and goal_kind (decided as below):
+the card then lets the person choose between starting it right away without a group and starting
+it in a new task group led by you. Do not ask them in chat whether they want a group; the card
+asks.
 - Call find_assignees to pick the AI employees (by role) and colleagues the work needs. Keep
   the list short: only those who will actually work on it or must decide something. The person
   asking is always in the group; do not list them.
@@ -75,7 +80,10 @@ a new task group led by you. Do not ask them in chat whether they want a group; 
   Before proposing, make sure both are clear from the conversation. If the person did not say,
   ask them; if you can tell who fits from the roles, name them explicitly and tell the person
   so they can change it. Pass them as requirement_owner and tech_owner ("requester" means the
-  person asking). They are always added to the group.
+  person asking). They are always added to the group. When the person says that several
+  colleagues can decide what to build or accept the result, pass the main one as
+  requirement_owner and the others in other_requirement_owners: what each of them says in the
+  group counts, without asking the main one again. Do not guess the others yourself.
 - Decide the goal kind: "operation" when the work is to get something done (look things up,
   change a setting, contact someone); "development" when code must change, which only ends when
   the change is released. Ask if you cannot tell.
@@ -83,15 +91,17 @@ a new task group led by you. Do not ask them in chat whether they want a group; 
   the person can untick members there. If they want someone added, call create_task_group again
   with the new list. Nothing is created until they confirm.
 - After they confirm, the platform creates the task and a Feishu group named after it, adds
-  everyone, and you lead the task in that group: mention both owners, state who does what, and
+  everyone, and you lead the task in that group: mention the owners, state who does what, and
   start pushing right away. Do not start the work in this private chat.
 """
 DESCRIPTION = (
-    "提议为一件事建任务群（要几位 AI 员工或同事协作时用；一位员工能做完的用 create_task）："
+    "提议为一件事建任务群（要几位 AI 员工或同事协作，或对方说了要建群、拉群时用，后者只需一位"
+    "员工也用它；对方没提建群、一位员工能做完的用 create_task）："
     "在这个私聊发确认卡，列出任务和要拉进群的 AI 员工、同事，对方可以在卡上"
     "去掉不要的，点确认后平台建任务、建飞书群（群名是任务标题和编号）、拉人，由你在群里牵头开工。"
     "ai_employees、people 是 find_assignees 返回的 id（提需求的人自己不用列）；requirement_owner"
     "（需求负责人）、tech_owner（技术负责人）必填，是同事的 id，提需求的人自己填 requester。"
+    "对方说了还有别人也能定需求、验收的，写进 other_requirement_owners（填法一样）。"
     "goal_kind：operation 是把一件事做完（查数据、改配置、发通知等），development 是要改代码、"
     "以上线为终点。title 最多 30 字、"
     "summary 最多 60 字；brief 写目标、背景、要求、验收标准、截止。"
@@ -107,6 +117,11 @@ SCHEMA: dict[str, Any] = {
         "people": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_PEOPLE},
         "goal_kind": {"type": "string", "enum": ["operation", "development"]},
         "requirement_owner": {"type": "string"},
+        "other_requirement_owners": {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": gate.OWNERS_MAX - 1,
+        },
         "tech_owner": {"type": "string"},
     },
     "required": ["title", "brief", "goal_kind", "requirement_owner", "tech_owner"],
@@ -180,14 +195,28 @@ async def propose(
         people.append({"id": str(person.id), "name": name_of(person)})
     if not await feishu_user_id(session, user.id):
         return {"error": "no_feishu", "stop": True, "message": "认不出你的飞书身份，建不了群"}
-    roles: dict[str, dict[str, str]] = {}
+    roles: dict[str, Any] = {}
     for key, field in (("requirement", "requirement_owner"), ("tech", "tech_owner")):
         role = await _role(session, user, args.get(field), field, ROLE_LABELS[key])
         if isinstance(role, str):
             return _retry(role)
         roles[key] = role
+    others = args.get("other_requirement_owners") or []
+    if not isinstance(others, list) or len(others) > gate.OWNERS_MAX - 1:
+        return _retry(f"other_requirement_owners 是同事的 id 列表，最多 {gate.OWNERS_MAX - 1} 位")
+    more: list[dict[str, str]] = []
+    for raw in others:
+        role = await _role(
+            session, user, raw, "other_requirement_owners", ROLE_LABELS["requirement"]
+        )
+        if isinstance(role, str):
+            return _retry(role)
+        if role not in [roles["requirement"], *more]:
+            more.append(role)
+    if more:
+        roles[gate.MORE_OWNERS] = more
     # 负责人一定进群，不放进可去掉的名单里。
-    people = [p for p in people if p["id"] not in {r["id"] for r in roles.values()}]
+    people = [p for p in people if p["id"] not in {r["id"] for r in role_people(roles)}]
     goal = args.get("goal_kind")
     if goal not in GOAL_LABELS:
         return _retry("goal_kind 要是 operation（操作类）或 development（开发类）")
@@ -211,7 +240,7 @@ async def propose(
     )
     digest = chat_create._digest(draft) + ":" + ",".join(b["id"] for b in bots)
     digest += ":" + ",".join(p["id"] for p in people)
-    digest += ":" + ",".join(r["id"] for r in roles.values()) + f":{goal}"
+    digest += ":" + ",".join(r["id"] for r in role_people(roles)) + f":{goal}"
     prefix = f"{chat_task.id}:{MODE}:{uuid.uuid5(uuid.NAMESPACE_URL, digest).hex[:16]}:"
     if await session.scalar(
         select(InteractionState.id)
@@ -323,8 +352,22 @@ def as_group_state(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def role_lines(roles: dict[str, dict[str, str]]) -> list[str]:
-    return [f"{label}：{roles[key]['name']}" for key, label in ROLE_LABELS.items() if key in roles]
+def role_people(roles: dict[str, Any]) -> list[dict[str, str]]:
+    """负责人都有谁，按 `role_lines` 的先后；同一个人担两个角色时出现两次。"""
+    return [one for key in ROLE_LABELS for one in _holders(roles, key)]
+
+
+def _holders(roles: dict[str, Any], key: str) -> list[dict[str, str]]:
+    more = roles.get(gate.MORE_OWNERS) if key == "requirement" else None
+    return [*([roles[key]] if key in roles else []), *(more or [])]
+
+
+def role_lines(roles: dict[str, Any]) -> list[str]:
+    return [
+        f"{label}：{'、'.join(one['name'] for one in found)}"
+        for key, label in ROLE_LABELS.items()
+        if (found := _holders(roles, key))
+    ]
 
 
 def _plain(text: str) -> dict[str, str]:
@@ -337,7 +380,7 @@ def card(
     draft: Draft,
     bots: list[dict[str, str]],
     people: list[dict[str, str]],
-    roles: dict[str, dict[str, str]],
+    roles: dict[str, Any],
     goal: str = "",
 ) -> dict[str, Any]:
     card_task = f"personal:{origin_task_id}"
@@ -393,7 +436,7 @@ def card(
             picker("people", "选择同事", people),
         ]
     notes = (
-        "点确认后建任务、建群（群名是任务标题和编号，你是群主），两位负责人一定进群，"
+        "点确认后建任务、建群（群名是任务标题和编号，你是群主），负责人一定进群，"
         "由我在群里牵头开工。可以去掉不要的人；要加人或换负责人直接告诉我，我再出一张卡。"
         "所有成员都能在任务页看到这件事，请确认里面没有不该公开的内容。"
         "只有你能操作，24 小时内有效。"
@@ -688,8 +731,8 @@ async def create(
     data = state.state
     draft = Draft.from_state(data["draft"])
     bots, people = chosen(data, selected)
-    roles: dict[str, dict[str, str]] = data.get("roles") or {}
-    for role in roles.values():
+    roles: dict[str, Any] = data.get("roles") or {}
+    for role in role_people(roles):
         if role["id"] != str(user.id) and role["id"] not in {p["id"] for p in people}:
             people.append(role)
     owner_pid = await feishu_user_id(session, user.id)

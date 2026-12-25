@@ -93,6 +93,21 @@ async def test_internal_repo_asks_the_requirement_owner(
     assert question.ask["to_user_id"] == str(people["alice"].id)
 
 
+async def test_internal_repo_asks_whichever_requirement_owner_is_listed(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """需求负责人登记了几位：主的不在放行名单里，就问在名单里的那位，不问排在前面的别人。"""
+    lead, turn, row, gateway, people = await _gated(
+        db_session, monkeypatch, "internal", ["bob", "carol"]
+    )
+    carol = {"id": str(people["carol"].id), "name": "carol"}
+    row.owners = {**row.owners, gate.MORE_OWNERS: [carol]}
+    await db_session.commit()
+    assert gate.requirement_owners(row) == [str(people["alice"].id), carol["id"]]
+    question = await _ask(db_session, row, lead, turn, people["bob"], MERGE_CARD)
+    assert question.ask["to_user_id"] == carol["id"]
+
+
 async def test_internal_repo_asks_the_first_listed_when_the_driver_is_not_listed(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -151,7 +166,8 @@ async def test_either_owner_answers_a_question_before_merging(
         db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
     )
     # 问的是需求负责人 alice，技术负责人 bob 答也算数，算他自己的份（不是代答）。
-    question = await _ask(db_session, row, lead, turn, alice, {"options": ["按 A 做", "按 B 做"]})
+    asked = {"options": ["按 A 做", "按 B 做"], "must": "unsure"}
+    question = await _ask(db_session, row, lead, turn, alice, asked)
     assert set(question.ask["deciders"]) == {str(alice.id), str(bob.id)}
     await _click(db_session, question, bob, "o1")
     assert question.assignee_user_id == bob.id

@@ -58,4 +58,7 @@ def test_observe_scope_only_for_observing_bots():
     assert scope in manifest.addons(observe=True)["scopes"]["tenant"]
     granted = list(manifest.TENANT_SCOPES)
     assert manifest.missing_scopes(granted, kind="tenant") == []
-    assert manifest.missing_scopes(granted, kind="tenant", observe=True) == [scope]
+    # 读群历史的权限随旁听一起申请，但不是开启旁听的前提。
+    history = "im:message.group_msg"
+    assert manifest.missing_scopes(granted, kind="tenant", observe=True) == [history, scope]
+    assert history not in manifest.OBSERVE_SCOPES

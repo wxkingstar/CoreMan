@@ -8,6 +8,7 @@
 
     {"at": ISO 时间, "label": "运行命令：等 CI 跑完",
      "until": ISO 时间, "expect": "通常 5–10 分钟",   # 已知长等待：预计结束前不报静默
+     "step": "运行命令：等 CI 跑完",                    # 最近一次工具动作：之后写回复、思考也留着
      "stuck": true,                                   # worker 判定命令行长时间没有任何输出
      "interrupted": "运行节点 2 分钟没有响应"}          # 终态：卡片标红并在群里 @ 提问人
 
@@ -27,6 +28,8 @@ from coreman.core.i18n.messages import msg
 
 # 这么久没有新动作，状态行改成 ⚠️（已知长等待在预计结束前不算）。
 QUIET_SECONDS = 5 * 60
+# 这么久没有新动作、又不在已知长等待里：另发一条消息提醒提问人（见 `quiet_notice`），每轮一次。
+QUIET_NOTIFY_SECONDS = 10 * 60
 # 命令行这么久一个事件都没有、又不在已知长等待里：状态行标「疑似卡住」，只提示不中断。
 STUCK_SECONDS = 15 * 60
 # 一个事件都没有、又不在已知长等待里这么久：平台判断卡住了，自动停掉这一轮并说明原因。
@@ -52,13 +55,19 @@ REASON_HARD_TTL = "超过单次最长运行时间"
 REASON_RECOVERED = "处理没有正常结束"
 REASON_STUCK = f"{STUCK_STOP_SECONDS // 60} 分钟没有任何动静，已自动停止"
 
+# 不认识的工具的动作名。
+OTHER_ACTION = "调用工具"
 # 工具名 → 人话动作；不认识的工具统一叫「调用工具」，状态行不露内部工具名。
 _TOOL_ACTIONS = {
     "bash": "运行命令",
     "shell": "运行命令",
+    "run_command": "运行命令",
     "read": "读文件",
+    "read_file": "读文件",
     "write": "改文件",
+    "write_file": "改文件",
     "edit": "改文件",
+    "edit_file": "改文件",
     "multiedit": "改文件",
     "file_change": "改文件",
     "apply_patch": "改文件",
@@ -73,11 +82,12 @@ _TOOL_ACTIONS = {
     "agent": "派子任务",
     "todowrite": "更新计划",
     "update_plan": "更新计划",
+    "update_steps": "更新计划",
 }
 
 
 def tool_action(name: str) -> str:
-    return _TOOL_ACTIONS.get(name.lower(), "调用工具")
+    return _TOOL_ACTIONS.get(name.lower(), OTHER_ACTION)
 
 
 @dataclass(frozen=True)
@@ -127,9 +137,10 @@ def tool_wait(name: str) -> LongWait | None:
 
 
 # Antigravity 的 run_command 超过 WaitMsBeforeAsync 还没跑完就转到后台，命令行等它做完再接着说
-# （agy 1.5.20 实测：说完「已开始」之后整段没有事件，命令结束才续上）。要等多久看命令本身，
-# 按一小时算；超过员工任务超时的由总时限收场。
-BACKGROUND_COMMAND_WAIT = LongWait("等后台命令跑完", 60, 60 * 60)
+# （agy 1.5.20 实测：说完「已开始」之后整段没有事件，命令结束才续上）。这个参数几乎每条命令都带，
+# 看不出哪条真要跑很久，所以只当 10 分钟的等待：再久就和别的命令一样提醒、标疑似卡住、到点停。
+# 认得出的长等待（`_RULES`、sleep）仍按各自的时长算。
+BACKGROUND_COMMAND_WAIT = LongWait("等后台命令跑完", 60, 10 * 60)
 
 
 def background_command(arguments: str) -> bool:

@@ -73,6 +73,7 @@ Daemon 每次启动把随包 certifi 根证书、系统 CA 文件（OpenSSL 编�
 |---|---|---|
 | 0 | 正常停止（SIGTERM/SIGINT） | 不重启 |
 | 1 | 未预期异常，回溯写入 `runtime.log` | 10 秒后重启 |
+| 75 | 空闲，让位给准备好的新版本（见「提前准备、空闲时切换」） | 由切换进程停掉服务、启动新版本；切换进程意外退出时重启旧版本。launchd 不等间隔，会先把旧版本拉起来，随后被切换进程停掉 |
 | 78 | 重启无法解决的配置错误：安装链接无效/过期/已被使用（注册返回 4xx，408/429 除外）、私有 CA 不可用 | systemd `RestartPreventExitStatus=78` 与监督进程均停止重启 |
 
 launchd 没有按退出码阻止重启的机制，因此 launchd 下同类错误以 0 退出，plist 使用 `KeepAlive = {SuccessfulExit = false}`，只重启异常退出。无论哪种服务管理器，原因都会写进 `runtime.log` 和 `state.json`（`"fatal": true, "error": …`）。
@@ -149,7 +150,7 @@ launchd 没有按退出码阻止重启的机制，因此 launchd 下同类错误
 
 某一种 AI 单独失败（比如只装了 Claude）时没有整体原因代码，那一种的能力为 `no`，另一种照常声明。
 
-**登录凭证。** 每一轮从当前席位的登录文件收窄出一份副本只读挂进去，副本按字段白名单构造，白名单外的字段（包括 CLI 以后新增的）一律不带：Claude 只留 `claudeAiOauth` 里的 `accessToken`、`expiresAt`、`scopes`、`subscriptionType`、`rateLimitTier`；Codex 只留 `auth_mode`、`last_refresh`，以及 `tokens` 里的 `id_token`、`access_token`、`account_id`，`refresh_token` 留一个空串（真机实测：Codex 读不到这个字段就不认这份登录，请求一律 401；空串则正常），`last_refresh` 改成现在。副本里没有刷新令牌的值，节点原来的登录文件不动；助理专用实例上没有普通轮次，令牌刷新只发生在这份守护进程沙箱外、节点自己的周期模型探测里（Claude 空闲时每 15 分钟一次，其他 AI 白天每小时一次；它和管理台的「运行环境检查」不是一回事，后者对助理关闭）。访问令牌剩余不到 30 分钟（或到期时间读不懂、不是有限的数）时这一轮不跑（`credential_expiring` / `credential_unreadable`），等下一次探测刷新。
+**登录凭证。** 每一轮从当前席位的登录文件收窄出一份副本只读挂进去，副本按字段白名单构造，白名单外的字段（包括 CLI 以后新增的）一律不带：Claude 只留 `claudeAiOauth` 里的 `accessToken`、`expiresAt`、`scopes`、`subscriptionType`、`rateLimitTier`；Codex 只留 `auth_mode`、`last_refresh`，以及 `tokens` 里的 `id_token`、`access_token`、`account_id`，`refresh_token` 留一个空串（真机实测：Codex 读不到这个字段就不认这份登录，请求一律 401；空串则正常），`last_refresh` 改成现在。副本里没有刷新令牌的值，节点原来的登录文件不动；助理专用实例上没有普通轮次，令牌刷新只发生在这份守护进程沙箱外、节点自己的周期模型探测里（Claude 空闲时每 15 分钟一次，其他 AI 白天每小时一次；它和管理台的「运行环境检查」不是一回事，后者对助理关闭）。Claude 的访问令牌剩余不到 5 分钟时，这一轮先当场做一次模型探测，由 CLI 在沙箱外刷新，再读一遍登录文件；仍没换成新令牌才不跑（`credential_expiring`）。门槛定在 5 分钟，因为 CLI 更早不会刷新；代价是到期前不久开始、跑过到期时间的轮次可能中途认证失败。Codex 剩余不到 30 分钟时不跑，等下一次探测刷新。到期时间读不懂、不是有限的数时也不跑（`credential_unreadable`）。
 
 > **长效凭证没有到期门槛。** 用环境变量登录（`CLAUDE_CODE_OAUTH_TOKEN`、`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`）的节点，以及 Codex 用 API Key 文件登录的节点，带进沙箱的是一枚**长期有效**的凭证，不做到期检查，被提示词注入的助理读得到它；这一路的保护只有出网放行名单（见下）。要避免，让助理节点用 OAuth 订阅登录，不要用长效令牌或 API Key。OAuth 登录时被注入的助理读到的只是一枚到期即失效的访问令牌。
 
@@ -200,7 +201,7 @@ launchd 没有按退出码阻止重启的机制，因此 launchd 下同类错误
 | `state_mirror_max_bytes` | 一个会话的原生文件超过这么多字节就不镜像，默认 1073741824（1 GiB） |
 | `workspace_delta` | `false` 时本节点不参与换运行时的增量同步（不声明 `workspace_delta_v1`，`ping` 的 `workspace_delta` 为 0，并拒绝 `workspace-delta` / `workspace-skills`），平台对它照旧整包复制。默认参与；助理专用实例、缺少按目录描述符操作接口的平台始终不参与（见 `docs/features/runtime-auto-switch.md`「跨存储：两遍增量同步」）。关掉它不影响那一节「安全」里对整包复制和初始化的加固 |
 | `workspace_env` | `false` 时本节点不参与换运行时的「环境跟着走」（不声明 `workspace_env_v1`，`ping` 的 `workspace_env` 为 0，并拒绝 `workspace-env`）：平台不向它问工作目录里的依赖目录，也不让依赖目录随增量同步带走。默认参与；`workspace_delta` 为 `false` 的节点和助理专用实例始终不参与（见 `docs/features/runtime-auto-switch.md`「跨存储：环境跟着走」） |
-| `dev_preview` | 开发环境预览（见 `docs/features/dev-mode.md`「开发环境预览」）。对象，必填 `domain`（开发域名的上一级，如 `dev.example.com`）、`tunnel_server`（frps 经网关的地址，如 `tunnel.dev.example.com`，端口 `tunnel_port` 默认 443，走 wss）、`token_file`（隧道 token 文件）、`env_file`（注入 compose 的环境变量文件，600；某个仓库独有的变量放在同目录 `projects/<仓库名>.env`，`up` 时拼在公共文件后面，同名以它为准）；可选 `port_range`（默认 `[42000, 42999]`）、`max_previews`（同时运行的预览数，默认 8，满了先停最久没用的）、`idle_hours`（闲置多久停容器，默认 24）、`admin_port`（frpc 本机管理口，默认 17400，同一台机器的多个守护进程要错开）、`visitors`（`[{"server_name": "...", "bind_port": 13306}]`，把网关后面以 stcp 提供的测试数据库等绑到本机端口，办公室节点用）与 `visitor_key_file`、`docker`（docker 命令路径）、`frpc_path`（自带 frpc 时用；默认首次启动从 GitHub 下载固定版本并核对 sha256）。配了才声明 `dev_preview_v1`、才生成 `coreman-dev` 命令 |
+| `dev_preview` | 开发环境预览（见 `docs/features/dev-mode.md`「开发环境预览」）。对象，必填 `domain`（开发域名的上一级，如 `dev.example.com`）、`tunnel_server`（frps 经网关的地址，如 `tunnel.dev.example.com`，端口 `tunnel_port` 默认 443，走 wss）、`token_file`（隧道 token 文件）、`env_file`（注入 compose 的环境变量文件，600；某个仓库独有的变量放在同目录 `projects/<仓库名>.env`，`up` 时拼在公共文件后面，同名以它为准）；可选 `port_range`（默认 `[42000, 42999]`）、`max_previews`（同时运行的预览数，默认 8，满了先停最久没用的）、`idle_hours`（闲置多久停容器，默认 24）、`admin_port`（frpc 本机管理口，默认 17400，同一台机器的多个守护进程要错开）、`visitors`（`[{"server_name": "...", "bind_port": 13306}]`，把网关后面以 stcp 提供的测试数据库等绑到本机端口，办公室节点用）与 `visitor_key_file`、`docker`（docker 命令路径）、`frpc_path`（自带 frpc 时用；默认首次启动从 GitHub 下载固定版本并核对 sha256）。配了才声明 `dev_preview_v1` 与 `dev_preview_guide_v1`、才生成 `coreman-dev` 命令 |
 
 **资源上限（建议）。** 沙箱本身不限内存与进程数，可写目录也不限大小。建议给助理专用实例的服务加一个 systemd drop-in（`systemctl --user edit coreman-runtime`），按机器大小取值，例如：
 
@@ -247,6 +248,25 @@ cd "$RELEASE" && .venv/bin/python -m runtime_daemon.install_service --upgrade <�
 3. 停止服务 → 把 `config.json` 的 `release` 切到新目录并重写 unit/plist/`supervise.sh` → 启动 → 等待 120 秒内上线。
 4. 未上线（含配置错误）时自动停止、切回旧 `release`、重启旧版本，并删除新目录；命令返回非 0 并说明原因。
 5. 成功后保留上一个版本目录用于手工回退，删除更早的 `release-*` 与残留 `stage-*`。
+
+### 提前准备、空闲时切换
+
+`--upgrade` 会马上重启服务，在途任务会中断。平时升级建议拆成两步，两条命令都很快返回，等空闲的事交给节点自己：
+
+```sh
+MANAGE=~/.local/share/coreman-runtime/bin/coreman-runtime
+$MANAGE --prepare /path/to/coreman-runtime-linux-amd64.tar.gz   # 可加 --sha256 <hex>；不重启服务
+$MANAGE --activate                                              # 安排在空闲时切换，马上返回
+$MANAGE --status                                                # 当前版本、准备好的版本、等待情况与上次结果
+```
+
+- `--prepare` 做完上面的第 1、2 步就停下，新版本记在 `prepared.json`。可以连续准备多个版本：只保留最后一个，切换时只重启一次。因此各版本要按先后顺序准备，最后准备的应当是包含全部改动的最新版本。与正在运行的版本相同（发布包源码摘要一致）时不重复准备。
+- `--activate` 登记后由节点上的后台进程等待空闲，不依赖执行命令的终端或 SSH 连接。等待中的切换始终只有一个：已经在等时再次执行不会重复安排；等待期间又准备了更新的版本，届时直接切换到最后那个。没有准备好的版本时什么都不做。
+- 是否空闲由守护进程自己判断：没有在跑的调用、后台阶段的会话、未传完的会话状态和直连下载时，才在两次领取之间退出，不会打断对话。等待期间节点照常接活。随后执行第 3～5 步，失败同样自动回滚。
+- 最多等三天，从第一次 `--activate` 算起，中途再准备新版本不顺延。到期不会强制重启：准备好的版本仍保留，再执行一次 `--activate` 就重新开始等。
+- 机器重启或后台进程意外退出后，守护进程会在一分钟内把等待补起来，期限不变。切换过程写在 `switch.log`。
+- 切换失败或到期未切换时，节点随心跳上报，平台给管理员发告警，之后切换成功自动恢复；私有节点只记录、不通知。这需要服务端也升级到支持的版本，较旧的服务端会忽略这项上报，此时用 `--status` 查看。
+- 正在运行的版本还没有这两个命令、或还不支持让位时，用新发布包里的安装工具执行（见「旧版本首次升级」，把 `--upgrade "$BUNDLE"` 换成 `--prepare "$BUNDLE"`，再执行一次 `--activate`）。这时改为观察驱动有没有正在处理的对话，连续几秒没有才切换；极少数情况下，恰好在切换那一刻开始的对话会中断。助理专用实例的旧版本不支持这种方式，这一次仍用 `--upgrade`。
 
 同一时刻只允许一个安装/升级/卸载操作（`install.lock`）。chroot 中由宿主机托管 `supervise.sh` 时，先在宿主机停止托管再升级，完成后恢复托管。不要通过反复兑换安装链接升级同一个用户环境。
 
@@ -299,6 +319,9 @@ $MANAGE --register           # 卸载服务后，按保留的身份重新注册
 | `claude.log`、`codex.log` 及 `.1…5` | Go 驱动 stdout/stderr | 10 MB × 5；Daemon 每 60 秒检查并 copy-truncate（驱动持有追加写句柄，轮转瞬间可能丢失少量行） |
 | `service.log` 及 `.1…5` | launchd / 监督进程捕获的 stderr：只有 WARNING 以上与崩溃回溯 | Daemon 运行时同样按 10 MB × 5 copy-truncate |
 | systemd journal | systemd 模式下的 stderr（WARNING 以上） | 由 journald 配额控制 |
+| `prepared.json` | `--prepare` 准备好、等待切换的版本目录 | — |
+| `switch.json`、`switch-result.json` | 正在等待的切换（安排时间与期限）；上次切换的结果 | — |
+| `switch.log` | 后台等待与切换过程 | 每次切换只有几行，不轮转 |
 | `state.json` | 最近连接状态；配置错误时含 `fatal` 与 `error` | — |
 
 驱动日志包含请求诊断信息，采集或外发前应脱敏。

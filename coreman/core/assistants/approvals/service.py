@@ -34,6 +34,7 @@ from coreman.core.assistants.approvals import (
     richtext,
     tower,
 )
+from coreman.core.assistants.approvals import detail as details
 from coreman.core.assistants.kinds import APPROVAL_EXECUTE_KIND, APPROVAL_RESULT_KIND
 from coreman.core.assistants.records import inactive_assistant, is_assistant
 from coreman.core.bus import tasks
@@ -156,6 +157,8 @@ class Staged:
     body: bytes
     uploads: list[Upload]
     store: attachments.Store | None
+    # 新版审批卡的结构化内容（见 `detail.py`）；只影响显示，不参与去重与哈希。
+    detail: dict[str, Any] | None = None
 
     def stored(self) -> dict[str, Any]:
         """进 `args_enc` 的内容：执行要用的参数，加上给助理回看的摘要与它自己写的说明。"""
@@ -432,6 +435,20 @@ async def _stage(
         body=tower.request_body(tool, calls),
         uploads=uploads,
         store=store,
+        detail=(
+            details.personal(
+                tool,
+                calls,
+                facts,
+                background=meta.background,
+                research=meta.research,
+                commitments=meta.commitments,
+                unverified=meta.unverified,
+                links=shown,
+            )
+            if rich
+            else None
+        ),
     )
 
 
@@ -574,6 +591,7 @@ async def submit(
                 content=richtext.PREFIX + staged.rich,
                 body=staged.body,
                 expires_at=row.expires_at,
+                detail=staged.detail,
             )
             row.approval_id = sent.approval_id
     except tower.TowerError as exc:
@@ -633,6 +651,10 @@ def batch_abstract(items: list[dict[str, Any]]) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def batch_detail(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return details.batch([_heading_of(item) for item in items], [i.get("detail") for i in items])
+
+
 def groups(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """按顺序把一轮暂存的项分成几张单：正文放得下就合在一张里，放不下才另起一张。"""
     out: list[list[dict[str, Any]]] = []
@@ -663,6 +685,7 @@ def _stored_item(item: dict[str, Any], index: int, count: int) -> dict[str, Any]
             "content": item["content"],
             "rich": _rich_of(item),
             "heading": _heading_of(item),
+            "detail": item.get("detail"),
         }
     return stored
 
@@ -758,6 +781,7 @@ async def submit_batch(
                         ),
                         body=body,
                         expires_at=rows[0].expires_at,
+                        detail=(batch_detail(group) if len(group) > 1 else group[0].get("detail")),
                     )
                     for row in rows:
                         row.approval_id = sent.approval_id
@@ -1277,6 +1301,7 @@ async def revise(
                 content=richtext.PREFIX + staged.rich,
                 body=staged.body,
                 expires_at=row.expires_at,
+                detail=staged.detail,
             )
     except tower.TowerError as exc:
         await _discard(staged)
@@ -1301,6 +1326,7 @@ def _as_item(row: AssistantApproval) -> dict[str, Any]:
         "content": stored.get("content") or "",
         "rich": stored.get("rich") or "",
         "heading": stored.get("heading") or "",
+        "detail": stored.get("detail"),
         "background": stored.get("background") or "",
         "research": stored.get("research") or "",
     }
@@ -1327,6 +1353,7 @@ async def _revise_item(
         "content": staged.content,
         "rich": staged.rich,
         "heading": staged.heading,
+        "detail": staged.detail,
         "background": staged.meta.background,
         "research": staged.meta.research,
     }
@@ -1369,6 +1396,7 @@ async def _revise_item(
                 content=text,
                 body=body,
                 expires_at=head.expires_at,
+                detail=batch_detail(group),
             )
     except tower.TowerError as exc:
         await _discard(staged)

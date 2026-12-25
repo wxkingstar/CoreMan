@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
-from coreman.core.chat import busy_choice, interactions, stream_stop
+from coreman.core.chat import busy_choice, interactions, quiet_notice, stream_stop
 from coreman.core.chat.card_replies import REPLY_BUTTON, clicked
 from coreman.core.chat.reachability import private_chat_of
 from coreman.core.db.models import (
@@ -34,6 +34,9 @@ from coreman.core.db.models import (
     OutboxItem,
     Task,
     TaskStream,
+    User,
+    UserIdentity,
+    WorkTask,
 )
 from coreman.core.feishu_cards.reply_buttons import (
     UsedRow,
@@ -45,7 +48,7 @@ from coreman.core.feishu_cards.reply_buttons import (
 )
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuError
-from coreman.core.systems_catalog import member_writes
+from coreman.core.systems_catalog import member_writes, work_writes
 from coreman.core.wecom.cards import parse_task_id
 from coreman.core.wecom.messages import InboundMessage
 from coreman.runtime.gateway_common.inbound import InboundBot, enqueue_inbound
@@ -70,6 +73,9 @@ Outcome = Literal[
     "busy_drop",
     "busy_bg_wait",
     "busy_bg_stop",
+    # 很久没有新进展的提醒卡。
+    "quiet_wait",
+    "quiet_stop",
     # 个人助理的开通卡片（没有助理记录时，由 AssistantInbound.on_unprovisioned 处理）。
     "provision_started",
     "provision_expired",
@@ -114,6 +120,8 @@ Outcome = Literal[
     # 任务提问卡：已收下；这张卡已经认不出来（换成了新卡、记录对不上），点了不会生效。
     "work_task_answer",
     "card_stale",
+    # 交付结果卡上的「全部开工」：点的人管不了这件事。
+    "follow_denied",
     # 批量写操作结果卡上的「重试失败的 N 项」。
     "batch_retry",
 ]
@@ -129,6 +137,9 @@ _BUSY_KEYS = frozenset(
         busy_choice.BG_STOP,
     }
 )
+
+
+_QUIET_KEYS = frozenset({quiet_notice.WAIT, quiet_notice.STOP})
 
 
 async def settle(
@@ -166,13 +177,17 @@ def is_reply_click(message: InboundMessage) -> bool:
 
 def _busy_click(message: InboundMessage) -> Outcome | None:
     action = message.card_action or {}
-    if (
-        message.kind != "card_action"
-        or busy_choice.parse_card_task_id(str(action.get("task_id") or "")) is None
-    ):
+    if message.kind != "card_action":
+        return None
+    task_id = str(action.get("task_id") or "")
+    if busy_choice.parse_card_task_id(task_id) is not None:
+        keys = _BUSY_KEYS
+    elif quiet_notice.parse_card_task_id(task_id) is not None:
+        keys = _QUIET_KEYS
+    else:
         return None
     key = action.get("event_key")
-    return cast("Outcome", key) if key in _BUSY_KEYS else None
+    return cast("Outcome", key) if key in keys else None
 
 
 # 卡片回调 value 里的 event_key。网关不引入这些卡片所在的模块（有的在 worker 里），
@@ -284,6 +299,26 @@ async def _card_known(session: AsyncSession, bot_id: uuid.UUID, message: Inbound
     return bool(mid) and found is not None
 
 
+async def _follow_denied(session: AsyncSession, message: InboundMessage) -> bool:
+    """「全部开工」（见 aftercare.start_button）点的人管不了这件事；认不出的交给 worker。"""
+    from coreman.core.work_tasks import aftercare, service
+
+    action = message.card_action or {}
+    _, _, raw = str(action.get("task_id") or "").partition(":")
+    if message.kind != "card_action" or action.get("event_key") != aftercare.START_EVENT:
+        return False
+    row = await session.get(WorkTask, int(raw)) if raw.isdigit() else None
+    user = await session.scalar(
+        select(User)
+        .join(UserIdentity, UserIdentity.user_id == User.id)
+        .where(
+            UserIdentity.platform == "feishu",
+            UserIdentity.platform_user_id == str(message.sender.platform_user_id or ""),
+        )
+    )
+    return row is not None and user is not None and not service.can_manage(row, user)
+
+
 # 只有发起人能点的确认卡：按钮 value 的 task_id 是 `personal:<发起那条消息的任务>`；
 # 成员本机发起的写操作是 `personal:member-write:<待确认记录>`，发起人记在那条记录里。
 _INITIATOR_ONLY = frozenset(
@@ -309,7 +344,22 @@ async def _initiator_clicked(
     if kind != "personal" or not raw_id.isdigit():
         return None
     origin = await session.get(Task, int(raw_id))
-    if origin is None or origin.bot_id != bot_id or origin.inbound_event_id is None:
+    level = str((message.card_action or {}).get("level") or "")
+    try:
+        staged = await session.get(InteractionState, uuid.UUID(level.partition(":")[2]))
+    except ValueError:
+        staged = None
+    if staged is not None and await work_writes.clicker_counts(
+        session, staged, message.sender.platform_user_id
+    ):
+        # 测试系统的写操作：需求负责人、技术负责人也能点。
+        return True
+    if origin is not None and origin.bot_id != bot_id:
+        # 任务里的写操作由调度员代发的确认卡：等谁确认记在那一批上。
+        if staged is None or staged.state.get("card_bot_id") != str(bot_id):
+            return None
+        return bool(staged.state.get("platform_user_id") == message.sender.platform_user_id)
+    if origin is None or origin.inbound_event_id is None:
         return None
     event = await session.get(InboundEvent, origin.inbound_event_id)
     if event is None or not event.sender_platform_user_id:
@@ -317,8 +367,10 @@ async def _initiator_clicked(
     return event.sender_platform_user_id == message.sender.platform_user_id
 
 
-# 只认本人点的卡：「上一条还在处理」卡认发那条排队消息的人，提问卡和限流切换卡认那一轮的提问人。
-_REQUESTER_ONLY = _BUSY_KEYS | {"choice_submit", "choice_other", "switch_runtime", "switch_wait"}
+# 只认本人点的卡：「上一条还在处理」卡认发那条排队消息的人，其余认那一轮的提问人。
+_REQUESTER_ONLY = (
+    _BUSY_KEYS | _QUIET_KEYS | {"choice_submit", "choice_other", "switch_runtime", "switch_wait"}
+)
 
 
 async def _requester_click(
@@ -331,7 +383,7 @@ async def _requester_click(
     """
     task_id = str((message.card_action or {}).get("task_id") or "")
     clicker = message.sender.platform_user_id
-    target_id = busy_choice.parse_card_task_id(task_id)
+    target_id = busy_choice.parse_card_task_id(task_id) or quiet_notice.parse_card_task_id(task_id)
     if target_id is not None:
         target = await session.get(Task, target_id)
         if target is None or target.bot_id != bot_id:
@@ -433,6 +485,9 @@ async def admit(
     ):
         # 认不出的任务提问卡：worker 也会丢掉，不入队，提示他去任务页或最新的卡片上点。
         return "card_stale"
+    if await _follow_denied(session, message):
+        # 群里的结果卡谁都看得到：worker 不会做也不改卡，当场说清楚谁能点。
+        return "follow_denied"
     task = await enqueue_inbound(session, bot, message, lease_generation=lease_generation)
     if task is not None:
         # 入队成功：私聊、群里 @ 它的消息马上在原消息上打「处理中」表情，不等开流。

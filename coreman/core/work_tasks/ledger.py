@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.api_tasks import groups
 from coreman.core.chat import bot_collaboration
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
@@ -206,7 +207,7 @@ async def _api_tasks(session: AsyncSession, now: datetime) -> int:
                 principal_user_id=api.user_id,
                 assignee_bot_id=api.bot_id,
                 platform="feishu",
-                chat_id=api.chat_id,
+                chat_id=None if groups.is_silent_only_row(api) else api.chat_id,
                 created_at=api.created_at,
             )
             session.add(mirror)

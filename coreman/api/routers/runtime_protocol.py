@@ -42,7 +42,8 @@ from coreman.core.db.models import (
     RuntimeNode,
 )
 from coreman.core.logging import get_logger
-from coreman.core.relay.models import BACKENDS, default_model, known_effort_flags
+from coreman.core.observability import alerts
+from coreman.core.relay.models import BACKENDS, known_effort_flags, reported_default_model
 from coreman.core.relay.seat_switch import SeatState
 from coreman.core.runtime_nodes.bundle import stale_bundle_reason
 from coreman.core.runtime_nodes.common import (
@@ -156,6 +157,8 @@ class Capability(BaseModel):
     # 守护进程的开发环境预览隧道在跑（见 runtime_daemon/devpreview.py）；
     # 有它才在开发模式提示词里加预览规则。
     dev_preview_v1: StrictBool = False
+    # 节点的 `coreman-dev guide` 能打印 dev/ 目录的搭建约定。旧节点没有，约定仍写在提示词里。
+    dev_preview_guide_v1: StrictBool = False
     # Claude 驱动能让带后台任务的进程长驻（后台阶段，见 core/chat/background_runs.py）。
     # 旧节点没有，后台任务仍由 CLI 等 10 分钟后停掉。
     claude_background_sessions_v1: StrictBool = False
@@ -167,6 +170,12 @@ class Capability(BaseModel):
     # 守护进程能把会话状态镜像到工作目录、开轮前恢复（见 runtime_daemon/state_mirror.py）。
     # 旧节点没有，平台不向它要镜像。
     state_mirror_v1: StrictBool = False
+    # 会话状态能存进平台对象存储、开轮前取回，不放工作目录（见 runtime_daemon/session_state.py）。
+    # 旧节点没有，仍镜像在工作目录里。
+    session_state_store_v1: StrictBool = False
+    # 对话里有工作目录之外的临时区和 coreman-files 命令（见 runtime_daemon/scratch.py、files.py）。
+    # 旧节点没有，系统提示里不提。
+    workspace_files_v1: StrictBool = False
     # 守护进程换运行时可以只收有变化的文件（见 runtime_daemon/delta.py）。旧节点没有，
     # 平台对它照旧整包复制。
     workspace_delta_v1: StrictBool = False
@@ -234,6 +243,13 @@ class ProxyState(BaseModel):
         return value is True
 
 
+class ReleaseSwitch(BaseModel):
+    """节点上一次安排的版本切换（coreman-runtime --activate）：在等、已切换、失败或到期。"""
+
+    outcome: str
+    detail: str = ""
+
+
 class HeartbeatIn(BaseModel):
     claude: Capability
     codex: Capability
@@ -261,6 +277,16 @@ class HeartbeatIn(BaseModel):
     # 同一台机器上的节点是不是同一个系统用户，写坏了按没上报处理，不让心跳被拒。
     machine: str | None = None
     uid: int | None = None
+    # 失败、到期时通知管理员；旧节点、没安排过切换时为空。
+    release_switch: ReleaseSwitch | None = None
+
+    @field_validator("release_switch", mode="before")
+    @classmethod
+    def known_switch(cls, value: object) -> dict[str, str] | None:
+        # 只用于通知：写坏了按没上报处理，不让心跳被拒。
+        if not isinstance(value, dict) or not isinstance(value.get("outcome"), str):
+            return None
+        return {"outcome": value["outcome"][:20], "detail": str(value.get("detail") or "")[:300]}
 
     @field_validator("live_sessions", mode="before")
     @classmethod
@@ -632,6 +658,10 @@ async def heartbeat(
                 .values(provider=provider, model=model, **known_effort_flags(model))
                 .on_conflict_do_nothing()
             )
+    if body.release_switch:
+        await alerts.observe_release_switch(
+            session, node, body.release_switch.outcome, body.release_switch.detail, now()
+        )
     # 消费者已离开（租约过期）或超过期限的在途调用：长轮询不再每次检查，改在心跳里收尾。
     moment = now()
     stale = list(
@@ -667,8 +697,11 @@ async def heartbeat(
             "protocol": PROTOCOL_VERSION,
             "root_change": node.root_change,
             "backends": backends,
-            # 节点健康检查用的模型：驱动发现的列表第一个未必是账号能用的。
-            "probe_models": {p: default_model(p, catalog) for p in BACKENDS},
+            # 节点健康检查用的模型：驱动发现的列表第一个未必是账号能用的；目录默认模型
+            # 不在节点登录的套餐里时换成它有的。
+            "probe_models": {
+                p: reported_default_model(p, getattr(body, p).models, catalog) for p in BACKENDS
+            },
             "model_activity": {
                 r.model_provider: {
                     "observed_at": r.model_health.get("observed_at"),

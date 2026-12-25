@@ -100,6 +100,10 @@ class SystemIn(BaseModel):
     batch_destructive_max: int = Field(default=PROXY_LIMITS["batch_destructive_max"][0])
     proxy_calls_per_turn: int = Field(default=PROXY_LIMITS["proxy_calls_per_turn"][0])
     batch_interval_ms: int = Field(default=PROXY_LIMITS["batch_interval_ms"][0])
+    # 系统自带审批：契约里声明 approval: system 的 write 操作不再发确认卡；更新时不传沿用库里的值。
+    own_approval: bool = False
+    # 测试环境写入也要确认：任务里写测试系统本来直接执行，打开后仍发确认卡；更新时不传沿用库里的值。
+    test_write_confirm: bool = False
 
     @field_validator(*PROXY_LIMITS)
     @classmethod
@@ -218,6 +222,8 @@ class ClientIn(BaseModel):
     bot_ids: list[uuid.UUID] | None = Field(default=None, max_length=200)
     # `tasks` 接口组里允许静默执行的写操作（`<业务系统标识>.<operationId>`）；省略时保留原设置。
     silent_writes: list[str] | None = Field(default=None, max_length=200)
+    # `work_tasks` 接口组能以谁的名义建任务；省略时保留原设置。
+    task_creator_ids: list[uuid.UUID] | None = Field(default=None, max_length=200)
     enabled: bool = True
 
     @field_validator("silent_writes")
@@ -273,6 +279,8 @@ def system_out(row: BusinessSystem) -> dict[str, Any]:
             "default_for_all_bots",
             "allowed_bot_ids",
             *PROXY_LIMITS,
+            "own_approval",
+            "test_write_confirm",
             "version",
         )
     } | {
@@ -317,6 +325,7 @@ def client_out(row: ApiClient) -> dict[str, Any]:
         "scopes": [scope for scope in row.scopes if scope in INFRA_SCOPES],
         "bot_ids": [str(bot_id) for bot_id in row.bot_ids or []],
         "silent_writes": list(row.silent_writes or []),
+        "task_creator_ids": [str(user_id) for user_id in row.task_creator_ids or []],
         "enabled": row.enabled,
         "version": row.version,
         "last_used_at": row.last_used_at,
@@ -669,6 +678,8 @@ async def update_system(
         "companion_skill_id",
         "environment",
         *PROXY_LIMITS,
+        "own_approval",
+        "test_write_confirm",
     ):
         if field not in body.model_fields_set:
             values[field] = getattr(row, field)
@@ -678,8 +689,9 @@ async def update_system(
     validate_provider_settings(request, values, row.token_provider)
     await validate_delivery(session, values)
     await validate_proxy(session, values, row)
+    audited = (*provider_fields, "environment", *PROXY_LIMITS, "own_approval", "test_write_confirm")
     provider_diff = diff_dict(
-        {field: getattr(row, field) for field in (*provider_fields, "environment", *PROXY_LIMITS)}
+        {field: getattr(row, field) for field in audited}
         | delivery_audit(
             {
                 "mcp_url": row.mcp_url,
@@ -687,8 +699,7 @@ async def update_system(
                 "companion_skill_id": row.companion_skill_id,
             }
         ),
-        {field: values[field] for field in (*provider_fields, "environment", *PROXY_LIMITS)}
-        | delivery_audit(values),
+        {field: values[field] for field in audited} | delivery_audit(values),
     )
     for field, value in values.items():
         setattr(row, field, value)
@@ -1015,6 +1026,23 @@ async def check_silent_writes(session: AsyncSession, refs: list[str] | None) -> 
             raise ApiError(422, 422, f"「{ref}」是读操作，不需要登记")
 
 
+async def check_task_creators(session: AsyncSession, ids: list[uuid.UUID] | None) -> None:
+    """创建人要在职、有邮箱：接口按邮箱前缀认人。"""
+    if ids:
+        found = set(
+            await session.scalars(
+                select(User.id).where(
+                    User.id.in_(ids),
+                    User.status == "active",
+                    User.source != "bootstrap",
+                    User.email.is_not(None),
+                )
+            )
+        )
+        if set(ids) != found:
+            raise ApiError(422, 422, "创建人名单里有不存在、未启用或没有邮箱的成员")
+
+
 @router.get("/api-clients/silent-write-options")
 async def silent_write_options(
     user: User = Depends(MANAGERS),
@@ -1084,11 +1112,13 @@ async def create_client(
         raise ApiError(409, 409, "调用方标识已存在")
     await check_bots(session, body.bot_ids)
     await check_silent_writes(session, body.silent_writes)
+    await check_task_creators(session, body.task_creator_ids)
     secret = body.secret or secrets.token_urlsafe(48)
     row = ApiClient(
-        **body.model_dump(exclude={"secret", "bot_ids", "silent_writes"}),
+        **body.model_dump(exclude={"secret", "bot_ids", "silent_writes", "task_creator_ids"}),
         bot_ids=body.bot_ids or [],
         silent_writes=body.silent_writes or [],
+        task_creator_ids=body.task_creator_ids or [],
         secret_enc=request.app.state.cipher.encrypt(secret, "api_clients.secret_enc"),
     )
     session.add(row)
@@ -1100,7 +1130,15 @@ async def create_client(
         "api_client.create",
         "api_client",
         row.app_key,
-        {"silent_writes": row.silent_writes} if row.silent_writes else None,
+        (
+            ({"silent_writes": row.silent_writes} if row.silent_writes else {})
+            | (
+                {"task_creator_ids": [str(u) for u in row.task_creator_ids]}
+                if row.task_creator_ids
+                else {}
+            )
+        )
+        or None,
     )
     await persist(session, commit=True)
     return {"code": 0, "data": {**client_out(row), "secret": secret}}
@@ -1120,8 +1158,10 @@ async def update_client(
     require_if_match(request, row.version)
     await check_bots(session, body.bot_ids)
     await check_silent_writes(session, body.silent_writes)
+    await check_task_creators(session, body.task_creator_ids)
     before = [str(b) for b in row.bot_ids or []]
     silent_before = list(row.silent_writes or [])
+    creators_before = [str(u) for u in row.task_creator_ids or []]
     for name, value in body.model_dump(exclude_none=True).items():
         setattr(row, name, value)
     after = [str(b) for b in row.bot_ids or []]
@@ -1132,6 +1172,10 @@ async def update_client(
     if silent_before != silent_after:
         # 静默清单决定哪些写操作不经员工确认：每次改动都要在审计里看得到。
         diff["silent_writes"] = {"before": silent_before, "after": silent_after}
+    creators_after = [str(u) for u in row.task_creator_ids or []]
+    if creators_before != creators_after:
+        # 名单决定这个系统能代表谁提任务：每次改动都要在审计里看得到。
+        diff["task_creator_ids"] = {"before": creators_before, "after": creators_after}
     await audit(session, request, user, "api_client.update", "api_client", key, diff or None)
     await persist(session, commit=True)
     return {"code": 0, "data": client_out(row)}
@@ -1157,7 +1201,8 @@ async def rotate_client(
 
 class GroupRouteIn(BaseModel):
     bot_id: uuid.UUID
-    chat_id: str = Field(min_length=1, max_length=128)
+    # 省略是「仅静默」承接：没有群，只接受静默任务。
+    chat_id: str | None = Field(default=None, min_length=1, max_length=128)
     service_user_id: uuid.UUID
 
     @field_validator("chat_id", mode="before")
@@ -1224,7 +1269,8 @@ async def list_group_routes(
         for chat in await api_groups.bot_chats(session, bot_id, request.app.state.cipher):
             names[(bot_id, chat["chat_id"])] = chat["name"]
     data = [
-        await group_route_out(session, row, names.get((row.bot_id, row.chat_id))) for row in rows
+        await group_route_out(session, row, names.get((row.bot_id, row.chat_id or "")))
+        for row in rows
     ]
     return {"code": 0, "data": data}
 
@@ -1237,13 +1283,13 @@ async def create_group_route(
     user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """群承接配置：调用方驱动这个 AI 员工时，以这个服务账号在这个群里跑。"""
+    """群承接配置：调用方驱动这个 AI 员工时，以这个服务账号在这个群里跑；不带群是「仅静默」。"""
     client = await _client(session, key)
     bot = await session.get(Bot, body.bot_id)
     if bot is None:
         raise ApiError(422, 422, "AI 员工不存在")
     if bot.platform != "feishu" or bot.kind == "assistant":
-        raise ApiError(422, 422, "群承接只支持飞书 AI 员工")
+        raise ApiError(422, 422, "服务账号承接只支持飞书 AI 员工")
     if bot.id not in (client.bot_ids or []):
         raise ApiError(422, 422, "先把这个 AI 员工加进调用方「可驱动的 AI 员工」")
     service_user = await session.get(User, body.service_user_id)
@@ -1253,11 +1299,17 @@ async def create_group_route(
         select(ApiClientGroupRoute.id).where(
             ApiClientGroupRoute.client_key == key,
             ApiClientGroupRoute.bot_id == bot.id,
-            ApiClientGroupRoute.chat_id == body.chat_id,
+            ApiClientGroupRoute.chat_id.is_not_distinct_from(body.chat_id),
         )
     )
     if exists is not None:
-        raise ApiError(409, 409, "这个群已经配置过群承接")
+        raise ApiError(
+            409,
+            409,
+            "这个 AI 员工已经配置过「仅静默」承接"
+            if body.chat_id is None
+            else "这个群已经配置过群承接",
+        )
     row = ApiClientGroupRoute(
         id=uuid.uuid4(),
         client_key=key,
@@ -1296,7 +1348,7 @@ async def delete_group_route(
 ) -> dict[str, Any]:
     row = await session.get(ApiClientGroupRoute, route_id)
     if row is None or row.client_key != key:
-        raise not_found("群承接配置不存在")
+        raise not_found("承接配置不存在")
     diff = {
         "bot_id": str(row.bot_id),
         "chat_id": row.chat_id,

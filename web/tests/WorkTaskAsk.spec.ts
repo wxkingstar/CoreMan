@@ -1,5 +1,5 @@
-import { mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 
@@ -51,6 +51,139 @@ describe('WorkTaskAsk', () => {
     }
   })
 
+  it('验收：列出点通过会一起开工的事和自动通过的日子；旧数据没有就不显示', async () => {
+    const review = {
+      kind: 'review', needs_text: ['reject'],
+      options: [{ key: 'pass', label: '通过，后续一起开工' }, { key: 'pass_only', label: '通过，后续先不做' }, { key: 'reject', label: '退回' }],
+      follow: [{ code: 'T-9', to_name: '数据助手', text: '补测试' }], auto_pass_at: '2026-01-05T02:00:00Z', held: '',
+    }
+    const wrapper = mountIt({ ask: ask(review) })
+    expect(wrapper.get('[data-test="ask-follow"]').text()).toContain('数据助手：补测试（T-9）')
+    expect(wrapper.get('[data-test="ask-auto-pass"]').text()).toContain('还没人验收就自动通过')
+    // 默认的主按钮是一起开工，点了直接提交。
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-option-pass"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', expect.objectContaining({ option: 'pass' }))
+    const held = mountIt({ ask: ask({ ...review, held: 'PR #7 还没合并或关闭' }) })
+    expect(held.get('[data-test="ask-auto-pass"]').text()).toBe('先不自动通过：PR #7 还没合并或关闭')
+    const old = mountIt()
+    expect(old.find('[data-test="ask-follow"]').exists() || old.find('[data-test="ask-auto-pass"]').exists()).toBe(false)
+  })
+
+  it('请人批准：方案逐项列出，点同意直接提交；不同意要写理由', async () => {
+    const proposal = { bot_id: 'b1', bot_name: '数据助手', action: '更新 12 条记录', impact: '只有测试库', verify: '再查一遍', rollback: '用备份恢复' }
+    const wrapper = mountIt({ compact: true, ask: ask({
+      kind: 'approve', proposal, needs_text: ['decline', 'other'],
+      options: [{ key: 'approve', label: '同意，交给 AI 做' }, { key: 'self', label: '我自己做' }, { key: 'decline', label: '不同意' }],
+    }) })
+    const shown = wrapper.get('[data-test="ask-proposal"]').text()
+    for (const text of ['更新 12 条记录', '数据助手', '只有测试库', '再查一遍', '用备份恢复']) expect(shown).toContain(text)
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-option-decline"]').trigger('click')
+    expect(workTasks.answer).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="ask-option-approve"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', { ask_id: 'a1', option: 'approve', text: '' })
+  })
+
+  it('批准后 AI 以他的身份要做的写操作逐条列在卡上；旧卡没有这一项的不显示', () => {
+    const proposal = { bot_id: 'b1', bot_name: '数据助手', action: '建两张草稿', impact: '', verify: '', rollback: '' }
+    const writes = ['1. 【演示系统】新建草稿：标题=甲', '2. 【演示系统】新建草稿：标题=乙']
+    const shown = mountIt({ ask: ask({ kind: 'approve', proposal: { ...proposal, writes } }) })
+    const text = shown.get('[data-test="ask-proposal-writes"]').text()
+    for (const line of writes) expect(text).toContain(line)
+    for (const old of [proposal, { ...proposal, writes: [] }]) {
+      expect(mountIt({ ask: ask({ kind: 'approve', proposal: old }) }).find('[data-test="ask-proposal-writes"]').exists()).toBe(false)
+    }
+  })
+
+  it('只能由人做的写明为什么', () => {
+    expect(mountIt({ ask: ask({ human_only: '要到现场盘点' }) }).get('[data-test="ask-human-only"]').text()).toContain('要到现场盘点')
+  })
+
+  it('合并卡写明没有人验收过和理由，发布卡写明依据；没有这两项的旧卡不写', () => {
+    const merge = { pr_url: 'https://github.com/o/web/pull/7', head: 'a'.repeat(40) }
+    const release = { repo_url: 'https://github.com/o/web', owner: 'o', repo: 'web', env: 'prod' }
+    const waived = mountIt({ ask: ask({ merge: { ...merge, waived: '只改了日志格式' } }) })
+    expect(waived.get('[data-test="ask-merge-waived"]').text()).toBe('这次没有人验收，理由是：只改了日志格式')
+    const disputed = mountIt({ ask: ask({ merge: { ...merge, disputed: 'carol在 T-1-Q2 里写的「少一列」' } }) })
+    expect(disputed.get('[data-test="ask-merge-disputed"]').text()).toContain('少一列')
+    const evidence = mountIt({ ask: ask({ release: { ...release, evidence: '页面上还没有新按钮' } }) })
+    expect(evidence.get('[data-test="ask-release-evidence"]').text()).toContain('页面上还没有新按钮')
+    const old = mountIt({ ask: ask({ merge, release }) })
+    expect(old.find('[data-test="ask-merge-waived"]').exists()).toBe(false)
+    expect(old.find('[data-test="ask-merge-disputed"]').exists()).toBe(false)
+    expect(old.find('[data-test="ask-release-evidence"]').exists()).toBe(false)
+  })
+
+  const mine = {
+    kind: 'accept', context: '', context_full: '', other_label: '有话要问', why: '做完点「已完成」',
+    options: [
+      { key: 'done', label: '已完成' }, { key: 'try_ai', label: '交给 AI 试试' },
+      { key: 'transfer', label: '转给别人' }, { key: 'decline', label: '不该我做' },
+    ],
+    needs_text: ['decline', 'other'], needs_assignee: ['reassign', 'transfer'],
+  }
+
+  it('派给他做的事：点「已完成」就交付，写了结果的带上，不写也行', async () => {
+    const wrapper = mountIt({ ask: ask(mine) })
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-option-done"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenLastCalledWith('T-1-Q1', { ask_id: 'a1', option: 'done', text: '' })
+    await wrapper.get('[data-test="ask-result"]').setValue(' 已经换好了 ')
+    await wrapper.get('[data-test="ask-option-done"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenLastCalledWith('T-1-Q1', { ask_id: 'a1', option: 'done', text: '已经换好了' })
+  })
+
+  it('不该我做：要写理由；已经写在结果框里的留着，不用重写', async () => {
+    const wrapper = mountIt({ ask: ask(mine) })
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-result"]').setValue('这是财务的事')
+    await wrapper.get('[data-test="ask-option-decline"]').trigger('click')
+    expect(workTasks.answer).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="ask-submit"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', { ask_id: 'a1', option: 'decline', text: '这是财务的事' })
+  })
+
+  it('下面还有在执行的子任务：点「已完成」先让人确认，不确认就不提交', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
+    const wrapper = mountIt({ ask: ask(mine), running: [{ code: 'T-9', title: '补图' }] })
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-option-done"]').trigger('click')
+    await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('T-9 补图')
+    expect(workTasks.answer).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="ask-option-done"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.answer).toHaveBeenCalledTimes(1)
+    confirm.mockRestore()
+  })
+
+  it('先让他确认的是点了就结束的那几个：要验收的「已完成」不拦，「通过」要拦', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
+    const running = [{ code: 'T-9', title: '补图' }]
+    vi.mocked(workTasks.answer).mockClear()
+    const handed = mountIt({ ask: ask({ ...mine, closes: [] }), running })
+    await handed.get('[data-test="ask-option-done"]').trigger('click')
+    await flushPromises()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(workTasks.answer).toHaveBeenCalledTimes(1)
+    const options = [{ key: 'pass', label: '通过' }, { key: 'reject', label: '退回' }]
+    const review = mountIt({ ask: ask({ ...mine, kind: 'review', options, closes: ['pass', 'pass_only'] }), running })
+    await review.get('[data-test="ask-option-pass"]').trigger('click')
+    await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('T-9 补图')
+    expect(workTasks.answer).toHaveBeenCalledTimes(1)
+    confirm.mockRestore()
+  })
+
+  it('他自己做的列出方案，AI 卡住的写明要他做什么、去哪做', () => {
+    const own = mountIt({ compact: true, ask: ask({ ...mine, doing: { action: '更新 12 条记录', verify: '再查一遍' } }) })
+    expect(own.get('[data-test="ask-proposal"]').text()).toBe('做什么更新 12 条记录怎么核对再查一遍')
+    const stuck = mountIt({ ask: ask({ ...mine, steps: { todo: '开通账号', where: 'https://example.com/accounts' } }) })
+    expect(stuck.get('[data-test="ask-proposal"]').text()).toBe('要你做开通账号去哪做https://example.com/accounts')
+  })
+
+  // 已经发出去的旧数据：选项还是「接受」，照样能答。
   const accept = {
     kind: 'accept', context: '', context_full: '', other_label: '有话要问', said: 'alice：就你有权限',
     options: [{ key: 'accept', label: '接受' }, { key: 'transfer', label: '转给别人' }, { key: 'decline', label: '拒绝' }],

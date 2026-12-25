@@ -132,3 +132,20 @@ func TestSuccessResultUnchanged(t *testing.T) {
 		t.Fatalf("missing finish chunk; SSE output:\n%s", body)
 	}
 }
+
+// TestInitReportsPlatformMCPStatus: the init line tells the platform which of
+// its MCP servers connected; the bot's own servers are left out.
+func TestInitReportsPlatformMCPStatus(t *testing.T) {
+	rec := httptest.NewRecorder()
+	tr := newSSETranslator("chatcmpl-mcp", 1700000000, "requested", "", identityMeter{}, "")
+	tr.feed(rec, rec, `{"type":"system","subtype":"init","mcp_servers":[{"name":"coreman_feishu_personal","status":"failed","source":"dynamic"},{"name":"system_demo","status":"connected"},{"name":"own","status":"failed"}]}`, false)
+	want := `data: {"choices":[],"x_runtime":{"mcp_servers":[{"name":"coreman_feishu_personal","status":"failed"},{"name":"system_demo","status":"connected"}]}}` + "\n\n"
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("frame = %q, want %q", got, want)
+	}
+	rec = httptest.NewRecorder()
+	tr.feed(rec, rec, `{"type":"system","subtype":"init","mcp_servers":[{"name":"own","status":"failed"}]}`, false)
+	if got := rec.Body.String(); got != "" {
+		t.Fatalf("unexpected frame %q", got)
+	}
+}

@@ -170,7 +170,7 @@ from coreman.core.db.models.runtime_nodes import (
     RuntimeNode,
 )
 from coreman.core.db.models.scheduling import CronJob, CronRun, Escalation
-from coreman.core.db.models.storage import StoredObject, WorkspaceArchive
+from coreman.core.db.models.storage import SessionState, StoredObject, WorkspaceArchive
 from coreman.core.db.models.wecom_bots import WECOM_PROVISION_STATUSES, WecomBotProvision
 from coreman.core.db.models.wecom_personal import (
     WECOM_BINDING_STATUSES,
@@ -186,6 +186,8 @@ from .feishu import FeishuDelivery, FeishuSentMessage
 from .pricing import ModelPrice
 
 __all__ = [
+    "USAGE_ADVICE_STATUSES",
+    "UsageAdvice",
     "ACCESS_ACTOR_KINDS",
     "AssistantAccessLog",
     "FeishuAppRegistration",
@@ -298,6 +300,7 @@ __all__ = [
     "AutoSwitchEvent",
     "AUTO_SWITCH_OUTCOMES",
     "AUTO_SWITCH_TRIGGERS",
+    "SessionState",
     "Setting",
     "Task",
     "TaskStream",
@@ -339,6 +342,7 @@ from coreman.core.db.models.personal_credentials import (
     CredentialRequest,
     PersonalCredential,
 )
+from coreman.core.db.models.usage_advice import USAGE_ADVICE_STATUSES, UsageAdvice
 from coreman.core.db.models.work_tasks import (
     REPO_GATE_KINDS,
     WORK_TASK_OPEN,
@@ -352,6 +356,7 @@ from coreman.core.db.models.work_tasks import (
     WorkTaskFeishuGrant,
     WorkTaskMessage,
     WorkTaskRun,
+    WorkTaskSignal,
     WorkTaskWatcher,
 )
 
@@ -370,6 +375,7 @@ __all__ += [
     "WorkTask",
     "WorkTaskEvent",
     "WorkTaskRun",
+    "WorkTaskSignal",
     "WorkTaskWatcher",
     "WorkTaskAttachment",
     "WorkTaskMessage",

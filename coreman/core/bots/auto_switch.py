@@ -23,19 +23,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import runtime as assistant_runtime
 from coreman.core.assistants.records import inactive_assistant, is_assistant
-from coreman.core.bots import rebind
+from coreman.core.bots import rebind, stale_copies
 from coreman.core.bots.permissions import relay_allowed_for_bot
 from coreman.core.bots.relay_policy import (
     backend_unavailable_reason,
     member_can_use,
     relay_visible,
 )
+from coreman.core.bots.workspace_transfer import planned_path
 from coreman.core.chat.rate_limit import _UNHEALTHY, allowed_providers
 from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, RuntimeNode, User
 from coreman.core.relay import accounts, node_links
 from coreman.core.relay.capacity import of_account
 from coreman.core.relay.labels import load_nodes
-from coreman.core.relay.models import default_model, effective_models, load_catalog
+from coreman.core.relay.models import effective_models, load_catalog, relay_default_model
 from coreman.core.runtime_nodes import state_mirror
 from coreman.core.runtime_nodes.transport import online
 from coreman.core.settings_store import SettingsStore
@@ -63,6 +64,9 @@ DISPATCHER_TRIGGER = "dispatcher_request"
 # 管理员暂停了员工所在实例的当前席位（见 api/routers/runtime_seats.py）：当场给上面的员工各走一次
 # 自动切换，记录里的 trigger。
 SEAT_PAUSED_TRIGGER = "seat_paused"
+# 员工所在的节点断了，有任务在等它（见 core/work_tasks/failover.py）：换到有他现成工作目录的
+# 地方接着做，记录里的 trigger。
+NODE_OFFLINE_TRIGGER = "node_offline"
 
 
 async def mode(store: SettingsStore) -> str:
@@ -220,6 +224,7 @@ async def plan_switch(
     actor: User | None = None,
     exhausted: bool = False,
     same_account: bool = False,
+    copying: bool = True,
 ) -> list[Candidate]:
     """这位员工现在可以换去哪，按优先级排好。只读，不取任何锁。
 
@@ -237,6 +242,8 @@ async def plan_switch(
     都不去。`exhausted=True` 时账号已用完的也列出来（排在各层最后，带预计恢复时间），用来算
     「都没余量时等到什么时候」。`same_account=True`（迁出节点时）别的实例上与当前账号相同的
     也列出来：那时换机不是因为账号用完，另一台机器上的同一个账号照样能用。
+    `copying=False`：这次换过去不复制文件（节点断线时用目标上现成的目录）。要复制的不去会盖掉他
+    没带走的目录的地方（见 stale_copies.uncopied）。
     """
     if not plannable(bot):
         return []
@@ -304,6 +311,7 @@ async def plan_switch(
     )
     nodes = await load_nodes(session, relays)
     shared = await node_links.shared_with(session, current.runtime_node_id)
+    left = await stale_copies.uncopied(session, bot) if copying else []
     catalog = await load_catalog(session)
     bound: dict[uuid.UUID, int] = {
         relay_id: count
@@ -326,6 +334,8 @@ async def plan_switch(
             or relay.health_status in _UNHEALTHY
         ):
             continue
+        if left and stale_copies.covering(left, node.id, await planned_path(session, bot, relay)):
+            continue
         if actor is None:
             # 无人值守：创建人按普通成员算，管理者身份不带来额外的去处。
             permitted = member_can_use(
@@ -344,7 +354,7 @@ async def plan_switch(
                 continue
         elif (
             bot.model not in effective_models(relay, catalog)
-            and default_model(relay.model_provider, catalog) is None
+            and relay_default_model(relay, catalog) is None
         ):
             continue
         ref = accounts.seat_ref(node, relay.model_provider, None)

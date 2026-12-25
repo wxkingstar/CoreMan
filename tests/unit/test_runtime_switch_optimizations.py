@@ -628,6 +628,7 @@ async def test_copy_files_once_does_not_negotiate_raw_pack_with_legacy_target(
 
     async def fake_transfer_pack(*_args, **kwargs):
         seen_raw.append(bool(kwargs.get("raw_pack")))
+        return _args[5]
 
     monkeypatch.setattr(workspace_transfer, "require_workspace", fake_require_workspace)
     monkeypatch.setattr(workspace_transfer, "call_agent", fake_call_agent)

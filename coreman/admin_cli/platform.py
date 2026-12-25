@@ -733,6 +733,12 @@ def register_clients(sub: Any) -> None:
         metavar="系统.operationId",
         help="允许静默执行（不发确认卡）的写操作，可重复",
     )
+    p.add_argument(
+        "--task-creator",
+        action="append",
+        metavar="成员",
+        help="work_tasks 接口组能以谁的名义建任务，可重复",
+    )
     p = leaf(ops, "set", "修改接口调用方（只改给出的字段）", clients_set)
     p.add_argument("app_key")
     p.add_argument("--name")
@@ -749,6 +755,13 @@ def register_clients(sub: Any) -> None:
         help="替换允许静默执行的写操作，可重复",
     )
     p.add_argument("--no-silent-write", action="store_true", help="清空允许静默执行的写操作")
+    p.add_argument(
+        "--task-creator",
+        action="append",
+        metavar="成员",
+        help="替换 work_tasks 能以谁的名义建任务，可重复",
+    )
+    p.add_argument("--no-task-creator", action="store_true", help="清空能以谁的名义建任务")
     p.add_argument("--enabled", type=on_off, metavar="on|off")
     leaf(
         ops,
@@ -759,28 +772,32 @@ def register_clients(sub: Any) -> None:
     p = leaf(ops, "rotate-secret", "重新生成调用方密钥（旧密钥立即失效）", clients_rotate)
     p.add_argument("app_key")
     add_yes(p)
-    p = leaf(ops, "groups", "列出调用方的群承接配置", clients_groups)
+    p = leaf(ops, "groups", "列出调用方的服务账号承接配置（群、仅静默）", clients_groups)
     p.add_argument("app_key")
     p = leaf(
         ops,
         "group-options",
-        "建群承接配置时可选的群与服务账号（AI 员工告警来源里的 + 所有在用服务账号）",
+        "建承接配置时可选的群与服务账号（AI 员工告警来源里的 + 所有在用服务账号）",
         clients_group_options,
     )
     p.add_argument("--bot", metavar="AI员工", help="列出它告警来源里的群和服务账号")
     p = leaf(
         ops,
         "group-add",
-        "新增群承接：调用方驱动该 AI 员工时以服务账号在这个群里跑（请求不能再指定员工）",
+        "新增承接：调用方以服务账号驱动该 AI 员工，在群里跑（请求不能再指定员工）或仅静默执行",
         clients_group_add,
     )
     p.add_argument("app_key")
     p.add_argument("--bot", required=True, metavar="AI员工", help="须已在调用方可驱动的 AI 员工里")
-    p.add_argument("--chat", required=True, metavar="chat_id", help="飞书群 chat_id")
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument("--chat", metavar="chat_id", help="飞书群 chat_id")
+    where.add_argument(
+        "--silent-only", action="store_true", help="不要群，只接受静默任务，飞书里什么都不发"
+    )
     p.add_argument(
         "--service-user", required=True, metavar="服务账号", help="服务账号的 id 或登录名"
     )
-    p = leaf(ops, "group-remove", "删除一条群承接配置", clients_group_remove)
+    p = leaf(ops, "group-remove", "删除一条承接配置", clients_group_remove)
     p.add_argument("app_key")
     p.add_argument("route_id", help="配置 id（见 clients groups）")
     add_yes(p)
@@ -810,7 +827,8 @@ async def clients_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("接口组", "scopes"),
                 ("可驱动 AI 员工", lambda r: len(r.get("bot_ids") or [])),
                 ("静默写操作", lambda r: "、".join(r.get("silent_writes") or []) or "-"),
-                ("群承接", lambda r: r.get("group_routes") or 0),
+                ("任务创建人", lambda r: len(r.get("task_creator_ids") or [])),
+                ("服务账号承接", lambda r: r.get("group_routes") or 0),
                 ("最近调用", "last_used_at"),
             ],
         )
@@ -828,6 +846,7 @@ async def clients_create(c: AdminClient, args: argparse.Namespace) -> int:
         "scopes": args.scope or [],
         "bot_ids": [(await c.bot(ref))["id"] for ref in args.bot or []],
         "silent_writes": args.silent_write or [],
+        "task_creator_ids": [(await c.user(ref))["id"] for ref in args.task_creator or []],
         "enabled": not args.disabled,
     }
     if args.secret_file is not None:
@@ -853,10 +872,14 @@ async def clients_set(c: AdminClient, args: argparse.Namespace) -> int:
         updates["silent_writes"] = args.silent_write
     if args.no_silent_write:
         updates["silent_writes"] = []
+    if args.task_creator:
+        updates["task_creator_ids"] = [(await c.user(ref))["id"] for ref in args.task_creator]
+    if args.no_task_creator:
+        updates["task_creator_ids"] = []
     if not updates:
         raise CliError("没有要修改的字段，见 --help")
     row = await find_client(c, args.app_key)
-    keep = ("name", "scopes", "bot_ids", "silent_writes", "enabled")
+    keep = ("name", "scopes", "bot_ids", "silent_writes", "task_creator_ids", "enabled")
     body = {key: row[key] for key in keep if key in row} | updates
     data = await c.request("PUT", f"{CLIENTS}/{args.app_key}", body=body, version=row["version"])
     if args.json:
@@ -898,10 +921,10 @@ async def clients_rotate(c: AdminClient, args: argparse.Namespace) -> int:
     return 0
 
 
-GROUP_COLUMNS = [
+GROUP_COLUMNS: list[tuple[str, Any]] = [
     ("id", "id"),
     ("AI 员工", "bot_key"),
-    ("群 chat_id", "chat_id"),
+    ("群 chat_id", lambda r: r["chat_id"] or "（仅静默）"),
     ("服务账号", "service_user"),
     ("创建时间", "created_at"),
 ]
@@ -950,7 +973,7 @@ async def clients_group_add(c: AdminClient, args: argparse.Namespace) -> int:
         raise CliError(f"找不到在用的服务账号：{args.service_user}")
     body = {
         "bot_id": (await c.bot(args.bot))["id"],
-        "chat_id": args.chat,
+        **({} if args.silent_only else {"chat_id": args.chat}),
         "service_user_id": found[0]["id"],
     }
     row = await c.request("POST", f"{CLIENTS}/{args.app_key}/group-routes", body=body)
@@ -958,17 +981,18 @@ async def clients_group_add(c: AdminClient, args: argparse.Namespace) -> int:
         output.dump(row)
     else:
         print(
-            f"已新增群承接 {row['id']}：{row['bot_key']} 在 {row['chat_id']}，"
+            f"已新增承接 {row['id']}：{row['bot_key']} "
+            f"{'在 ' + row['chat_id'] if row['chat_id'] else '仅静默执行'}，"
             f"身份 {row['service_user']}"
         )
     return 0
 
 
 async def clients_group_remove(c: AdminClient, args: argparse.Namespace) -> int:
-    require_yes(args, f"删除 {args.app_key} 的群承接配置 {args.route_id}")
+    require_yes(args, f"删除 {args.app_key} 的承接配置 {args.route_id}")
     await c.request("DELETE", f"{CLIENTS}/{args.app_key}/group-routes/{args.route_id}")
     if not args.json:
-        print(f"已删除群承接配置 {args.route_id}")
+        print(f"已删除承接配置 {args.route_id}")
     return 0
 
 
@@ -1326,27 +1350,54 @@ def register_tasks(sub: Any) -> None:
     p.add_argument("--start", action="store_true", help=START_HELP)
     add_task_fields(p)
 
-    p = leaf(ops, "assign", "指派或改派（交给成员或 AI 员工）", tasks_assign)
+    p = leaf(
+        ops,
+        "assign",
+        "指派或改派（交给成员或 AI 员工）；AI 员工牵头的转给成员时，默认只换个人点这张卡",
+        tasks_assign,
+    )
     p.add_argument("code", help="任务编号")
     p.add_argument("assignee", metavar="执行人", help=ASSIGNEE_HELP)
     p.add_argument("--note", default="", help="交接说明")
     p.add_argument("--review", type=on_off, metavar="on|off", help="交付后是否要验收")
     p.add_argument("--start", action="store_true", help=START_HELP)
+    p.add_argument(
+        "--mode",
+        choices=("card", "whole"),
+        help="AI 员工牵头的事转给成员：card 只换个人点这张卡，AI 继续牵头（有卡在等人时的默认）；"
+        "whole 整件事由他负责，AI 停下",
+    )
+    p.add_argument(
+        "--children",
+        choices=("stop", "keep"),
+        help="配合 --mode whole：没结束的子任务和没答的问题，停掉还是继续（有结果私聊告诉他）",
+    )
+    p.add_argument(
+        "--card", metavar="任务编号", help="配合 --mode card：有几张卡在等人时，换哪件任务上的那张"
+    )
 
     leaf(ops, "start", "叫任务上的 AI 员工开工或接着做（以你的身份做）", tasks_start).add_argument(
         "code", help="任务编号"
     )
 
+    leaf(
+        ops,
+        "start-follow-ups",
+        "交付后安排给 AI 员工、还没开工的一起开工（同结果卡上的「全部开工」）",
+        tasks_start_follow_ups,
+    ).add_argument("code", help="交付了的那件任务的编号")
+
     p = leaf(
         ops,
         "answer",
-        "回答任务上待回答的问题（接受/转给别人/拒绝、验收通过/退回、其他）",
+        "回答任务上待回答的问题（已完成/交给 AI 试试/转给别人/不该我做、验收通过/退回、其他）",
         tasks_answer,
     )
     p.add_argument("code", help="任务编号")
     p.add_argument(
         "option",
-        help="选项 key：accept、decline、pass、reject、other 或问题给出的其他选项",
+        help="选项 key：done（已完成）、try_ai（交给 AI 试试）、decline（不该我做 / 不同意）、"
+        "accept（写了方案的：我自己做）、pass、reject、other 或问题给出的其他选项",
     )
     p.add_argument("--to", metavar="执行人", help="转给别人（transfer）、改派（reassign）时交给谁")
     p.add_argument(
@@ -1365,7 +1416,7 @@ def register_tasks(sub: Any) -> None:
 
     for name, help_text in (
         ("comment", "评论；AI 员工停下来等人时，能管这件事的人评论会交回它接着做"),
-        ("complete", "标记完成，可附交付说明"),
+        ("complete", "你手上的事做完了：标记已完成，结果说明可以不写"),
         ("reopen", "重新打开已完成或已取消的任务，可附原因"),
         ("cancel", "取消任务，可附原因"),
     ):
@@ -1404,6 +1455,9 @@ def register_tasks(sub: Any) -> None:
 
     p = leaf(ops, "stats", "运营统计：积压、各来源处理时长、交接次数、一次验收通过率", tasks_stats)
     p.add_argument("--days", type=int, default=30, help="统计最近几天（1-365）")
+
+    p = leaf(ops, "signals", "叫醒快慢、没人管的事、判断模型新旧问法的差别", tasks_signals)
+    p.add_argument("--days", type=int, default=1, help="看最近几天（1-30）")
 
 
 ASSIGNEE_HELP = (
@@ -1568,6 +1622,23 @@ def print_task(data: dict[str, Any]) -> None:
         print(f"\n待回答（{ask['kind']}，问 {actor_name(ask['to']) or '-'}）：{ask['question']}")
         if ask.get("why"):
             print(f"原因：{ask['why']}")
+        if plan := ask.get("proposal"):
+            print(f"做什么：{plan['action']}")
+            print(f"谁执行：{plan['bot_name']}（以点同意的人的身份）")
+            print(f"影响范围：{plan['impact']}")
+            print(f"怎么核对：{plan['verify']}")
+            print(f"怎么回滚：{plan['rollback']}")
+            for line in plan.get("writes") or []:
+                print(line)
+        if doing := ask.get("doing"):
+            print(
+                f"照这个做：{doing['action']}（影响范围：{doing['impact']}；核对：{doing['verify']}）"
+            )
+        if steps := ask.get("steps"):
+            print(f"要做什么：{steps.get('todo') or '-'}")
+            print(f"去哪做：{steps.get('where') or '-'}")
+        if ask.get("human_only"):
+            print(f"目前只能由人执行：{ask['human_only']}")
         keys = [f"{o['key']}={o['label']}" for o in ask["options"]]
         if ask.get("other"):
             keys.append("other=其他")
@@ -1683,12 +1754,19 @@ async def tasks_assign(c: AdminClient, args: argparse.Namespace) -> int:
         body["review_required"] = args.review
     if args.start:
         body["start"] = True
+    for key in ("mode", "children", "card"):
+        if value := getattr(args, key):
+            body[key] = value
     result = await c.request("POST", f"{TASKS}/{args.code}/assign", body=body)
     return echo(args, started_or_why(result))
 
 
 async def tasks_start(c: AdminClient, args: argparse.Namespace) -> int:
     return echo(args, await c.request("POST", f"{TASKS}/{args.code}/start", body={}))
+
+
+async def tasks_start_follow_ups(c: AdminClient, args: argparse.Namespace) -> int:
+    return echo(args, await c.request("POST", f"{TASKS}/{args.code}/start-follow-ups"))
 
 
 async def tasks_answer(c: AdminClient, args: argparse.Namespace) -> int:
@@ -1873,6 +1951,81 @@ async def tasks_stats(c: AdminClient, args: argparse.Namespace) -> int:
     return 0
 
 
+def _lasted(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    if seconds < 60:
+        return f"{seconds:.0f} 秒"
+    minutes = seconds / 60
+    return f"{minutes:.1f} 分钟" if minutes < 60 else f"{minutes / 60:.1f} 小时"
+
+
+def _percent(rate: float | None) -> str:
+    return "-" if rate is None else f"{rate:.1%}"
+
+
+async def tasks_signals(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{TASKS}/signals", days=args.days)
+    if args.json:
+        output.dump(data)
+        return 0
+    print(f"最近 {data['days']} 天，从事情发生到那一轮开始：")
+    output.table(
+        data["wakes"],
+        [
+            ("来源", "source"),
+            ("次数", "count"),
+            ("中位", lambda r: _lasted(r["median"])),
+            ("p90", lambda r: _lasted(r["p90"])),
+            ("最长", lambda r: _lasted(r["longest"])),
+            ("还没开始", "not_started"),
+            ("没开始就撤了", "never_started"),
+        ],
+    )
+    print("\n最慢的：")
+    output.table(
+        data["slowest"],
+        [
+            ("编号", "code"),
+            ("来源", "source"),
+            ("时长", lambda r: _lasted(r["seconds"]) + ("" if r["started"] else "，还没开始")),
+        ],
+    )
+    print("\n没人管的，按原因：")
+    output.table(data["nobody"]["by_reason"], [("原因", "text"), ("次数", "count")])
+    print("\n此刻没人管的：")
+    output.table(
+        data["nobody"]["current"],
+        [("编号", "code"), ("状态", "status"), ("原因", "text"), ("上次有变化", "since")],
+    )
+    judge, idle = data["judge"], data["idle"]
+    print("\n判断模型：")
+    output.table(
+        [{"way": "原来的问法", **judge["live"]}, {"way": "新问法（只记录）", **judge["shadow"]}],
+        [
+            ("", "way"),
+            ("问了", "asked"),
+            ("说叫", "yes"),
+            ("失败", "failed"),
+            ("失败率", lambda r: _percent(r["failure_rate"])),
+        ],
+    )
+    print(
+        f"没问就叫的：没配模型 {judge['live']['unset']} 次，"
+        f"看着卡住了 {judge['live']['stalled']} 次"
+    )
+    print(
+        f"两边都有答案的 {judge['compared']} 次里不一致 "
+        f"{judge['only_live_yes'] + judge['only_shadow_yes']} 次："
+        f"只有原来的说叫 {judge['only_live_yes']}，只有新的说叫 {judge['only_shadow_yes']}"
+    )
+    print(
+        f"\n叫起来之后什么都没做的：{idle['turns']} 轮里 {idle['idle']} 轮"
+        f"（{_percent(idle['rate'])}）"
+    )
+    return 0
+
+
 # ---- 仓库放行 ----
 
 
@@ -1895,6 +2048,21 @@ def register_repo_gates(sub: Any) -> None:
         help="放行人（登录名、邮箱、姓名或 id），可重复；先后就是询问的顺序",
     )
     p.add_argument("--note", default="", help="备注")
+    p.add_argument(
+        "--release",
+        action="append",
+        metavar="环境=流程文件[,输入=值…][,migrate:输入=值…]",
+        help="点同意后平台自己发布：发到这个环境跑哪个 workflow 文件，可重复，先后就是发布的先后；"
+        "输入的值里 {tag} 是要发的版本。例 sand=promote.yml,tag={tag}。migrate: 开头的是带表结构"
+        "改动时才加上的输入，不登记的平台发布时不执行表结构改动。不写保持原来登记的",
+    )
+    p.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="和 --release 一起用：这个仓库没有测试环境，合并后不先派 AI 复测、直接上线"
+        "（只登记一个环境的仓库默认先复测）",
+    )
+    p.add_argument("--no-releases", action="store_true", help="清掉登记的发布步骤")
     leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
 
 
@@ -1909,6 +2077,39 @@ def repo_gate_approvers(row: dict[str, Any]) -> str:
     )
 
 
+# `--release` 里带这个开头的输入：带表结构改动时才加上。
+MIGRATE = "migrate:"
+
+
+def repo_release(raw: str) -> dict[str, Any]:
+    """`环境=流程文件[,输入=值…][,migrate:输入=值…]` 拆成接口要的样子；写法不对原因写明。"""
+    pairs = [part.partition("=") for part in raw.split(",")]
+    if any(not eq or not key.strip() or not value.strip() for key, eq, value in pairs):
+        raise CliError(f"--release 要写成 环境=流程文件[,输入=值…]：{raw}")
+    (env, _, workflow), *rest = pairs
+    inputs = {key.strip(): value.strip() for key, _, value in rest}
+    migrate = {k.removeprefix(MIGRATE): v for k, v in inputs.items() if k.startswith(MIGRATE)}
+    return {
+        "env": env.strip(),
+        "workflow": workflow.strip(),
+        "inputs": {k: v for k, v in inputs.items() if not k.startswith(MIGRATE)},
+        **({"migrate_inputs": migrate} if migrate else {}),
+    }
+
+
+def repo_gate_releases(row: dict[str, Any]) -> str:
+    """`sand（a.yml） → prod（b.yml，执行表结构改动：migrate=true）`"""
+    steps = []
+    for item in row.get("releases") or []:
+        extra = ",".join(f"{k}={v}" for k, v in (item.get("migrate_inputs") or {}).items())
+        steps.append(
+            f"{item['env']}（{item['workflow']}"
+            + (f"，执行表结构改动：{extra}）" if extra else "）")
+        )
+    off = any(item.get("verify") is False for item in row.get("releases") or [])
+    return " → ".join(steps) + ("（合并后不复测）" if off else "")
+
+
 async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
     rows = await c.get(REPO_GATES)
     if args.json:
@@ -1920,6 +2121,7 @@ async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("仓库", "repo"),
                 ("类型", "kind"),
                 ("放行人", repo_gate_approvers),
+                ("发布步骤", repo_gate_releases),
                 ("备注", "note"),
                 ("更新时间", "updated_at"),
             ],
@@ -1928,13 +2130,25 @@ async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
 
 
 async def repo_gates_set(c: AdminClient, args: argparse.Namespace) -> int:
+    if args.release and args.no_releases:
+        raise CliError("--release 和 --no-releases 不能一起用")
+    if args.no_verify and not args.release:
+        raise CliError("--no-verify 要和 --release 一起用")
+    releases = [
+        {**repo_release(raw), **({"verify": False} if args.no_verify else {})}
+        for raw in args.release or []
+    ]
     approvers = [(await c.user(ref))["id"] for ref in args.approver]
-    body = {"kind": args.kind, "approvers": approvers, "note": args.note}
+    body: dict[str, Any] = {"kind": args.kind, "approvers": approvers, "note": args.note}
+    if releases or args.no_releases:
+        body["releases"] = releases
     data = await c.request("PUT", repo_gate_path(args.repo), body=body)
     if args.json:
         output.dump(data)
     else:
         print(f"已登记 {data['repo']}（{data['kind']}），放行人：{repo_gate_approvers(data)}")
+        if steps := repo_gate_releases(data):
+            print(f"点同意后平台发布：{steps}")
     return 0
 
 

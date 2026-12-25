@@ -16,11 +16,13 @@ import contextlib
 import functools
 import time
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman import __version__
+from coreman.core import session_states
 from coreman.core.assistants import sealed
 from coreman.core.bus import instances, streams, tasks
 from coreman.core.bus.notify import RUNTIME_CALL_CHANNEL, Listener, asyncpg_dsn
@@ -38,6 +40,7 @@ from coreman.core.runtime_nodes import transport as runtime_transport
 from coreman.core.settings_schema import SETTING_DEFAULTS
 from coreman.core.settings_store import SettingsStore
 from coreman.core.wecom.media import MediaFetcher
+from coreman.core.work_tasks import recover, wakeups
 from coreman.runtime.base import HEALTH_PORTS, Service
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.replies import tell_asker
@@ -108,6 +111,7 @@ class WorkerService(Service):
         settings = get_settings()
         self._public_base_url = settings.public_base_url
         self._cloud_proxy_ready = settings.cloud_proxy_ready
+        self._session_store_ready = session_states.configured(settings)
         self._cloud_proxy_policy = settings.cloud_proxy_policy
         self._external_jwt_key = settings.external_jwt_key
         self._business_token_providers = settings.business_token_providers
@@ -340,6 +344,7 @@ class WorkerService(Service):
             chat_logs=self._chat_logs,
             public_base_url=self._public_base_url,
             cloud_proxy_ready=self._cloud_proxy_ready,
+            session_store_ready=self._session_store_ready,
             cloud_proxy_policy=self._cloud_proxy_policy,
             external_jwt_key=self._external_jwt_key,
             business_token_providers=self._business_token_providers,
@@ -385,6 +390,9 @@ class WorkerService(Service):
                 # 库连不上超过了等待上限：只记类型，原因写成库不可用，给用户的说明也按它写。
                 ctx.log.warning("task_handler_db_unavailable", error=type(exc).__name__)
                 code, message = outage.ERROR_CODE, f"数据库暂时不可用: {type(exc).__name__}"
+            elif outage.deadlocked(exc):
+                ctx.log.warning("task_handler_deadlocked", error=type(exc).__name__)
+                code, message = outage.DEADLOCK_CODE, "和别的操作同时改同一条数据，没能写入"
             else:
                 ctx.log.exception("task_handler_crashed", kind=ctx.task.kind)
                 code, message = type(exc).__name__, f"{type(exc).__name__}: {exc}"
@@ -425,6 +433,14 @@ class WorkerService(Service):
                         error_message=message,
                         bot_id=ctx.task.bot_id,
                     )
+                    await recover.lost(
+                        session,
+                        row,
+                        error_code=code if code in wakeups.RETRYABLE else wakeups.CRASHED,
+                        reason="平台处理出错，这一轮中断了",
+                        now=datetime.now(UTC),
+                        base_url=ctx.public_base_url,
+                    )
                 stream = await streams.get(session, ctx.task.id)
                 if stream is not None and not stream.is_complete:
                     await streams.complete(
@@ -438,7 +454,10 @@ class WorkerService(Service):
                 await session.commit()
 
         try:
-            await outage.retry(record, what="task_failure", wait=outage.FAIL_RECORD_SECONDS)
+            await outage.retry_deadlock(
+                lambda: outage.retry(record, what="task_failure", wait=outage.FAIL_RECORD_SECONDS),
+                what="task_failure",
+            )
         except Exception:  # noqa: BLE001 记不下失败也不能再抛一层
             ctx.log.exception("task_failure_record_failed")
 

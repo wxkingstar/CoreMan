@@ -41,6 +41,12 @@ BUNDLE_LIMIT = 8 * 1024 * 1024
 # 压缩级别取 1：瓶颈是逐块经平台中转，压得更小不如打得更快。
 PACK_NAME = "pack.tar.gz"
 PACK_LEVEL = 1
+# 打包途中变了的文件重取一份，用这个前缀的名字追加在包尾（`.coreman-` 开头的不会出现在清单里）。
+REFRESHED_PREFIX = ".coreman-refreshed/"
+# 重取时文件正在被写：隔一会儿再读，最多读这么多次。
+REFRESH_ATTEMPTS = 5
+REFRESH_WAIT = 0.5
+SOURCE_CHANGED = "源文件在复制时发生变化，请重试"
 # 压缩包可能比原文件略大（不可压缩的内容加每个文件 512 字节的 tar 头）。
 PACK_LIMIT = MAX_TOTAL + MAX_FILES * 1024 + CHUNK
 # 局域网直连（同一网络区的两台节点，压缩包不经平台中转）放宽的上限：清单仍经平台下发，
@@ -163,6 +169,7 @@ PLATFORM_NAMES = frozenset(
         RETIRED_DIR,
         ".coreman-kb",
         ".coreman-expired",
+        ".coreman-refreshed",
         ".coreman-archive.json",
         ".coreman-restore.json",
     }
@@ -173,6 +180,7 @@ PLATFORM_PREFIXES = (
     ".coreman-stub-",
     ".coreman-probe-",
     ".coreman-case-",
+    ".coreman-files-",
 )
 
 
@@ -1066,11 +1074,26 @@ class HashingReader:
         return data
 
 
-def sweep_stages(parent):
-    cutoff = time.time() - STALE_STAGE
+class Unsettled(Exception):
+    """打包途中变了、又没法单独重取的文件。报错文字不带路径，文件名放在打包结果里报给平台。"""
+
+
+def refreshable(rel):
+    """打包途中变了可以单独重取的文件。Git 的元数据与会话状态镜像不行：它们的文件互相对应，
+    只换其中一个会对不上，要整遍重来。"""
+    parts = PurePosixPath(rel).parts
+    return ".git" not in parts and parts[:1] != (STATE_DIR,)
+
+
+def sweep_stages(parent, now=None):
+    """删掉中断的换机留下的暂存目录，返回删了几个。"""
+    cutoff = (time.time() if now is None else now) - STALE_STAGE
+    removed = 0
     for stage in parent.glob(".coreman-transfer-*"):
         if stage.is_dir() and not stage.is_symlink() and stage.stat().st_mtime < cutoff:
             shutil.rmtree(stage, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def merge_tree(overlay, base):
@@ -2240,6 +2263,11 @@ class Workspace:
         mark = gitdir / REBUILD_MARK
         status = self.git([*args, "status", "--porcelain", "-z", "--untracked-files=normal"], main)
         holds_carry = any(root[: len(parts)] == parts for root in self.carry)
+        from . import worktree
+
+        if worktree.unrestored(tree):
+            # 换机过来还没用到、文件还没检出：标记（和存着的改动）原样接着带。
+            return {f"{rel}/{name}" for name in os.listdir(tree) if name != ".git"}
         clean = not status.strip("\0") or (saved and self.data.get("worktree_uncommitted") is True)
         if clean and not holds_carry:
             head = self.git([*args, "rev-parse", "--verify", "HEAD"], main).strip()
@@ -2248,10 +2276,9 @@ class Workspace:
             record = head
             if status.strip("\0"):
                 # 改动存成的提交记在第二行：源节点上的 restore_skipped 据此认出文件都在、不检出。
-                from .worktree import UNCOMMITTED_REF
-
                 commit = self.git(
-                    ["rev-parse", "--verify", f"{UNCOMMITTED_REF}/{tree.name}^{{commit}}"], main
+                    ["rev-parse", "--verify", f"{worktree.UNCOMMITTED_REF}/{tree.name}^{{commit}}"],
+                    main,
                 ).strip()
                 if not SHA.fullmatch(commit):
                     raise self.error("worktree 改动的提交无效")
@@ -2776,8 +2803,16 @@ class Workspace:
     def pack(self):
         """源节点整包换机：按清单把普通文件打成一个压缩包，平台按块读走后删掉暂存目录。
 
-        链接不进包，目标节点照旧按清单重建。打包时逐个核对哈希，源文件在导出之后改过就停下。
+        链接不进包，目标节点照旧按清单重建。打包时逐个核对哈希，源文件在导出之后改过就停下；
+        平台带 refresh 时改过的重取一份追加在包尾，结果里报 refreshed（新的清单项）与 gone
+        （已经删掉的），取不到稳定内容的才停下，只报 unsettled（是哪个文件）。
         """
+        try:
+            return self.pack_files()
+        except Unsettled as exc:
+            return {"unsettled": str(exc)}
+
+    def pack_files(self):
         stage = self.stage()
         pack = stage / PACK_NAME
         action = self.data.get("action")
@@ -2798,6 +2833,18 @@ class Workspace:
                 "data": base64.b64encode(raw).decode(),
                 "eof": offset + len(raw) >= pack.stat().st_size,
             }
+        if action == "serve":
+            # 直连拉取断了：包还在，按平台的令牌重新开放（守护进程重启后内存里的登记没了）。
+            token, direct = self.data.get("serve_token"), self.agent.direct
+            if (
+                direct is None
+                or not pack.is_file()
+                or not isinstance(token, str)
+                or not re.fullmatch("[0-9a-f]{64}", token)
+            ):
+                raise self.error("迁移压缩包不存在或读取范围无效")
+            known = direct.serving(token, pack)
+            return {"known": known, "served": direct.serve(token, pack)}
         if action != "create":
             raise self.error("迁移参数无效")
         manifest = self.data.get("manifest")
@@ -2812,6 +2859,8 @@ class Workspace:
         # 宽容模式只用于增量同步的预同步：员工还在干活，打包途中改掉、删掉的文件跳过不算失败，
         # 第二遍（隔离之后，不带这个参数）再补。
         tolerant = self.delta_mode and self.data.get("tolerant") is True
+        refresh = self.data.get("refresh") is True and not tolerant
+        changed, refreshed, gone = [], [], []
         tar_mode = "w:gz" if compress else "w"
         tar_kwargs = {"compresslevel": PACK_LEVEL} if compress else {}
         with tarfile.open(pack, tar_mode, format=tarfile.PAX_FORMAT, **tar_kwargs) as tar:
@@ -2821,26 +2870,44 @@ class Workspace:
                     continue
                 info = tarfile.TarInfo(entry["path"])
                 info.size, info.mode = entry["size"], 0o600
+                movable = refresh and refreshable(entry["path"])
                 try:
                     source = self.source_file(entry["path"])
-                except (OSError, self.error):
+                except (OSError, self.error) as exc:
                     if tolerant:
                         continue
+                    if movable:
+                        changed.append(entry)
+                        continue
+                    if refresh and isinstance(exc, OSError):
+                        raise self.source_changed(entry["path"], refresh) from exc
                     raise
                 with source as f:
-                    reader = HashingReader(f, pad=tolerant, deadline=self.deadline)
+                    reader = HashingReader(f, pad=tolerant or movable, deadline=self.deadline)
                     try:
                         tar.addfile(info, reader)
                     except OSError as exc:  # 文件变短了：tarfile 读不够 size 个字节
-                        raise self.error("源文件在复制时发生变化，请重试") from exc
+                        raise self.source_changed(entry["path"], refresh) from exc
                 if reader.hash.hexdigest() != entry["hash"] and not tolerant:
-                    raise self.error("源文件在复制时发生变化，请重试")
+                    if not movable:
+                        raise self.source_changed(entry["path"], refresh)
+                    changed.append(entry)
+                    continue
                 count += 1
+            for entry in changed:
+                latest = self.refresh_file(tar, stage, entry)
+                if latest is None:
+                    gone.append(entry["path"])
+                else:
+                    refreshed.append(latest)
+                    count += 1
         result = {
             "size": pack.stat().st_size,
             "hash": None if skip_pack_hash else _call_digest(pack, self.deadline),
             "files": count,
         }
+        if refresh:
+            result["refreshed"], result["gone"] = refreshed, gone
         token = self.data.get("serve_token")
         if token is not None:
             # 平台要走局域网直连：登记到下载口，目标节点凭这个一次性令牌来拉。
@@ -2849,6 +2916,54 @@ class Workspace:
             direct = self.agent.direct
             result["served"] = direct is not None and direct.serve(token, pack)
         return result
+
+    def source_changed(self, rel, named):
+        """源文件途中变了。平台带 refresh 时由 pack 报出是哪个文件；不带的照原来那样报错。"""
+        return Unsettled(rel) if named else self.error(SOURCE_CHANGED)
+
+    def refresh_file(self, tar, stage, entry):
+        """打包途中变了的文件：先抄进暂存目录，抄的前后大小与修改时间没变才算数，再追加进包。
+        返回新的清单项；文件已经不在了返回 None；一直在变就停下。"""
+        rel, copy = entry["path"], stage / "refreshed"
+        for attempt in range(REFRESH_ATTEMPTS):
+            if attempt:
+                time.sleep(REFRESH_WAIT)
+            self.deadline.check()
+            try:
+                source = self.source_file(rel)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            except OSError as exc:
+                raise self.source_changed(rel, True) from exc
+            h, size = hashlib.sha256(), 0
+            with source as f, copy.open("wb") as out:
+                before = os.fstat(f.fileno())
+                # 只抄打开那一刻的长度：一直在追加的日志也有抄完的时候。
+                while size < before.st_size and (
+                    chunk := f.read(min(CHUNK, before.st_size - size))
+                ):
+                    self.deadline.check()
+                    h.update(chunk)
+                    out.write(chunk)
+                    size += len(chunk)
+                after = os.fstat(f.fileno())
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                continue
+            latest = {
+                **entry,
+                "size": size,
+                "hash": h.hexdigest(),
+                "mode": stat.S_IMODE(after.st_mode) & 0o777,
+            }
+            if "mtime" in entry:
+                latest["mtime"] = int(after.st_mtime)
+            info = tarfile.TarInfo(REFRESHED_PREFIX + rel)
+            info.size, info.mode = size, 0o600
+            with copy.open("rb") as f:
+                tar.addfile(info, f)
+            copy.unlink()
+            return latest
+        raise self.source_changed(rel, True)
 
     def source_file(self, rel):
         """打包时读源文件。会话状态镜像里的文件（员工写得到）只经目录描述符打开，不跟随链接。"""
@@ -2913,7 +3028,13 @@ class Workspace:
             ):
                 raise self.error("迁移参数无效")
             direct_transfer.start_fetch(
-                str(self.data["address"]), token, str(self.data["fingerprint"]), size, pack
+                str(self.data["address"]),
+                token,
+                str(self.data["fingerprint"]),
+                size,
+                pack,
+                keep=self.data.get("keep") is True,
+                resume=self.data.get("resume") is True,
             )
             return {"started": True}
         if action == "fetch-status":
@@ -2925,6 +3046,9 @@ class Workspace:
             if not isinstance(data, str) or len(data) > ((CHUNK + 2) // 3) * 4:
                 raise self.error("迁移分块超过大小限制")
             raw = base64.b64decode(data, validate=True)
+            if int(self.data.get("offset", 0)) == 0:
+                # 从头写：直连没拉完留下的半截不要。
+                pack.unlink(missing_ok=True)
             received = pack.stat().st_size if pack.exists() else 0
             if (
                 len(raw) > CHUNK
@@ -2948,6 +3072,7 @@ class Workspace:
         ):
             raise self.error("迁移压缩包不完整或校验失败")
         files = stage / "files"
+        replaced = self.replace_changed(record, files)
         wanted = {e["path"]: e for e in record["manifest"] if "link" not in e}
         # 增量同步的预同步（宽容模式）：源节点跳过了打包途中删掉的文件，包里可以少几项。
         partial = "delta" in record and self.data.get("tolerant") is True
@@ -2958,15 +3083,23 @@ class Workspace:
         with tarfile.open(pack, tar_mode) as tar:
             for member in tar:
                 self.deadline.check()
-                entry = wanted.get(member.name)
+                name = member.name
+                if name in replaced:
+                    # 打包途中变了的那一份：作数的是包尾重取的。
+                    continue
+                if name.startswith(REFRESHED_PREFIX):
+                    name = name.removeprefix(REFRESHED_PREFIX)
+                    if name not in replaced:
+                        raise mismatch
+                entry = wanted.get(name)
                 if (
                     entry is None
                     or not member.isreg()
-                    or member.name in done
+                    or name in done
                     or member.size != entry["size"]
                 ):
                     raise mismatch
-                target = self.path(member.name, files, transfer=True)
+                target = self.path(name, files, transfer=True)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 src = tar.extractfile(member)
                 if src is None:
@@ -2984,17 +3117,17 @@ class Workspace:
                 if written != entry["size"] or h.hexdigest() != entry["hash"]:
                     target.unlink(missing_ok=True)
                     if partial:
-                        done.add(member.name)
+                        done.add(name)
                         continue
                     raise self.error("迁移文件不完整或校验失败")
-                verified[member.name] = (
+                verified[name] = (
                     st.st_ino,
                     st.st_size,
                     st.st_mtime_ns,
                     st.st_ctime_ns,
                     entry["hash"],
                 )
-                done.add(member.name)
+                done.add(name)
         if len(done) != len(wanted) and not partial:
             raise mismatch
         stage_cache = getattr(self.agent, "stage_verified", None)
@@ -3005,8 +3138,40 @@ class Workspace:
                 if len(stage_cache) >= STAGE_VERIFIED_LIMIT:
                     stage_cache.clear()
                 stage_cache[str(stage)] = verified
+        if replaced:
+            meta.write_text(json.dumps(record))
         pack.unlink()
         return {"extracted": len(done)}
+
+    def replace_changed(self, record, files):
+        """源节点打包时重取的文件（refreshed）与已经删掉的（gone）：改进这次迁移的清单里。
+        返回这些路径。"""
+        refreshed, gone = self.data.get("refreshed") or [], self.data.get("gone") or []
+        if not refreshed and not gone:
+            return set()
+        listed = {e["path"] for e in record["manifest"] if "link" not in e}
+        if not isinstance(refreshed, list) or not isinstance(gone, list):
+            raise self.error("迁移参数无效")
+        latest = {e["path"]: e for e in refreshed}
+        names = set(latest) | set(gone)
+        if (
+            len(names) != len(refreshed) + len(gone)
+            or not names <= listed
+            or not all(refreshable(name) for name in names)
+        ):
+            raise self.error("迁移参数无效")
+        record["manifest"] = [
+            latest.get(e["path"], e) for e in record["manifest"] if e["path"] not in gone
+        ]
+        self.validate_manifest(record["manifest"], files, direct=record.get("direct") is True)
+        for name in gone:
+            self.path(name, files, transfer=True).unlink(missing_ok=True)
+        if "delta" in record:
+            if record["delta"].get("final") is not True:
+                raise self.error("迁移参数无效")
+            # 源上没有了：目标上留着的旧的一起删。
+            record["delta"]["remove"] = [*record["delta"]["remove"], *gone]
+        return names
 
     def delta(self):
         """增量同步（目标节点）：plan 拿源清单跟本目录比出要传、要删的；apply 把收到的落到位；

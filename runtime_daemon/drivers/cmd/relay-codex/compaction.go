@@ -24,6 +24,13 @@ import (
 // A compaction is detached from the request that started it: a client that
 // leaves (a superseding message) does not stop it, and the next turn on the
 // thread waits for it to finish.
+//
+// Compacting replaces the thread's developer instructions with the ones
+// app-server itself was given, and later resumes never add them again: codex
+// reads developer_instructions only when it creates or compacts a thread. So
+// every compaction carries the system prompt of the turn it serves; without it
+// the thread would go on with no platform rules at all (seen on codex-cli
+// 0.177.1, with local and remote compaction).
 
 // compactRatio is the share of the context window at which a thread is
 // compacted, below codex's own auto compaction (about 90%) so that one rarely
@@ -52,8 +59,9 @@ var (
 
 // ensureCompaction returns the compaction running on threadID, first starting
 // one when the thread's latest context use has reached compactRatio of its
-// window. nil means the thread is ready for a turn now.
-func ensureCompaction(threadID, workingDir, model string) *compactJob {
+// window. nil means the thread is ready for a turn now. systemPrompt is the
+// current turn's: a compacted thread continues with it.
+func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compactJob {
 	if threadID == "" {
 		return nil
 	}
@@ -76,7 +84,7 @@ func ensureCompaction(threadID, workingDir, model string) *compactJob {
 	go func() {
 		started := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), compactTimeout)
-		err := runCompaction(ctx, threadID, path, workingDir, model)
+		err := runCompaction(ctx, threadID, path, workingDir, model, systemPrompt)
 		cancel()
 		if err != nil {
 			log.Printf("[CODEX COMPACT] thread_id=%s failed after %s: %v", threadID, time.Since(started).Round(time.Second), err)
@@ -165,7 +173,7 @@ func rolloutContextUse(path string) (used, window int) {
 // contextCompaction item to complete. The rollout path is passed along with
 // the id (it needs experimentalApi) so a thread is found wherever it was
 // recorded.
-func compactViaAppServer(ctx context.Context, threadID, path, workingDir, model string) error {
+func compactViaAppServer(ctx context.Context, threadID, path, workingDir, model, systemPrompt string) error {
 	srv, err := startAppServer(ctx, workingDir)
 	if err != nil {
 		return err
@@ -180,6 +188,9 @@ func compactViaAppServer(ctx context.Context, threadID, path, workingDir, model 
 	}
 	if model != "" {
 		resume["model"] = stripPrefix(model)
+	}
+	if systemPrompt != "" {
+		resume["developerInstructions"] = systemPrompt
 	}
 	if _, err := srv.call("thread/resume", resume); err != nil {
 		return err

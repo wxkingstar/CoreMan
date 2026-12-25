@@ -1,3 +1,4 @@
+import json
 import uuid
 
 import httpx
@@ -144,7 +145,69 @@ async def test_older_node_execution_failure_keeps_its_frame_code(monkeypatch):
     _fake_http(monkeypatch, offline)
     with pytest.raises(agent_client.AgentError) as caught:
         await agent_client.call_agent(_relay(), None, "install-skill")
-    assert caught.value.code is None
+    assert caught.value.code == agent_client.OFFLINE
+
+
+def _flaky(monkeypatch, failures):
+    """前几次按 failures 失败，之后成功；返回收到的操作。"""
+    seen, left = [], list(failures)
+
+    def handler(request):
+        seen.append(json.loads(request.content)["type"])
+        failure = left.pop(0) if left else None
+        if failure == "offline":
+            return httpx.Response(503, text="运行时离线或未启用")
+        if failure:
+            raise httpx.ReadError(failure, request=request)
+        return httpx.Response(200, json={"success": True})
+
+    _fake_http(monkeypatch, handler)
+    monkeypatch.setattr(agent_client, "NODE_RETRY_SECONDS", 0.001)
+    return seen
+
+
+async def test_a_node_that_answered_before_is_waited_for_while_it_restarts(monkeypatch):
+    seen = _flaky(monkeypatch, [None, "offline", "offline", None, "control_lost"])
+    relay = _relay()
+    with agent_client.waiting_for_nodes():
+        await agent_client.call_agent(relay, None, "ping")
+        # 没接到命令的，什么操作都能重发。
+        await agent_client.call_agent(relay, None, "workspace-finish")
+        # 接了没做完的，只重发重做一遍也没关系的。
+        await agent_client.call_agent(relay, None, "workspace-export")
+    assert seen == ["ping"] + ["workspace-finish"] * 3 + ["workspace-export"] * 2
+
+
+async def test_an_interrupted_write_is_left_to_the_caller(monkeypatch):
+    seen = _flaky(monkeypatch, [None, "control_lost"])
+    relay = _relay()
+    with agent_client.waiting_for_nodes():
+        await agent_client.call_agent(relay, None, "ping")
+        with pytest.raises(agent_client.AgentError) as caught:
+            await agent_client.call_agent(relay, None, "workspace-finish")
+    assert caught.value.code == "control_lost" and len(seen) == 2
+
+
+@pytest.mark.parametrize("case", ["never-answered", "patience-used-up", "outside"])
+async def test_an_offline_node_is_not_waited_for(monkeypatch, case):
+    first = [] if case == "never-answered" else [None]
+    seen = _flaky(monkeypatch, [*first, *["offline"] * 50])
+    relay = _relay()
+
+    async def go():
+        if first:
+            await agent_client.call_agent(relay, None, "ping")
+        seen.clear()
+        with pytest.raises(agent_client.AgentError) as caught:
+            await agent_client.call_agent(relay, None, "ping")
+        assert caught.value.code == agent_client.OFFLINE
+
+    if case == "outside":
+        await go()
+    else:
+        with agent_client.waiting_for_nodes(0.0025):
+            await go()
+    assert len(seen) == (4 if case == "patience-used-up" else 1)
 
 
 def test_delta_sync_operations_are_registered():

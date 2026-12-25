@@ -29,12 +29,17 @@ EVENT_KEY = "assistant_message_range"
 TTL_SECONDS = 1800
 TITLE = "授权的消息范围"
 EXPIRED = "这张卡片已过期；要改的话再发一次「授权范围」。"
-FAILED = "没能发起重新授权，请稍后再试，或到「我的助理」页修改。"
+FAILED = "没能发起重新授权，请稍后再发一次「授权范围」，或到「我的助理」页修改。"
 INTRO = (
     "选择助理能读哪些会话。飞书只能按「单聊 / 群聊」细分：选了只群聊，单聊的消息飞书本身就不给"
     "助理读，反之亦然。选「不读消息」就不申请任何消息权限，助理读不了也发不了消息、平台不盯"
     "消息。具体某个群、某个人不托管，请发「托管设置」。\n"
     "**改了要重新授权**：原来的授权当场作废，授权完成之前助理读不了你的飞书。"
+)
+
+NOT_CONNECTED = (
+    "**你的飞书授权现在没有生效**（已过期、已停止或还没完成），助理读不了你的飞书。"
+    "不改范围也可以点下面的按钮重新授权。\n\n"
 )
 
 
@@ -55,8 +60,15 @@ def _text_card(text: str) -> dict[str, Any]:
 
 
 def card(
-    cipher: Cipher, bot_id: uuid.UUID, task_id: int, now: float, current: str
+    cipher: Cipher,
+    bot_id: uuid.UUID,
+    task_id: int,
+    now: float,
+    current: str,
+    *,
+    connected: bool = True,
 ) -> dict[str, Any]:
+    """选范围的卡片。授权没生效（`connected` 为假）时，当前范围也给按钮，按它重新授权。"""
     expires = int(now) + TTL_SECONDS
     card_task = f"personal:{task_id}"
     lines = [
@@ -68,8 +80,12 @@ def card(
     buttons = [
         {
             "tag": "button",
-            "type": "default" if choice == current else "primary",
-            "text": _plain(message_range.TITLES[choice]),
+            "type": "primary" if choice == current or connected else "default",
+            "text": _plain(
+                f"按现在的范围重新授权（{message_range.TITLES[choice]}）"
+                if choice == current
+                else message_range.TITLES[choice]
+            ),
             "behaviors": [
                 {
                     "type": "callback",
@@ -83,15 +99,16 @@ def card(
             ],
         }
         for choice in message_range.RANGES
-        if choice != current
+        if choice != current or not connected
     ]
+    intro = INTRO if connected else NOT_CONNECTED + INTRO
     return {
         "schema": "2.0",
         "task_id": card_task,
         "header": {"template": "turquoise", "title": _plain(TITLE)},
         "body": {
             "elements": [
-                {"tag": "markdown", "content": INTRO + "\n" + "\n".join(lines)},
+                {"tag": "markdown", "content": intro + "\n" + "\n".join(lines)},
                 *buttons,
             ]
         },
@@ -111,7 +128,7 @@ async def intercept(
         return False
     owner = speaker.user_id is not None and speaker.user_id == bot.owner_id
     if owner:
-        current = message_range.view(await message_range.grant_of(session, bot))["message_range"]
+        current = message_range.view(await message_range.grant_of(session, bot))
         await outbox.add(
             session,
             bot_id=bot.id,
@@ -119,7 +136,16 @@ async def intercept(
             kind="send",
             dedupe_key=f"assistant-message-range-card:{ctx.task.id}",
             target={"chat_id": chat_id},
-            payload={"card": card(ctx.cipher, bot.id, ctx.task.id, time.time(), current)},
+            payload={
+                "card": card(
+                    ctx.cipher,
+                    bot.id,
+                    ctx.task.id,
+                    time.time(),
+                    current["message_range"],
+                    connected=current["status"] == "connected",
+                )
+            },
         )
     await tasks.finish(
         session,
@@ -173,7 +199,9 @@ async def handle(
         await _update(session, bot, inbound, _text_card(EXPIRED))
         return "range_expired"
     try:
-        url = await message_range.change(session, ctx.cipher, bot, choice, send=False)
+        # 没发起成功就退回原样：不能只留下改了的范围，授权却还是旧的。
+        async with session.begin_nested():
+            url = await message_range.change(session, ctx.cipher, bot, choice, send=False)
     except PersonalError as exc:
         ctx.log.warning("assistant_message_range_failed", code=exc.code)
         await _update(session, bot, inbound, _text_card(FAILED))

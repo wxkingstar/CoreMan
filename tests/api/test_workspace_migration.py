@@ -3420,7 +3420,7 @@ FULL_COPY_CALLS = [
     ),
     (
         "workspace-pack",
-        ("action", "bot_id", "deadline", "manifest", "transfer_id", "working_dir"),
+        ("action", "bot_id", "deadline", "manifest", "refresh", "transfer_id", "working_dir"),
         {"action": "create", "paths": _COPIED, "working_dir": "source"},
     ),
     (
@@ -3817,6 +3817,112 @@ async def test_stale_mirror_on_the_target_is_cleared_even_when_no_mirror_travels
     assert "session-mirror-status" not in operations and "session-import" in operations
     await db_session.refresh(bot)
     assert (agents[target.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
+
+
+async def test_files_that_change_or_vanish_while_packing_do_not_restart_the_switch(
+    client, db_session, monkeypatch, tmp_path
+):
+    """隔离之后仍有后台进程在写文件：变了的只重取那几个，一遍增量做完，会话镜像照带。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    await _mirrored_claude_session(db_session, bot, agents[old.id])
+    await _turn_on_state_mirror(db_session)
+    source = tmp_path / "source" / bot.bot_key
+    (source / "gone.txt").write_text("马上就删")
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        if operation == "workspace-pack" and (payload or {}).get("action") == "create":
+            (source / "changed.txt").write_text("打包途中又改了一次")
+            (source / "gone.txt").unlink(missing_ok=True)
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    seen.clear()
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    exports = [p for op, p in seen if op == "workspace-export"]
+    assert len(exports) == 1 and exports[0]["state_mirror"] is True
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "changed.txt").read_text() == "打包途中又改了一次"
+    assert not (moved / "gone.txt").exists()
+
+
+@pytest.mark.parametrize("delta", ["on", "off"])
+@pytest.mark.parametrize("step", ["pack", "land"])
+async def test_a_pass_cut_off_by_a_node_restart_is_done_again(
+    client, db_session, monkeypatch, tmp_path, delta, step
+):
+    """节点接了命令之后重启：这一遍从头再做，仍是原来那种搬法，切换照样成功。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(
+        db_session, tmp_path, monkeypatch, setting=delta
+    )
+    cut = {
+        ("pack", "on"): ("workspace-pack", "create"),
+        ("pack", "off"): ("workspace-pack", "create"),
+        ("land", "on"): ("workspace-delta", "apply"),
+        ("land", "off"): ("workspace-unpack", "extract"),
+    }[step, delta]
+    real = workspace_transfer.call_agent
+    broken: list[bool] = []
+
+    async def call(relay, cipher, operation, payload=None):
+        if (operation, (payload or {}).get("action")) == cut and not broken:
+            broken.append(True)
+            raise workspace_transfer.AgentError("连接中断", code="control_lost")
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    assert broken == [True]
+    exports = [p for op, p in seen if op == "workspace-export"]
+    assert [p.get("delta") for p in exports] == [True if delta == "on" else None] * 2
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "changed.txt").read_text() == "新内容"
+    assert not (moved / "stale.txt").exists()
+    assert not list((tmp_path / "source").glob(".coreman-transfer-*"))
+    assert not list((tmp_path / "destination").glob(".coreman-transfer-*"))
+
+
+async def test_direct_pull_goes_on_after_the_source_restarts(
+    client, db_session, monkeypatch, tmp_path
+):
+    """目标正要拉时源节点重启，登记的包没了：请源节点重新开放后接着拉，不改走平台中转。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    nodes = _direct(monkeypatch, tmp_path, agents, ["office", "office"])
+    (tmp_path / "source" / bot.bot_key / "big.bin").write_bytes(os.urandom(1024 * 1024))
+    real = workspace_transfer.call_agent
+    restarted: list[bool] = []
+
+    async def call(relay, cipher, operation, payload=None):
+        if (payload or {}).get("action") == "fetch" and not restarted:
+            restarted.append(True)
+            stage = next((tmp_path / "source").glob(".coreman-transfer-*"))
+            agents[old.id].direct.withdraw(next(stage.glob("*.tar.gz"), stage / "pack.tar.gz"))
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    seen.clear()
+    try:
+        response = await _copy_switch(client, db_session, bot, target)
+    finally:
+        for node in nodes:
+            node.close()
+    assert response.status_code == 200, response.text
+    steps = _workspace_steps(seen)
+    assert steps.count(("workspace-unpack", "fetch")) == 2
+    assert steps.count(("workspace-pack", "serve")) == 1
+    assert ("workspace-pack", "read") not in steps
+    moved = tmp_path / "destination" / bot.bot_key / "big.bin"
+    assert moved.read_bytes() == (tmp_path / "source" / bot.bot_key / "big.bin").read_bytes()
 
 
 async def test_delta_sync_retries_without_the_mirror_when_it_changes_while_packing(
@@ -4470,6 +4576,35 @@ async def test_presync_can_be_cancelled_without_ever_fencing(db_session, monkeyp
     assert bot.workspace_phase is None and bot.workspace_operation_id is None
     # 这一遍留在目标节点的暂存目录让它删掉了。
     assert ("workspace-delta", "abort") in _workspace_steps(seen)
+
+
+async def test_a_switch_that_fails_after_presync_keeps_the_old_copy_registered(
+    db_session, monkeypatch, tmp_path
+):
+    """预同步做完、进了隔离才失败：目标上那份旧副本换成了才算又在用，登记还在。"""
+    from coreman.core.bots import stale_copies, switch_relay
+    from coreman.core.db.models import WorkspaceCopy
+    from coreman.core.errors import ApiError
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    directory = str(tmp_path / "destination" / bot.bot_key)
+    await stale_copies.register(
+        db_session, bot_id=bot.id, relay=target, working_dir=directory, now=utcnow()
+    )
+    await db_session.commit()
+
+    async def deploy(*_args, **_kwargs):
+        raise ApiError(502, 502, "记忆部署未完成，仍保留原运行时绑定")
+
+    monkeypatch.setattr(memory_transfer, "deploy", deploy)
+    with pytest.raises(switch_relay.SwitchError, match="记忆部署未完成"):
+        await _background_switch(db_session, bot, target, presync=True)
+    applies = [p for op, p in seen if op == "workspace-delta" and p["action"] == "apply"]
+    assert [p["final"] for p in applies] == [False, True]
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old.id and bot.workspace_state == "ready"
+    kept = await db_session.scalars(select(WorkspaceCopy.working_dir))
+    assert list(kept) == [directory]
 
 
 @pytest.mark.parametrize("change", ["directory", "model", "busy", "deleted"])
@@ -5571,7 +5706,16 @@ ENV_OFF_DELTA_CALLS = [
     ),
     (
         "workspace-pack",
-        ("action", "bot_id", "deadline", "delta", "manifest", "transfer_id", "working_dir"),
+        (
+            "action",
+            "bot_id",
+            "deadline",
+            "delta",
+            "manifest",
+            "refresh",
+            "transfer_id",
+            "working_dir",
+        ),
         {"action": "create", "delta": True, "paths": _ENV_NEW, "working_dir": "source"},
     ),
     (

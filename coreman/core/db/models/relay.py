@@ -201,6 +201,7 @@ AUTO_SWITCH_TRIGGERS = (
     "manual_evacuate",
     "dispatcher_request",
     "seat_paused",
+    "node_offline",
 )
 AUTO_SWITCH_OUTCOMES = ("observed", "switched", "waiting", "failed", "skipped")
 
@@ -217,7 +218,7 @@ class AutoSwitchEvent(Base):
     __table_args__ = (
         CheckConstraint(
             "trigger IN ('pre_turn','limit_hit','manual_evacuate','dispatcher_request',"
-            "'seat_paused')",
+            "'seat_paused','node_offline')",
             name="trigger",
         ),
         CheckConstraint("mode IN ('observe','on')", name="mode"),

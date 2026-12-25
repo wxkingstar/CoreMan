@@ -201,6 +201,22 @@ async def test_recorded_link_is_never_trusted_the_directory_is_probed_every_time
     assert await node_links.shared_with(db_session, old.runtime_node_id) == set()
 
 
+@pytest.mark.parametrize("found", [True, False])
+async def test_a_directory_chosen_by_hand_says_nothing_about_the_shared_disk(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, found: bool
+) -> None:
+    """两台节点共不共用工作区，只有默认会用的那个目录看得出来；指定了别的，探到什么都不改记录。"""
+    bot, old, target, nodes = await scene(db_session, monkeypatch, found=found)
+    assert old.runtime_node_id is not None and target.runtime_node_id is not None
+    await node_links.record(
+        db_session, old.runtime_node_id, target.runtime_node_id, not found, datetime.now(UTC)
+    )
+    answer = await ready(db_session, bot, target, requested="/data/skills/another")
+    assert (answer is not None) is found and nodes.calls == PROBE
+    known = await node_links.shared_with(db_session, old.runtime_node_id)
+    assert known == (set() if found else {target.runtime_node_id})
+
+
 @pytest.mark.parametrize("problem", ["error", "old-node"])
 async def test_probe_that_cannot_answer_means_no_rebind(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, problem: str

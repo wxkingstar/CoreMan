@@ -31,6 +31,26 @@ type claudeEvent struct {
 	// UUID is the transcript entry of an assistant message; the last one of a
 	// finished turn is where a fork of the session ends (see fork.go).
 	UUID string `json:"uuid,omitempty"`
+	// MCPServers is set on `system`/`init` lines: every mounted MCP server and
+	// whether the CLI connected to it before the turn started.
+	MCPServers []mcpServerStatus `json:"mcp_servers,omitempty"`
+}
+
+type mcpServerStatus struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
+// platformMCPs keeps the servers CoreMan mounts (see buildClaudeArgs); the
+// bot's own servers are not the platform's to report.
+func platformMCPs(servers []mcpServerStatus) []mcpServerStatus {
+	var out []mcpServerStatus
+	for _, s := range servers {
+		if strings.HasPrefix(s.Name, "coreman_") || strings.HasPrefix(s.Name, openai.SystemMCPName("")) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // Main assistant events identify the model Claude actually used. Child-tool

@@ -44,7 +44,7 @@ from coreman.core.db.models import (
 from coreman.core.relay import accounts, probe
 from coreman.core.relay.client import RelayClient
 from coreman.core.relay.labels import relay_label
-from coreman.core.relay.models import default_model, effective_models
+from coreman.core.relay.models import effective_models, relay_default_model
 from coreman.core.runtime_nodes.transport import online
 
 router = APIRouter(
@@ -89,7 +89,7 @@ async def relay_out(
         "supported_models_mode": relay.supported_models_mode,
         "supported_models": relay.supported_models,
         "effective_models": eff,
-        "default_model": default_model(relay.model_provider, catalog),
+        "default_model": relay_default_model(relay, catalog),
         "team_id": str(relay.team_id) if relay.team_id else None,
         "team_name": team_names.get(relay.team_id) if relay.team_id else None,
         "visibility": relay.visibility,
@@ -384,6 +384,6 @@ async def relay_models(
             "provider": relay.model_provider,
             "mode": relay.supported_models_mode,
             "models": effective_models(relay, catalog),
-            "default": default_model(relay.model_provider, catalog),
+            "default": relay_default_model(relay, catalog),
         },
     }

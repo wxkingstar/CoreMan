@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import workspace_files
 from coreman.core.assistants.records import is_assistant
 from coreman.core.auth.system_access import build_system_access, mcp_runtime_supported
 from coreman.core.auth.token_issues import record_issues
@@ -71,6 +72,7 @@ from coreman.core.relay.sse import (
     AskUserQuestionEvent,
     FinishEvent,
     ImageDelta,
+    McpStatusEvent,
     RelayErrorEvent,
     RuntimeObservationEvent,
     SseEvent,
@@ -89,6 +91,7 @@ from coreman.runtime.worker.chat.personal import feishu_guidance
 from coreman.runtime.worker.chat.reply_images import ReplyImages
 from coreman.runtime.worker.chat.wecom_personal import guidance as wecom_guidance
 from coreman.runtime.worker.context import TaskContext
+from coreman.runtime.worker.mcp_status import log_mcp_status
 
 # 结果正文上限（字符）：超出只保留前面这些并附截断提示，任务照常算成功。它同时约束
 # cron_runs.reply 的大小；各投递渠道另按自己的分片与条数上限再截一次（见 cron.delivery）。
@@ -544,8 +547,10 @@ class CronRunHandler:
                         memory_dir=await memory.prompt_dir(
                             session, relay, backend, bot.working_dir
                         ),
-                        dev_preview=bot.dev_mode
-                        and await dev_preview.supported(session, relay, backend),
+                        dev_preview=await dev_preview.rule(session, relay, backend)
+                        if bot.dev_mode
+                        else "",
+                        file_storage=await workspace_files.offered(session, bot, relay, backend),
                     ),
                 )
                 # 与对话同一口径：调用模型之前先写进行中的记录，与执行记录的私密标记同一事务。
@@ -777,6 +782,9 @@ class CronRunHandler:
         try:
             async for event in gen:
                 if isinstance(event, ActualModelEvent | RuntimeObservationEvent):
+                    continue
+                if isinstance(event, McpStatusEvent):
+                    log_mcp_status(ctx.log, event)
                     continue
                 if isinstance(event, AskUserQuestionEvent):
                     raise CronStreamError(

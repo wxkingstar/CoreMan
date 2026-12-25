@@ -26,6 +26,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import feishu_open
 from coreman.core.assistants import eligibility, keys, lifecycle, runtime, sealed
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.assistants.apps import app_credentials, is_assistant_app
@@ -51,7 +52,7 @@ from coreman.core.errors import ApiError
 from coreman.core.feishu_personal import service as personal
 from coreman.core.feishu_personal.policy import Scope
 from coreman.core.relay.agent_client import AgentError, call_agent
-from coreman.core.relay.models import default_model, load_catalog
+from coreman.core.relay.models import load_catalog, relay_default_model
 from coreman.core.timeutils import utcnow
 
 OFFER_TTL = timedelta(minutes=30)
@@ -184,7 +185,7 @@ def grant_card(url: str, message_range: str = "all") -> dict[str, Any]:
                     "tag": "button",
                     "type": "primary",
                     "text": {"tag": "plain_text", "content": "一键授权"},
-                    "behaviors": [{"type": "open_url", "default_url": url}],
+                    "behaviors": [{"type": "open_url", "default_url": feishu_open.webpage(url)}],
                 },
             ]
         },
@@ -433,7 +434,7 @@ async def step_create(
     if cooling is not None:
         raise StepRetry("key_cooling")
     relay, node = await _pick(session)
-    model = default_model(relay.model_provider, await load_catalog(session))
+    model = relay_default_model(relay, await load_catalog(session))
     if model is None:
         raise StepFailed("no_model")
     try:
@@ -497,7 +498,7 @@ async def step_init_workspace(
 
 
 # 飞书暂时不可用或限频：这一步稍后再试，不算授权被拒。
-_TRANSIENT = ("upstream_unavailable", "rate_limited")
+_TRANSIENT = ("upstream_unavailable", "rate_limited", "app_scopes_unavailable")
 
 
 def _grant_scope(bot: Bot, row: AssistantLifecycle, app_id: str) -> Scope:

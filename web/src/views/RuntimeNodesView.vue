@@ -265,6 +265,12 @@ function loginReady(node: RuntimeNode, provider: string) {
 function activeSeatPaused(node: RuntimeNode, provider: string) {
   return !!node.capabilities[provider]?.seats?.some(s => s.active && s.paused)
 }
+/** 手机上不列没装的运行时和公共池这类默认值，免得每台都多出几行。 */
+function cardCellClass({ row, column }: { row: RuntimeNode; column: { columnKey?: string } }) {
+  if (!column.columnKey) return ''
+  const shown = column.columnKey === 'team' ? row.team_name : row.capabilities[column.columnKey]?.installed
+  return shown ? '' : 'cm-off'
+}
 /** 展开行里的各 CLI 版本：「Claude Code 2.1.310 · Codex / GPT 0.164.0」。 */
 function cliVersions(node: RuntimeNode) {
   return BACKENDS.filter(p => node.capabilities[p]?.installed && node.capabilities[p]?.version)
@@ -394,9 +400,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           :data="filtered"
           row-key="id"
           size="small"
-          class="node-table"
+          class="node-table cm-list"
+          :cell-class-name="cardCellClass"
         >
-          <el-table-column type="expand">
+          <el-table-column
+            type="expand"
+            class-name="cm-r1"
+          >
             <template #default="{ row }: { row: RuntimeNode }">
               <div class="node-detail">
                 <p>{{ t('runtimeNodes.workspace') }}: <code>{{ row.workspace_root }}</code></p>
@@ -520,6 +530,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-r1 cm-grow node-name"
             :label="t('runtimeNodes.nodes')"
             min-width="190"
           >
@@ -548,6 +559,8 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           <el-table-column
             v-for="provider in BACKENDS"
             :key="provider"
+            :column-key="provider"
+            class-name="cm-r2 node-provider"
             min-width="185"
           >
             <template #header>
@@ -555,7 +568,10 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             </template>
             <template #default="{ row }: { row: RuntimeNode }">
               <div class="one-line">
-                <span
+                <ProviderBadge
+                  :provider="provider"
+                  class="cell-provider"
+                /><span
                   v-if="row.online && authFailed(row, provider)"
                   class="auth-failed"
                 >{{ capabilityState(row, provider) }}<el-popover
@@ -623,6 +639,8 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             </template>
           </el-table-column>
           <el-table-column
+            column-key="team"
+            class-name="cm-r3 cm-sub"
             :label="t('runtimeNodes.team')"
             min-width="100"
           >
@@ -631,6 +649,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-r1 node-state"
             :label="t('runtimeNodes.state')"
             width="130"
           >
@@ -661,6 +680,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           <!-- 操作都收进「更多」，表格不用横向滚动。 -->
           <el-table-column
             v-if="anyManaged"
+            class-name="cm-r1 node-more"
             width="64"
             align="center"
           >
@@ -1110,6 +1130,28 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .upgrade-mark { flex-shrink: 0; color: var(--el-color-warning); cursor: help; }
 .field-hint { width: 100%; margin: 6px 0 0; line-height: 1.6; overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; }
+.cell-provider { display: none; }
+/* 手机：名称、状态、更多一行；装了的运行时两列并排，各自是账号加额度。 */
+@media (max-width: 767px) {
+  .page-header .cm-page-intro { display: none; }
+  .runtime-nodes-view .toolbar { flex-wrap: nowrap; margin: 0 0 12px; }
+  .runtime-nodes-view .toolbar > .el-input { flex: 1 1 0; width: auto; }
+  .node-table :deep(.el-table__body tr.el-table__row) { column-gap: 8px; }
+  .node-table :deep(.node-name .one-line) { flex-wrap: wrap; }
+  .node-table :deep(.node-name .one-line > :first-child) { display: none; }
+  .node-table :deep(.node-name strong) { white-space: normal; overflow-wrap: anywhere; }
+  .node-table :deep(.node-more .el-button) { width: 28px; padding: 0; }
+  .node-table :deep(.el-table__body .el-table__row > td:is(.node-name, .node-state)) { align-self: flex-start; }
+  .node-table :deep(.node-state .muted) { text-align: right; }
+  .node-table :deep(.node-state .one-line) { justify-content: flex-end; }
+  .node-table :deep(.el-table__body .el-table__row > td.node-provider) { flex: 1 1 calc(50% - 5px); align-self: flex-start; padding-block: 3px; }
+  .node-provider .compact-quota { gap: 8px; font-size: 11px; }
+  .node-provider :deep(.window .reading) { gap: 3px; }
+  .node-provider :deep(.window .quota-label) { flex: none; }
+  .node-provider :deep(.window .quota-track) { min-width: 12px; }
+  .cell-provider { display: inline-flex; flex: none; gap: 0; font-size: 0; }
+  .cell-provider :deep(img) { width: 15px; height: 15px; }
+}
 .node-detail { padding: 10px 28px 24px; }
 .git-hosts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 1em 0; }
 .git-hosts .el-tag { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
@@ -1120,5 +1162,5 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .node-proxy-risk { flex-basis: 100%; color: var(--el-color-warning); }
 .backend-detail { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 18px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .backend-models { width: 100%; overflow-wrap: anywhere; font-size: 13px; }
-@media (max-width: 640px) { .page-header { align-items: flex-start; flex-direction: column; } .node-detail { padding: 12px; } }
+@media (max-width: 640px) { .page-header { align-items: flex-start; flex-direction: column; } .header-actions { flex-wrap: wrap; } .header-actions .el-button { margin-left: 0; } .node-detail { padding: 12px; } }
 </style>

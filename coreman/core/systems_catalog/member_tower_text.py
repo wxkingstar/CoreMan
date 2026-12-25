@@ -21,8 +21,9 @@ import json
 from typing import Any
 from urllib.parse import urlsplit
 
+from coreman.core.assistants.approvals import detail as details
 from coreman.core.assistants.approvals import richtext
-from coreman.core.systems_catalog import confirm
+from coreman.core.systems_catalog import card_view, confirm
 
 TITLE_MAX = 40
 ROLLBACK_MAX = 200
@@ -217,3 +218,100 @@ def content_of(item: dict[str, Any], *, client: str, requester: str) -> str:
         if len(text) <= CONTENT_MAX:
             break
     return text
+
+
+# The approve button when the catalog's name for the operation does not fit it.
+_APPROVE = {"POST": "提交这次请求", "PUT": "执行这次修改", "PATCH": "执行这次修改"}
+
+
+def _value(path: str, value: Any) -> str:
+    """A value in the structured card: credentials hidden, long ones cut like in the body's table,
+    saying so."""
+    value = details.masked(path, value)
+    shown = value if isinstance(value, str) else _json(value)
+    limit = VALUE_LIMITS[0]
+    if len(shown) > limit:
+        shown = f"{details.clean(shown[:limit])}…（已截断，共 {len(shown)} 字）"
+    return shown if shown.strip() else "（空）"
+
+
+def _undo(item: dict[str, Any], d: dict[str, Any]) -> None:
+    """The AI's way back is unchecked, so never `ok`; without one, only what can't be undone is
+    marked."""
+    rollback = rollback_of(item)
+    if rollback:
+        text = details.whole(f"AI 说：{rollback}", 60)
+        if not text:
+            details.add_more(d, "怎么退回（AI 说明）", rollback)
+        d["undo"] = details.undo(text or "AI 写了退回办法，见补充")
+    elif effect_of(item) == "irreversible":
+        d["undo"] = details.undo("可能恢复不了，AI 没写退回办法")
+
+
+@details.guarded
+def detail_of(item: dict[str, Any], *, client: str) -> dict[str, Any] | None:
+    """The structured content of Tower's newer card. New values come from the staged request; what
+    the AI said (object, old values, impact, way back) is marked as the AI's."""
+    note = item.get("note") or {}
+    method = str(item["method"]).upper()
+    place = details.whole(f"{_system(item)} · {confirm.target(item)}".removesuffix(" · "), 60)
+    d = details.new(
+        "biz",
+        where=place or details.whole(_system(item), 60),
+        approve=(
+            "执行这次删除"
+            if method == "DELETE"
+            else details.approve(confirm.title(item), _APPROVE.get(method, "执行这次请求"))
+        ),
+        tip="批准后平台立即以你的身份执行一次",
+    )
+    _undo(item, d)
+    impact = str(note.get("impact") or "")
+    if short := details.whole(f"AI 说：{impact}", 60) if impact.strip() else "":
+        d["impact"] = short
+    elif impact.strip():
+        details.add_text(d, "影响（AI 说明）", impact)
+    else:
+        details.add_unverified(d, "AI 没有说明影响")
+    if not place:
+        rows = [("对象（AI 说明）", note["target"])] if note.get("target") else []
+        rows += [(f"路径 · {k}", _value(k, v)) for k, v in (item.get("path_params") or {}).items()]
+        details.add_rows(d, "对象", rows)
+
+    before, names = card_view.befores(item), item.get("labels") or {}
+    fields = card_view.fields(item)
+    # The values the AI says it changes come first; the rest keeps the request's order.
+    fields.sort(key=lambda field: field[0] not in before)
+    shown = fields[: details.MAX_ROWS]
+    if any(path in before for path, _ in shown):
+        items = []
+        for path, value in shown:
+            row = {"title": details.line(card_view.name(path, names), 200)}
+            if path in before:
+                row["before"] = details.clean(_value(path, before[path]))
+            items.append({**row, "after": details.clean(_value(path, value))})
+        d["sections"].append(
+            {"kind": "changes", "title": "改动（改前的值由 AI 读取）", "items": items}
+        )
+        details.left_out(d, len(fields) - len(shown))
+    else:
+        details.add_rows(
+            d,
+            "要提交的内容",
+            [(card_view.name(path, names), _value(path, value)) for path, value in fields],
+        )
+    said = []
+    for change in card_view.unmatched(item):
+        named = str(change.get("key") or change.get("field"))
+        hidden = {k: details.masked(named, change.get(k)) for k in ("before", "after")}
+        if line := confirm._change({**change, **hidden}):
+            said.append(line)
+    if said:
+        details.add_text(d, "AI 说明的改动（没对上请求里的字段）", "\n".join(said))
+    if item.get("risk") == "financial":
+        d["know"].append({"title": "这个操作涉及资金"})
+    request = [f"{method} {item['path']}"]
+    request += [f"请求头 · {k}：{_value(k, v)}" for k, v in (item.get("headers") or {}).items()]
+    request.append(f"来自本机 {confirm._plain(client, 40)}（客户端自报）")
+    details.add_more(d, "实际请求", "\n".join(request))
+    return details.finish(d)
