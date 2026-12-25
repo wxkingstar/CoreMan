@@ -22,6 +22,7 @@ type opencodeEvent struct {
 	SessionID string          `json:"sessionID"`
 	Part      *opencodePart   `json:"part"`
 	Error     *opencodeError  `json:"error"`
+	SteerID   string          `json:"steerID"` // steeredEvent only
 	Raw       json.RawMessage `json:"-"`
 }
 

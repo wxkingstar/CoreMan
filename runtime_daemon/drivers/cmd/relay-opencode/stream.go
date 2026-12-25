@@ -210,6 +210,7 @@ func stripANSI(s string) string {
 //	text                  → content delta (local image links become images)
 //	tool_use              → one tool_calls delta plus its arguments and result as thinking
 //	step_finish           → usage; reason "stop" ends the turn
+//	coreman.steered       → x_runtime.steered frame (serve.go)
 //	error                 → visible failure
 //
 // A model call failure that opencode only logs (it then neither prints an
@@ -371,6 +372,7 @@ probe:
 	}
 
 	emittedAnyContent := false
+	gap := false // the next text answers a message added after the last one
 	startedTools := map[string]bool{}
 	handle := func(raw string) {
 		ev, ok := parseLine(raw, envVars)
@@ -393,6 +395,10 @@ probe:
 			if ev.Part == nil || ev.Part.Text == "" {
 				return
 			}
+			if gap && emittedAnyContent {
+				textDelta("\n\n")
+			}
+			gap = false
 			emittedAnyContent = true
 			texts, found := images.split(ev.Part.Text)
 			for i, text := range texts {
@@ -424,6 +430,11 @@ probe:
 			}
 			thinkingDelta("\n\n工具结果 · " + part.Tool + "\n" + result + "\n")
 			sessionStore.LogToolUse(sessionID, part.Tool, id, args)
+		case steeredEvent:
+			gap = true
+			frame, _ := json.Marshal(map[string]any{"x_runtime": map[string]string{"steered": ev.SteerID}, "choices": []any{}})
+			fmt.Fprintf(w, "data: %s\n\n", frame)
+			flusher.Flush()
 		case "error":
 			textDelta("\n\n[opencode error] " + t.errMsg)
 			emittedAnyContent = true
@@ -656,7 +667,7 @@ func emitFailure(w http.ResponseWriter, f http.Flusher, id string, created int64
 // group, then keep reading for up to 8s so finished steps still get metered and
 // the session binding is kept, before killing whatever is left.
 func abortAndHarvest(run *launched, model string, t *turn) {
-	proc.InterruptGroup(run.cmd)
+	run.interrupt()
 	deadline := time.NewTimer(8 * time.Second)
 	defer deadline.Stop()
 	for {

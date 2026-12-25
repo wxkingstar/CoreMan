@@ -228,6 +228,10 @@ type opencodeInput struct {
 	// Variant is the reasoning effort carried in the model argument (2.x);
 	// withoutVariant drops it when the model has no such variant.
 	Variant string
+	// SessionID is the client session whose turn this is, and Uploads where
+	// its attachments are written: messages may be added while it runs (2.x,
+	// see serve.go).
+	SessionID, Uploads string
 }
 
 // buildInput converts the request into an `opencode run` invocation. With a
@@ -237,7 +241,7 @@ type opencodeInput struct {
 // server (--standalone) and auto-approves what the permission policy does not
 // deny (--auto); its failures arrive as events, so no logs are read.
 func buildInput(req *openai.ChatCompletionRequest, model, session, uploadDir, systemFile string) opencodeInput {
-	out := opencodeInput{}
+	out := opencodeInput{SessionID: req.SessionID, Uploads: uploadDir}
 	modern := v2()
 	if modern {
 		out.Args = []string{"run", "--standalone", "--format", "json", "--auto"}
@@ -454,6 +458,11 @@ func (t *tailBuffer) add(line string) {
 	}
 }
 
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.add(strings.TrimSuffix(string(p), "\n"))
+	return len(p), nil
+}
+
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -483,6 +492,7 @@ func parseStreamError(line string) string {
 // launched is one running `opencode run`.
 type launched struct {
 	cmd        *exec.Cmd
+	interrupt  func() // asks the run to stop; does not block
 	lines      <-chan string
 	apiErrors  <-chan string
 	waitErr    func() error
@@ -491,13 +501,45 @@ type launched struct {
 
 // launchOpencode starts `opencode run`. lines carries stdout JSON events and
 // closes after the process is reaped; apiErrors carries model call failures
-// read from opencode's log on stderr.
-func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]string) (*launched, error) {
-	cmd := exec.Command("opencode", input.Args...)
-	proc.SetNewProcessGroup(cmd)
-	cmd.Env = cleanEnv(envExtra)
+// read from opencode's log on stderr. On 2.x the turn of a session runs on a
+// server of its own that also takes messages for it, see serve.go.
+func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]string) (run *launched, err error) {
+	env := cleanEnv(envExtra)
 	for key, value := range input.Env {
-		cmd.Env = append(cmd.Env, key+"="+value)
+		env = append(env, key+"="+value)
+	}
+	args := input.Args
+	var srv *server
+	if v2() && input.SessionID != "" {
+		if srv, err = startServer(input.SessionID, input.Uploads, workingDir, env); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err != nil {
+				srv.end()
+				srv.close()
+			}
+		}()
+		env = append(env, "OPENCODE_PASSWORD="+srv.password)
+		args = append([]string(nil), args...)
+		for i, arg := range args {
+			if arg == "--standalone" {
+				args = append(args[:i], append([]string{"--server", srv.url}, args[i+1:]...)...)
+				break
+			}
+		}
+	}
+	cmd := exec.Command("opencode", args...)
+	proc.SetNewProcessGroup(cmd)
+	cmd.Env = env
+	interrupt := func() { proc.InterruptGroup(cmd) }
+	if srv != nil {
+		interrupt = func() {
+			go func() {
+				srv.end()
+				proc.InterruptGroup(cmd)
+			}()
+		}
 	}
 	setDir(cmd, workingDir)
 	cmd.Stdin = strings.NewReader(input.Stdin)
@@ -510,7 +552,7 @@ func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]
 	if err != nil {
 		return nil, fmt.Errorf("failed to create stderr pipe: %v", err)
 	}
-	if err := proc.Start(cmd); err != nil {
+	if err := proc.StartWith(cmd, interrupt); err != nil {
 		return nil, fmt.Errorf("failed to start opencode: %v", err)
 	}
 
@@ -551,7 +593,11 @@ func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]
 		s := bufio.NewScanner(stdoutPipe)
 		s.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 		for s.Scan() {
-			lines <- s.Text()
+			if srv != nil {
+				srv.forward(s.Text(), lines)
+			} else {
+				lines <- s.Text()
+			}
 		}
 		if err := s.Err(); err != nil {
 			log.Printf("WARNING: opencode stdout scan aborted: %v (remaining output lost)", err)
@@ -561,12 +607,17 @@ func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]
 		if err != nil {
 			log.Printf("opencode command error: %v", err)
 		}
+		if srv != nil {
+			srv.end()
+			srv.close()
+		}
 		waitErrVal = err
 		close(waitDone)
 	}()
 
 	return &launched{
 		cmd:       cmd,
+		interrupt: interrupt,
 		lines:     lines,
 		apiErrors: apiErrors,
 		waitErr: func() error {
