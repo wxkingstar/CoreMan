@@ -7,21 +7,20 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants import sealed
+from coreman.core.assistants import own_turn, sealed
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import busy_choice
 from coreman.core.chat.steering import is_plain as is_plain
 from coreman.core.db.models import Bot, InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
-from coreman.runtime.worker import assistant_board, assistant_shift, assistant_stop
 from coreman.runtime.worker.chat.inbound import joined_text, strip_mention
 from coreman.runtime.worker.chat.models import Intake
 from coreman.runtime.worker.context import TaskContext
@@ -41,6 +40,8 @@ _NOTE = (
 class Entry:
     text: str
     at: datetime
+    # 中途插进来的那条自己带的图片、文件（见 `steering`）：这一轮断了重做时要再下载一次。
+    media: list[dict[str, Any]] = field(default_factory=list)
 
 
 def mergeable_text(task: Task, bot_name: str) -> str | None:
@@ -83,16 +84,7 @@ async def gather(
             text = mergeable_text(task, intake.bot.name)
             if (
                 text is None
-                # 个人助理的停用、上下班、看板与不开缺口的命令、现在处理与开通的按钮，不能并进
-                # 给模型的这一轮：留给它自己那一轮去截下或附上说明。
-                or (
-                    is_assistant(intake.bot)
-                    and (
-                        text in assistant_stop.COMMANDS
-                        or text in assistant_shift.RESERVED
-                        or assistant_board.keeps_own_turn(text)
-                    )
-                )
+                or (is_assistant(intake.bot) and own_turn.keeps_own_turn(text))
                 or not is_plain(task)
                 or task.payload.get(CONTINUE_KEY)
                 or task.payload.get("platform_user_id") != sender
@@ -114,7 +106,10 @@ async def gather(
     ):
         head.payload = {**head.payload, MERGED: merged, "busy_wait": busy_wait}
     entries = [Entry(intake.text, intake.inbound.received_at)]
-    entries += [Entry(str(m["text"]), datetime.fromisoformat(str(m["at"]))) for m in merged]
+    entries += [
+        Entry(str(m["text"]), datetime.fromisoformat(str(m["at"])), list(m.get("media") or []))
+        for m in merged
+    ]
     return head, entries
 
 
@@ -134,6 +129,7 @@ def apply(
     text = f"{lines}\n\n{_NOTE}"
     return replace(intake, text=text), [
         *[p for p in parts if p.get("type") != "text"],
+        *[p for e in entries for p in e.media],
         {"type": "text", "text": text},
     ]
 
@@ -148,6 +144,7 @@ async def hold_if_stale(
         or p.get("stale_confirmed")
         or p.get("busy_wait")
         or p.get("stopped_previous")
+        or p.get("stopped_to_adjust")
         # 换运行时期间排的队：等得久是平台的原因，已经告诉过会自动处理。
         or p.get("queued_migrating")
     ):

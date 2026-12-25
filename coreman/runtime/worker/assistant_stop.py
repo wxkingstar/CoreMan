@@ -16,7 +16,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants import deprovisioning
+from coreman.core.assistants import deprovisioning, own_turn
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat.identity import resolve_speaker
@@ -25,7 +25,7 @@ from coreman.core.db.models import Bot, InboundEvent
 from coreman.core.prompting import Speaker
 from coreman.runtime.worker.context import TaskContext
 
-COMMANDS = frozenset({"停用助理", "/停用助理"})
+COMMANDS = own_turn.STOP
 EVENT_KEY = "assistant_stop"
 TTL_SECONDS = 600
 

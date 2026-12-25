@@ -76,6 +76,7 @@ TOASTS: dict[str, dict[str, str]] = {
     },
     "busy_wait": {"type": "success", "content": "好的，排在后面"},
     "busy_stop": {"type": "info", "content": "正在停下上一条…"},
+    "busy_adjust": {"type": "info", "content": "正在停下…"},
     "busy_progress": {"type": "info", "content": "正在查看进度…"},
     "busy_cancel": {"type": "info", "content": "正在放弃这条…"},
     "busy_resume": {"type": "success", "content": "好的，继续处理"},

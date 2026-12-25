@@ -17,6 +17,9 @@ import (
 // Tests run against 1.x unless they ask for 2.x: the recorded frames and fake
 // CLIs of the older tests are 1.x.
 func TestMain(m *testing.M) {
+	if fakeOpencodeMain() {
+		return
+	}
 	detectGeneration = func() int { return 1 }
 	os.Exit(m.Run())
 }
@@ -206,7 +209,8 @@ func TestV2ObservedModelReadsSessionMessages(t *testing.T) {
 
 func TestV2GoneSessionRebuildsBeforeRunning(t *testing.T) {
 	useGeneration(t, 2)
-	dir := fakeOpencode(t, `echo "$@" >> "$(dirname "$0")/calls.txt"
+	dir := fakeOpencode(t, `[ "$1" = serve ] && FAKE_OPENCODE_DIR="$(dirname "$0")" exec "`+os.Args[0]+`" "$@"
+echo "$@" >> "$(dirname "$0")/calls.txt"
 /bin/cat >/dev/null
 echo '{"type":"step_start","sessionID":"ses_new","part":{"type":"step-start"}}'
 echo '{"type":"text","sessionID":"ses_new","part":{"type":"text","text":"fresh"}}'

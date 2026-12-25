@@ -67,6 +67,7 @@ Outcome = Literal[
     "not_asked",
     "busy_wait",
     "busy_stop",
+    "busy_adjust",
     "busy_progress",
     "busy_cancel",
     "busy_resume",
@@ -133,6 +134,7 @@ _BUSY_KEYS = frozenset(
         busy_choice.CANCEL,
         busy_choice.RESUME,
         busy_choice.DROP,
+        busy_choice.ADJUST,
         busy_choice.BG_WAIT,
         busy_choice.BG_STOP,
     }

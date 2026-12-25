@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import io
 import json
+import sys
 import tarfile
 import tempfile
 import threading
@@ -316,6 +317,28 @@ async def test_turn_streams_and_releases_done_only_after_the_upload(tmp_path, mo
     assert not any((turns.turns_dir).iterdir())
     assert not list(turns.daemon.socket_dir.glob("a*"))
     assert turns.active == set() and turns.daemon.task_info == {}
+
+
+async def test_the_driver_is_reachable_for_follow_ups_only_while_the_turn_runs(
+    tmp_path, monkeypatch
+):
+    turns = make(tmp_path, Platform())
+    fake_sandbox(turns, monkeypatch, hang=True)
+    turn = asyncio.create_task(turns.run("call-1", "claude", request(tmp_path), Frames()))
+    async with asyncio.timeout(5):
+        while not turns.sockets:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+    address = turns.sockets["claude", "s1"]
+    (run_dir,) = turns.daemon.socket_dir.glob("a*")
+    if sys.platform == "linux":
+        # 沙箱里的进程把路径换掉，连的还是原来那个驱动。
+        (run_dir / "d.sock").rename(run_dir / "old.sock")
+        (run_dir / "d.sock").symlink_to("/dev/null")
+    _reader, writer = await asyncio.open_unix_connection(address)
+    writer.close()
+    turn.cancel()
+    await asyncio.gather(turn, *turns.background, return_exceptions=True)
+    assert turns.sockets == {}
 
 
 async def test_restore_puts_the_transcript_back_before_the_driver_runs(tmp_path, monkeypatch):

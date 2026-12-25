@@ -80,6 +80,16 @@ func parseParts(content json.RawMessage) []contentPart {
 	return parts
 }
 
+// Has reports whether a message's content carries attachments.
+func Has(content json.RawMessage) bool {
+	for _, p := range parseParts(content) {
+		if p.Type == "image_url" || p.Type == "file_url" {
+			return true
+		}
+	}
+	return false
+}
+
 // Image is one image_url part carried as a base64 `data:` URI.
 type Image struct {
 	MediaType string // e.g. "image/png"

@@ -181,9 +181,8 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 		out.Args = append(out.Args, "--ignore-user-config", "--ignore-rules",
 			"-c", `web_search="disabled"`, "-c", "features.hooks=false",
 			"-c", "features.plugins=false", "-c", "features.apps=false")
+		out.App = newAppTurn(req, model, threadID, mounts, nil, nil)
 	} else {
-		// A managed assistant stays on exec: app-server has no
-		// --ignore-user-config / --ignore-rules.
 		skills, literals := projectMCP(req.WorkingDir, req.EnvVars)
 		out.Args = append(out.Args, projectMCPArgs(skills)...)
 		out.Env = literals

@@ -451,11 +451,14 @@ class RelayClient:
         if not parser.done:
             raise RelayError("live_attach_eof")
 
-    async def steer(self, session_id: str, steer_id: str, text: str) -> bool:
+    async def steer(
+        self, session_id: str, steer_id: str, content: str | list[dict[str, Any]]
+    ) -> bool:
         """`POST /steer`：把一句话送进会话正在跑的那一轮；返回 CLI 收下没有。
 
         收下不等于模型读到：读到时那一轮的流里会来一个 `SteeredEvent`。没有正在跑的一轮（404）、
-        或这一轮此刻不收（409）返回 False。同一个 `steer_id` 重发不会插两次。
+        或这一轮此刻不收（409）返回 False。同一个 `steer_id` 重发不会插两次。带图片、文件时
+        `content` 是 content parts，节点要声明 `turn_steer_media_v1`。
 
         Raises:
             RelayError: 其余 HTTP 错误或连接失败
@@ -463,7 +466,11 @@ class RelayClient:
         try:
             r = await self._http.post(
                 "/steer",
-                json={"session_id": session_id, "steer_id": steer_id, "text": text},
+                json={
+                    "session_id": session_id,
+                    "steer_id": steer_id,
+                    ("text" if isinstance(content, str) else "content"): content,
+                },
                 timeout=httpx.Timeout(30.0),
                 extensions={SLOTLESS_EXTENSION: True},
             )

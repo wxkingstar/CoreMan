@@ -220,9 +220,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "done_suffix": "\n\n✅ 回复已生成",
         "background_started_suffix": "\n\n⏳ 已在后台开始 {n} 项，完成后会逐条回复在这条消息下",
         "steered_line": "💬 已看到你的补充：{text}",
-        "steer_waiting": (
-            "收到。我正在跑一条命令，跑完就看你这句。要我马上停下，回复「停」（群聊里请 @ 我）。"
-        ),
+        "steered_image": "[图片]",
+        "steer_waiting_title": "收到你的补充",
+        "steer_waiting": "我正在跑一条命令，跑完就看。不想等的话，可以现在就停下，照你说的接着改。",
+        "steer_read_title": "已看到你的补充",
+        "steer_read_desc": "正在照着调整。",
         "live_joined_line": "🔁 接着后台进行中的会话处理，后台还有 {n} 项在跑",
         "live_merged_note": "\n\n（后台任务 {which} 在这一轮里完成，结果可能已并入这条回复）",
         "live_running_suffix": (
@@ -404,6 +406,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "quiet_late_title": "这一轮已经结束了",
         "quiet_late_desc": "不用再选了。",
         "busy_opt_stop": "停下，先做这条",
+        "busy_opt_adjust": "现在就停下改",
+        "busy_adjust_title": "好的，正在停下",
+        "busy_adjust_desc": "停下后照你补充的接着改。",
+        "progress_asked_tail": "还在做，做完会直接回复你。",
         "busy_opt_wait": "等它做完，再做这条",
         "busy_opt_progress": "看看进度",
         "busy_opt_cancel": "放弃执行这条",
@@ -806,10 +812,13 @@ MESSAGES: dict[str, dict[str, str]] = {
             "\n\n⏳ バックグラウンドで {n} 件を開始しました。完了ごとにこのメッセージへ返信します"
         ),
         "steered_line": "💬 追加の内容を確認しました：{text}",
+        "steered_image": "[画像]",
+        "steer_waiting_title": "追加の内容を受け取りました",
         "steer_waiting": (
-            "了解です。いまコマンドを実行中なので、終わり次第この内容を確認します。"
-            "すぐ止めたいときは「停止」と返信してください（グループでは @ を付けてください）。"
+            "コマンドを実行中です。終わり次第確認します。待てない場合は、今すぐ止めて内容に沿って直します。"
         ),
+        "steer_read_title": "追加の内容を確認しました",
+        "steer_read_desc": "内容に合わせて調整しています。",
         "live_joined_line": (
             "🔁 進行中のバックグラウンド会話の続きで処理します（残り {n} 件実行中）"
         ),
@@ -1071,6 +1080,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "quiet_late_title": "この処理はすでに終わっています",
         "quiet_late_desc": "選び直す必要はありません。",
         "busy_opt_stop": "止めてこちらを先に",
+        "busy_opt_adjust": "今すぐ止めて直す",
+        "busy_adjust_title": "止めています",
+        "busy_adjust_desc": "止まり次第、追加の内容に沿って続けます。",
+        "progress_asked_tail": "まだ作業中です。終わり次第お返事します。",
         "busy_opt_wait": "終わってからこちらを",
         "busy_opt_progress": "進捗を見る",
         "busy_opt_cancel": "こちらは取りやめる",

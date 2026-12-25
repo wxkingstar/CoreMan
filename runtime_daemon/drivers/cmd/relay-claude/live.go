@@ -103,7 +103,7 @@ func dropLive(s *liveSession) {
 // chat request.
 type liveStart struct {
 	owner    string
-	deadline int64
+	deadline int64 // 0: no background phase
 	private  bool
 }
 
