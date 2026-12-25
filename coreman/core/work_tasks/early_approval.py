@@ -4,6 +4,7 @@
 发布。读不到的、平台不能替他合并的照常发卡。卡还没发，没有人在卡上看过，所以比卡发出之后的批准多
 核对几样：
 
+- 他是仓库登记的放行人；没登记的仓库一律发卡（问谁由员工填，不能凭一次批准当成放行）；
 - 是他本人点的：AI 员工常用真人的 GitHub 令牌评审，批准那一刻正有以他的身份在跑的一轮的不算；
 - 批准之后，他没有再在 PR 上说过话，也没有别人的话还没人看过：平台不判断说的是不是「先别合」，请他
   看着卡再点一次；
@@ -27,6 +28,7 @@ from coreman.core.logging import get_logger
 from coreman.core.work_tasks import (
     delivery,
     execute,
+    gate,
     github_hooks,
     merge_ready,
     merge_review,
@@ -211,7 +213,7 @@ async def _approver(
         if (
             user is None
             or review.at is None
-            or not ship.permitted(top, ask, user.id)
+            or not gate.may_approve(ask, user.id)
             or await ship.unready(session, top, user.id, {"merge": {**card, "head": head}})
             or not await ship.able(session, ask, "merge", user)
             or await pr_talk.acting(session, top, user.id, review.at)

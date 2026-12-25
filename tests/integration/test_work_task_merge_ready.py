@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import Task, WorkTask
+from coreman.core.db.models import RepoGate, Task, WorkTask
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     agent_tools,
@@ -562,7 +562,9 @@ def _review(
 
 
 async def _bob_on_github(s) -> None:
+    """他是这个仓库登记的放行人。"""
     s.bob.github_login = "bob-gh"
+    s.db.add(RepoGate(repo="acme/shop", kind="internal", approvers=[s.bob.id]))
     # 问的是技术负责人，他也是这件事的代表人。
     s.row.owners = {**(s.row.owners or {}), "tech": {"id": str(s.bob.id), "name": "bob"}}
     await s.db.commit()
@@ -629,11 +631,12 @@ async def test_an_earlier_approval_is_known_from_events_without_a_token(db_sessi
     assert out["skipped"] == "approved", out
 
 
-@pytest.mark.parametrize("why", ["acting", "untimed", "robot", "cannot_merge"])
+@pytest.mark.parametrize("why", ["acting", "untimed", "robot", "cannot_merge", "unregistered"])
 async def test_an_approval_that_may_not_be_his_or_cannot_be_used_gets_a_card(
     db_session, monkeypatch, why
 ):
-    """批准那一刻有员工正以他的身份在跑（多半是评审员用他的令牌点的），或没法核对的：请他自己点。"""
+    """批准那一刻有员工正以他的身份在跑（多半是评审员用他的令牌点的），或没法核对的：请他自己点。
+    仓库没登记放行人的，谁批准的都不算。"""
     s = await _lead(db_session, monkeypatch)
     hub = _hub(monkeypatch)
     await _bob_on_github(s)
@@ -646,6 +649,9 @@ async def test_an_approval_that_may_not_be_his_or_cannot_be_used_gets_a_card(
         await s.db.commit()
     elif why == "untimed":
         hub.reviews[0].pop("submitted_at")
+    elif why == "unregistered":
+        await s.db.delete(await s.db.get(RepoGate, "acme/shop"))
+        await s.db.commit()
     elif why == "cannot_merge":
 
         async def no(*_: Any) -> bool:
