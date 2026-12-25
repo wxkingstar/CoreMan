@@ -312,6 +312,19 @@ def test_dev_mode_section_only_when_enabled_and_before_custom_prompt() -> None:
     assert "Never push to or rebase the default branch" in out
 
 
+def test_read_only_checkout_replaces_development_and_rule_documents() -> None:
+    out = build_system_prompt(
+        segments=SEG,
+        backend="claude",
+        verbosity_level=4,
+        bot_prompt="你是开发",
+        tag=TAG,
+        read_only_checkout=True,
+    )
+    assert out.index("# Read-only Code") < out.index("# Scratch Files") < out.index("你是开发")
+    assert "# Development Mode" not in out and "# Rule Documents" not in out
+
+
 def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
     for backend in ("claude", "codex", "opencode", "antigravity"):
         for dev_mode, file_storage in product((False, True), repeat=2):
