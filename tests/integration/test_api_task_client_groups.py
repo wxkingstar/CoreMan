@@ -479,3 +479,21 @@ async def test_silent_only_route_removed_before_run_is_refused_quietly(db_engine
     assert not fake.requests
     assert await db_session.scalar(select(OutboxItem)) is None
     assert (await service.view(db_session, row))["status"] == "failed"
+
+
+@pytest.mark.parametrize("silent_only", [False, True])
+async def test_silent_read_only_has_no_chat_delivery(db_engine, db_session, silent_only):
+    _, _, client = await (_silent_only if silent_only else _setup)(db_session)
+    row, created = await _create(db_session, client, silent=True, read_only=True, new_session=True)
+    assert created and row.silent and row.allowed_writes == []
+    task = await _claim(db_session)
+    assert task.payload[service.READ_ONLY_KEY] and task.session_key == f"api:{row.id}"
+    fake = await _run(db_engine, task)
+    assert "静默只读" in turn_block(fake.requests[0])
+    stream = await db_session.scalar(select(TaskStream).where(TaskStream.task_id == task.id))
+    assert stream.reply_context.get("_silent") is True
+    assert await db_session.scalar(select(OutboxItem)) is None
+    view = await service.view(db_session, row)
+    assert view["status"] == "succeeded" and "你好，世界" in view["reply"]
+    if silent_only:
+        assert view["conversation"] == {"target": "none", "new_session": True}

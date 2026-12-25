@@ -446,6 +446,7 @@ async def start_turn(
                 "bot_key": bot.bot_key,
                 "platform_user_id": pid,
                 **extra,
+                **({READ_ONLY_KEY: True} if row.silent and row.allowed_writes == [] else {}),
             },
         ),
     )
@@ -462,6 +463,7 @@ async def start_turn(
 CLIENT_SCOPE = "tasks"
 # 静默执行的业务系统任务（含续接轮）在 chat 任务载荷里的标记：这一轮不往飞书发任何东西。
 SILENT_KEY = "api_silent"
+READ_ONLY_KEY = "api_read_only"
 # 静默执行的一轮想向员工提问、发表单（会进入 waiting_user）：按失败结束，用这个错误码。
 SILENT_ASK_CODE = "user_input_required"
 SILENT_ASK_MESSAGE = "静默执行时不能向员工提问或请员工填写，AI 员工需要的信息不够"
@@ -540,7 +542,7 @@ def check_silent(client: ApiClient, silent: bool, allowed: list[str] | None) -> 
     （发私聊、写操作发确认卡），不按项拆成部分静默；None 表示没要求静默或全部登记过。"""
     if not silent:
         return None
-    if not allowed:
+    if allowed is None:
         raise TokenError(422, "silent 为 true 时必须带 allowed_writes，列出这次允许执行的写操作")
     registered = set(client.silent_writes or [])
     missing = [ref for ref in allowed if ref not in registered]
@@ -614,6 +616,7 @@ async def create_for_client(
     images: list[uuid.UUID] | None = None,
     chat_id: str | None = None,
     silent: bool = False,
+    read_only: bool = False,
     allowed_writes: list[str] | None = None,
     reply_to_message_id: str | None = None,
     new_session: bool | None = None,
@@ -630,7 +633,11 @@ async def create_for_client(
     requested_model = normalize_model(model)
     from coreman.core.api_tasks import groups
 
-    allowed = normalize_writes(allowed_writes)
+    # Only a signed scalar may opt into deny-all. A wire-level [] does not
+    # participate in the signature, and normalize_writes must still reject it.
+    if read_only and (not silent or allowed_writes is not None):
+        raise TokenError(422, "read_only 必须与 silent=true 一起使用，且不能指定 allowed_writes")
+    allowed = [] if read_only else normalize_writes(allowed_writes)
     target_bot = await bot_by_key(session, bot_key)
     routes = await groups.routes_for(session, client.app_key, target_bot.id)
     # 只配了「仅静默」承接时，带 user 的请求照旧是代员工发起；配了群就不能再指定员工。

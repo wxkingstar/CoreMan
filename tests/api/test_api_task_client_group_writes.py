@@ -243,3 +243,26 @@ async def test_silent_only_delivery_writes_back_as_the_service_account(
     assert call is not None and call.user_id == svc.id
     writes = (await service.view(db_session, row))["writes"]
     assert writes[0]["status"] == "succeeded" and writes[0]["silent"] is True
+
+
+@pytest.mark.parametrize("silent_only", [False, True])
+async def test_read_only_group_has_no_writes_or_confirmations(
+    silent_only: bool,
+    client,
+    app,
+    db_session,
+    fake,  # noqa: F811
+) -> None:
+    _, svc, _, _, task, row = await group_turn(db_session, app)
+    row.silent, row.allowed_writes, row.new_session = True, [], True
+    task.session_key = service.client_session_key(row.id)
+    if silent_only:
+        route = await db_session.scalar(select(ApiClientGroupRoute))
+        route.chat_id = None
+        row.chat_id = task.session_key
+    task.payload = {**task.payload, service.SILENT_KEY: True, service.READ_ONLY_KEY: True}
+    await db_session.commit()
+    (out,) = await stage(client, app, task, svc, draft("SKU-1"))
+    assert out["error"] == "write_not_allowed_by_caller"
+    assert posts(fake) == [] and not await release(app, task)
+    assert await db_session.scalar(select(OutboxItem)) is None
