@@ -164,6 +164,23 @@ def tool_definitions(*, proxied: bool, own_agent: bool = False) -> list[dict[str
     return tools
 
 
+def definitions(
+    models: dict[str, type[BaseModel]],
+    descriptions: dict[str, str],
+    annotations: dict[str, dict[str, bool]],
+) -> list[dict[str, Any]]:
+    """同一个 MCP 端点上、目录以外的工具（见 `work_tasks.member_tools`）。"""
+    return [
+        {
+            "name": name,
+            "description": descriptions[name],
+            "inputSchema": _slim(model.model_json_schema()),
+            "annotations": annotations[name],
+        }
+        for name, model in models.items()
+    ]
+
+
 def _slim(value: Any) -> Any:
     """Drop titles and the `anyOf: [X, null]` wrapping optional fields; the server validates."""
     if isinstance(value, list):

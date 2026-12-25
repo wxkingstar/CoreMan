@@ -48,12 +48,14 @@ from coreman.core.systems_catalog import (
     member_writes,
     policy,
     service,
+    skills,
     spill,
     tools,
     uploads,
     work_writes,
 )
 from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import member_tools
 
 router = APIRouter(tags=["systems-catalog"])
 admin_router = APIRouter(
@@ -457,10 +459,17 @@ async def public_mcp(request: Request, session: AsyncSession = Depends(get_sessi
         params,
         "coreman-systems",
         extensions={mcp_rpc.TASKS_EXTENSION: {}},
-        instructions=tools.INSTRUCTIONS,
+        instructions=tools.INSTRUCTIONS
+        + ("" if member is None else "\n" + member_tools.INSTRUCTIONS),
+        skills=True,
     )
     if hello is not None:
         return hello
+    if method in skills.METHODS:
+        found = skills.handle(method, params, available=member is not None)
+        if found is None:
+            return mcp_rpc.error(rid, -32602, "Invalid params")
+        return mcp_rpc.response({"jsonrpc": "2.0", "id": rid, "result": found})
     tasks_call = method in TASK_METHODS and mcp_rpc.modern()
     if method not in ("ping", "tools/list", "tools/call") and not tasks_call:
         return mcp_rpc.error(rid, -32601, "Method not found")
@@ -481,6 +490,23 @@ async def public_mcp(request: Request, session: AsyncSession = Depends(get_sessi
             return mcp_rpc.error(rid, -32602, "Invalid params")
     if member is not None and method == "tools/call" and not _member_limit.allow(member.id):
         return mcp_rpc.error(rid, -32000, "调用过于频繁，请稍后再试")
+    if (
+        member is not None
+        and grant is not None
+        and method == "tools/call"
+        and params["name"] in member_tools.MODELS
+    ):
+        outcome = await member_tools.dispatch(
+            session,
+            member,
+            params["name"],
+            params.get("arguments", {}),
+            base_url=request.app.state.settings.public_base_url,
+            client=grant.client_id,
+            ip=client_ip(request),
+        )
+        await (session.rollback() if "error" in outcome else session.commit())
+        return mcp_rpc.response({"jsonrpc": "2.0", "id": rid, "result": _tool_result(outcome)})
     ctx: context.Context | None = None
     unavailable: str | None = None
     if member is not None and grant is not None:
@@ -516,7 +542,12 @@ async def public_mcp(request: Request, session: AsyncSession = Depends(get_sessi
     result: dict[str, Any]
     if method == "tools/list":
         proxied = ctx.own_agent and any(s.token_delivery == "proxy" for s in ctx.systems)
-        result = {"tools": tools.tool_definitions(proxied=proxied, own_agent=ctx.own_agent)}
+        listed = tools.tool_definitions(proxied=proxied, own_agent=ctx.own_agent)
+        if member is not None:
+            listed += tools.definitions(
+                member_tools.MODELS, member_tools.DESCRIPTIONS, member_tools.ANNOTATIONS
+            )
+        result = {"tools": listed}
     else:
         name, arguments = params["name"], params.get("arguments", {})
         if unavailable is not None and name in ("systems_call", "systems_call_result"):
