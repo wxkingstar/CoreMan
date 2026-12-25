@@ -193,7 +193,7 @@ async def test_asking_for_approval_last_hands_back_what_is_already_done(db_sessi
         )
         for title in ("查退货率", "改测试库状态")
     ]
-    await _use(db_session, root, lead, turn, "wait_for", {})
+    await _use(db_session, root, lead, turn, "wait_for", {"wake_on": "all"})
     await _idle(db_session, root)
     await _finish(db_session, done, "退货率 3%")
     assert await _queued(db_session, root) == []

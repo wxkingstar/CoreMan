@@ -165,12 +165,21 @@ ENTITY_SELECTS = {
     # 任务会话的一轮断了：取它、取后面排着的和等着重来的，看并改载荷里的说明；交付前看断掉的
     # 一轮还排着没有（个人助理不接任务，载荷不封存）
     "coreman/core/work_tasks/turns.py": 4,
+    # 新来的说明并进任务会话里排着的一轮：读并改载荷里的说明（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/folding.py": 1,
+    # 一轮收尾时排在它后面的那一轮：把先前定下来的写进说明（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/people.py": 1,
     # 自动切换记录页的排队中切换：取还没结束的 relay_switch 作业读载荷里的 auto；只列普通
     # 员工（Bot.kind == standard），个人助理的载荷不在其中
     "coreman/api/routers/auto_switch.py": 1,
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {
+    # 巡检的新问法：取子任务正在跑的那一轮的计划与活动；个人助理不接任务，没有封存的行
+    "coreman/core/work_tasks/judging.py": 2,
+    # 没人管的事：进展卡上画着哪些要人处理的，和那一轮出不出声；
+    # 都是任务平台写的明文键，不属于个人助理
+    "coreman/core/work_tasks/nobody.py": 2,
     # 本人点击的文件确认卡，只用明文记账键 _feishu_message_id 匹配送达记录。
     "coreman/runtime/worker/browser_file_cards.py": 1,
     # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录
@@ -207,6 +216,12 @@ COLUMN_REFERENCES = {
     # 载荷里这个键是明文，个人助理的筛不到，照旧等到原定时间；work_redo 只有任务会话的一轮才有
     "coreman/core/bus/tasks.py": 5,
     "coreman/core/work_tasks/turns.py": 1,  # 明文键 work_original：只有任务会话的一轮才有
+    "coreman/core/work_tasks/folding.py": 1,  # 明文键 work_task_id：只有任务会话的一轮才有
+    # 明文键 work_triggered_by / work_trigger / work_redo：只有任务会话的一轮才有
+    "coreman/core/work_tasks/people.py": 4,
+    # 过期没点的卡：任务会话里发的（个人助理不接任务，不封存），按 user_id / undelivered 取；
+    # 已发出的卡只取明文键 _feishu_message_id
+    "coreman/core/work_tasks/expiry.py": 3,
     "coreman/core/chat/busy_choice.py": 1,  # 明文键 platform_user_id
     "coreman/core/chat/quiet_notice.py": 1,  # 明文键 platform_user_id
     # 后台阶段的观察任务、排队消息：明文键 run_id / background_hold；个人助理不进后台阶段

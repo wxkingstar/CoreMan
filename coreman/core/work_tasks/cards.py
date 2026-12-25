@@ -536,6 +536,17 @@ def _money(merge: dict[str, Any]) -> list[str]:
     return []
 
 
+def notices(merge: dict[str, Any]) -> list[str]:
+    """合并卡上专门写给放行人看的，一样一行；在 GitHub 上看不到，或要他单独留意。"""
+    return [
+        *_changed(merge),
+        *_tables(merge),
+        *_money(merge),
+        *([_waived(merge["waived"])] if merge.get("waived") else []),
+        *([_disputed(merge["disputed"])] if merge.get("disputed") else []),
+    ]
+
+
 def _held(cards: list[dict[str, Any]]) -> list[str]:
     """这张卡上先只合并、不发布的（见 `ship.hold_back`）。"""
     lines = []
@@ -602,14 +613,7 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
         elements.append(
             {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
         )
-    elements += [
-        {"tag": "markdown", "content": line}
-        for line in (*_changed(merge), *_tables(merge), *_money(merge))
-    ]
-    if merge.get("waived"):
-        elements.append({"tag": "markdown", "content": _waived(merge["waived"])})
-    if merge.get("disputed"):
-        elements.append({"tag": "markdown", "content": _disputed(merge["disputed"])})
+    elements += [{"tag": "markdown", "content": line} for line in notices(merge)]
     return elements + _then_release(merge)
 
 
@@ -671,13 +675,9 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
             lines.append("<font color='grey'>已经合并，只差发布</font>")
         if card.get("report_note"):
             lines.append(f"<font color='grey'>{card['report_note']}</font>")
-        if card.get("waived"):
-            lines.append(_waived(card["waived"]))
-        if card.get("disputed"):
-            lines.append(_disputed(card["disputed"]))
         if card.get("into"):
             lines.append(_not_main(card["into"]))
-        lines += [*_changed(card), *_tables(card), *_money(card)]
+        lines += notices(card)
         if plan := (card.get("release") or {}).get("plan"):
             lines.append(plan_text(plan, besides=True, shown=PLAN_LINES // plans))
         lines += _heads_up(card.get("release") or {}, len(cards))

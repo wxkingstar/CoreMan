@@ -199,6 +199,7 @@ async def test_agreeing_hands_the_work_to_the_employee_as_the_person(db_session)
     assert PLAN["action"] in note and PLAN["rollback"] in note
     assert await approval.note(db_session, child, alice.id) is None
 
+    turn.status = "succeeded"  # 上级派它的那一轮早结束了
     # 做完：结果和证据写回他点过的那张卡，上级接着做。
     child.status, child.waiting_on = "in_progress", None
     await _use(

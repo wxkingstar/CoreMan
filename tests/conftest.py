@@ -32,6 +32,7 @@ BUSINESS_TABLES = [
     "workspace_copies",
     "workspace_usage",
     "work_task_feishu_grants",
+    "work_task_signals",
     "repo_gates",
     "github_webhook_events",
     "knowledge_chats",

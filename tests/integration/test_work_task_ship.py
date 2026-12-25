@@ -14,7 +14,7 @@ from coreman.core.db.models import BusinessSystem, Task, WorkTask, WorkTaskEvent
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.systems_catalog.service import Issuance
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import agent_tools, cards, merge_review, service, ship
+from coreman.core.work_tasks import agent_tools, cards, merge_review, service, ship, waits
 from coreman.core.work_tasks.service import WorkTaskError
 from tests.integration.test_work_task_delivery import PR, PREVIEW, REPORT, REVIEW
 from tests.integration.test_work_task_group_create import BASE
@@ -179,6 +179,8 @@ async def test_platform_merges_as_the_person_who_clicked(
     resumed = await _resumed(db_session, row)
     assert resumed is not None and resumed.payload["work_trigger"] == "resume"
     assert "提交 ccccccc" in resumed.payload["work_note"]
+    # 要等测试环境的，登记 events，不要隔一会儿来看。
+    assert waits.AFTER_MERGE in resumed.payload["work_note"]
     # 做完了不会再做一遍。
     assert await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE) == 0
     assert len(gateway.calls) == 1
@@ -215,6 +217,7 @@ async def test_merge_failure_is_handed_back_not_retried(
     assert row.delivery["stage"] == "merge_approved"
     resumed = await _resumed(db_session, row)
     assert resumed is not None and "有冲突" in resumed.payload["work_note"]
+    assert waits.AFTER_MERGE not in resumed.payload["work_note"]
     event = await db_session.scalar(
         select(WorkTaskEvent)
         .where(WorkTaskEvent.work_task_id == question.id, WorkTaskEvent.kind == "ship")

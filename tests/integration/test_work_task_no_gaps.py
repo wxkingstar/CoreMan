@@ -571,10 +571,10 @@ async def test_a_node_upgrade_brings_the_broken_note_along(db_session, monkeypat
     await s.db.commit()
     assert await wakeups.tick(s.db, utcnow() + 2 * MINUTE) == 1
     await s.db.commit()
-    # 他在等回话：那句不并进平台叫起来的、不出声的这一轮，排在它前面重来。
-    again, woke = await _turns(s.db, s.row)
+    # 他在等回话：那句不并进平台叫起来的、不出声的一轮，照原样重来；平台的话并进它。
+    (again,) = await _turns(s.db, s.row)
     assert SAID in again.payload["work_note"] and again.payload["work_trigger"] == "comment"
-    assert woke.payload["work_trigger"] == "runtime"
+    assert not again.payload["work_silent"]
 
 
 async def test_a_child_result_that_cannot_be_handed_back_keeps_the_broken_turn(
@@ -805,18 +805,22 @@ async def test_a_child_done_while_the_lead_is_stopped_is_handed_back(
     else:
         turn = await _redone(s, timedelta(hours=4))
     told = await _opens(s, turn)
-    assert f"{a.code} 已经有结果" in told and f"{b.code} 已经有结果" not in told
-    await _ends(s, turn, "接着等。")
-    if wake_on == "all":
+    if wake_on == "any":
+        # 接着做的这一轮就带着它的结果，不另排一轮。
+        assert told.count(REPORT) == 1 and f"{b.code} 已经有结果" not in told
+        await _ends(s, turn, "接着等。")
+    else:
+        assert f"{a.code} 已经有结果" in told and f"{b.code} 已经有结果" not in told
+        await _ends(s, turn, "接着等。")
         # 说好都有结果再叫：接着等 B，到时两件一起交。
         assert await _turns(s.db, s.row) == []
         assert set(s.row.waiting_on["codes"]) == {a.code, b.code}
         await _child_done(s, b)
-    (back,) = await _turns(s.db, s.row)
-    assert back.payload["work_trigger"] == "resume" and REPORT in back.payload["work_note"]
-    told = await _opens(s, back)
-    assert "已经有结果，平台" not in told
-    await _ends(s, back, "接着等。")
+        (back,) = await _turns(s.db, s.row)
+        assert back.payload["work_trigger"] == "resume" and REPORT in back.payload["work_note"]
+        told = await _opens(s, back)
+        assert "已经有结果，平台" not in told
+        await _ends(s, back, "接着等。")
     # 只交一次。
     assert all(REPORT not in t.payload["work_note"] for t in await _turns(s.db, s.row))
     if wake_on == "any":
@@ -825,17 +829,17 @@ async def test_a_child_done_while_the_lead_is_stopped_is_handed_back(
 
 @pytest.mark.parametrize("tool", ["wait_for", "wait_for_ci"])
 async def test_waiting_again_keeps_the_result_that_came_meanwhile(db_session, monkeypatch, tool):
-    """重来的那一轮又登记了等待：停着时先有结果的那件也算，这一轮结束就交回。"""
+    """接着做的那一轮又登记了等待：这一轮跑着时先有结果的那件也算，这一轮结束就交回。"""
     s = await _lead_on_a_live_node(db_session, monkeypatch)
     a, _ = await _child(s, "A"), await _child(s, "B")
     await _call(s, "wait_for", wake_on="any")
     await _finish_runs(s.db, s.row)
     assert await _click(s.db, s.lead, s.cipher, s.row, "alice", "pause") == "work_task_paused"
-    a.report = REPORT
-    await _child_done(s, a)
     assert await _click(s.db, s.lead, s.cipher, s.row, "alice", "resume") == "work_task_resumed"
     (turn,) = await _turns(s.db, s.row)
     await _opens(s, turn)
+    a.report = REPORT
+    await _child_done(s, a)
     args = {"wake_on": "any"} if tool == "wait_for" else {"pr_url": PR}
     assert (await _call(s, tool, **args))["ok"]
     await _ends(s, turn, "接着等。")
@@ -1123,6 +1127,7 @@ async def test_a_comment_and_an_account_switch_do_not_deadlock(db_engine, db_ses
             return done
 
     assert await asyncio.wait_for(asyncio.gather(switch(), comment()), 20) == [1, True]
-    # 换账号先把那一轮提前到现在：他后补的排在它后面，两句都在，顺序不乱。
-    earlier, later = await _turns(s.db, s.row)
-    assert SAID in earlier.payload["work_note"] and "再改个标题" in later.payload["work_note"]
+    # 换账号先把那一轮提前到现在：他后补的并进它，两句都在，顺序不乱。
+    (both,) = await _turns(s.db, s.row)
+    note = both.payload["work_note"]
+    assert note.index(SAID) < note.index("再改个标题")

@@ -62,7 +62,7 @@ log = get_logger(__name__)
 
 
 class _Busy(Exception):
-    """上级 AI 这一轮还没停，说了它也听不到：等它停下来再说。"""
+    """上级 AI 这一轮还没停，说了它也听不到；或停着等人点卡、等额度：等能叫它的时候再说。"""
 
 
 def mark(
@@ -336,17 +336,19 @@ async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> bool:
 
     它暂停着、自己的卡让它叫不起来（见 waits.closed_to_others）、或交不回去时不叫醒，只记进它的
     经过，下一轮看得到。"""
-    from coreman.core.work_tasks import execute, progress, waits
+    from coreman.core.work_tasks import execute, progress, results, waits
 
     parent = await session.get(WorkTask, row.parent_id, with_for_update=True)
     root = await session.get(WorkTask, row.root_id) if row.root_id else parent
     if parent is None or parent.assignee_bot_id is None or parent.status not in WORK_TASK_OPEN:
         return False
     paused = progress.is_paused(parent) or (root is not None and progress.is_paused(root))
-    if (
-        not paused
-        and not execute.busy_lead(parent)
-        and (parent.status == "in_progress" or (parent.waiting_on or {}).get("kind") == "queue")
+    if not paused and (
+        results.on_hold(parent)
+        or (
+            not execute.busy_lead(parent)
+            and (parent.status == "in_progress" or (parent.waiting_on or {}).get("kind") == "queue")
+        )
     ):
         raise _Busy
     bot = await session.get(Bot, parent.assignee_bot_id)

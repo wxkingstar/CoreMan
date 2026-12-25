@@ -49,7 +49,7 @@ from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call, bounded
 from coreman.core.feishu_personal.tools import TOOLS
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import delivery, waits
+from coreman.core.work_tasks import delivery, later, progress, waits
 from coreman.core.work_tasks.service import add_event, clip, name_of
 
 CARD_EVENT = "work_feishu_grant"
@@ -223,8 +223,10 @@ async def _chat_for(cipher: Cipher, root: WorkTask, bot: Bot) -> str:
 def park(row: WorkTask, grant: WorkTaskFeishuGrant, user: User) -> str:
     """这件事停下等他点卡、或等他完成飞书授权：不算有结果，上级照旧等。"""
     text = clip(f"等{name_of(user)}同意以他的身份操作飞书文档", 60)
-    row.waiting_on = waits.aside(
-        waits.current(row),
+    held = waits.card(row)
+    # 等着的 CI、约好的时间、没答的卡不丢：他答复了只去掉这一样（见 waits）。
+    row.waiting_on = waits.keep(
+        row,
         {
             "kind": WAITING_KIND,
             "grant_id": str(grant.id),
@@ -232,7 +234,7 @@ def park(row: WorkTask, grant: WorkTaskFeishuGrant, user: User) -> str:
             "human_text": text,
         },
     )
-    row.status, row.ask, row.closed_at = "waiting", None, None
+    row.status, row.ask, row.closed_at = "waiting", row.ask if held else None, None
     return text
 
 
@@ -404,6 +406,10 @@ async def wake(
 
     row = await session.get(WorkTask, grant.work_task_id, with_for_update=True)
     if row is None:
+        return False
+    if progress.is_paused(row):
+        # 暂停着：结果先记下，点了继续那一轮一起交。
+        later.keep(row, f"{TRIGGER}:{grant.id}", note)
         return False
     waiting = row.waiting_on or {}
     if (

@@ -42,7 +42,6 @@ from coreman.core.db.models import (
     Bot,
     BotAllowedUser,
     GroupObserveDecision,
-    Task,
     User,
     WorkTask,
     WorkTaskEvent,
@@ -240,6 +239,8 @@ LEAD_POLICY = (
     "6. 问合并：验收过后让开发员工把 PR 从草稿转为正式（这时 GitHub 跑一次全量 CI），"
     "检查过了再用 ask_human 问技术负责人，带上 pr_url、preview_url（直达这次功能的预览，"
     "或 test 环境的分支部署）、report_url 和 report_commit（照填报告对应的那个提交）。"
+    "检查没过、有冲突或还在跑时平台先不发卡：没过的已叫员工去修，变绿后平台自动发卡，"
+    "不用再问，结束这一轮。"
     "这时已经验过的几个 PR（几个仓库的，或同一个仓库的几个修复）用一张卡问完，不要一个 PR 一张："
     "其余的写在 more 里，按上线的先后排（被依赖的在前，例如先接口后页面）。"
     "一处改动跨了几个仓库的，等各仓库都到了这一步再一起问；互不相干的几个修复不用互相等，"
@@ -370,11 +371,13 @@ LEAD_POLICY = (
     "request_feishu_access 请人同意），你不要自己申请：你停下等人点卡期间，"
     "别的子任务的结果交不回来。\n"
     "- 能并行的一起派，有先后的分批派：派完调用 wait_for 结束这一轮，结果回来再派下一批。"
-    "派出几件互不依赖的事时，wait_for 用 wake_on=any：有一件有结果就先安排它的后续，不用等齐。\n"
+    "有一件有结果平台就叫你：能推的先推；要齐了再汇总，wait_for 才写 wake_on=all。\n"
     "- 有一件事在等人（答复、真机验证、开权限）时，不依赖它的步骤照常派出去、照常推进："
     "wait_for 等它的同时把别的做了，不要让整件事停着。\n"
     "- 要到某个时间再接着做的（额度几点恢复、说好几点再叫某位员工），wait_for 时写 wake_at；"
-    "只在回复里说「几点再叫」不会有人叫你。\n"
+    "只在回复里说「几点再叫」不会有人叫你。"
+    "等的是别的 PR 合并、别的任务有结果、某个环境发布的，写 events，发生了平台叫你，"
+    "不要估个时间自己回来看。\n"
     "- 结果回来时对照验收标准看证据（产出链接、检查结果、员工的原话）；不达标的写清差在哪，"
     "再派一件子任务，不要自己补。\n"
     "- 卡住了要想办法往前推：AI 员工停了就 restart_task 叫它接着做，心跳断了、"
@@ -1139,6 +1142,14 @@ async def record(
         if adopted is not None:
             codes.append(adopted.code)
     elif plan.action == "stop":
+        if live:
+            # 和一轮收尾、点卡同一个顺序：先锁回合，再由下往上锁任务。
+            from coreman.core.work_tasks import handover
+            from coreman.core.work_tasks import stop as turns_stop
+
+            await turns_stop.lock_turns(session, plan.task_code)
+            if plan.mode != "pause":
+                await handover.lock_below(session, plan.task_code)
         target = await session.scalar(
             select(WorkTask)
             .where(WorkTask.code == plan.task_code, WorkTask.chat_id == chat_id)
@@ -1147,9 +1158,6 @@ async def record(
         if target is not None:
             codes.append(target.code)
             if live:
-                from coreman.core.work_tasks import turns
-
-                lost, paused = turns.parked(target), is_paused(target)
                 line = await stop(
                     session,
                     target,
@@ -1158,9 +1166,6 @@ async def record(
                     reason=plan.reason,
                     base_url=base_url,
                 )
-                if is_paused(target) and not paused:
-                    # 停下的几轮没做完，说明留到继续推进那一轮。
-                    await turns.keep_open(session, target, lost)
     elif plan.action == "status" and live:
         line = await board.text(session, chat_id, base_url, recheck=True)
     elif plan.action == "clarify" and live:
@@ -1399,10 +1404,11 @@ async def stop(
 
     只有能管这件事的人（`can_manage`）说了才算。暂停和进展卡上的「暂停」一样：停掉员工正在跑的
     那一轮，任务停在「已暂停」，巡检、子任务交回、催问都不再叫醒它。终止：取消这件事和它下面还开着
-    的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。
+    的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。停下的几轮没做完的留着，继续
+    推进、重开的那一轮带上。调用方先锁回合、再由下往上锁任务（见 stop、handover.lock_below）。
     """
-    from coreman.core.chat import background_runs
-    from coreman.core.work_tasks import cascade, control, progress, ship
+    from coreman.core.work_tasks import cascade, control, progress, ship, turns
+    from coreman.core.work_tasks import stop as turns_stop
     from coreman.core.work_tasks.service import add_event
     from coreman.core.work_tasks.service import now as task_now
 
@@ -1445,21 +1451,10 @@ async def stop(
                 .execution_options(populate_existing=True)
             )
         )
+    if mode == "pause":
+        await turns.keep_open(session, row, turns.parked(row))
     for each in rows:
-        if each.assignee_bot_id is None:
-            continue
-        live = await session.scalars(
-            select(Task.id).where(
-                Task.bot_id == each.assignee_bot_id,
-                Task.session_key == work_session_key(each.code),
-                Task.status.in_(bus.OPEN),
-            )
-        )
-        for turn_id in live:
-            await bus.request_cancel(session, turn_id, f"{name_of(user)}在群里叫停了这件事")
-        await background_runs.close_for_session(
-            session, each.assignee_bot_id, work_session_key(each.code), "user"
-        )
+        await turns_stop.stop_turns(session, each, f"{who}在群里叫停了这件事")
     if mode == "pause":
         # 和卡片上点「暂停」不一样：这里会把等他批准、验收的卡作废，要说出来。
         void = "没答的那张卡作废了，继续后还要问的会重新发" if row.ask else ""
@@ -1540,13 +1535,18 @@ async def hand_off(
     # 这一轮以说话的人的身份做（回合里按 requester_pid 认人）：任务也记在他名下，不记发起人，
     # 不然补充的人和发起人不是同一个时，确认卡这类「只认这一轮是谁」的核对都对不上。
     speaker = await resolve_speaker(session, platform="feishu", platform_user_id=requester_pid)
-    from coreman.core.work_tasks import github_hooks, turns
+    from coreman.core.work_tasks import flow, github_hooks, turns
 
     plain = discussion is None and not readonly
+    stored, by, said = "", dict[str, Any](), list[dict[str, Any]]()
     if plain:
         # 汇总讨论、只读排查的那种不接着推进这件事，不带。
         kept = await github_hooks.with_missed(session, row, kept)
-    left = await turns.left_over(
+        as_id = uuid.UUID(act_as[0]) if act_as is not None else speaker.user_id
+        if (actor := await session.get(User, as_id) if as_id else None) is not None:
+            # 它忙着、停着时存下的子任务结果和他说的话，和这一轮一起交（同 execute.start）。
+            stored, by, said = await flow.with_stored(session, row, actor, words=True)
+    left, lost = await turns.left_over(
         session,
         row,
         platform_user_id=requester_pid,
@@ -1554,14 +1554,22 @@ async def hand_off(
         plain=plain,
         spoken=True,
     )
-    note, told = turns.with_left_over(note + kept, left, others=kept)
+    others = turns.join(kept, stored)
+    note, told = turns.with_left_over(turns.join(note + kept, stored), left, others=others)
+    act: dict[str, Any] = {}
+    if by.get("children"):
+        act["children"] = by["children"]
+    if act_as is not None and discussion is None:
+        act |= {"act_as": act_as[0], "act_as_name": act_as[1]}
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
-    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等人处理的，这一轮没有另作
-    # 安排就接着等（见 waits）。
+    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等别的事、等人处理的，这一轮
+    # 没有另作安排就接着等（见 waits）。
     if holds(row):
         wait_on_ask(row)
-    elif not (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"):
+    elif waits.only_events(row) or not (
+        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"
+    ):
         waits.queue(row, bot.name)
     if row.claimed_at is None:
         row.claimed_at = row.updated_at
@@ -1578,6 +1586,7 @@ async def hand_off(
                 "work_task_id": row.id,
                 "work_note": note,
                 **told,
+                **turns.said_with({turns.SAID_KEY: [*lost, *turns.news(kept), *said]}),
                 "work_trigger": "dispatch",
                 "bot_key": bot.bot_key,
                 "platform_user_id": requester_pid,
@@ -1589,11 +1598,7 @@ async def hand_off(
                     if discussion is not None
                     else {}
                 ),
-                **(
-                    {"work_triggered_by": {"act_as": act_as[0], "act_as_name": act_as[1]}}
-                    if act_as is not None and discussion is None
-                    else {}
-                ),
+                **({"work_triggered_by": act} if act else {}),
                 **({"work_readonly": True} if readonly and act_as is not None else {}),
             },
         ),

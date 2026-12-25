@@ -367,7 +367,10 @@ async def test_files_watchers_and_github_news_go_along(dev: Dev):  # noqa: F811
     # 关注的人接着收得到：两批都算他关注的。
     for row in (old, dev.row):
         assert (await view.detail(dev.db, row, carol))["watching"]
-    assert dev.row.delivery["github_wake"] == wake and "github_wake" not in old.delivery
+    # 还没说的 GitHub 动静和新一批的第一轮一起交。
+    (turn,) = await _turns(dev.db, dev.row)
+    assert turn.payload["work_note"].count("web#3 的检查没过") == 1
+    assert "github_wake" not in dev.row.delivery and "github_wake" not in old.delivery
 
 
 async def test_the_third_batch_reads_like_the_second(dev: Dev):  # noqa: F811
@@ -558,6 +561,7 @@ async def test_an_unclicked_feishu_card_is_asked_again(dev: Dev):  # noqa: F811
     )
     dev.db.add(grant)
     await dev.db.flush()
+    await _finish_runs(dev.db, child)
     feishu_access.park(child, grant, dev.bob)
     await _live(dev, PR)
     old = await _by_batch(dev)

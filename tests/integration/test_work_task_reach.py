@@ -30,6 +30,7 @@ from coreman.runtime.worker.chat import work
 from tests.integration.test_feishu_transport import FakeAPI, seed
 from tests.integration.test_work_task_cards import BASE, _click, _person
 from tests.integration.test_work_task_group_manage import _group
+from tests.integration.test_work_task_patrol import _finish_runs
 from tests.integration.test_work_task_waiting_digest import TEN, _ask
 from tests.integration.test_work_task_waiting_digest import _click as _park
 from tests.integration.worker_helpers import build_ctx, seed_bot
@@ -298,6 +299,7 @@ async def test_the_ai_that_asked_is_woken_with_the_reason(
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     carol = await _person(db_session, "carol")
     question = await _ask(db_session, row, lead, turn, carol)
+    await _finish_runs(db_session, row)
     # 这件事不在群里：问题私聊发给他。
     row.chat_id = None
     row.status, row.waiting_on = "waiting", {"kind": "task", "codes": [question.code]}
@@ -383,6 +385,7 @@ async def _unseen(db_session, monkeypatch, *questions: str):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     carol = await _person(db_session, "carol")
     asked = [await _ask(db_session, row, lead, turn, carol, q) for q in questions]
+    await _finish_runs(db_session, row)
     row.chat_id, row.ask = None, None
     row.status, row.waiting_on = "waiting", {"kind": "task", "codes": [q.code for q in asked]}
     for one in asked:

@@ -180,6 +180,7 @@ async def test_asking_a_person_sends_a_card_and_the_answer_resumes_the_task(db_s
     )
     assert card.target == {"user_id": "ou_a"} and "管理层" in str(card.payload["card"])
 
+    turn.status = "succeeded"  # 那一轮结束了，之后他才答
     # 在卡片或网页上答（「其他」写自己的话）：问题完成，上级任务接着做，答复原文带回去。
     before = child.status
     await execute.answer(
@@ -229,6 +230,7 @@ async def test_an_answer_on_behalf_names_who_actually_answered(db_session):
         login_name="boss", display_name="boss", email="boss@example.test", role="platform_admin"
     )
     db_session.add(boss)
+    turn.status = "succeeded"  # 那一轮结束了，之后他才答
     await db_session.commit()
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
     before = child.status

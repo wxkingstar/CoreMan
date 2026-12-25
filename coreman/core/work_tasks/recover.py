@@ -17,7 +17,16 @@ from coreman.core.chat.background_runs import OWNER_KINDS
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
 from coreman.core.db.models import Task, WorkTask, WorkTaskEvent, WorkTaskRun
 from coreman.core.systems_catalog import work_writes
-from coreman.core.work_tasks import execute, flow, progress, service, turns, waits, wakeups
+from coreman.core.work_tasks import (
+    execute,
+    flow,
+    progress,
+    results,
+    service,
+    turns,
+    waits,
+    wakeups,
+)
 from coreman.core.work_tasks.feishu_access import WAITING_KIND
 from coreman.core.work_tasks.service import add_event
 
@@ -97,9 +106,14 @@ async def lost(
     if paused:
         await turns.keep(session, row, turn)
         return
+    if stopped:
+        results.put_back(row, turn)
     if not stopped and await spare(
         session, row, turn, error_code=error_code, body="", now=now, ran=run, base_url=base_url
     ):
+        if not turns.taken(turn) or await flow.all_in(session, row):
+            # 刚放回任务上的（见 `spare`）留给下一轮，不当场又开一轮。
+            await flow.hand_over(session, row, base_url=base_url)
         return
     kind = (row.waiting_on or {}).get("kind") if row.status == "waiting" else None
     # 续接的一轮还没开就断了：任务停在等他点卡、存凭证，可他已经办完了，要接着重来。
@@ -155,6 +169,8 @@ async def lost(
         actor_id=None,
         base_url=base_url,
     )
+    # 它断着时有了结果的子任务，停下等人的也接得了。
+    await flow.hand_over(session, row, base_url=base_url, stopped=stopped)
 
 
 async def spare(
@@ -172,7 +188,8 @@ async def spare(
     只管把这一轮的说明交出去。返回 False 表示不是这种情况，由调用方决定这件任务怎么办。
 
     后面排着的能合就并进去，合不了的照原样再排一次；这一轮自己登记的等待（它已经安排完了）
-    不重来。不是能重来的原因（被停掉、员工自己报错）也不重来。
+    不重来。不是能重来的原因（被停掉、员工自己报错）也不重来，次数用完了的也是：它带着的动静、
+    结果、别人的话放回任务上，下一轮再带。
     """
     kind = (row.waiting_on or {}).get("kind") if row.status == "waiting" else None
     held = service.holds(row) or kind in ("task", "ci", service.APPROVAL, WAITING_KIND)
@@ -181,10 +198,12 @@ async def spare(
         and await turns.has_open(session, row, turn)
     ):
         return False
-    if error_code not in (*wakeups.RETRYABLE, RATE_LIMITED_CODE):
-        return held
     if held and await _arranged(session, row, ran):
         return True
+    if error_code not in (*wakeups.RETRYABLE, RATE_LIMITED_CODE):
+        if held and results.carries(turn):
+            results.put_back(row, turn, own=True)
+        return held
     if await turns.merge(session, row, turn, postponed=error_code == RATE_LIMITED_CODE):
         add_event(
             session,
@@ -197,6 +216,8 @@ async def spare(
             chat_task_id=turn.id,
         )
     elif not await wakeups.redo(session, row, turn, error_code=error_code, body=body, now=now):
+        if results.carries(turn):
+            results.put_back(row, turn, own=True)
         add_event(
             session,
             row,
