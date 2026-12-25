@@ -781,7 +781,11 @@ async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch
     async def merged(*_: Any) -> ship_steps.Done:
         return ship_steps.Done("合并了")
 
+    async def look(*_: Any) -> ship_steps.Done:
+        return ship_steps.Done()
+
     monkeypatch.setattr(ship, "_mcp_merge", merged)
+    monkeypatch.setattr(ship_steps, "look", look)
     waiting = question.waiting_on
     job = SimpleNamespace(
         factory=factory,

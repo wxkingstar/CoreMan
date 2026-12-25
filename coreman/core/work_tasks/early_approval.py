@@ -108,6 +108,11 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review
             )
             for row in rows
         ]
+    return await _received(session, repo, number)
+
+
+async def _received(session: AsyncSession, repo: str, number: int) -> list[Review]:
+    """GitHub 通知过平台的评审。"""
     events = await session.scalars(
         select(GithubWebhookEvent)
         .where(
@@ -147,24 +152,28 @@ def _objects(latest: dict[str, Review]) -> str:
 
 
 async def taken_back(
-    session: AsyncSession, card: dict[str, Any], user_id: uuid.UUID, at: datetime, channel: str
+    session: AsyncSession, card: dict[str, Any], user_id: uuid.UUID, at: datetime
 ) -> str:
     """平台动手合并之前：他同意（`at`）之后有人要求修改，或他收回了批准，返回写给人看的一句。
-    读不到的不算。`channel`：他从哪里同意的。"""
+    读不到 GitHub 的，看它通知过的。"""
     parsed = github_hooks.parse_pr(str(card.get("pr_url") or ""))
     user = await session.get(User, user_id)
     if parsed is None or user is None:
         return ""
     reviews = await _reviews(session, *parsed)
+    if reviews is None:
+        reviews = await _received(session, *parsed)
     # 只在 GitHub 上批准过这个提交的（`exact`）：不管什么时候说的，有人还在要求修改就停。
-    return _back(reviews or [], user, None if card.get("exact") else at, channel)
+    return _back(reviews, user, None if card.get("exact") else at, card)
 
 
-def _back(reviews: list[Review], user: User, at: datetime | None, channel: str) -> str:
-    """`at`：只看这之后要求修改的；不填看所有还没了结的。"""
+def _back(reviews: list[Review], user: User, at: datetime | None, agreed: dict[str, Any]) -> str:
+    """`at`：只看这之后要求修改的；不填看所有还没了结的。`agreed`：他同意时的那张卡，是用正式批准
+    同意的（`exact`、`reviewed`）才看他收回了没有；评论 `/merge` 的没有批准可收回。"""
     latest = _latest(reviews)
     mine = latest.get((user.github_login or "").lower())
-    if channel == "github" and mine is not None and mine.state != "approved":
+    formal = agreed.get("exact") or agreed.get("reviewed")
+    if formal and mine is not None and mine.state != "approved":
         return f"{name_of(user)}在 GitHub 上收回了批准"
     who = _objects({k: r for k, r in latest.items() if at is None or r.at is None or r.at > at})
     return f"{who} 在 GitHub 上要求修改" if who else ""
@@ -227,12 +236,14 @@ async def _spoke_since(
     reviews: list[Review],
     login: str,
     at: datetime,
+    *,
+    read: bool = True,
 ) -> bool:
     """同意（`at`）之后有没有人在 PR 上说过话：留了言，写了评审意见，批准时还写了话。读不到的当
     说过；机器人、不是成员的人说的，和只说了同意的（见 `github_hooks.just_yes`）不算。
 
     `login`：同意的人。他的账号说的都算；别人的账号，那一刻正有以他的身份在跑的一轮的，是 AI 员工
-    代发的，不算。"""
+    代发的，不算。`read`：再读一次 GitHub，不填只看它通知过的。"""
 
     async def counts(name: str, kind: Any, association: Any, body: Any, when: datetime) -> bool:
         if github_hooks.just_yes(body):
@@ -262,14 +273,14 @@ async def _spoke_since(
         p = event.payload or {}
         when, name = parse_time(p.get("at")) or event.received_at, str(p.get("user") or "")
         body = str(p.get("body") or "")
+        if when <= at:
+            continue  # 同意之前说的，通知到得晚
         if event.event == "pull_request_review":
-            if when <= at:
-                continue  # 就是他批准的那一次，事件到得晚
             body = _wrote(str(p.get("state") or ""), body)
         if await counts(name, p.get("user_type"), p.get("association"), body, when):
             return True
     cfg = github_hooks.config()
-    if not cfg.token:
+    if not cfg.token or not read:
         return False
     # 事件可能没送到，再读一次。
     since = at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -294,20 +305,32 @@ async def _spoke_since(
 async def doubted(
     session: AsyncSession,
     root: WorkTask,
-    card: dict[str, Any],
+    agreed: dict[str, Any],
     user: User,
     at: datetime,
-    channel: str,
+    *,
+    read: bool = True,
 ) -> bool:
     """他同意（`at`）之后，有人在这个 PR 上说过话、要求修改，或他收回了批准：平台不判断说的是不是
-    「先别合」，不沿用那次同意，请他看着卡再点一次。读不到的也是。"""
-    parsed = github_hooks.parse_pr(str(card.get("pr_url") or ""))
+    「先别合」，不沿用那次同意，请他看着卡再点一次。读不到的也是。`agreed`：他同意时的那张卡；
+    `read`：读 GitHub，不填只看它通知过的（一轮开始这类不能等的地方）。"""
+    parsed = github_hooks.parse_pr(str(agreed.get("pr_url") or ""))
     if parsed is None:
         return True
-    reviews = await _reviews(session, *parsed)
-    if reviews is None or _back(reviews, user, at, channel):
+    reviews = await (_reviews if read else _received)(session, *parsed)
+    if reviews is None or _back(reviews, user, at, agreed):
         return True
-    return await _spoke_since(session, root, *parsed, reviews, user.github_login or "", at)
+    login = user.github_login or ""
+    return await _spoke_since(session, root, *parsed, reviews, login, at, read=read)
+
+
+async def must_click(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -> str:
+    """这个 PR 为什么只能在卡上点同意；可以不点的返回空。"""
+    if why := merge_review.must_click(card):
+        return why
+    if await money_before(session, root, str(card.get("pr_url") or "")):
+        return "之前为这个 PR 发的卡上写着涉及钱、价格"
+    return ""
 
 
 async def money_before(session: AsyncSession, root: WorkTask, url: str) -> bool:

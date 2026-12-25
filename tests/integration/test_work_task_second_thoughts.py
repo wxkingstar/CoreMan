@@ -10,9 +10,17 @@ from sqlalchemy import select
 
 from coreman.core.db.models import Bot, OutboxItem, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import merge_review, repo_card, service, ship
+from coreman.core.work_tasks import early_approval, merge_review, repo_card, service, ship
 from coreman.core.work_tasks.service import WorkTaskError
-from tests.integration.test_work_task_carry import MERGE_CARD, NEXT, SAND, _again, _case
+from tests.integration.test_work_task_carry import (
+    MERGE_CARD,
+    NEXT,
+    SAND,
+    SAND_CARD,
+    _again,
+    _case,
+    _push,
+)
 from tests.integration.test_work_task_github_hooks import HEAD, PR, _event, _turns
 from tests.integration.test_work_task_merge_ready import (
     MERGE_URL,
@@ -239,10 +247,8 @@ async def test_changes_asked_for_after_the_yes_stop_the_merge(
     case, s, hub = await _waits_with_an_earlier_yes(db_session, monkeypatch)
     at: datetime = utcnow() + timedelta(minutes=-30 if before else 1)
     hub.reviews = [_review(login, state, at=at)] if login else []
-    from coreman.core.work_tasks import early_approval
-
-    card = {"pr_url": MERGE_URL}
-    back = await early_approval.taken_back(s.db, card, case.bob.id, utcnow(), channel)
+    card = {"pr_url": MERGE_URL, "reviewed": channel == "github"}
+    back = await early_approval.taken_back(s.db, card, case.bob.id, utcnow())
     assert bool(back) is stops, back
 
 
@@ -262,7 +268,9 @@ async def test_the_reminder_goes_to_everyone_who_can_click(db_session, monkeypat
 
     assert await told() == 1 and await told() == 1
     alice = s.alice
-    s.bob.github_login, alice.github_login = None, "bob-gh"
+    s.bob.github_login = None
+    await s.db.flush()
+    alice.github_login = "bob-gh"
     s.row.owners = {**s.row.owners, "tech": {"id": str(alice.id), "name": "alice"}}
     await s.db.commit()
     assert await told() == 1  # 不在名单里，点不了
@@ -301,16 +309,154 @@ async def test_platform_merge_checks_with_where_the_yes_came_from(db_session, mo
     """平台动手合并时带着他什么时候、从哪里同意的去看。"""
     seen: list[Any] = []
 
-    async def back(_: Any, card: Any, user_id: Any, at: datetime, channel: str) -> str:
-        seen.append((at, channel))
+    async def back(_: Any, card: Any, user_id: Any, at: datetime) -> str:
+        seen.append(at)
         return "carol 在 GitHub 上要求修改"
-
-    from coreman.core.work_tasks import early_approval
 
     monkeypatch.setattr(early_approval, "taken_back", back)
     case = await _case(db_session, monkeypatch, [SAND])
     question = await case.approve(MERGE_CARD, "merge_ok")
     await case.tick()
-    assert seen and seen[0][1] == "web" and "要求修改" in question.summary
+    assert seen and "要求修改" in question.summary
     assert not case.github.pr.get("merged") and ship.ON_CARD
     await _finish_runs(case.db, case.row)
+
+
+async def _speaks(
+    s, how: str, body: str = NO, login: str = "bob-gh", url: str = MERGE_URL, ago: int = 0
+) -> None:
+    """GitHub 通知平台：他在 PR 上留言（comment），或交了一次评审。"""
+    said = _said(body, login, "MEMBER")
+    said |= dict.fromkeys(("created_at", "submitted_at"), (utcnow() - ago * MINUTE).isoformat())
+    pr, repo = {"number": 7, "html_url": url}, "/".join(url.split("/")[3:5])
+    more: dict[str, Any] = {"action": "submitted", "review": {**said, "state": how}}
+    event = "pull_request_review"
+    if how == "comment":
+        event = "issue_comment"
+        more = {"action": "created", "comment": said}
+        more["issue"] = {**pr, "pull_request": {"html_url": url}}
+    await _event(s.db, event, {**more, "pull_request": pr, "repository": {"full_name": repo}})
+
+
+@pytest.mark.parametrize("state", ["CHANGES_REQUESTED", "DISMISSED"])
+async def test_a_merge_comment_is_not_taken_back_by_an_older_review(db_session, monkeypatch, state):
+    """他以前要求过修改（或那次评审作废了），改好后评论 /merge：没有收回，照常合并。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review(state=state, at=utcnow() - 60 * MINUTE)]
+    assert (await _ask(s)).get("code")
+    await _speaks(s, "comment", "/merge", url=PR)
+    await tick(s, hub)
+    (card,) = await _questions(s)
+    doing = card.waiting_on
+    assert doing["kind"] == "ship"
+    agreed, step = datetime.fromisoformat(doing["agreed"]["at"]), doing["steps"][0]["card"]
+    assert not await early_approval.taken_back(s.db, step, s.bob.id, agreed)
+    hub.reviews.append(_review(state="CHANGES_REQUESTED", at=utcnow() + MINUTE))
+    assert await early_approval.taken_back(s.db, step, s.bob.id, agreed)
+
+
+@pytest.mark.parametrize("who", ["bob-gh", "someone"])
+async def test_a_late_approval_looks_at_what_came_after_it(db_session, monkeypatch, who):
+    """/merge 当时没处理成，过了几分钟才处理；这中间有人说「先别合」：不算数，请他点卡。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    assert (await _ask(s)).get("code")
+    (card,) = await _questions(s)
+    card.ask = {**card.ask, "created_at": (utcnow() - 30 * MINUTE).isoformat()}
+    await s.db.commit()
+    await _speaks(s, "comment", "/merge", url=PR, ago=6)
+    await _speaks(s, "comment", NO, who, url=PR, ago=4)
+    await tick(s, hub)
+    (card,) = await _questions(s)
+    assert card.ask is not None and card.status != "done"
+
+
+async def test_an_objection_already_reported_stops_the_merge_when_github_is_down(
+    db_session, monkeypatch
+):
+    """动手合并前读不到 GitHub：看它通知过平台的，有人要求修改的照样停下。"""
+    case, s, hub = await _waits_with_an_earlier_yes(db_session, monkeypatch)
+    agreed = utcnow() - MINUTE
+    hub.down = True
+    card = {"pr_url": MERGE_URL}
+    assert not await early_approval.taken_back(s.db, card, case.bob.id, agreed)
+    await _speaks(s, "changes_requested", "")
+    assert await early_approval.taken_back(s.db, card, case.bob.id, agreed)
+
+
+async def test_words_before_the_click_that_arrive_late_do_not_count(db_session, monkeypatch):
+    """他先留言再点卡，GitHub 的通知在点卡之后才到：不算之后又说过话。"""
+    case, s, hub = await _waits_with_an_earlier_yes(db_session, monkeypatch)
+    hub.checks[NEXT] = [check("unit", "success", 5)]
+    await _speaks(s, "comment", "看过了，我去点同意", ago=5)
+    out, _ = await _again(case, MERGE_CARD)
+    assert out["skipped"] == "approved", out
+
+
+async def test_money_said_once_also_stops_a_token(db_session, monkeypatch):
+    """第一张卡写了涉及钱、重问时改口的，命令行和令牌也不能同意。"""
+    s = await _lead(db_session, monkeypatch)
+    _hub(monkeypatch)
+    await _bob_on_github(s)
+    await _ask(s, touches_money=True, money_note="改了报价")
+    await _ask(s)
+    card = (await _questions(s))[-1]
+    assert not card.ask["merge"].get("money")
+    with pytest.raises(WorkTaskError, match="涉及钱"):
+        await service.answer(
+            s.db, card, s.bob, ask_id=card.ask["id"], option="merge_ok", channel="api"
+        )
+
+
+@pytest.mark.parametrize("how", ["", "comment", "changes_requested"])
+async def test_a_release_is_not_carried_after_someone_spoke_on_the_pr(db_session, monkeypatch, how):
+    """合并并上线没发成；之后他在 PR 上说先别上线：重新问发布，发卡请他点，不沿用。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.pushes = [_push()]
+    case.bob.github_login = "bob-gh"
+    await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    case.github.fail(42, "Wait for rollout", "health check failed")
+    await case.tick(10)
+    if how:
+        await _speaks(case, how, "先别上线")
+    out, _ = await _again(case, SAND_CARD)
+    assert (out.get("skipped") == "approved") is not bool(how), out
+
+
+@pytest.mark.parametrize("spoke", [True, False])
+async def test_an_employee_is_not_told_he_agreed_after_he_changed_his_mind(
+    db_session, monkeypatch, spoke
+):
+    """同意过、没合成，之后他在 PR 上说先别合：派员工去做时不再写「他已同意合并」。"""
+    case, s, _ = await _waits_with_an_earlier_yes(db_session, monkeypatch)
+    case.row.goal_kind = "development"
+    if spoke:
+        await _speaks(s, "comment")
+    await case.db.commit()
+    assert bool(await ship.cleared(case.db, case.row, case.bob)) is not spoke
+
+
+async def test_one_objection_holds_every_pr_on_the_card(db_session, monkeypatch):
+    """一张卡两个 PR，同意后有人对第二个要求修改：两个都不合，不留一半在主干上。"""
+    from tests.integration.test_work_task_ship_repos import BOTH, WEB, _repos, _writes
+
+    case, _ = await _repos(db_session, monkeypatch, [SAND])
+    question = await case.approve(BOTH, "merge_ok")
+    await _speaks(case, "changes_requested", "", "carol", WEB, ago=-1)
+    await case.tick()
+    assert _writes(case.github, "/merge") == []
+    assert "web" in question.summary and "carol 在 GitHub 上要求修改" in question.summary
+
+
+async def test_merged_by_hand_is_not_reported_as_stopped(db_session, monkeypatch):
+    """有人要求修改之后，放行人自己在 GitHub 上合并了：按已经合并接着走，不说没有合并。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.approve(MERGE_CARD, "merge_ok")
+    await _speaks(case, "changes_requested", "", "carol", ago=-1)
+    case.github.pr |= {"merged": True, "state": "closed", "merge_commit_sha": "c" * 40}
+    await case.tick()
+    assert "没有合并" not in question.summary and "已经合并" in question.summary

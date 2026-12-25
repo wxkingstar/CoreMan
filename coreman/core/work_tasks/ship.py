@@ -726,8 +726,10 @@ async def hold(
         who = "这个仓库放行名单里的人" if gate.approvers(ask) else "被问的人或技术负责人"
         raise WorkTaskError(403, f"{WORDS[action]}要{who}自己看过点同意，别人不能代点")
     if action == "merge" and channel not in ON_CARD:
+        from coreman.core.work_tasks import early_approval  # 它引用本模块
+
         for card in merge_review.each(ask["merge"]):
-            if why := merge_review.must_click(card):
+            if why := await early_approval.must_click(session, root, card):
                 raise WorkTaskError(403, f"{why}：要他本人在飞书的卡片或任务页上点同意")
     if not await able(session, ask, action, user):
         return None
@@ -911,7 +913,10 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
     （在发布服务那边拒绝了也是），点过同意的那件后来取消了的不算；平台自己正在做的也不列，免得员工再
     做一遍。他同意的是复测通过后再上线的，还没通过的也不列：重新问时平台会先复测。前面各批的已经交付：
     只留还开着的 PR 的合并。没在卡上点、平台按 GitHub 上的批准办的（`exact`）不列：没合成的重新问，
-    由平台再核对。整件事暂停着的一件都不列：点过同意的现在也不做。"""
+    由平台再核对。同意之后有人在 PR 上说过话、要求修改的合并也不列：重新问，平台看要不要他再点。
+    整件事暂停着的一件都不列：点过同意的现在也不做。"""
+    from coreman.core.work_tasks import early_approval  # 它引用本模块
+
     if progress.is_paused(root):
         return []
     opened = delivery.open_prs(root)
@@ -950,6 +955,12 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
                 or await withdrawn(session, root, event, action, partial(_same_card, card))
                 or (card.get("verify") and not await retest.cleared(session, event))
                 or (root.goal_kind != "development" and await _took(session, event))
+                or (
+                    merging
+                    and await early_approval.doubted(
+                        session, root, card, user, event.created_at, read=False
+                    )
+                )
             ):
                 continue
             if await busy(
@@ -1594,6 +1605,10 @@ async def _say(session: AsyncSession, row: WorkTask, *, base_url: str) -> None:
 async def _ready(job: _Job) -> Outcome:
     """几个 PR 一起合并之前，等到每个都能合并。看不了的交给 MCP 系统去合并时自己核对。"""
     merges = [step for step in job.rest if step["do"] == "merge"]
+    asked = [step["card"] for step in merges]
+    for card, name in zip(asked, merge_review.names(asked), strict=True):
+        if back := await _taken_back(job, card):
+            return Failed(f"都没有合并：{name} {back}", {"confirm": "declined"})
     agreed_at = parse_time(job.waiting.get("queued_at")) or job.at
 
     async def own(card: dict[str, Any], memo: dict[str, Any]) -> ship_steps.Result:
@@ -1618,19 +1633,30 @@ async def _ready(job: _Job) -> Outcome:
     return Done() if tool else _no_token(job)
 
 
-async def _merge(job: _Job) -> Outcome:
-    if not job.memo.get("submitted"):
-        from coreman.core.work_tasks import early_approval  # 它引用本模块
+async def _taken_back(job: _Job, card: dict[str, Any]) -> str:
+    """他同意之后有人要求修改、他收回了批准：写给人看的一句，没有返回空。"""
+    from coreman.core.work_tasks import early_approval  # 它引用本模块
 
-        agreed = job.waiting.get("agreed") or {}
-        at = parse_time(agreed.get("at")) or job.at
-        async with job.factory() as session:
-            back = await early_approval.taken_back(
-                session, job.card, job.user_id, at, str(agreed.get("channel") or "")
-            )
-        if back:
-            # 和在发布服务那边拒绝了一样：这次同意不再用，改好后发卡请他重新点。
-            return Failed(f"没有合并：{back}", {"confirm": "declined"})
+    at = parse_time((job.waiting.get("agreed") or {}).get("at")) or job.at
+    async with job.factory() as session:
+        return await early_approval.taken_back(session, card, job.user_id, at)
+
+
+async def _merged_already(job: _Job) -> Done | None:
+    """要停下时先看一眼：有人已经在 GitHub 上合并了的，照合并了接着走。"""
+    try:
+        found = await ship_steps.look(job.gh, job.card, dict(job.memo), job.at)
+    except Refused:
+        return None
+    return found if isinstance(found, Done) and found.line else None
+
+
+async def _merge(job: _Job) -> Outcome:
+    if not job.memo.get("submitted") and (back := await _taken_back(job, job.card)):
+        if done := await _merged_already(job):
+            return done
+        # 和在发布服务那边拒绝了一样：这次同意不再用，改好后发卡请他重新点。
+        return Failed(f"没有合并：{back}", {"confirm": "declined"})
     if job.gh.armed:
         try:
             return await ship_steps.merge(

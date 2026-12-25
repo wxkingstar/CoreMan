@@ -1401,11 +1401,12 @@ async def _approve(
                 detail={"login": login, "repo": ev.repo, "number": number},
             )
             continue
-        why = merge_review.must_click(merge)
-        if not why and await early_approval.money_before(session, root, str(merge["pr_url"])):
-            why = "之前为这个 PR 发的卡上写着涉及钱、价格"
+        why = await early_approval.must_click(session, root, merge)
         if not why and not just_yes((ev.payload or {}).get("body")):
             why = "还写了话，平台不判断是不是先别合"
+        merge = {**merge, "reviewed": ev.event == "pull_request_review"}
+        if not why and await early_approval.doubted(session, root, merge, user, at, read=False):
+            why = "之后有人在 PR 上说过话、要求修改，或收回了批准"
         if why:
             line = f"GitHub 上{how}，但{why}：要在卡上点，没算数"
             add_event(
@@ -1437,6 +1438,7 @@ async def _approve(
             )
             continue
         before_ask, before_status = question.ask, question.status
+        question.ask = {**(question.ask or {}), "merge": merge}
         try:
             async with session.begin_nested():
                 await execute.answer(
@@ -1450,6 +1452,8 @@ async def _approve(
                 )
         except WorkTaskError as exc:
             log.warning("github_hooks_approve_failed", code=question.code, reason=exc.message)
+            await session.refresh(question)
+            question.ask = before_ask
             continue
         await flow.settle(
             session,

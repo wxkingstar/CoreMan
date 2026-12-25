@@ -134,7 +134,7 @@ async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -
     if card.get("pr_url") and not card.get("merged"):
         given = merging
         since = await _same_change(session, root, merging, card) if merging else ""
-        if since and merging and await _doubted(session, root, merging, card):
+        if since and merging and await _doubted(session, root, merging, [merging.card]):
             return None
     elif merging is not None and merging.option == merge_review.APPROVE["key"]:
         given, since = merging, "已经合并"
@@ -158,6 +158,8 @@ async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -
             and not _replaced(root, repo, given, release)
         )
         since = "要发的版本没变" if same else ""
+        if since and given and await _doubted(session, root, given, _shipped(root, repo, given)):
+            return None  # 合并之后有人在 PR 上说过话，可能是「先别上线」
     return replace(given, since=since) if given is not None and since else None
 
 
@@ -304,7 +306,7 @@ async def _same_change(
             return ""  # 合并后发出去会是回滚：每次都请他看过再定
         if not await _same_scope(session, gate.normalize(str(card["pr_url"])), was, release):
             return ""
-    if merge_review.must_click(card) and given.agreed.get("channel") not in ship.ON_CARD:
+    if given.agreed.get("channel") not in ship.ON_CARD and await _clicked_only(session, root, card):
         return ""  # 涉及钱、有表结构改动的只认在卡上点的
     if card.get("migrations") and not old.get("migrations"):
         return ""  # 现在看到有表结构改动，他上次在卡上没看到
@@ -328,13 +330,30 @@ async def _same_change(
     return f"之后{moved.note}"
 
 
-async def _doubted(
-    session: AsyncSession, root: WorkTask, given: Given, card: dict[str, Any]
-) -> bool:
+async def _clicked_only(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -> bool:
     from coreman.core.work_tasks import early_approval  # 它引用本模块
 
-    at, channel = datetime.fromisoformat(given.agreed["at"]), given.agreed["channel"]
-    return await early_approval.doubted(session, root, card, given.user, at, channel)
+    return bool(await early_approval.must_click(session, root, card))
+
+
+async def _doubted(
+    session: AsyncSession, root: WorkTask, given: Given, cards: list[dict[str, Any]]
+) -> bool:
+    """他同意之后有没有人在这几个 PR 上说过话、要求修改（见 `early_approval.doubted`）。"""
+    from coreman.core.work_tasks import early_approval  # 它引用本模块
+
+    at = datetime.fromisoformat(given.agreed["at"])
+    for card in cards:
+        if await early_approval.doubted(session, root, card, given.user, at):
+            return True
+    return False
+
+
+def _shipped(root: WorkTask, repo: str, given: Given) -> list[dict[str, Any]]:
+    """这次发布带着的、这件事自己的 PR。"""
+    merged = ((root.delivery or {}).get("merges") or {}).get(repo) or {}
+    urls = given.pr_urls or [str(merged.get("pr_url") or "")]
+    return [{"pr_url": url} for url in urls if url]
 
 
 async def _same_release(
