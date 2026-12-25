@@ -50,6 +50,7 @@ from coreman.core.prompting.defaults import (
     NODE_TOOLBOX_RULE,
     PLATFORM_RULES,
     PROMPT_DEFAULTS_BY_KEY,
+    READ_ONLY_CHECKOUT_RULE,
     RULES_LAYOUT_RULE,
     SPEAKER_CHANGED_NOTE,
     SPEAKER_KNOWN_LINE,
@@ -198,6 +199,7 @@ def build_system_prompt(
     output_format: str = "",
     structured_reply: bool = False,
     dev_mode: bool = False,
+    read_only_checkout: bool = False,
     memory_dir: str = "",
     dev_preview: str = "",
     background_tasks: bool = False,
@@ -216,6 +218,9 @@ def build_system_prompt(
 
     `memory_dir` 是员工记忆目录的绝对路径，节点支持共用记忆时才给；只对 Codex / OpenCode 说明，
     Claude Code 自带记忆说明。输出契约同样只给这两种后端。
+
+    `read_only_checkout` 是开发模式的员工在做业务系统派来的独立 API 任务：不给会话建 worktree，
+    在共用的主检出里跑，只读代码、不改仓库；与 `dev_mode` 不同时为真。
 
     `dev_preview` 是员工所在节点的开发环境预览规则（见 runtime_nodes/dev_preview.rule，没开预览
     是空串）；只在开发模式下追加。
@@ -237,7 +242,11 @@ def build_system_prompt(
         segments.runtime_mode,
         TIME_RULE.format(clock_timezone=CLOCK_TIMEZONE),
         # 开发模式的根目录本身就是仓库，规则随仓库维护；其余员工按 docs/ 分篇存规则。
-        DEV_MODE_RULE if dev_mode else RULES_LAYOUT_RULE,
+        DEV_MODE_RULE
+        if dev_mode
+        else READ_ONLY_CHECKOUT_RULE
+        if read_only_checkout
+        else RULES_LAYOUT_RULE,
         dev_preview if dev_mode else "",
         FILE_STORAGE_RULE if file_storage else WORKSPACE_CLEANUP_RULE,
         NODE_TOOLBOX_RULE.format(venv='"$TMPDIR/venv"' if file_storage else "tmp/venv"),
