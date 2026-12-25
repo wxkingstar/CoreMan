@@ -214,8 +214,8 @@ async def _with_human(session: AsyncSession, row: WorkTask) -> bool:
     或 AI 员工停下等的事（逐层往下看）全在人手里。"""
     if row.assignee_bot_id is None or service.waiting_approval(row):
         return True
-    if row.status == "review" or watch.waiting(row):
-        # 做完了等人验收的；线上验收约好时间再看的，到点平台叫它。
+    if watch.waiting(row):
+        # 线上验收约好时间再看的，到点平台叫它。
         return True
     if service.holds(row):
         # 等人批准：点了平台交回员工。一直没人点的另有一次提醒（见 _unclicked）。

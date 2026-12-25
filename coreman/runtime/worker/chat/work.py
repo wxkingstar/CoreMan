@@ -2089,7 +2089,7 @@ async def _settle_turn(
         if check is not None:
             aftercare.to_check(row, check, result)
             kind = "delivered"
-        elif row.review_required and not batch and not await watch.confirmed(session, row):
+        elif row.review_required and not batch and not await watch.closed(session, row):
             to_review(row, result)
             kind = "delivered"
         else:
