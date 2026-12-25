@@ -659,7 +659,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         "body": {"elements": elements},
     }
     content = fit_card(
-        content, root, base_url, [(mention, ask) for _, ask, mention, _ in questions]
+        content, root, base_url, [(mention, item, ask) for item, ask, mention, _ in questions]
     )
     sig = {
         "steps": step_states,
@@ -675,12 +675,14 @@ def fit_card(
     card: dict[str, Any],
     row: WorkTask,
     base_url: str,
-    asks: list[tuple[str, dict[str, Any]]],
+    asks: list[tuple[str, WorkTask, dict[str, Any]]],
 ) -> dict[str, Any]:
     """按整卡预算精简排版；仍放不下就换成去任务页操作的提醒，不能只展示一部分题就允许提交。
 
-    `asks` 是卡上的问题：（点名的那一段，问题），私聊的卡不用点名。
+    `asks` 是卡上的问题：（点名的那一段，问题在哪件事上，问题），私聊的卡不用点名。
     """
+    from coreman.core.work_tasks import cards
+
     elements = card["body"]["elements"]
 
     def fits() -> bool:
@@ -710,12 +712,21 @@ def fit_card(
     if fits():
         return card
 
-    # 折叠面板里都是长的背景、要看的、要做的：从最长的开始换成一句话，放得下就停，其余的还看得到。
+    # 员工写的背景、要看的、要做的：一段一段换成直达那一题的链接，放得下就停，其余的还看得到。
+    # 先换合并卡、发布卡上的（那里还有 PR 和报告可看），再从最长的开始。
     # 仍超限时保留任务页入口，不截断问题或选项。
-    panels = [i for i, element in enumerate(elements) if element["tag"] == "collapsible_panel"]
-    for i in sorted(panels, key=lambda i: len(str(elements[i])), reverse=True):
-        label = elements[i]["header"]["title"]["content"].split("**")[1]
-        elements[i] = {"tag": "markdown", "content": f"{label}全文见任务页"}
+    asked = {cards.words_id(item): (item, ask) for _, item, ask in asks}
+
+    def order(i: int) -> tuple[bool, int]:
+        ask = asked[elements[i]["element_id"]][1]
+        return bool(ask.get("merge") or ask.get("release")), len(str(elements[i]))
+
+    words = [i for i, element in enumerate(elements) if element.get("element_id") in asked]
+    for i in sorted(words, key=order, reverse=True):
+        header = elements[i].get("header")
+        label = header["title"]["content"].split("**")[1] if header else "背景"
+        url = cards.task_url(base_url, asked[elements[i]["element_id"]][0].code)
+        elements[i] = {"tag": "markdown", "content": f"[{label}全文见任务页]({url})"}
         if fits():
             return card
     return _overflow_card(card, row, base_url, asks)
@@ -725,14 +736,14 @@ def _overflow_card(
     card: dict[str, Any],
     row: WorkTask,
     base_url: str,
-    asks: list[tuple[str, dict[str, Any]]],
+    asks: list[tuple[str, WorkTask, dict[str, Any]]],
 ) -> dict[str, Any]:
     """飞书放不下整张卡时的提醒：点名、有哪些事要定，以及去任务页操作的按钮。"""
     from coreman.core.work_tasks import cards
 
     elements: list[dict[str, Any]] = []
     named = ""
-    for mention, ask in asks:
+    for mention, _, ask in asks:
         if mention and mention != named:
             named = mention
             said = "先按推荐定了，不用回复" if ask.get("notice") else "请你来定"
@@ -744,7 +755,7 @@ def _overflow_card(
                 "text": {"tag": "plain_text", "content": clip(question_of(ask), 60) + count},
             }
         )
-    action = "作答" if any(not ask.get("notice") for _, ask in asks) else "查看"
+    action = "作答" if any(not ask.get("notice") for _, _, ask in asks) else "查看"
     elements += [
         {"tag": "markdown", "content": f"内容较多，飞书卡片放不下，请打开任务页{action}。"},
         cards._open_button(f"去任务页{action}", cards.task_url(base_url, row.code), True),

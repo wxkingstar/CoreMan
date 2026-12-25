@@ -260,6 +260,38 @@ async function submit(option: string): Promise<void> {
       {{ t('workTasks.humanOnly', { reason: ask.human_only }) }}
     </div>
     <div
+      v-if="contextLines.length"
+      class="task-ask-context"
+      data-test="ask-context-full"
+    >
+      <p
+        v-for="(line, i) in contextLines"
+        :key="i"
+      >
+        <strong v-if="line.label">{{ line.label }}</strong>
+        <template
+          v-for="(piece, j) in line.pieces"
+          :key="j"
+        >
+          <a
+            v-if="'url' in piece"
+            :href="piece.url"
+            target="_blank"
+            rel="noopener noreferrer"
+          >{{ piece.url }}</a>
+          <template v-else>
+            {{ piece.text }}
+          </template>
+        </template>
+      </p>
+    </div>
+    <div
+      v-else-if="ask.context"
+      class="muted"
+    >
+      {{ t('workTasks.askContext') }}{{ ask.context }}
+    </div>
+    <div
       v-if="ask.merge"
       class="task-ask-merge"
       data-test="ask-merge"
@@ -373,38 +405,6 @@ async function submit(option: string): Promise<void> {
         class="muted task-ask-ship"
         data-test="ask-ship-note"
       >{{ shipNote }}</span>
-    </div>
-    <div
-      v-else-if="contextLines.length"
-      class="task-ask-context"
-      data-test="ask-context-full"
-    >
-      <p
-        v-for="(line, i) in contextLines"
-        :key="i"
-      >
-        <strong v-if="line.label">{{ line.label }}</strong>
-        <template
-          v-for="(piece, j) in line.pieces"
-          :key="j"
-        >
-          <a
-            v-if="'url' in piece"
-            :href="piece.url"
-            target="_blank"
-            rel="noopener noreferrer"
-          >{{ piece.url }}</a>
-          <template v-else>
-            {{ piece.text }}
-          </template>
-        </template>
-      </p>
-    </div>
-    <div
-      v-else-if="ask.context"
-      class="muted"
-    >
-      {{ t('workTasks.askContext') }}{{ ask.context }}
     </div>
     <div
       v-if="items.length && compact"
