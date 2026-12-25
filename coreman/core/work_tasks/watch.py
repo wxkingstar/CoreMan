@@ -1,11 +1,12 @@
-"""线上验收：面向外部用户的仓库上线以后，盯一段正式环境的日志和数据，再请需求负责人确认收尾。
+"""线上验收：面向外部用户的仓库上线以后，盯一段正式环境的日志和数据，再由牵头的调度员收尾。
 
 - 哪些仓库要做，在「仓库放行」里打开（`RepoGate.watch_live`），没打开、没登记的不做。
 - 发到正式环境的卡上写明上线后盯什么（`plan`），或这次为什么不做（只影响后台、还没有流量）。
 - 上线后由牵头的调度员用 `create_task` 带 `watch` 派一位 AI 员工去看，只读不改。够不够按真实访问的
   次数算，不按时长；一次看不够就约好时间再看（`wait_for` 的 wake_at，见 `tick`），最长 `LIMIT`。
-- 结论用 `submit_watch` 交。正常、没看够的发收尾确认卡给需求负责人：就是这件子任务的验收卡，没人回时
-  正常的照样自动通过（见 `review_pass`），没看够的一直等人。有异常的不发，直接交回调度员去处理。
+- 结论用 `submit_watch` 交，原样交回牵头的调度员，由它定收尾、再看一段还是处理，不给需求负责人
+  发卡。要修复重发、退回旧版本时才找人：点合并卡、发布卡。看过、能收尾的，交付时也不再发验收卡
+  （见 `closed`）。
 - 牵头的任务交付前要么有一次线上验收，要么写明为什么不做（见 `owed`）；按批交付的，没看完的跟到
   下一批，各看各的，不挡后面的事。
 - 一次看几个仓库的只派一件。
@@ -15,7 +16,6 @@
 
 from __future__ import annotations
 
-import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.db.models import Bot, RepoGate, WorkTask, WorkTaskEvent
 from coreman.core.logging import get_logger
 from coreman.core.work_tasks import delivery, gate, one_by_one, progress, waits
-from coreman.core.work_tasks.service import WATCH, WorkTaskError, clip, now, reviewer_of
+from coreman.core.work_tasks.service import WATCH, WorkTaskError, clip, now
 from coreman.core.work_tasks.ship_steps import parse_time
 
 log = get_logger(__name__)
@@ -47,6 +47,13 @@ SKIPS = {
     "no_traffic": "新功能还没有流量，未验收",
 }
 OK, ABNORMAL, SHORT = "ok", "abnormal", "short"
+# 牵头的调度员看了结论之后怎么办。
+NEXT = {
+    OK: "你核对过没有出入，就用 submit_result 收尾，把实际看到的写进结果",
+    SHORT: "由你定：还值得等就再派一次接着看；流量本来就少的可以收尾，结果里写明没看够什么",
+    ABNORMAL: "先查清是不是这次改动引起的。要修复重发、要退回旧版本的，告诉技术负责人并备好卡；"
+    "不是这次引起的，写清原因再派一次看",
+}
 VERDICTS = {OK: "正常", ABNORMAL: "有异常", SHORT: "没看够、没查全"}
 
 PLAN_SCHEMA: dict[str, Any] = {
@@ -224,7 +231,7 @@ def _covers(
     """这一次看的包不包含 `at` 上线的那个版本，结论能不能用。"""
     if repo not in watched["repos"] or watched["batch"] != root.code:
         return False
-    if row.status == "cancelled" or watched.get("verdict") == ABNORMAL or watched.get("problem"):
+    if row.status == "cancelled" or watched.get("verdict") == ABNORMAL:
         return False
     told = parse_time(watched.get("told_at"))
     return told is None or told >= at
@@ -264,7 +271,7 @@ async def owed(
 
 OWED = (
     "上线后要做线上验收，还没有结果：用 create_task 带 watch 派一位能查线上日志、数据的 AI 员工去看"
-    "（发布卡上写过计划的，watch 写 {} 就行），一件管所有仓库，看完需求负责人确认收尾；"
+    "（发布卡上写过计划的，watch 写 {} 就行），一件管所有仓库，看完由你收尾；"
     "这次只影响后台、或还没有流量（先派人确认现有功能没有新增报错）的，"
     "带 watch_skip 写 skip 和 reason 再交付"
 )
@@ -287,16 +294,12 @@ def skip_note(skips: list[dict[str, Any]]) -> str:
     return "".join(said[kind] for kind in dict.fromkeys(str(one["skip"]) for one in skips))
 
 
-async def confirmed(session: AsyncSession, root: WorkTask) -> bool:
-    """这一批上线后的收尾，已经由验收这件事的同一个人确认过：不用再请他验收一次。"""
+async def closed(session: AsyncSession, root: WorkTask) -> bool:
+    """这一批上线后都看过、结论能用：由牵头的调度员收尾，不再请人验收。"""
     live = await _live(session, root)
     if not live:
         return False
-    done = [
-        row
-        for row in await _watches(session, root)
-        if row.status == "done" and row.reviewer_user_id == reviewer_of(root)
-    ]
+    done = [row for row in await _watches(session, root) if row.status == "done"]
     return all(
         any(of(row).get("verdict") and _covers(of(row), row, root, repo, at) for row in done)
         for repo, at in live.items()
@@ -307,7 +310,7 @@ async def confirmed(session: AsyncSession, root: WorkTask) -> bool:
 
 
 async def begin(session: AsyncSession, root: WorkTask, child: WorkTask, raw: Any) -> None:
-    """`create_task` 带 watch：这件子任务是线上验收，写好计划、看哪几个仓库、谁来确认收尾。"""
+    """`create_task` 带 watch：这件子任务是线上验收，写好计划、看哪几个仓库。"""
     live = await _live(session, root)
     if not live:
         raise Refused(
@@ -329,9 +332,8 @@ async def begin(session: AsyncSession, root: WorkTask, child: WorkTask, raw: Any
         },
     )
     chosen = of(child)["plan"]
-    child.review_required = True
-    if owner := delivery.acceptor(root):
-        child.reviewer_user_id = uuid.UUID(owner)
+    # 看完交回牵头的调度员，由它收尾，不请人确认。
+    child.review_required = False
     child.brief = "\n".join(
         [
             child.brief,
@@ -367,32 +369,25 @@ def submit(row: WorkTask, args: dict[str, Any]) -> dict[str, Any]:
         "told_at": now().isoformat(),
     }
     _put(row, {**watched, **told})
-    # 有异常的不请人确认收尾：交回牵头的调度员去处理。
-    row.review_required = verdict != ABNORMAL
-    then = (
-        "有异常的直接交回牵头的调度员处理"
-        if verdict == ABNORMAL
-        else "平台把收尾确认卡发给需求负责人"
+    row.review_required = False
+    return {"ok": True, "next": "现在用 submit_result 交付：交回牵头的调度员，由它收尾或处理"}
+
+
+def told(row: WorkTask) -> str:
+    """交的结论，给牵头的调度员看。"""
+    watched = of(row)
+    seen = (("预期", "expected"), ("实际", "actual"), ("没查到的", "unchecked"))
+    return "\n".join(
+        [
+            f"线上验收结论：{VERDICTS[watched['verdict']]}",
+            *(f"{label}：{watched[key]}" for label, key in seen if watched.get(key)),
+            NEXT[watched["verdict"]],
+        ]
     )
-    return {"ok": True, "next": f"现在用 submit_result 交付：{then}"}
 
 
 def owes_verdict(row: WorkTask) -> bool:
     return bool(of(row)) and not of(row).get("verdict")
-
-
-def again(row: WorkTask) -> None:
-    """需求负责人说再盯一段：原来的结论不算了，从现在起重新算最长时间。"""
-    watched = {k: v for k, v in of(row).items() if k not in _TOLD}
-    _put(row, {**watched, "since": now().isoformat()})
-
-
-_TOLD = ("verdict", "expected", "actual", "unchecked", "told_at")
-
-
-def problem(row: WorkTask) -> None:
-    """需求负责人说有问题：这次线上验收不算过，由调度员接着处理。"""
-    _put(row, {**of(row), "problem": True})
 
 
 # ---- 到点叫它再看 ----------------------------------------------------------------------------

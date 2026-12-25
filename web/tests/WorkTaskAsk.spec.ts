@@ -56,11 +56,11 @@ describe('WorkTaskAsk', () => {
     expect(old.find('[data-test="ask-merge-accepted"]').exists()).toBe(false)
   })
 
-  it('线上验收：发布卡、收尾确认卡逐项写清楚', () => {
-    const watch = [{ label: '预期', text: '每小时不超过 5 条报错' }, { label: '实际', text: '看到 230 次访问，1 条报错' }]
+  it('线上验收：发布卡逐项写清楚上线后盯什么', () => {
+    const watch = [{ label: '上线后盯', text: '搜索接口的错误日志，看到 200 次真实访问为止' }, { label: '正常', text: '每小时不超过 5 条' }]
     const shown = mountIt({ ask: ask({ watch }) }).get('[data-test="ask-watch"]')
-    expect(shown.findAll('dt').map(d => d.text())).toEqual(['预期', '实际'])
-    expect(shown.text()).toContain('看到 230 次访问')
+    expect(shown.findAll('dt').map(d => d.text())).toEqual(['上线后盯', '正常'])
+    expect(shown.text()).toContain('看到 200 次真实访问')
     expect(mountIt({ ask: ask({ watch: [] }) }).find('[data-test="ask-watch"]').exists()).toBe(false)
   })
 

@@ -134,7 +134,7 @@ export interface WorkTaskAsk {
   auto_pass_at?: string | null; held?: string
   /** 点了这几个选项这件事就结束、下面没结束的一并取消。 */
   closes?: string[]
-  /** 线上验收：发布卡写上线后盯什么（或为什么不做），收尾确认卡写预期和实际看到的。 */
+  /** 线上验收：发布卡写上线后盯什么，或为什么不做。 */
   watch?: { label: string; text: string }[]
   /** 验收卡：选项是「验收通过」，不通过的写哪里有问题。 */
   acceptance?: boolean

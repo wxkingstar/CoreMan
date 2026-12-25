@@ -1,8 +1,8 @@
-"""线上验收：打开了的仓库上线后派人盯日志和数据，看够真实访问再请需求负责人确认收尾。"""
+"""线上验收：打开了的仓库上线后派人盯日志和数据，看够真实访问再由调度员收尾，不请人确认。"""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -13,19 +13,13 @@ from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     cards,
     delivery,
-    flow,
     nobody,
     patrol,
-    progress,
-    review_pass,
-    service,
-    view,
     watch,
 )
 from tests.integration.test_work_task_acceptance import WEB, Dev, dev  # noqa: F401  dev 是夹具
 from tests.integration.test_work_task_batches import _by_batch, _get, _live
 from tests.integration.test_work_task_delivery import PR
-from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_lead_turns import _turn_ends
 from tests.integration.test_work_task_patrol import _finish_runs, _use
 from tests.integration.test_work_task_ship import MERGE_CARD, _click
@@ -85,18 +79,13 @@ async def _told(dev: Dev, child: WorkTask, **told: Any) -> None:  # noqa: F811
     await _turn_ends(dev.db, child, dev.staff[0], dev.turn, "看完了")
 
 
-async def _says(dev: Dev, child: WorkTask, option: str, text: str = "") -> None:  # noqa: F811
-    before = child.ask
-    await service.answer(dev.db, child, dev.alice, ask_id=before["id"], option=option, text=text)
-    await flow.settle(
-        dev.db,
-        child,
-        before_ask=before,
-        before_status="review",
-        actor_id=dev.alice.id,
-        base_url=BASE,
+async def _output(dev: Dev, child: WorkTask) -> str:  # noqa: F811
+    detail = await dev.db.scalar(
+        select(WorkTaskEvent.agent_detail)
+        .where(WorkTaskEvent.work_task_id == child.id, WorkTaskEvent.kind == "submitted")
+        .order_by(WorkTaskEvent.id.desc())
     )
-    await dev.db.commit()
+    return str(detail["output"])
 
 
 async def _handed(dev: Dev, **extra: Any) -> dict[str, Any]:  # noqa: F811
@@ -106,14 +95,14 @@ async def _handed(dev: Dev, **extra: Any) -> dict[str, Any]:  # noqa: F811
     return await dev.use("submit_result", {**DONE, "report": REPORT, **extra})
 
 
-async def test_delivery_waits_for_the_watch_and_one_confirmation_closes_it(dev: Dev):  # noqa: F811
+async def test_delivery_waits_for_the_watch_and_the_lead_closes_it(dev: Dev):  # noqa: F811
     await _gate(dev)
     await _live(dev, PR)
     refused = await _handed(dev)
     assert refused["error"] and "o/r 上线后要做线上验收" in refused["message"]
 
     child = await _send(dev)
-    assert watch.of(child)["repos"] == ["o/r"] and child.reviewer_user_id == dev.alice.id
+    assert watch.of(child)["repos"] == ["o/r"] and not child.review_required
     assert "要看到的真实访问：200 次" in child.brief and "搜索接口的错误日志" in child.brief
     # 没有结论不能交付；没看够不能写 ok。
     early = await _by(dev, child, "submit_result", DONE)
@@ -122,23 +111,15 @@ async def test_delivery_waits_for_the_watch_and_one_confirmation_closes_it(dev: 
     assert unsure["error"] and "short" in unsure["message"]
 
     await _told(dev, child)
-    assert child.status == "review"
-    labels = [o["label"] for o in service.options_of(child, child.ask)]
-    assert labels == ["确认收尾", "有问题"] and service.other_label(child, child.ask) == "再盯一段"
-    shown = str(cards.ask_elements(child, child.ask))
-    assert "确认收尾吗" in shown and "看到 230 次访问，1 条报错" in shown
-    seen = (await view.detail(dev.db, child, dev.alice))["ask"]["watch"]
-    assert [line["label"] for line in seen] == ["预期", "实际"]
-    rendered = await progress.render(dev.db, dev.row, BASE)
-    assert "等确认收尾" in str(rendered.card)
-
-    await _says(dev, child, "pass")
-    assert child.status == "done"
-    # 同一位需求负责人确认过收尾：交付时不再请他验收一次。
+    # 没有卡要人点，结论原样交回调度员。
+    assert child.status == "done" and child.ask is None
+    output = await _output(dev, child)
+    assert "线上验收结论：正常" in output and "实际：看到 230 次访问，1 条报错" in output
+    # 看过、由调度员收尾：交付时也不请需求负责人验收。
     dev.row.review_required, dev.row.reviewer_user_id = True, dev.alice.id
     assert "error" not in await _handed(dev)
     await _turn_ends(dev.db, dev.row, dev.lead, dev.turn, "完成")
-    assert dev.row.status == "done"
+    assert dev.row.status == "done" and dev.row.ask is None
 
 
 async def test_repositories_that_did_not_turn_it_on_are_left_alone(dev: Dev):  # noqa: F811
@@ -201,37 +182,18 @@ async def test_it_looks_again_at_the_time_it_set(dev: Dev):  # noqa: F811
     assert await watch.tick(dev.db, at + timedelta(minutes=2)) == 0
 
 
-async def test_too_little_traffic_waits_for_a_person(dev: Dev):  # noqa: F811
+async def test_too_little_traffic_is_for_the_lead_to_decide(dev: Dev):  # noqa: F811
     await _gate(dev)
     await _live(dev, PR)
     child = await _send(dev)
     await _told(dev, child, verdict="short", unchecked="只看到 40 次访问，差 160 次")
-    assert child.status == "review" and "差 160 次" in str(cards.ask_elements(child, child.ask))
-    after = datetime.fromisoformat(child.ask[service.PASS_AT]) + timedelta(days=2)
-    await review_pass.tick(dev.db, after, BASE)
-    await dev.db.refresh(child)
-    assert child.status == "review"
-
-    # 再盯一段：结论作废，重新算最长时间，交回它接着看。
-    since = watch.of(child)["since"]
-    await _says(dev, child, "other", "周末再看两天")
-    assert child.status != "review" and watch.owes_verdict(child)
-    assert watch.of(child)["since"] > since
-
-
-async def test_a_good_result_passes_by_itself(dev: Dev):  # noqa: F811
-    await _gate(dev)
-    await _live(dev, PR)
-    child = await _send(dev)
-    await _told(dev, child)
-    after = datetime.fromisoformat(child.ask[service.PASS_AT]) + timedelta(minutes=1)
-    assert await review_pass.tick(dev.db, after - timedelta(days=1, hours=1), BASE) == 0
-    assert await review_pass.tick(dev.db, after, BASE) >= 0
-    await dev.db.refresh(child)
-    if child.status == "review":  # 到点那天先提醒一次。
-        await review_pass.tick(dev.db, after + timedelta(days=1), BASE)
-        await dev.db.refresh(child)
-    assert child.status == "done"
+    assert child.status == "done" and child.ask is None
+    output = await _output(dev, child)
+    assert "差 160 次" in output and "由你定" in output
+    # 可以收尾，也可以再派一次接着看；再派的没看完就不算看过。
+    assert (await watch.owed(dev.db, dev.row))[0] == [] and await watch.closed(dev.db, dev.row)
+    again = await _send(dev)
+    assert watch.owes_verdict(again)
 
 
 async def test_trouble_goes_back_to_the_lead_without_a_card(dev: Dev):  # noqa: F811
@@ -243,11 +205,10 @@ async def test_trouble_goes_back_to_the_lead_without_a_card(dev: Dev):  # noqa: 
     refused = await _handed(dev)
     assert refused["error"] and "线上验收" in refused["message"]
     # 修好重新看过的才算。
+    assert not await watch.closed(dev.db, dev.row)
     again = await _send(dev)
     await _told(dev, again)
-    await _says(dev, again, "reject", "结果页还是报错")
-    assert again.status == "done" and "线上有问题" in again.summary
-    assert (await _handed(dev))["error"]
+    assert await watch.closed(dev.db, dev.row) and "error" not in await _handed(dev)
 
 
 async def test_a_later_release_needs_another_look(dev: Dev):  # noqa: F811
@@ -255,7 +216,6 @@ async def test_a_later_release_needs_another_look(dev: Dev):  # noqa: F811
     await _live(dev, PR)
     child = await _send(dev)
     await _told(dev, child)
-    await _says(dev, child, "pass")
     assert (await watch.owed(dev.db, dev.row))[0] == []
     delivery.record_system(dev.db, dev.row, "released")
     await dev.db.commit()
@@ -271,10 +231,10 @@ async def test_an_unfinished_watch_moves_on_with_the_next_batch(dev: Dev):  # no
     old = await _by_batch(dev)
     await dev.db.refresh(child)
     assert child.root_id == dev.row.id and child.status == "in_progress"
-    # 上一批的不算数到这一批；看完照常请需求负责人确认。
+    # 上一批的不算数到这一批。
     assert watch.of(child)["batch"] == old.code
     await _told(dev, child)
-    assert child.status == "review"
+    assert child.status == "done"
 
 
 async def test_the_release_card_shows_the_plan(db_session, monkeypatch: pytest.MonkeyPatch):
