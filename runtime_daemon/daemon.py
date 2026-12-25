@@ -1599,6 +1599,9 @@ class Daemon:
         # The driver appends to this file for its whole life. A pipe would kill it with
         # SIGPIPE before it reaps its CLI process groups if the daemon died first, so the
         # rotator copy-truncates the O_APPEND file on a timer instead.
+        arguments = []
+        if provider == "codex" and self.config.get("codex_keep_idle", True) is False:
+            arguments = ["--keep-idle", "0"]
         with log_path.open("ab") as log_handle:
             os.chmod(log_path, 0o600)
             self.drivers[provider] = subprocess.Popen(
@@ -1612,6 +1615,7 @@ class Daemon:
                     str(session_dir),
                     "--log-file",
                     "-",
+                    *arguments,
                 ],
                 env=env,
                 stdout=log_handle,
@@ -1628,6 +1632,9 @@ class Daemon:
             process = self.drivers.pop(provider, None)
             if process is not None and process.poll() is None:
                 self.retired.append((provider, self.driver_gen[provider], process))
+                if provider == "codex":
+                    # 旧席位的驱动马上关掉闲置着的 Codex 进程，之后也不再保留（见驱动的 warm.go）。
+                    process.send_signal(signal.SIGUSR1)
             self.driver_gen[provider] += 1
             if provider in self.agents:
                 self.agents[provider].last_model_check = 0
