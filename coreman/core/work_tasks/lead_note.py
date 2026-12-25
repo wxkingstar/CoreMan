@@ -70,7 +70,7 @@ async def pass_on(session: AsyncSession, child: WorkTask, me: Bot, note: str) ->
     relay = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
     when = (
         "做完手上这一步就会看到、照着改"
-        if await steering.supported(session, bot, relay)
+        if await steering.supported(session, relay)
         else "这一轮做完就接着照补充改（它的运行环境不能中途看新消息）"
     )
     return {

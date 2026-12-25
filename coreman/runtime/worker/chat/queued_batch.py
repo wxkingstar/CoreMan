@@ -14,14 +14,13 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants import sealed
+from coreman.core.assistants import own_turn, sealed
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import busy_choice
 from coreman.core.chat.steering import is_plain as is_plain
 from coreman.core.db.models import Bot, InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
-from coreman.runtime.worker import assistant_board, assistant_shift, assistant_stop
 from coreman.runtime.worker.chat.inbound import joined_text, strip_mention
 from coreman.runtime.worker.chat.models import Intake
 from coreman.runtime.worker.context import TaskContext
@@ -85,16 +84,7 @@ async def gather(
             text = mergeable_text(task, intake.bot.name)
             if (
                 text is None
-                # 个人助理的停用、上下班、看板与不开缺口的命令、现在处理与开通的按钮，不能并进
-                # 给模型的这一轮：留给它自己那一轮去截下或附上说明。
-                or (
-                    is_assistant(intake.bot)
-                    and (
-                        text in assistant_stop.COMMANDS
-                        or text in assistant_shift.RESERVED
-                        or assistant_board.keeps_own_turn(text)
-                    )
-                )
+                or (is_assistant(intake.bot) and own_turn.keeps_own_turn(text))
                 or not is_plain(task)
                 or task.payload.get(CONTINUE_KEY)
                 or task.payload.get("platform_user_id") != sender

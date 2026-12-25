@@ -57,6 +57,16 @@ func newAppTurn(req *openai.ChatCompletionRequest, model, threadID string, mount
 		turn.Sandbox = req.PermissionMode
 	}
 	turn.Config = threadConfig(req, mounts, skills, literals)
+	if req.ManagedAssistant {
+		// app-server has no --ignore-user-config / --ignore-rules. The sandbox
+		// of an assistant starts with an empty CODEX_HOME and working
+		// directory, so there is nothing to ignore; and it ends with the turn,
+		// so the process is not kept.
+		for key, value := range map[string]any{"web_search": "disabled", "features.hooks": false, "features.plugins": false, "features.apps": false} {
+			turn.Config[key] = value
+		}
+		return turn
+	}
 	turn.Scope = turnScope(req, turn)
 	return turn
 }

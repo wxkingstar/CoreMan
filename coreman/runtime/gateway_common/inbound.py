@@ -495,7 +495,7 @@ async def _steers(
         return False
     key = str(new.session_key)
     sender = message.sender.platform_user_id or ""
-    if not await steering.can_join(session, bot.id, key, sender, needs):
+    if not await steering.can_join(session, bot.id, key, sender, text_of(message), needs):
         return False
     parent = context.get("parent_id")
     return not parent or await steering.quotes_this_talk(

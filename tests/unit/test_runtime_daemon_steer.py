@@ -51,10 +51,14 @@ def test_malformed_bodies_are_refused(daemon, change):
         daemon.validate_command(steer({**BODY, **change}))
 
 
-def test_assistant_nodes_refuse_it(daemon):
+async def test_an_assistant_turn_gets_it_in_its_own_sandbox(daemon, monkeypatch):
+    drivers = FakeDrivers(monkeypatch)
     daemon.assistant_only = True
-    with pytest.raises(Exception, match="assistant_only"):
-        daemon.validate_command(steer(BODY))
+    daemon.assistant.sockets["codex", "s-1"] = "/run/a1/d.sock"
+    sent = await run(daemon, steer(BODY))
+    assert sent[0]["status_code"] == 200
+    assert drivers.requests == [("d.sock", "POST", "/steer", BODY)]
+    assert (await run(daemon, steer(BODY, provider="claude")))[0]["status_code"] == 404
 
 
 async def test_it_goes_to_the_driver_running_the_turn(daemon, monkeypatch):
