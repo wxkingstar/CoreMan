@@ -12,8 +12,8 @@ from coreman.core.bus import tasks
 from coreman.core.chat import background_runs
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import Task, WorkTask
-from coreman.core.work_tasks import cascade, progress, results
-from coreman.core.work_tasks.service import WorkTaskError
+from coreman.core.work_tasks import cascade, progress, results, ship
+from coreman.core.work_tasks.service import WorkTaskError, now
 
 # 新员工隔几秒看一次旧的停了没有；看这么多次还没停（节点失联）就不再等，照常开。
 WAIT_SECONDS = 3.0
@@ -85,12 +85,22 @@ async def still_stopping(session: AsyncSession, turn: Task) -> bool:
 
 
 def refuse_shipping(row: WorkTask) -> None:
-    """平台正在以他的身份合并、发布：做到一半不能取消、不能换人。停下来等他本人的可以。"""
-    if progress.step_kind(row, []) == "running" and progress.shipping(row):
+    """合并、发布已经发出去、停不下来的那一步：结果要平台记下来，这时不能取消、不能换人。
+
+    点过同意、平台还在等的（检查、构建、复测、他本人）可以；平台因为整件事暂停停在原地的也可以：
+    等不到它做完。停过又接着做的，平台认领着时照样算在做。
+    """
+    waiting = row.waiting_on or {}
+    still = "paused" in waiting and not waiting.get("claimed_at")
+    if progress.shipping(row) and not still and ship.unstoppable(waiting, now()):
         raise WorkTaskError(409, f"{row.code} 平台正在合并或发布，做完再取消或转交")
 
 
-async def refuse_shipping_below(session: AsyncSession, row: WorkTask) -> None:
-    """取消会连着取消下面没结束的（见 cascade）：合并、发布记在问人的那件子任务上，一样不能打断。"""
+async def refuse_shipping_below(
+    session: AsyncSession, row: WorkTask, *, triggered: bool = True
+) -> None:
+    """取消会连着取消下面没结束的（见 cascade）：合并、发布记在问人的那件子任务上，一样不能打断。
+    `triggered` 为假：已经触发的发布不拦，它会自己跑完，放下时写明、告诉点同意的人。"""
     for item in await cascade.open_descendants(session, row):
-        refuse_shipping(item)
+        if triggered or not (progress.shipping(item) and ship.triggered(item.waiting_on or {})):
+            refuse_shipping(item)

@@ -32,6 +32,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.core.work_tasks.service import (
     ACCEPT,
+    HELD,
     PLAN_BRIEF_PREFIX,
     WorkTaskError,
     add_event,
@@ -418,6 +419,9 @@ async def resume_parent(
         # 整件事已经转交给人负责：没有 AI 员工接着推，告诉他。
         from coreman.core.work_tasks import handover  # handover 引用本模块
 
+        if parent.status in HELD and not progress.shipping(parent):
+            # 他之后交回 AI 员工时，那一轮带上。
+            results.store(parent, str(child.code))
         await handover.tell_holder(session, parent, child, base_url)
     if parent is None or parent.assignee_bot_id is None:
         return
@@ -523,12 +527,20 @@ async def all_in(session: AsyncSession, row: WorkTask) -> bool:
     )
 
 
-async def hand_over(session: AsyncSession, row: WorkTask, *, base_url: str) -> None:
-    """这一轮收尾了：跑着时存下的结果、话，现在接得了的就交（同一个事务，不等巡检）。"""
-    if not any((row.delivery or {}).get(key) for key in results.KEYS):
+async def hand_over(
+    session: AsyncSession, row: WorkTask, *, base_url: str, stopped: bool = False
+) -> None:
+    """这一轮收尾了：跑着时存下的结果、话，现在接得了的就交（同一个事务，不等巡检）。
+
+    不牵头的没有另外存，在等的里面有结果的就是，也没有巡检兜底：这一轮是被人停掉的（`stopped`）
+    也照样交；牵头的先不又叫起来，留给下一轮。"""
+    if not results.leads(row):
+        await session.flush()
+        await resume_parent(session, row.id, base_url=base_url)
+    if stopped or not any((row.delivery or {}).get(key) for key in results.KEYS):
         return
     await session.flush()
-    if results.stored(row):
+    if results.leads(row) and results.stored(row):
         await resume_parent(session, row.id, base_url=base_url)
     if results.speakers(row) and not await results.busy(session, row, spoken=True):
         for user_id in results.speakers(row):
@@ -622,15 +634,15 @@ async def _hand_back(
 
 
 async def _ship_missed(session: AsyncSession, parent: WorkTask, child: WorkTask) -> bool:
-    """直接派给员工的事：它问的合并、发布有了结果，它却没说在等。没有调度员巡检兜底，不交这个
-    结果就再没人知道：当成在等的（见 `waits.owe`），此刻接得了就交（见 `_takes_now`），接不了的它
-    下一轮结束时交。"""
+    """直接派给员工的事：它问的合并、发布有了结果，它却没停着等这件（没说要等，或等着时又叫起来了
+    一轮）。没有调度员巡检兜底，不交这个结果就再没人知道：当成在等的（见 `waits.owe`），此刻接得了
+    就另排一轮交（见 `_takes_now`），正在跑的那一轮怎么结束都不影响；接不了的它下一轮结束时交。"""
     from coreman.core.work_tasks import ship
 
     return (
         parent.parent_id is None
         and parent.status in ("in_progress", "waiting")
-        and child.code not in (waits.current(parent).get("codes") or [])
+        and child.code not in ((parent.waiting_on or {}).get("codes") or [])
         and await ship.asked(session, child)
     )
 
@@ -667,7 +679,7 @@ async def hand_back_changed(
         f"{name_of(user)}改了先定下的事（{child.code}）：{question}",
         {"text": changes, "child": child.code},
     )
-    if not (progress.is_paused(parent) or waits.closed_to_others(parent)):
+    if not (results.on_hold(parent) or waits.closed_to_others(parent)):
         await _hand_back_unwaited(session, parent, child, CHANGED)
 
 

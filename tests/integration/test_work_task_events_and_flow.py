@@ -21,7 +21,6 @@ from coreman.core.work_tasks import (
     handover,
     patrol,
     people,
-    progress,
     results,
     service,
     ship,
@@ -215,7 +214,7 @@ async def test_five_kinds_of_news_while_paused_come_with_the_resumed_turn(
 # ---- 整件事转给人负责 ----------------------------------------
 
 
-async def _taken_over(s) -> None:
+async def _taken_over(s, children: str = "keep") -> None:
     before = s.row.ask, s.row.status
     await handover.hand_over(
         s.db,
@@ -223,7 +222,7 @@ async def _taken_over(s) -> None:
         s.alice,
         service.Assignee("human", s.bob.id),
         mode="whole",
-        children="keep",
+        children=children,
         base_url=BASE,
     )
     await flow.settle(
@@ -341,18 +340,29 @@ async def test_a_held_card_and_an_expired_one_are_told_to_him(db_session, monkey
 
 
 async def test_taking_over_stops_the_turn_once_and_waits_for_the_merge(db_session, monkeypatch):
-    """转交时停掉在跑的一轮，它带着的子任务结果留着，交回 AI 时再带一次；平台正在合并时不能转。"""
+    """转交时停掉在跑的一轮，它带着的子任务结果留着，交回 AI 时再带一次；选了停掉下面的、平台正在
+    替人合并其中一件时不能转。"""
     s = await _ready(db_session, monkeypatch, "A", "B")
     await _child_done(s, s.children[0])
     (turn,) = await _turns(s.db, s.row)
     assert REPORT in turn.payload["work_note"]
-    monkeypatch.setattr(progress, "step_kind", lambda *_: "running")
-    monkeypatch.setattr(progress, "shipping", lambda *_: True)
+    merging = s.children[1]
+    before = merging.status, merging.waiting_on
+    merging.status = "waiting"
+    merging.waiting_on = {
+        "kind": "ship",
+        "steps": [{"do": "merge", "card": {}}],
+        "memo": {},
+        "claimed_at": utcnow().isoformat(),
+    }
+    await s.db.commit()
     with pytest.raises(service.WorkTaskError) as refused:
-        await _taken_over(s)
+        await _taken_over(s, "stop")
     assert refused.value.status == 409 and turn.cancel_requested_at is None
     await s.db.rollback()
-    monkeypatch.undo()
+    await s.db.refresh(merging)
+    merging.status, merging.waiting_on = before
+    await s.db.commit()
     for each in (s.row, s.alice, s.bob, s.lead, turn, *s.children):
         await s.db.refresh(each)
     await _taken_over(s)

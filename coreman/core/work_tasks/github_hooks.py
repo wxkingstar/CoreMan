@@ -416,10 +416,14 @@ def _queue(root: WorkTask, now: datetime, note: str, *, human: str = "", **marks
     ]
     # 冲突只说一次，暂停、由人负责、叫不起来又可能很久：这期间的都留着；停下的那一轮的说明、
     # 等到了的事也不能挤掉。
-    said = ("tries", "turn", "await")
-    keep = _saves(root) or any(key in w for w in wakes for key in said)
+    keep = _saves(root) or any(key in w for w in wakes for key in ("tries", *SAID))
     data["github_wake"] = wakes if keep else wakes[-WAKES_MAX:]
     root.delivery = data
+
+
+# 不是 GitHub 上的事：暂停时停下的那几轮原来的说明（`turn`，见 `turns.keep`）、另外记下的话
+# （`said`，见 `later`）、等到了的事（`await`，见 `awaits`）。
+SAID = ("turn", "said", "await")
 
 
 def _saves(root: WorkTask) -> bool:
@@ -449,9 +453,9 @@ def _awaited(wakes: list[dict[str, Any]]) -> list[str]:
 
 
 def _stopped(wakes: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]]]:
-    """分开两种：暂停时停下的那几轮原来的说明（带 `turn`，见 `turns.keep`）、等到了的事（带
-    `await`），和 GitHub 上的事。说明里有人说的话、子任务的结果，只在这里有，不跟着后者省略。"""
-    said = [w for w in wakes if w.get("turn") or w.get("await")]
+    """分开两种：带着 `SAID` 里任一样的，和 GitHub 上的事。前者有人说的话、子任务的结果，只在这里
+    有，不跟着后者省略。"""
+    said = [w for w in wakes if any(w.get(key) for key in SAID)]
     return [str(w.get("note") or "") for w in said], [w for w in wakes if w not in said]
 
 
@@ -1330,7 +1334,8 @@ async def _approve(
     client: httpx.AsyncClient,
 ) -> str:
     """GitHub 上的批准当作在合并卡上点了同意：只认这件事的技术负责人或被问的人，
-    提交要是合并卡上那个。没写提交的（评论）只认评论之前就发出的卡：之后换的新卡他还没看过。"""
+    提交要是合并卡上那个，而且卡要在他批准之前就发出了：之后才发、换的新卡他还没看过，那时已有的
+    批准算不算在发卡时核对过（见 early_approval）。"""
     number = (ev.pr_numbers or [0])[0]
     user = await _user_for(session, login)
     if user is None:
@@ -1340,6 +1345,7 @@ async def _approve(
     # 先读 PR 现在的提交，再锁合并卡：等 GitHub 时不能占着它。
     current = commit or await current_head(session, ev.repo, number, cfg.token, client)
     current = current.lower()
+    at = ship_steps.parse_time((ev.payload or {}).get("at")) or ev.received_at
     questions = await _merge_questions(session, ev.repo, number, lock=True)
     answered = 0
     for question in questions:
@@ -1362,7 +1368,7 @@ async def _approve(
             )
             continue
         sent = ship_steps.parse_time((question.ask or {}).get("created_at"))
-        if not commit and sent is not None and sent > ev.received_at:
+        if sent is not None and sent > at:
             add_event(
                 session,
                 question,

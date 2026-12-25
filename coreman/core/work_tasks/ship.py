@@ -2582,17 +2582,25 @@ async def left(session: AsyncSession, root: WorkTask, live: set[str]) -> list[st
     return unfinished
 
 
+def triggered(raw: dict[str, Any]) -> bool:
+    """这件现在这一步是发布，而且已经触发了：平台不跟它也会自己跑完。"""
+    waiting = _state(raw)
+    memo = waiting["memo"]
+    return waiting["steps"][0]["do"] == "release" and bool(memo.get("run") or memo.get("tried"))
+
+
 def unstoppable(raw: dict[str, Any], at: datetime) -> str:
-    """暂停时这件合并、发布里停不下来的那一步，没有返回空。`raw` 是那件的 waiting_on。"""
+    """这件合并、发布里已经停不下来的那一步，没有返回空。`raw` 是那件的 waiting_on。"""
     waiting = _state(raw)
     step, memo = waiting["steps"][0], waiting["memo"]
-    if step["do"] == "release" and (memo.get("run") or memo.get("tried")):
+    if triggered(raw):
         url = memo.get("run_url")
         return f"{_of(step)}发到 {step['card'].get('env')} 的发布已经触发，停不下来，会自己跑完" + (
             f"（{url}）" if url else ""
         )
     claimed = parse_time(waiting.get("claimed_at"))
-    if step["do"] in ("merge", "release") and claimed is not None and at - claimed < STALE:
+    doing = (claimed is not None and at - claimed < STALE) or bool(memo.get("submitted"))
+    if step["do"] in ("merge", "release") and doing:
         return f"{_of(step)}平台正在{WORDS[_action(step['do'])]}，这一步可能停不下来"
     return ""
 

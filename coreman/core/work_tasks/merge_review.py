@@ -711,6 +711,9 @@ async def check_head(
         return None
     if seen and pr.head.startswith(seen):
         return None
+    if merge.get("exact"):
+        # 发卡之前他在 GitHub 上批准的（见 early_approval）：没看过卡，只认那一个提交。
+        return f"PR 在他批准之后有新提交（{seen[:7]} → {pr.head[:7]}）：重新问，发卡请他看着点"
     if light:
         # 轻量通道确认的是 diff 本身：之后只同步了主干 diff 不变，照样算数。
         change = (

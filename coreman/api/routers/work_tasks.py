@@ -501,11 +501,12 @@ async def _act(
     """改一个任务：锁行、执行、同步飞书卡片（问题变了收旧发新，完成取消通知相关的人）。
 
     `op` 返回字符串时是「选了现在开工但没开成」的原因，随结果带回页面。`stops`：会停掉在跑的
-    一轮，先锁它（见 stop）。
+    几轮、动到下面的子任务：先锁回合，再由下往上锁任务，和一轮收尾、点卡同一个顺序。
     """
     _active(user)
     if stops:
         await stop.lock_turns(session, code)
+        await handover.lock_below(session, code)
     row = await _load(session, code, lock=True)
     before_ask, before_status = row.ask, row.status
     try:
@@ -581,10 +582,7 @@ async def assign_work_task(
         )
         return await execute.start_now(session, row, user) if body.start else ""
 
-    # 和一轮收尾、点卡同一个顺序：先锁回合，再由下往上锁任务。
-    await stop.lock_turns(session, code)
-    await handover.lock_below(session, code)
-    return await _act(request, session, user, code, op)
+    return await _act(request, session, user, code, op, stops=True)
 
 
 @router.post("/{code}/start")
@@ -696,7 +694,9 @@ async def cancel_work_task(
         session,
         user,
         code,
-        lambda row: service.cancel(session, row, user, body.text),
+        lambda row: service.cancel(
+            session, row, user, body.text, request.app.state.settings.public_base_url
+        ),
         stops=True,
     )
 

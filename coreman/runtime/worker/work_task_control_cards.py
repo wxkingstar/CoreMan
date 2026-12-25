@@ -18,6 +18,7 @@ from coreman.core.db.models import Bot, InboundEvent, User, WorkTask, WorkTaskMe
 from coreman.core.work_tasks import (
     control,
     github_hooks,
+    handover,
     progress,
     service,
     sources,
@@ -45,14 +46,19 @@ async def _after_recall(
         .order_by(WorkTaskMessage.id.desc())
         .limit(1)
     )
+    if verb == sources.CHOICE_DROP:
+        reason = "依据的消息已撤回，发起人选了不做了"
+        try:
+            await service.cancel(session, row, user, reason, ctx.public_base_url)
+        except WorkTaskError as exc:
+            # 没取消成：问他的那张卡照旧能点，进展卡上写明原因。
+            row.waiting_on = {**waiting, "human_text": service.clip(f"没能取消：{exc.message}", 60)}
+            return "work_task_drop_failed"
+        if mark is not None:
+            mark.state = "settled"
+        return "work_task_dropped_after_recall"
     if mark is not None:
         mark.state = "settled"
-    if verb == sources.CHOICE_DROP:
-        try:
-            await service.cancel(session, row, user, "依据的消息已撤回，发起人选了不做了")
-        except WorkTaskError:
-            return "expired"
-        return "work_task_dropped_after_recall"
     event_id = row.origin_event_id or (mark.event_id if mark is not None else None)
     if event_id is None:
         return "expired"
@@ -111,6 +117,7 @@ async def handle(
     if verb in ("pause", sources.CHOICE_DROP):
         code = await session.scalar(select(WorkTask.code).where(WorkTask.id == int(raw)))
         await stop.lock_turns(session, code or "")
+        await handover.lock_below(session, code or "")
     row = await session.get(WorkTask, int(raw), with_for_update=True, populate_existing=True)
     user = await clicker(session, inbound)
     if row is None or user is None or row.chat_id != inbound.chat_id:

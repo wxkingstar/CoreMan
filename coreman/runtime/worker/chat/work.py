@@ -1361,7 +1361,7 @@ async def _lead_continues(
         # 等的还是原来那几件，就照它原来定的：都有结果再叫，还是有一件就叫。
         # 停下等人、已经交回过的不算新的。
         same = {c.code for c in opened if not flow.settled(c)} <= set(waited)
-        if wake_on := left.get("wake_on") if same else "any":
+        if wake_on := left.get("wake_on") if waited and same else "any":
             waiting["wake_on"] = wake_on
     if left.get("kind") == "human" or any(left.get(k) for k in ("ci", "wake_at", "events")):
         rest = {k: v for k, v in left.items() if k not in ("codes", "wake_on")}
@@ -1371,8 +1371,6 @@ async def _lead_continues(
     if run is not None:
         run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
     await session.flush()
-    if not results.leads(row):
-        await flow.resume_parent(session, row.id, base_url=base_url)
     await flow.hand_over(session, row, base_url=base_url)
     if service.holds(row):
         # 还在等人批准：其余在等的先收着，他点之前不叫醒。
@@ -1608,9 +1606,6 @@ async def _settle_turn(
         if run is not None and run.ended_at is None:
             run.status, run.ended_at = "cancelled", datetime.now(UTC)
         return None
-    if log_status in ("success", "ask_user"):
-        # 这一轮里它自己读过结果的子任务：不用再交，也不用再等。
-        waits.drop(row, codes=await results.drop_read(session, row, run))
     stopped, returned = log_status == "stopped", False
     if stopped and (gone := await session.get(Task, chat_task_id)) is not None:
         await session.refresh(gone, ["payload"])  # 叫停的那边可能刚把说明收走（见 `turns.taken`）
@@ -1625,6 +1620,9 @@ async def _settle_turn(
         if run is not None:
             run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
         return await state_line(session, row)
+    if log_status in ("success", "ask_user"):
+        # 这一轮里它自己读过结果的子任务：不用再交，也不用再等。
+        waits.drop(row, codes=await results.drop_read(session, row, run))
     # 这一轮用 request_approval 请人批准：停下等他点，在那之前不算交付（即使也交了结果）。
     # 这一轮先转去等别的、中断了：卡片不发，记一笔，下一轮要做就重新请批准。
     wanted = await session.scalar(
@@ -1738,9 +1736,7 @@ async def _settle_turn(
             await _stuck_too(session, row, told, base_url)
         await session.flush()
         if not _given_back(broken, log_status) or await flow.all_in(session, row):
-            if not results.leads(row):
-                # 它说接着等时，等的子任务已经有了结果、还没交回它：这就交回（见 wait_for）。
-                await flow.resume_parent(session, row.id, base_url=base_url)
+            # 它说接着等时，等的子任务已经有了结果、还没交回它的，也这就交回（见 wait_for）。
             await flow.hand_over(session, row, base_url=base_url)
         return await state_line(session, row)
     if last is not None and broken is None:
@@ -1925,11 +1921,7 @@ async def _settle_turn(
             status = "failed" if broke else "waiting"
             run.status, run.outcome, run.ended_at = status, first[:SUMMARY_LIMIT], now
         await session.flush()
-        if not stopped:
-            if not results.leads(row):
-                # 这一轮跑着时等的子任务有了结果的，这就交回它。
-                await flow.resume_parent(session, row.id, base_url=base_url)
-            await flow.hand_over(session, row, base_url=base_url)
+        await flow.hand_over(session, row, base_url=base_url, stopped=stopped)
         await flow.settle(
             session,
             row,
@@ -2175,9 +2167,9 @@ async def _settle_turn(
         actor_id=None,
         base_url=base_url,
     )
-    if outcome == "failed" and not stopped and not results.leads(row):
+    if outcome == "failed" and not results.leads(row):
         # 这一轮跑着时等的子任务有了结果的：不用等人处理完，这就交回。
-        await flow.resume_parent(session, row.id, base_url=base_url)
+        await flow.hand_over(session, row, base_url=base_url, stopped=stopped)
     if following is not None:
         await batches.start(session, following, base_url=base_url)
     if card_wanted:
@@ -2249,8 +2241,6 @@ async def _news_first(
         me = await session.get(Bot, row.assignee_bot_id)
         waits.queue(row, me.name if me else "AI 员工")
     await session.flush()
-    if not results.leads(row):
-        await flow.resume_parent(session, row.id, base_url=base_url)
     await flow.hand_over(session, row, base_url=base_url)
     following = await people.following(session, row, chat_task_id)
     if following is not None and not tasks.postponed(following):

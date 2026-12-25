@@ -31,6 +31,7 @@ from coreman.core.work_tasks import (
     reach,
     service,
     ship,
+    stop,
     turns,
     view,
     waits,
@@ -278,6 +279,8 @@ async def _take_over(
         if found.questions:
             parts.append(f"没答的问题 {_listed(found.questions)}")
         raise WorkTaskError(422, f"{'；'.join(parts)}：先选停掉还是继续")
+    if children == STOP:
+        await stop.refuse_shipping_below(session, row, triggered=False)
     lead = await session.get(Bot, row.assignee_bot_id)
     assert lead is not None
     # 停下的几轮没做完，说明留着：他之后交给 AI 接着做时一起交出去。停在 `assign` 里，只停一次。

@@ -59,6 +59,16 @@ from tests.integration.test_work_task_waits import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR 改的文件都读得到，没有表结构改动（读不到的卡上会写明，见 `cards.notices`）。"""
+
+    async def none(*_: Any, **__: Any) -> list[str]:
+        return []
+
+    monkeypatch.setattr(merge_review, "migrations", none)
+
+
 def _hub(monkeypatch: pytest.MonkeyPatch, *numbers: int, **more: str) -> Hub:
     hub = Hub(monkeypatch, *numbers, **more)
 
@@ -608,6 +618,125 @@ async def test_other_reviews_still_get_a_card(db_session, monkeypatch, reviews):
     hub.reviews = reviews
     out = await _ask(s)
     assert out.get("code") and "skipped" not in out, out
+
+
+async def test_an_early_approval_does_not_answer_what_could_not_be_checked(db_session, monkeypatch):
+    """读不到 PR 改了哪些文件，卡上写着「没能核对有没有表结构改动」：批准的人不知道，发卡请他点。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review()]
+
+    async def unread(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(merge_review, "migrations", unread)
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out
+
+
+def _head_is(monkeypatch, hub: Hub, head: str) -> None:
+    """平台现在读到的 PR 提交；之后的改动看起来只是同步了主干。"""
+    hub.prs[7]["head"] = {"sha": head}
+    base = {"ref": "main", "repo": {"default_branch": "main"}}
+
+    async def read(*_: Any, **__: Any) -> merge_review.PullRequest | None:
+        return merge_review.pull_request({**hub.prs[7], "html_url": PR, "title": "x", "base": base})
+
+    async def delta(*_: Any, **__: Any) -> SimpleNamespace:
+        return SimpleNamespace(ok=True, note="只同步了主干", resolved=[], compare_url="u")
+
+    monkeypatch.setattr(merge_review, "read", read)
+    monkeypatch.setattr(merge_review, "delta", delta)
+
+
+@pytest.mark.parametrize("pushed", [False, True])
+async def test_an_early_approval_is_only_good_for_the_commit_he_approved(
+    db_session, monkeypatch, pushed
+):
+    """按早到的批准办过、没合成，再问一次：还是那个提交的不用他再点；又推了新提交的，哪怕只同步了
+    主干也发卡，他没在卡上点过。平台合并时才发现有新提交的也停下。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review()]
+    _head_is(monkeypatch, hub, HEAD)
+    assert (await _ask(s))["skipped"] == "approved"
+    (first,) = await _questions(s)
+    agreed = first.waiting_on["steps"][0]["card"]
+    assert await merge_review.check_head(agreed) is None
+    first.status, first.waiting_on, first.summary = "done", None, "合并没成功：网络断了"
+    await _finish_runs(s.db, s.row)
+    s.row.status, s.row.waiting_on = "in_progress", None
+    await s.db.commit()
+    if pushed:
+        _head_is(monkeypatch, hub, NEXT)
+        assert "他批准之后有新提交" in str(await merge_review.check_head(agreed))
+    out = await _ask(s)
+    assert bool(out.get("skipped")) is not pushed, out
+    *_, last = await _questions(s)
+    assert (last.ask is not None and "exact" not in last.ask["merge"]) is pushed
+
+
+@pytest.mark.parametrize("what", ["money", "tables"])
+@pytest.mark.parametrize("sent_first", [False, True])
+async def test_an_approval_made_before_the_card_does_not_answer_it(
+    db_session, monkeypatch, what, sent_first
+):
+    """他先在 GitHub 上批准，卡上写着涉及钱、有表结构改动所以照常发了，批准的事件才处理到：那时
+    他还没看过这张卡，不算点了同意。看到卡之后再批准的照旧算。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    if what == "tables":
+
+        async def some(*_: Any, **__: Any) -> list[str]:
+            return ["migrations/0001_x.py"]
+
+        monkeypatch.setattr(merge_review, "migrations", some)
+    more = {"touches_money": True, "money_note": "改了预约报价"} if what == "money" else {}
+    if not sent_first:
+        hub.reviews = [_review()]
+        await _approval_event(s)
+    out = await _ask(s, **more)
+    assert out.get("code") and "skipped" not in out, out
+    if sent_first:
+        await _approval_event(s)
+    await tick(s, hub)
+    (card,) = await _questions(s)
+    assert (card.ask is None) is sent_first
+
+
+async def test_waiting_for_another_card_does_not_reread_github_every_time(db_session, monkeypatch):
+    """同一个 PR 正由平台合并：过一会儿再看，不因为读过的事件每次巡检都去读一遍 GitHub。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = await _registered(s, monkeypatch)
+    hub.checks[HEAD] = [check()]
+    await ci(s, "success", run=5)
+
+    async def busy(*_: Any, **__: Any) -> str:
+        return "平台正在合并"
+
+    monkeypatch.setattr(merge_ready.ship, "busy", busy)
+    await tick(s, hub, 5 * MINUTE)
+    asked = len(hub.asked)
+    for seconds in range(5, 30, 5):
+        await tick(s, hub, 5 * MINUTE + timedelta(seconds=seconds))
+    assert len(hub.asked) == asked and s.row.delivery["pending_cards"]
+
+
+async def _approval_event(s) -> None:
+    review = {
+        "state": "approved",
+        "commit_id": HEAD,
+        "user": {"login": "bob-gh"},
+        "submitted_at": utcnow().isoformat(),
+    }
+    await _event(
+        s.db,
+        "pull_request_review",
+        {"action": "submitted", "review": review, "pull_request": {"number": 7, "html_url": PR}},
+    )
 
 
 async def _approved_in_events(s) -> None:

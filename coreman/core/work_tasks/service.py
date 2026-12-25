@@ -1575,19 +1575,25 @@ async def complete(session: AsyncSession, row: WorkTask, user: User, result: str
     await _deliver(session, row, user, name_of(user), result, {})
 
 
-async def cancel(session: AsyncSession, row: WorkTask, user: User, reason: str) -> None:
+async def cancel(
+    session: AsyncSession, row: WorkTask, user: User, reason: str, base_url: str = ""
+) -> None:
     _manage(row, user)
     _open(row)
     reason = _require(reason, "取消原因", REASON_MAX)
-    from coreman.core.work_tasks import stop  # 它引用本模块
+    from coreman.core.work_tasks import progress, ship, stop  # 它们引用本模块
 
     stop.refuse_shipping(row)
     await stop.refuse_shipping_below(session, row)
     await stop.stop_turns(session, row, f"{row.code} 已取消")
+    was, line = row.waiting_on or {}, f"{name_of(user)}取消：{reason}"
+    # 取消的就是点过同意、平台还没做完的那件：写明做到哪，告诉点过同意的人。
+    halfway = ship.dropped(row) if progress.shipping(row) else ""
     row.status, row.ask, row.waiting_on, row.closed_at = "cancelled", None, None, now()
-    human_event(
-        session, row, user, "cancelled", f"{name_of(user)}取消：{reason}", {"reason": reason}
-    )
+    detail = {"reason": reason, **({"platform": halfway} if halfway else {})}
+    human_event(session, row, user, "cancelled", line, detail)
+    if halfway:
+        await ship.tell_dropped(session, row, was, f"{line}；{halfway}", str(user.id), base_url)
 
 
 async def reopen(session: AsyncSession, row: WorkTask, user: User, reason: str = "") -> None:

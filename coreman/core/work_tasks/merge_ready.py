@@ -417,7 +417,7 @@ async def _one(
     for url in before["prs"].values():
         if await ship.busy(session, root, pr_url=str(url)):
             # 他在别的卡上点过其中一个，平台正在合并：合完再看，剩下的照样替它发。
-            _update(root, {**before, "next": (now + RECHECK).isoformat()})
+            _update(root, {**before, "seen": seen, "next": (now + RECHECK).isoformat()})
             return 0
     waiting = [state for state in known if state.open and (state.broken or state.running)]
     if waiting and not unread:

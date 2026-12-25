@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -633,10 +634,13 @@ async def test_a_task_taken_away_stops_the_turn(db_session, monkeypatch, how):
     assert turn.cancel_requested_at == first
 
 
+MERGING = {"kind": "ship", "steps": [{"do": "merge", "card": {}}], "memo": {}}
+
+
 async def test_merging_and_releasing_are_not_cut_short(db_session, monkeypatch):
     s = await _employee(db_session, monkeypatch, running=False)
     s.row.status = "waiting"
-    s.row.waiting_on = {"kind": "ship", "steps": [], "memo": {}}
+    s.row.waiting_on = {**MERGING, "claimed_at": utcnow().isoformat()}
     for change in (
         service.cancel(s.db, s.row, s.alice, "不做了"),
         service.assign(s.db, s.row, s.alice, service.Assignee("human", s.bob.id)),
@@ -645,9 +649,44 @@ async def test_merging_and_releasing_are_not_cut_short(db_session, monkeypatch):
             await change
     assert s.row.status == "waiting" and s.row.waiting_on["kind"] == "ship"
     # 停下来等他本人填令牌的不算在做：他可以不做了。
-    s.row.waiting_on = {**s.row.waiting_on, "state": "token"}
+    s.row.waiting_on = {**MERGING, "state": "token"}
     await service.cancel(s.db, s.row, s.alice, "不做了")
     assert s.row.status == "cancelled"
+
+
+def _step(do: str, **memo: Any) -> dict[str, Any]:
+    card = {"env": "sand"} if do == "release" else {}
+    return {"kind": "ship", "steps": [{"do": do, "card": card}], "memo": memo}
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize(
+    ("waiting", "stops"),
+    [
+        (_step("build"), False),
+        (_step("verify"), False),
+        (_step("merge"), None),
+        (_step("merge", submitted="2026-01-01T00:00:00+00:00"), True),
+        (_step("release"), None),
+        (_step("release", run="42"), True),
+    ],
+    ids=["build", "retest", "merge", "queued to merge", "release", "releasing"],
+)
+async def test_only_the_step_already_sent_out_cannot_be_dropped(
+    db_session, monkeypatch, waiting, stops, claimed
+):
+    """点过同意、平台还在等构建、复测的，随时可以不做了；已经交给 GitHub 的那一步不行，不然做成了
+    也没人知道。只有合并、发布这两步，平台正动着手（`claimed`）时才算。"""
+    s = await _employee(db_session, monkeypatch, running=False)
+    s.row.status, s.row.waiting_on = "waiting", dict(waiting)
+    if claimed:
+        s.row.waiting_on = {**waiting, "claimed_at": utcnow().isoformat()}
+    if claimed if stops is None else stops:
+        with pytest.raises(service.WorkTaskError, match="正在合并或发布"):
+            await service.cancel(s.db, s.row, s.alice, "不做了")
+    else:
+        await service.cancel(s.db, s.row, s.alice, "不做了")
+        assert s.row.status == "cancelled"
 
 
 # ---- 答复的人起不来这一轮 ----------------------------------------
@@ -1262,12 +1301,12 @@ async def test_cancelling_the_whole_thing_waits_for_the_merge(db_session, monkey
     s = await _lead(db_session, monkeypatch)
     child = await _ask(s, s.bob)
     child.status, child.ask = "waiting", None
-    child.waiting_on = {"kind": "ship", "steps": [{"do": "merge", "card": {}}], "memo": {}}
+    child.waiting_on = {**MERGING, "claimed_at": utcnow().isoformat()}
     await s.db.commit()
     with pytest.raises(service.WorkTaskError, match=f"{child.code} 平台正在合并或发布"):
         await service.cancel(s.db, s.row, s.alice, "不做了")
     assert s.row.status != "cancelled" and child.waiting_on["kind"] == "ship"
-    child.waiting_on = {**child.waiting_on, "state": "token"}  # 停下来等他本人的可以
+    child.waiting_on = {**MERGING, "state": "token"}  # 停下来等他本人的可以
     await service.cancel(s.db, s.row, s.alice, "不做了")
     assert s.row.status == "cancelled"
 

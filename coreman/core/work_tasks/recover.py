@@ -169,9 +169,8 @@ async def lost(
         actor_id=None,
         base_url=base_url,
     )
-    if not stopped:
-        # 它断着时存下的子任务结果，停下等人的也接得了。
-        await flow.hand_over(session, row, base_url=base_url)
+    # 它断着时有了结果的子任务，停下等人的也接得了。
+    await flow.hand_over(session, row, base_url=base_url, stopped=stopped)
 
 
 async def spare(

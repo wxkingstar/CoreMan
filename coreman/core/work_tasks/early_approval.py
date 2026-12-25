@@ -11,7 +11,11 @@
 - 批准之后，这个 PR 没有在卡上答过，也没有为它发过卡、没人点就收掉的：他后来说先不合的不能拿更早
   的批准顶，同意过的由 carry 看能不能沿用；
 - 他点得了这张卡：验收、有人说的问题都了结了（见 `ship.unready`）；
-- 卡上没有专门写给他看的（见 `SHOWN`）：在 GitHub 上批准的人没看过这些，请他看着卡点。
+- 卡上没有专门写给他看的（见 `cards.notices`；没能核对的也写在卡上）：在 GitHub 上批准的人没
+  看过这些，请他看着卡点。
+
+他批准的只是那一个提交，记在卡上（`exact`）：之后又推了新提交的，没合成的这次停下，重新问也不沿用，
+照常发卡。
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.db.models import GithubWebhookEvent, User, WorkTask, WorkTaskEvent
 from coreman.core.logging import get_logger
 from coreman.core.work_tasks import (
+    cards,
     delivery,
     execute,
     gate,
@@ -44,9 +49,6 @@ log = get_logger(__name__)
 PAGE = 100
 # 算表态的几种；只写意见的（commented）不算。
 DECIDED = ("approved", "changes_requested", "dismissed")
-# 卡上写给放行人看、PR 上看不到或要他单独留意的：涉及钱和价格、表结构改动、没有人验收、有人说有
-# 问题、他上次同意之后又变了的。带着其中一样的一律照常发卡。
-SHOWN = ("money", "migrations", "waived", "disputed", "changed")
 
 
 @dataclass(frozen=True)
@@ -187,7 +189,7 @@ async def _approver(
     """已经批准了当前提交、能放行的人，和那个提交。"""
     url = str(card.get("pr_url") or "")
     parsed = github_hooks.parse_pr(url)
-    if parsed is None or card.get("merged") or any(card.get(key) for key in SHOWN):
+    if parsed is None or card.get("merged") or cards.notices(card):
         return None
     head = str(card.get("head") or "") or await _head(session, *parsed)
     if not head:
@@ -233,14 +235,16 @@ async def take(
     一张卡问几个 PR 的不算，要在卡上点（和卡发出之后在 GitHub 上批准一样）。
     """
     ask = child.ask or {}
-    cards = merge_review.each(ask.get("merge") or {})
-    if len(cards) != 1:
+    merges = merge_review.each(ask.get("merge") or {})
+    if len(merges) != 1:
         return None
-    given = await _approver(session, top, ask, cards[0])
+    given = await _approver(session, top, ask, merges[0])
     if given is None:
         return None
-    user, head, asked = given[0], given[1][:7], child.assignee_user_id
+    user, commit, asked = *given, child.assignee_user_id
+    head = commit[:7]
     child.assignee_user_id = user.id
+    child.ask = {**ask, "merge": {**merges[0], "head": commit, "exact": True}}
     try:
         async with session.begin_nested():
             await execute.answer(
@@ -255,7 +259,7 @@ async def take(
     except WorkTaskError as exc:
         log.warning("work_task_early_approval_failed", code=child.code, reason=exc.message)
         await session.refresh(child)
-        child.assignee_user_id = asked
+        child.assignee_user_id, child.ask = asked, ask
         return None
     said = f"{name_of(user)}在 GitHub 上批准过这个提交（{head}），当作同意合并"
     add_event(
