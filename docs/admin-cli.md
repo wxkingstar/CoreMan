@@ -705,8 +705,9 @@ coreman settings notifications-set --enabled on --host smtp.example.com --port 4
 
 ```bash
 coreman models list [--provider claude]
-coreman models add claude demo-model --display-name 演示 [--default] [--xhigh] [--max] [--sort 10]
+coreman models add claude demo-model --display-name 演示 [--default] [--xhigh] [--max] [--sort 10] [--tier standard]
 coreman models set claude demo-model --default on --retired off --display-name ""   # 空串清除显示名称
+coreman models set claude demo-model --tier deep       # 调度员派活时哪一档用它：fast、standard、deep；none 清除
 coreman models delete claude demo-model --yes
 coreman models replace codex codex/gpt-6.2-sol --from codex/gpt-6.1-sol             # 预览
 coreman models replace codex codex/gpt-6.2-sol --from codex/gpt-6.1-sol --display-name "GPT-6.2 Sol (Codex)" --yes
@@ -797,6 +798,7 @@ coreman tasks list [--view all|needs_me|created|watching] [--status todo] [--ass
 # 默认只列人建的顶层的事；--records 把自动记下的接口任务、求助记录也列出来，--unfinished 只看还没结束的
 coreman tasks show T-12                     # 现在在等什么、待回答的问题、子任务、产出、事件、运行记录、完整汇报
 coreman tasks stats [--days 30]             # 积压、各来源处理时长、交接次数、AI 员工一次验收通过率
+coreman tasks tiers [--days 7]              # 派活时选的模型档位：各档成本与返工、逐件的选择和理由（1-90 天，只读）
 coreman tasks signals [--days 1]            # 叫醒快慢、没人管的事、判断模型新旧问法的差别（1-30 天，只读）
 
 # 新建与指派

@@ -900,9 +900,16 @@ def _advance(session: AsyncSession, row: WorkTask, act: str, at: datetime, text:
 
 
 async def quota_switched(
-    session: AsyncSession, code: str, act: str, at: datetime, now: datetime
+    session: AsyncSession,
+    code: str,
+    act: str,
+    at: datetime,
+    now: datetime,
+    *,
+    said: str = "",
 ) -> bool:
-    """任务停在等额度、worker 刚为它试过自动切换：换成了（或知道更早恢复）就把时间提前。"""
+    """任务停在等额度、worker 刚为它试过自动切换：换成了（或知道更早恢复）就把时间提前。
+    `said`：不是换了运行时的，写明为什么提前。"""
     row = await session.scalar(select(WorkTask).where(WorkTask.code == code).with_for_update())
     if row is None or not waiting_retry(row):
         return False
@@ -912,7 +919,7 @@ async def quota_switched(
     current = datetime.fromisoformat(str(waiting["resume_at"]))
     if at >= current:
         return False
-    text = SWITCHED if act != "wait" else f"额度用完，{shown(at)} 自动接着做"
+    text = said or SWITCHED if act != "wait" else f"额度用完，{shown(at)} 自动接着做"
     _advance(session, row, act, at, text)
     return True
 

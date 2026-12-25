@@ -99,7 +99,10 @@ export interface ProbeResult { health: RelayHealth; added_models: string[]; rela
 export interface CatalogOut {
   provider: string; model: string; display_name: string | null; is_default: boolean
   retired: boolean; supports_xhigh: boolean; supports_max: boolean; sort_order: number; backend: Backend
+  /** 调度员派活时哪一档用它；空 = 不参与。 */
+  work_tier?: WorkTier | null
 }
+export type WorkTier = 'fast' | 'standard' | 'deep'
 export type CatalogIn = Omit<CatalogOut, 'backend'>
 export type CatalogPatch = Partial<Omit<CatalogOut, 'provider' | 'model' | 'backend'>>
 export interface CatalogReplaceIn {
@@ -278,6 +281,7 @@ export interface SettingsOut extends PromptSettings, Partial<AssistantPlatformSe
   busy_confirm_minutes: number
   /** 运行时账号额度用完时自动换运行时：off 不做，observe 只记录会换到哪，on 自动切换。 */
   auto_switch_mode: AutoSwitchMode
+  work_task_tier_mode: AutoSwitchMode
   /** 任务平台发卡片用的飞书员工（编号，空串 = 不指定）：任务和哪位 AI 员工都无关时用它发。 */
   work_task_notifier_bot_id: string
 }

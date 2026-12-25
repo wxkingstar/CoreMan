@@ -57,6 +57,7 @@ from coreman.core.relay.models import backend_of
 from coreman.core.runtime_nodes import dev_preview, state_mirror
 from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import policy as catalog_policy
+from coreman.core.work_tasks import tiers
 from coreman.runtime.worker.background import TimeoutSupervisor
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.capacity import CONTINUE_KEY, CONTINUE_NOTE, IMMEDIATE_ORIGINS
@@ -604,10 +605,25 @@ class OpenStage(ChatStageBase):
         moved = relay.id != current_relay.id
         relay = current_relay
         from coreman.runtime.worker.chat import api as api_chat
+        from coreman.runtime.worker.chat import work
 
-        relay, model_override, effective_effort = await api_chat.resolve_turn_model(
-            session, intake.session_key, bot, relay
-        )
+        code = work.code_of(intake.session_key)
+        if code is None:
+            relay, model_override, effective_effort = await api_chat.resolve_turn_model(
+                session, intake.session_key, bot, relay
+            )
+        else:
+            # 任务会话：派活时选了档位的按锁定的模型来，其余照员工配置。
+            choice = await tiers.choose(
+                session,
+                bot=bot,
+                relay=relay,
+                code=code,
+                chat_task_id=ctx.task.id,
+                mode=await tiers.mode(ctx.settings_store),
+            )
+            ctx.work_choice = choice
+            model_override, effective_effort = choice.model, choice.effort
         intake = replace(intake, bot=bot, relay=relay, model_override=model_override)
         if intake.speaker.known:
             # A service user has no platform identity to look up, so an alert turn (and a
@@ -841,8 +857,6 @@ class OpenStage(ChatStageBase):
                     *await group_observe.speakers(session, said),
                 ]
                 ctx.turn_notes.append(await self._dispatch_note(session, ctx, intake, texts))
-        from coreman.runtime.worker.chat import work
-
         # 牵头的任务会话（`leading`）里几种轮次交替着来：平台叫它接着排、群里有人说话、讨论汇总。
         # system prompt 变一次，整段对话历史就要重新算一遍缓存：各种轮次用同一份。任务会话里只在
         # 某些轮次才有的规则写进本轮块。

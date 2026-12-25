@@ -41,6 +41,7 @@ def test_patch_partial_and_bounds() -> None:
         "work_task_notifier_bot_id",
         "work_task_group_announcement_footer",
         "auto_switch_mode",
+        "work_task_tier_mode",
         "session_state_mirror",
         "workspace_delta_sync",
         "workspace_env_carry",

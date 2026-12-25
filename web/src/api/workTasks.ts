@@ -185,6 +185,9 @@ export interface WorkTaskRun {
   id: number; bot: WorkTaskBot | null; trigger: string; triggered_by: Record<string, unknown>
   status: string; outcome: string; session_key: string; chat_task_id: number
   started_at: string; ended_at: string | null
+  /** 这一轮用的模型；带档位的任务另有按档位应该用的，和不一致的原因。 */
+  model: string | null; effort: string | null; tier: string | null
+  planned_model: string | null; planned_effort: string | null; model_note: string | null
 }
 /** 全貌里的一步：一件子任务，或一个问过人的问题。 */
 export interface WorkTaskStep {
@@ -247,7 +250,8 @@ export interface WorkTaskDetail extends WorkTask {
   /** 给 Agent 看的那一层：页面上默认折叠。 */
   agent: {
     brief: string; digest: string; report: string
-    waiting_on: Record<string, unknown> | null; runs: WorkTaskRun[]
+    waiting_on: Record<string, unknown> | null; tier: string | null; tier_reason: string | null
+    runs: WorkTaskRun[]
     decision: {
       id: number; probability: number | null; outcome: string
       recent_messages: { sender: string; sender_kind: string; text: string }[]

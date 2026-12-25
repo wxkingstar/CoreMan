@@ -48,6 +48,8 @@ from coreman.core.work_tasks import (
     service,
     signal_report,
     stop,
+    tier_report,
+    tiers,
 )
 from coreman.core.work_tasks import view as task_view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError
@@ -252,6 +254,22 @@ async def work_task_signals(
     """平台叫醒得快不快、有没有没人管的事、判断模型的新旧问法差多少（见 signal_report）。"""
     _active(user)
     return {"code": 0, "data": await signal_report.report(session, datetime.now(UTC), days)}
+
+
+@router.get("/tiers")
+async def work_task_tiers(
+    request: Request,
+    days: int = Query(default=7, ge=1, le=90),
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """派活时选的模型档位：各档的成本与返工，和逐件的选择、理由（见 tier_report）。"""
+    _active(user)
+    found = await tier_report.report(session, datetime.now(UTC), days)
+    return {
+        "code": 0,
+        "data": {**found, "mode": await tiers.mode(request.app.state.settings_store)},
+    }
 
 
 @router.get("/stats")

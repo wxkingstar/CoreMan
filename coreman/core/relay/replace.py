@@ -2,6 +2,7 @@
 
 一次替换做这些事（同一事务）：
 - 新模型不在目录里就新增（排在被替代模型中最靠前的位置）；在目录里但已退役就取消退役。
+- 新模型没标派活档位时接过旧模型的；几个旧模型的档位不同就不接，由管理员自己标。
 - 旧模型全部退役；其中有默认模型，或调用方要求，新模型成为该提供方的默认。
 - 用旧模型的 AI 员工改用新模型；新模型不支持原来的思考档位时降到它支持的最高档。
 - 白名单（restricted）运行时里的旧模型换成新模型，占第一个旧模型的位置，重复项去掉。
@@ -40,6 +41,9 @@ class ReplacePlan:
     default_after: str | None
     bots: list[dict[str, Any]] = field(default_factory=list)
     relays: list[dict[str, Any]] = field(default_factory=list)
+    # 替换后新模型的派活档位；`tiers_dropped` 是旧模型档位不一致、没法接过来的那几个。
+    work_tier: str | None = None
+    tiers_dropped: list[str] = field(default_factory=list)
 
     def out(self) -> dict[str, Any]:
         return {
@@ -51,6 +55,8 @@ class ReplacePlan:
             "default_after": self.default_after,
             "bots": self.bots,
             "relays": self.relays,
+            "work_tier": self.work_tier,
+            "tiers_dropped": self.tiers_dropped,
         }
 
 
@@ -138,6 +144,11 @@ async def replace_models(
             {"id": str(relay.id), "name": relay.name, "before": before, "after": updated}
         )
 
+    tiers = sorted({tier for m in old if not rows[m].retired and (tier := rows[m].work_tier)})
+    work_tier = existing.work_tier if existing is not None else None
+    if work_tier is None and len(tiers) == 1:
+        work_tier = tiers[0]
+
     plan = ReplacePlan(
         provider=provider,
         new=new,
@@ -147,6 +158,8 @@ async def replace_models(
         default_after=new if becomes_default else default_before,
         bots=bot_out,
         relays=relay_out,
+        work_tier=work_tier,
+        tiers_dropped=tiers if work_tier is None else [],
     )
     if dry_run:
         return plan
@@ -169,6 +182,7 @@ async def replace_models(
         target.supports_max = flags["supports_max"]
         if display_name is not None:
             target.display_name = display_name
+    target.work_tier = work_tier
     for m in old:
         rows[m].retired = True
         rows[m].is_default = False

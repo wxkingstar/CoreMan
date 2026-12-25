@@ -126,9 +126,11 @@ async def _opens(s, turn: Task, speaker: User | None = None) -> str:
     speaker = SimpleNamespace(user_id=speaker_id, display_name="x")
     bot = await s.db.get(Bot, s.row.assignee_bot_id)
     intake = SimpleNamespace(
-        session_key=f"work:{s.row.code}", bot=bot, speaker=speaker, chat_type="group"
+        model=None, session_key=f"work:{s.row.code}", bot=bot, speaker=speaker, chat_type="group"
     )
-    ctx = SimpleNamespace(task=turn, public_base_url=BASE, work_board={}, cipher=s.cipher)
+    ctx = SimpleNamespace(
+        work_choice=None, task=turn, public_base_url=BASE, work_board={}, cipher=s.cipher
+    )
     told = await work.note(s.db, ctx, intake)
     await work.mark_started(s.db, ctx, intake)
     turn.status = "running"

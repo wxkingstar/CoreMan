@@ -366,3 +366,34 @@ def test_0217_upgrades_opus_and_sonnet(migrated_database: str) -> None:
         command.upgrade(cfg, "head")
         asyncio.run(_execute(migrated_database, CLEANUP))
         asyncio.run(_restore_seed(migrated_database))
+
+
+def test_0230_marks_the_claude_models_in_use(migrated_database: str) -> None:
+    cfg = alembic_config(migrated_database)
+    command.downgrade(cfg, "0229")
+    try:
+        asyncio.run(
+            _execute(
+                migrated_database,
+                ("TRUNCATE model_catalog", {}),
+                _model("claude", "claude-haiku-5-5"),
+                _model("claude", "claude-sonnet-5-6"),
+                _model("claude", "claude-opus-5-6"),
+                _model("claude", "claude-opus-5-7", retired=True),
+                _model("antigravity", "antigravity/claude-opus-5-6"),
+            )
+        )
+        command.upgrade(cfg, "0230")
+        assert asyncio.run(
+            _rows(migrated_database, "SELECT model, work_tier FROM model_catalog ORDER BY 1")
+        ) == [
+            ("antigravity/claude-opus-5-6", None),
+            ("claude-haiku-5-5", "fast"),
+            ("claude-opus-5-6", "deep"),
+            ("claude-opus-5-7", None),
+            ("claude-sonnet-5-6", "standard"),
+        ]
+    finally:
+        command.upgrade(cfg, "head")
+        asyncio.run(_execute(migrated_database, CLEANUP))
+        asyncio.run(_restore_seed(migrated_database))

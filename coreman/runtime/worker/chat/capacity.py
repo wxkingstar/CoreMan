@@ -25,7 +25,7 @@ from coreman.core.bots import auto_switch_act, evacuate
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import liveness, sessions, tool_trace
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE, countdown, strip_rate_limit_notice
-from coreman.core.db.models import ChatLog
+from coreman.core.db.models import Bot, ChatLog
 from coreman.core.i18n.messages import msg
 from coreman.core.systems_catalog.context import carried
 from coreman.core.timeutils import parse_ts
@@ -76,6 +76,7 @@ WAIT_EXPIRED_CODE = "quota_wait_expired"
 IMMEDIATE_ORIGINS = ("observe", "dispatch")
 # 回复末尾那句「已改用〈模型〉」在送达之前取，最多等这么久（秒）。
 NOTICE_TIMEOUT_SECONDS = 5
+MODEL_LIMITED = "这个模型的额度用完了，改用 {} 马上接着做"
 
 
 def waiting_text(
@@ -379,7 +380,10 @@ class CapacityStage(ChatStageBase):
 
     async def _work_after_limit(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
         """任务会话的一轮撞了限：任务已按额度停下、等到重置时间由巡检接着做。先试自动切换，
-        换了席位或实例（或别处更早恢复）就把时间提前。出错、超时只记日志：任务照样到点接着做。"""
+        换了席位或实例（或别处更早恢复）就把时间提前。出错、超时只记日志：任务照样到点接着做。
+
+        这一轮用的不是员工配置的模型、账号又没用完：多半只是这个模型自己的限额，改用员工配置的模型
+        接着做，不给整个员工换运行时（撞限本身就算换的依据，会带走他别的会话）。"""
         from coreman.core.work_tasks import wakeups
         from coreman.runtime.worker.chat.work import code_of
 
@@ -387,6 +391,8 @@ class CapacityStage(ChatStageBase):
         if code is None or pre.request.sandbox:
             return
         now = datetime.now(UTC)
+        if await self._model_limited(ctx, pre, code, now):
+            return
         act = await auto_switch_act.ensure_within(
             auto_switch_act.TURN_BUDGET_SECONDS,
             ctx.session_factory,
@@ -417,6 +423,31 @@ class CapacityStage(ChatStageBase):
         except Exception:  # noqa: BLE001 提前不了也没关系：任务照样到重置时间接着做
             ctx.log.warning("work_quota_switch_failed", exc_info=True)
         ctx.log.info("work_after_limit", outcome=act.kind)
+
+    async def _model_limited(
+        self, ctx: TaskContext, pre: Prepared, code: str, now: datetime
+    ) -> bool:
+        """单个模型的限额：任务改用员工配置的模型、马上接着做。返回处理了没有。"""
+        from coreman.core.work_tasks import tiers, wakeups
+
+        if pre.request.model == pre.intake.bot.model:
+            return False
+        try:
+            async with ctx.session_factory() as session:
+                if await auto_switch_act.account_spent(session, pre.relay.id, now):
+                    return False
+                bot = await session.get(Bot, pre.intake.bot.id)
+                if bot is None or not await tiers.drop_model(session, code, bot):
+                    return False
+                await wakeups.quota_switched(
+                    session, code, "model", now, now, said=MODEL_LIMITED.format(bot.model)
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 没改成就按撞限照旧处理
+            ctx.log.warning("work_model_limit_failed", exc_info=True)
+            return False
+        ctx.log.info("work_model_limited", model=pre.request.model, now_uses=bot.model)
+        return True
 
     async def _switch_notice(self, ctx: TaskContext, pre: Prepared, verdict: Verdict) -> Verdict:
         """被自动换了模型之后的第一条成功回复：末尾加一句换成了哪个模型，每个会话只说一次。

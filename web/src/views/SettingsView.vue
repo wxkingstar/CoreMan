@@ -43,6 +43,7 @@ const KEYS = [
   'group_observe_bot_streak_limit',
   'busy_confirm_minutes',
   'auto_switch_mode',
+  'work_task_tier_mode',
   'work_task_notifier_bot_id',
   'prompt_org_context',
   'prompt_security_policy',
@@ -75,6 +76,7 @@ function empty(): SettingsOut {
     group_observe_bot_streak_limit: 3,
     busy_confirm_minutes: 10,
     auto_switch_mode: 'observe',
+    work_task_tier_mode: 'observe',
     work_task_notifier_bot_id: '',
     prompt_org_context: '',
     prompt_security_policy: '',
@@ -442,6 +444,25 @@ defineExpose({ form })
         </el-select>
         <div class="hint">
           {{ t('settings.autoSwitchModeHint') }}
+        </div>
+      </el-form-item>
+      <el-form-item
+        :label="t('settings.tierMode')"
+        data-test="tier-mode"
+      >
+        <el-select
+          v-model="form.work_task_tier_mode"
+          style="width: 200px"
+        >
+          <el-option
+            v-for="mode in AUTO_SWITCH_MODES"
+            :key="mode"
+            :label="t(`settings.autoSwitchModes.${mode}`)"
+            :value="mode"
+          />
+        </el-select>
+        <div class="hint">
+          {{ t('settings.tierModeHint') }}
         </div>
       </el-form-item>
       <el-form-item :label="t('settings.workTaskNotifier')">

@@ -61,6 +61,7 @@ from coreman.core.work_tasks import (
     results,
     retest,
     ship,
+    tiers,
     trial_env,
     waits,
     watch,
@@ -758,6 +759,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "due_at": {"type": "string", "description": "ISO 8601，可选"},
             "phase": {"type": "string", "description": "这一步属于哪个阶段，可选"},
+            **tiers.CREATE_SCHEMA,
             "verifies": {
                 "type": "string",
                 "description": "平台叫你安排上线前复测时：它给的那个编号，可选",
@@ -1059,7 +1061,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "restart_task": {
         "type": "object",
-        "properties": {"code": _STR, "note": _STR},
+        "properties": {"code": _STR, "note": _STR, **tiers.RESTART_SCHEMA},
         "required": ["code"],
         "additionalProperties": False,
     },
@@ -1177,6 +1179,13 @@ class AskLimit(Exception):
     """问人的次数用完：不能再问，但这一轮接着推（stop=false），错误里写明改怎么办。"""
 
 
+def _untiered(schema: dict[str, Any]) -> dict[str, Any]:
+    if "tier" not in schema["properties"]:
+        return schema
+    kept = {k: v for k, v in schema["properties"].items() if k not in tiers.CREATE_SCHEMA}
+    return {**schema, "properties": kept}
+
+
 def definitions(
     *,
     group_lead: bool = False,
@@ -1184,12 +1193,18 @@ def definitions(
     ci: bool = False,
     verify: bool = False,
     watching: bool = False,
+    tiered: bool = False,
 ) -> list[dict[str, Any]]:
     """列给这一轮的工具：讨论汇总那一轮只有 `DISCUSSION_TOOLS`，其余轮次没有 propose_plan；
     `ci`：平台收 GitHub webhook 时才有 wait_for_ci；`verify`：这一件是上线前的复测时才有
-    submit_verification；`watching`：这一件是线上验收时才有 submit_watch。"""
+    submit_verification；`watching`：这一件是线上验收时才有 submit_watch；
+    `tiered`：牵头的调度员能选模型档位时才有那几个参数（见 tiers）。"""
     return [
-        {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
+        {
+            "name": name,
+            "description": DESCRIPTIONS[name],
+            "inputSchema": SCHEMAS[name] if tiered else _untiered(SCHEMAS[name]),
+        }
         for name in DESCRIPTIONS
         if (name in DISCUSSION_TOOLS if discussion else name != "propose_plan")
         and (group_lead or name not in GROUP_TOOLS)
@@ -1472,8 +1487,21 @@ async def _waiting_card(
     return None
 
 
+def _tier(args: dict[str, Any]) -> str:
+    value = args.get("tier")
+    if value not in tiers.TIERS:
+        raise Invalid(f"tier 只能是 {'、'.join(tiers.TIERS)}")
+    return str(value)
+
+
 async def create_task(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    base_url: str,
+    *,
+    tiered: bool = False,
 ) -> dict[str, Any]:
     title = _text(args, "title", TITLE_MAX, "标题")
     summary = _text(args, "summary", SUMMARY_MAX, "一句话", required=False)
@@ -1494,6 +1522,11 @@ async def create_task(
         _to_watch(row, kind, tested)
     await _check_room(session, tested or row, person=kind == "human")
     child = _child(tested or row, me, title=title, summary=summary, brief=brief)
+    if kind == "bot" and tiered and args.get("tier"):
+        child.tier = _tier(args)
+        child.tier_reason = _text(args, "tier_reason", tiers.REASON_MAX, "选这一档的理由")
+        if tested is not None and child.tier == "fast":
+            child.tier = "standard"  # 上线前的复测不用快速档
     lent = False
     if args.get("on_behalf_of"):
         root = await delivery.root_of(session, row)
@@ -2919,7 +2952,13 @@ def _held(child: WorkTask) -> str:
 
 
 async def restart_task(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    base_url: str = "",
+    *,
+    tiered: bool = False,
 ) -> dict[str, Any]:
     child = await _own_child(session, row, me, args)
     note = _text(args, "note", 200, "补充", required=False)
@@ -2936,12 +2975,18 @@ async def restart_task(
             "不用重启；等不及要换一位员工做，才用 cancel_task 取消后另派"
         )
 
+    raised, told = (
+        tiers.raise_to(child, _tier(args)) if tiered and args.get("tier") else (False, "")
+    )
+    extra = {"tier": told} if told else {}
     if await patrol._running(session, child):
+        if raised and held is None and not note:
+            return {"ok": True, **extra, "next": "它正在跑，这一轮照旧做完。接着做别的"}
         if held is not None or not note:
             raise Invalid(
                 f"{child.code} 正在跑，不用重启；要补充、改要求就带 note 写明，平台转给它"
             )
-        return await lead_note.pass_on(session, child, me, note)
+        return {**await lead_note.pass_on(session, child, me, note), **extra}
     bot = await session.get(Bot, child.assignee_bot_id)
     if bot is None:
         raise WorkTaskError(409, f"{child.code} 的 AI 员工不存在了，取消后换人")
@@ -2984,7 +3029,7 @@ async def restart_task(
             actor_id=None,
             base_url=base_url,
         )
-    return {"ok": True, "next": "接着做别的，或 wait_for 等结果"}
+    return {"ok": True, **extra, "next": "接着做别的，或 wait_for 等结果"}
 
 
 async def cancel_task(
@@ -3544,6 +3589,7 @@ async def invoke(
     base_url: str,
     cipher: Cipher | None = None,
     issuance: Issuance | None = None,
+    tiered: bool = False,
 ) -> dict[str, Any]:
     turn = await session.get(Task, chat_task_id)
     payload = (turn.payload if turn is not None else None) or {}
@@ -3626,7 +3672,7 @@ async def invoke(
                 return await find_assignees(session, row, me, args)
             if name in ("create_task", "ask_human"):
                 made = await (
-                    create_task(session, row, me, args, base_url)
+                    create_task(session, row, me, args, base_url, tiered=tiered)
                     if name == "create_task"
                     else ask_human(session, row, me, args, base_url, issuance)
                 )
@@ -3688,7 +3734,7 @@ async def invoke(
                 return staged
             if name in ("restart_task", "cancel_task", "resolve_task"):
                 if name == "restart_task":
-                    fixed = await restart_task(session, row, me, args, base_url)
+                    fixed = await restart_task(session, row, me, args, base_url, tiered=tiered)
                 elif name == "cancel_task":
                     fixed = await cancel_task(session, row, me, args, base_url)
                 else:

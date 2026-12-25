@@ -62,6 +62,8 @@ SETTING_DEFAULTS: dict[str, Any] = {
     # 运行时账号额度用完时自动换运行时：off 不做，沿用切换卡；observe 只算出会换到哪并记下来，
     # 不动手；on 自动切换。上线先用 observe 对照记录，再打开。
     "auto_switch_mode": "observe",
+    # 调度员派活时选模型档位：off 不提供；observe 只记下选了哪档、会用哪个模型；on 按档位用模型。
+    "work_task_tier_mode": "observe",
     # 会话状态镜像：节点每轮结束把会话的原生文件留一份在员工工作目录里，换到看得见同一份目录的
     # 实例后原生续聊。要先在一对节点上人工验证过（见 docs/features/runtime-auto-switch.md）再开。
     "session_state_mirror": "off",
@@ -162,6 +164,7 @@ class SettingsPatch(BaseModel):
     work_task_notifier_bot_id: _UUID | Literal[""] | None = None
     work_task_group_announcement_footer: str | None = Field(default=None, max_length=500)
     auto_switch_mode: Literal["off", "observe", "on"] | None = None
+    work_task_tier_mode: Literal["off", "observe", "on"] | None = None
     session_state_mirror: Literal["off", "on"] | None = None
     workspace_delta_sync: Literal["off", "on"] | None = None
     workspace_env_carry: Literal["off", "on"] | None = None
