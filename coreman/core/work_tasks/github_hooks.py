@@ -1348,7 +1348,7 @@ async def _approve(
 ) -> str:
     """GitHub 上的批准当作在合并卡上点了同意：只认这件事的技术负责人或被问的人，
     提交要是合并卡上那个，而且卡要在他批准之前就发出了：之后才发、换的新卡他还没看过，那时已有的
-    批准算不算在发卡时核对过（见 early_approval）。"""
+    批准算不算在发卡时核对过（见 early_approval）。涉及钱、有表结构改动的只认在卡上点。"""
     number = (ev.pr_numbers or [0])[0]
     user = await _user_for(session, login)
     if user is None:
@@ -1392,6 +1392,19 @@ async def _approve(
                 detail={"login": login, "repo": ev.repo, "number": number},
             )
             continue
+        if why := cards.must_click(merge):
+            line = f"GitHub 上{how}，但{why}：要在卡上点，没算数"
+            add_event(
+                session,
+                question,
+                kind="github",
+                actor_type="system",
+                actor_id=None,
+                human_text=line,
+                detail={"login": login, "repo": ev.repo, "number": number},
+            )
+            await _ask_to_click(session, question, user, line, cfg.base_url)
+            continue
         expected = str(merge.get("head") or merge.get("report_commit") or "").lower()
         if expected and current and not _same_commit(expected, current):
             add_event(
@@ -1433,6 +1446,25 @@ async def _approve(
         )
         answered += 1
     return f"approved: {answered} card(s)"
+
+
+async def _ask_to_click(
+    session: AsyncSession, question: WorkTask, user: User, line: str, base_url: str
+) -> None:
+    """他以为批准过了，这件事其实还在等他点卡：私聊告诉他，一张卡只说一次。"""
+    bot = await cards.sender(session, question, to=user.id)
+    pid = await feishu_user_id(session, user.id)
+    if bot is None or not pid:
+        return
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{question.id}:click:{(question.ask or {}).get('id')}",
+        target={"user_id": pid},
+        payload={"card": cards.result_card(question, line, base_url)},
+    )
 
 
 async def _on_review(
