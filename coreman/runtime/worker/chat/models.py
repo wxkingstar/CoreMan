@@ -112,6 +112,10 @@ class Outcome:
     error: Exception | None = None
     # 主动插话跑得久，已经在群里先回过「我看一下」。
     observe_acked: bool = False
+    # 很久没有新动作，已经另发过一条提醒（每轮一次）。
+    quiet_noticed: bool = False
+    # 做到一半时提问人补的话（模型已经读到），收尾时并进对话记录。
+    steered: list[str] = field(default_factory=list)
     # 后台阶段：主回合结束时还有后台任务（`x_runtime.background`），带最后一份快照与到期时间。
     background: bool = False
     background_tasks: list[dict[str, Any]] = field(default_factory=list)

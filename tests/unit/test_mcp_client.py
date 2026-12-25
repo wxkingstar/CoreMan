@@ -127,6 +127,13 @@ async def test_calls_the_tool_with_the_session_and_token():
     assert call["headers"]["mcp-protocol-version"] == "2025-06-18"
 
 
+async def test_extra_headers_go_only_with_the_tool_call():
+    seen, http = _server({"content": [{"type": "text", "text": "ok"}]})
+    await mcp_client.call_tool(URL, "tok", "pr_merge", {}, http=http, headers={"X-Proof": "v1"})
+    assert [s["headers"].get("x-proof") for s in seen] == [None, None, "v1"]
+    assert seen[-1]["headers"]["authorization"] == "Bearer tok"
+
+
 async def test_reads_event_stream_and_tool_errors():
     seen, http = _server(
         {"isError": True, "content": [{"type": "text", "text": "no permission"}]}, sse=True

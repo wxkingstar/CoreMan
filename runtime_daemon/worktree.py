@@ -4,8 +4,8 @@ worktree 放在工作目录下的 `.coreman-worktrees/<会话 id>`，分支 `cor
 路径由会话 id 定死：Claude 的续聊记录按目录存，同一会话换了目录就续不上。
 `.coreman-` 前缀的目录文件管理看不到、换机复制也不带（worktree 元数据里是绝对路径）。
 
-定期刷新：拉取远端、主检出干净且停在默认分支时快进；清理闲置超过 IDLE_SECONDS 的已合并 worktree，
-连分支一起删（认位置不认分支名：Agent 把分支改成 `fix/…` 的也清，见 prune）。
+定期刷新：拉取远端、主检出停在默认分支且已跟踪文件没有改动时快进；清理闲置超过 IDLE_SECONDS 的
+已合并 worktree，连分支一起删（认位置不认分支名：Agent 把分支改成 `fix/…` 的也清，见 prune）。
 闲置按最近一次使用算（mark_used，每轮对话记一次，记在 worktree 的元数据目录里随
 `.git` 走）：目录的修改时间每换一次机就被刷新，频繁换机的员工永远到不了闲置时间。
 「已合并」认三种：分支提交都在主干里（普通合并、快进）；把分支合进主干什么都不变
@@ -50,6 +50,7 @@ from .workspace import (
     WORKTREES_DEPTH,
     git_exclude_file,
     replace_file,
+    same_dir,
     secret_name,
 )
 
@@ -168,8 +169,16 @@ def link_shared(repo: Path, tree: Path) -> None:
 
 
 def ensure(repo: Path, session_id: str) -> Path:
-    """返回这个会话的 worktree；不是 Git 仓库（或会话 id 为空）时原样返回工作目录。"""
+    """返回这个会话的 worktree；不是 Git 仓库（或会话 id 为空）时原样返回工作目录。
+
+    多仓库工作区里，这个会话早先建过的 worktree 每轮都备好：Agent 记得路径，续聊时不一定再叫
+    `coreman-worktree`，收起了的（见 parking）、换机过来还没检出的不能让它看到空目录。"""
     if not session_id or not is_repo(repo):
+        if SESSION.fullmatch(session_id or ""):
+            for nested in nested_repos(repo):
+                tree = nested / DIRECTORY / session_id
+                if (tree / ".git").is_file():
+                    wake(nested, tree)
         return repo
     if not SESSION.fullmatch(session_id):
         raise OperationError("会话标识无效")
@@ -183,14 +192,21 @@ def ensure(repo: Path, session_id: str) -> Path:
                 return repo
             restore_uncommitted(repo, tree)
     else:
-        with locked(repo):
-            restore_skipped(tree)
-            restore_uncommitted(repo, tree)
+        wake(repo, tree)
     # 每轮都补：worktree 建好之后才在主检出装的技能也要看得到。
     link_shared(repo, tree)
     # 记下最近一次使用，定期清理按它判断闲置。
     mark_used(tree)
     return tree
+
+
+def wake(repo: Path, tree: Path) -> None:
+    """要用到一个已有的 worktree：没检出的检出、存着的改动放回来，并记下使用时间。都在仓库锁里做，
+    正在收起它的（parking.park）要么已经收完、这里检出回来，要么看到刚用过就不收。"""
+    with locked(repo):
+        restore_skipped(tree)
+        restore_uncommitted(repo, tree)
+        mark_used(tree)
 
 
 def mark_used(tree: Path, when: float | None = None) -> None:
@@ -304,8 +320,13 @@ def refresh(repo: Path, now: float | None = None) -> None:
     with locked(repo):
         base = fetch(repo)
         if base and git(repo, "branch", "--show-current") == base:
-            if not git(repo, "status", "--porcelain"):
-                git(repo, "merge", "--ff-only", f"origin/{base}")
+            # 只看已跟踪的文件：主检出里常有没进仓库的临时文件，不能因此一直停在旧代码上。
+            # 新提交要写的位置正好有未跟踪文件时 git 自己会拒绝，什么都不动。
+            if not git(repo, "status", "--porcelain", "--untracked-files=no"):
+                try:
+                    git(repo, "merge", "--ff-only", f"origin/{base}")
+                except OperationError as exc:
+                    LOG.warning("main checkout fast-forward failed: %s", str(exc)[:200])
         for tree in sorted((repo / DIRECTORY).iterdir()):
             if tree.is_symlink() or not (tree / ".git").is_file():
                 continue
@@ -379,31 +400,67 @@ def admin_dir(tree: Path) -> Path | None:
     return path if path.is_absolute() else tree / path
 
 
+def hollow(tree: Path) -> bool:
+    """已跟踪的文件一个都不在工作树里（凭据名的不算：它们会单独放回来，见 restore_dropped）。"""
+    tracked = {name for name in git(tree, "ls-files", "-z").split("\0") if name}
+    missing = set(git(tree, "ls-files", "-z", "--deleted").split("\0"))
+    return bool(tracked) and all(secret_name(name) for name in tracked - missing)
+
+
+def unrestored(tree: Path) -> bool:
+    """换机带过来之后还没用到：只有 `.git`，文件要等 restore_skipped 检出。这时的「文件都没了」
+    不是谁删的，再换机时不能当成改动存下来。"""
+    admin = admin_dir(tree)
+    mark = admin / REBUILD_MARK if admin else None
+    return mark is not None and mark.is_file() and not mark.is_symlink() and hollow(tree)
+
+
 def restore_skipped(tree: Path) -> None:
     """换机时这个 worktree 是干净的、只带了 `.git`：已跟踪文件按 HEAD 检出回来，标记删掉。
 
-    只在标记记的提交就是 HEAD、而且相对 HEAD 只有删除（文件没带过来）时检出；源节点上留下的
+    文件一个都不在，或标记记的提交就是 HEAD、而且相对 HEAD 只有删除（文件没带过来）时检出；没检出成
+    就报错、标记留着，下一轮再来，不让 Agent 在没有文件的目录里干活。源节点上留下的
     标记（文件都在）直接删掉，不碰工作树。有改动、改动存成了提交的 worktree（save_uncommitted），
     标记第二行记着那个提交：工作树内容就是它（源节点上，改动里只有删除也一样）时也不碰。"""
     admin = admin_dir(tree)
     mark = admin / REBUILD_MARK if admin else None
     if mark is None or not mark.is_file() or mark.is_symlink():
         return
-    try:
-        recorded = mark.read_text(errors="replace")[:100].split()
-        if (
+    recorded = mark.read_text(errors="replace")[:100].split()
+    if (
+        hollow(tree)
+        or (
             recorded
             and recorded[0] == git(tree, "rev-parse", "HEAD")
             and not succeeds(tree, "diff", "--quiet", "HEAD")
             and succeeds(tree, "diff", "--quiet", "--diff-filter=d", "HEAD")
-            and not (
-                len(recorded) > 1
-                and state_tree(tree) == git(tree, "rev-parse", f"{recorded[1]}^{{tree}}")
-            )
-        ):
-            git(tree, "reset", "--hard", "--quiet", "HEAD", timeout=600)
-    finally:
-        mark.unlink(missing_ok=True)
+        )
+    ) and not (
+        len(recorded) > 1 and state_tree(tree) == git(tree, "rev-parse", f"{recorded[1]}^{{tree}}")
+    ):
+        git(tree, "reset", "--hard", "--quiet", "HEAD", timeout=600)
+    mark.unlink(missing_ok=True)
+
+
+def mark_hollow(repo: Path, tree: Path) -> None:
+    """早先连着换两次机、中间没用到的 worktree：标记丢了，文件一个都没有，Git 看来是「全删了」，
+    合并了也清不掉。只有没暂存的删除、没有别的改动和未跟踪文件时补上标记，下次用到时检出
+    （restore_skipped），这里不占盘；那次换机把「全删了」存成的引用去掉，免得检出后又照着删。"""
+    admin = admin_dir(tree)
+    if (
+        admin is None
+        or (admin / REBUILD_MARK).is_symlink()
+        or not hollow(tree)
+        or not succeeds(tree, "diff", "--cached", "--quiet")
+        or not succeeds(tree, "diff", "--quiet", "--diff-filter=d")
+        or git(tree, "ls-files", "--others", "--exclude-standard")
+    ):
+        return
+    ref = f"{UNCOMMITTED_REF}/{tree.name}"
+    if succeeds(repo, "rev-parse", "--verify", "--quiet", ref):
+        if git(repo, "rev-parse", f"{ref}^{{tree}}") == state_tree(tree):
+            git(repo, "update-ref", "-d", ref)
+    (admin / REBUILD_MARK).write_text(git(tree, "rev-parse", "HEAD") + "\n")
 
 
 def state_tree(tree: Path) -> str:
@@ -443,7 +500,10 @@ def save_uncommitted(repo: Path, tree: Path) -> bool:
     """换机导出前：把 worktree 里没提交的内容存成 `UNCOMMITTED_REF/<会话>` 这个提交（父提交是
     HEAD），随主仓库的 .git 去目标节点，那边 restore_uncommitted 放回来。干净的什么都不做：
     以前存下、还没放回去的引用照样留着随迁。
+    换机过来还没用到的（unrestored）同样不碰，上一台存下的引用原样接着带。
     返回存了没有；存不下抛 OperationError（调用方让这次换机失败，不能悄悄丢掉改动）。"""
+    if unrestored(tree):
+        return False
     ref = f"{UNCOMMITTED_REF}/{tree.name}"
     status = git(tree, "status", "--porcelain", "-z", "--untracked-files=normal")
     if not status.strip("\0"):
@@ -516,6 +576,17 @@ def restore_dropped(tree: Path) -> None:
         LOG.info("restored %d tracked files dropped by an earlier switch", len(names))
 
 
+def remove_worktree(repo: Path, tree: Path) -> None:
+    """`git worktree remove`；工作区不干净、锁定了的 Git 自己会拒绝。
+
+    Git 按字符串核对路径：参数、主仓库登记的、worktree 的 `.git` 指回去的。不分大小写的盘（macOS
+    默认）上，这几处可以只差大小写（工作目录根照节点配置的写，Git 记的是系统给的写法）；仓库是从
+    Linux 节点换过来的就没有 core.ignorecase，Git 会认不出。所以在这样的盘上带着这个配置删。"""
+    folded = same_dir(tree / ".git", tree / ".GIT")
+    options = ("-c", "core.ignorecase=true") if folded else ()
+    git(repo, *options, "worktree", "remove", "--", str(tree))
+
+
 def merged(repo: Path, branch: str, base: str) -> bool:
     main = f"origin/{base}"
     if succeeds(repo, "merge-base", "--is-ancestor", branch, main):
@@ -540,11 +611,16 @@ def prune(repo: Path, tree: Path, base: str | None, now: float) -> bool:
     认位置不认分支名：这个目录下的 worktree 都是平台按会话建的，Agent 把分支改了名或另起了分支
     （`fix/…`、`feat/…`）的一样清。停在默认分支上的、没有分支（游离 HEAD）的不动。平台起的会话
     分支随 worktree 删；别的分支名只在提交都在主干里时删（丢不了东西），否则留在主仓库里。"""
+    mark_hollow(repo, tree)
+    branch = git(tree, "branch", "--show-current")
+    finished = bool(base and branch and branch != base and merged(repo, branch, base))
+    if not finished and unrestored(tree):
+        # 还没合并、也没人用：文件等用到时再检出，不提前占盘。
+        return False
     restore_skipped(tree)
     restore_uncommitted(repo, tree)
     restore_dropped(tree)
-    branch = git(tree, "branch", "--show-current")
-    if not base or not branch or branch == base or not merged(repo, branch, base):
+    if not finished:
         return False
     status = git(tree, "status", "--porcelain", "-z", "--untracked-files=normal")
     entries = [e for e in status.split("\0") if e]
@@ -553,7 +629,7 @@ def prune(repo: Path, tree: Path, base: str | None, now: float) -> bool:
     untracked = [e[3:] for e in entries]
     if untracked and not stash_untracked(repo, tree, untracked, now):
         return False
-    git(repo, "worktree", "remove", "--", str(tree))
+    remove_worktree(repo, tree)
     if branch.startswith(BRANCH_PREFIX):
         git(repo, "branch", "-D", branch)
         return True

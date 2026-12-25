@@ -167,7 +167,12 @@ async def get_request(
             "security_note": (
                 cards.BROWSER_NOTE.format(bot=name, target=target)
                 if browser
-                else cards.security_note(name, save=row.save, target=target)
+                else cards.security_note(
+                    name,
+                    save=row.save,
+                    target=target,
+                    keys=[str(field["key"]) for field in row.fields],
+                )
             ),
             # 直接投递时一并提交的其余参数（不含密钥），让用户知道填完会做什么。
             "deliver_details": (

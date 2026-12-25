@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -49,7 +50,7 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input codexInp
 
 	// A thread being compacted (or due for it) holds the turn back; the user is
 	// told why the answer is slow, and leaving does not stop the compaction.
-	if job := ensureCompaction(resumedThread(input), workingDir, model); job != nil && ok {
+	if job := ensureCompaction(resumedThread(input), workingDir, model, input.SystemPrompt); job != nil && ok {
 		openSSE()
 		writeTextChunk(w, flusher, chatID, created, model, compactingNotice)
 		if !awaitCompaction(r.Context(), job, func() {
@@ -73,7 +74,7 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input codexInp
 
 	if !ok {
 		log.Printf("Streaming not supported by ResponseWriter")
-		proc.KillGroup(cmd)
+		killCodex(cmd)
 		for range lines {
 		}
 		return
@@ -102,7 +103,7 @@ probe:
 			flusher.Flush()
 			continue
 		case <-r.Context().Done():
-			proc.KillGroup(cmd) // client gone before first byte: nothing to harvest
+			killCodex(cmd) // client gone before first byte: nothing to harvest
 			for range lines {
 			} // wait for the old process before releasing the session
 			return
@@ -301,6 +302,11 @@ probe:
 		case "turn.started":
 			// no-op
 
+		case steeredEvent:
+			frame, _ := json.Marshal(map[string]any{"x_runtime": map[string]string{"steered": ev.Item.ID}, "choices": []any{}})
+			fmt.Fprintf(w, "data: %s\n\n", frame)
+			flusher.Flush()
+
 		case "item.started", "item.updated":
 			emitToolStart(ev.Item)
 			planDelta(ev.Item)
@@ -466,7 +472,7 @@ processLines:
 
 	// Compact while the user reads the answer rather than at their next message.
 	if turnCompleted {
-		ensureCompaction(turnThread(), workingDir, model)
+		ensureCompaction(turnThread(), workingDir, model, input.SystemPrompt)
 	}
 
 	_ = threadIDSeen // captured for clarity in logs above
@@ -475,7 +481,7 @@ processLines:
 // handleNonStreamResponse runs codex to completion and returns one OpenAI
 // chat.completion JSON. Failures preserve the existing session binding.
 func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codexInput, chatID string, created int64, model string, workingDir string, envVars map[string]string, sessionID string, rebuildFresh func() codexInput) {
-	if job := ensureCompaction(resumedThread(input), workingDir, model); job != nil && !awaitCompaction(r.Context(), job, nil) {
+	if job := ensureCompaction(resumedThread(input), workingDir, model, input.SystemPrompt); job != nil && !awaitCompaction(r.Context(), job, nil) {
 		return
 	}
 	turn := beginTurnRollout(input)
@@ -485,13 +491,17 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 		return
 	}
 
-	// Note: WatchDisconnect captures the ORIGINAL lines channel; after a
+	// Note: the disconnect watcher captures the ORIGINAL lines channel; after a
 	// new-thread relaunch the handler itself keeps ranging over the new channel
 	// until the killed process closes it, so the producer never wedges. The
 	// current child is published atomically so the watcher always signals it.
 	var current atomic.Pointer[exec.Cmd]
 	current.Store(cmd)
-	defer proc.WatchDisconnect(r.Context(), current.Load, lines)()
+	stopWatching := context.AfterFunc(r.Context(), func() {
+		killCodex(current.Load())
+		proc.DrainLines(lines)
+	})
+	defer stopWatching()
 
 	var (
 		fullText      strings.Builder
@@ -572,8 +582,8 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 
 		// Zero parseable output: same dead-thread signature as the stream
 		// path (codex exit=1, stdout empty, error only on stderr). BUT a client
-		// disconnect produces the SAME signature via WatchDisconnect's
-		// KillGroup — that must NOT forget a valid binding nor relaunch an
+		// disconnect produces the SAME signature via the disconnect
+		// watcher — that must NOT forget a valid binding nor relaunch an
 		// unwatched orphan run (CODEX review C1).
 		werr := waitErr()
 		if r.Context().Err() != nil {
@@ -593,7 +603,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 			current.Store(cmd)
 			if r.Context().Err() != nil {
 				// The watcher may already have fired for the previous child.
-				proc.KillGroup(cmd)
+				killCodex(cmd)
 				for range lines {
 				}
 				return
@@ -623,7 +633,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 		thread = resumedThread(input)
 	}
 	actualModel := turn.model(thread, readRolloutTail(thread))
-	ensureCompaction(threadIDSeen, workingDir, model)
+	ensureCompaction(threadIDSeen, workingDir, model, input.SystemPrompt)
 	if rebuilt && !input.Carried {
 		body = staleThreadNotice + body
 	}
@@ -732,7 +742,7 @@ func abortCodexAndHarvest(cmd *exec.Cmd, lines <-chan string, model, sessionID s
 	if cmd != nil && cmd.Process != nil {
 		log.Printf("[CODEX ABORT] client disconnected, SIGINT process group pid=%d (session_id=%s)", cmd.Process.Pid, sessionID)
 	}
-	proc.InterruptGroup(cmd)
+	interruptCodex(cmd)
 	{
 		deadline := time.NewTimer(8 * time.Second)
 		defer deadline.Stop()
@@ -740,7 +750,7 @@ func abortCodexAndHarvest(cmd *exec.Cmd, lines <-chan string, model, sessionID s
 			select {
 			case <-deadline.C:
 				log.Printf("[CODEX ABORT] harvest window expired for session_id=%s, killing process group", sessionID)
-				proc.KillGroup(cmd)
+				killCodex(cmd)
 				for range lines {
 				}
 				return

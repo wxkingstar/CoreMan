@@ -14,7 +14,7 @@ const { bot } = vi.hoisted(() => {
 })
 
 vi.mock('@/api/admin', () => ({
-  bots: { list: vi.fn().mockResolvedValue({ items: [bot], total: 1, page: 1, per_page: 50 }), toggle: vi.fn().mockResolvedValue({ ...bot, enabled: false }), remove: vi.fn(), activeTasks: vi.fn() },
+  bots: { list: vi.fn().mockResolvedValue({ items: [bot], total: 1, page: 1, per_page: 50 }), usedModels: vi.fn().mockResolvedValue([]), toggle: vi.fn().mockResolvedValue({ ...bot, enabled: false }), remove: vi.fn(), activeTasks: vi.fn() },
   relays: { list: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, per_page: 200 }) },
   catalog: { list: vi.fn().mockResolvedValue([]) },
 }))
@@ -40,6 +40,21 @@ describe('BotsView', () => {
     await flushPromises()
     expect(bots.toggle).toHaveBeenCalledWith('b1')
     confirm.mockRestore()
+  })
+
+  it('links to usage statistics and runtime management before the create button, without a platform column', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/statistics', name: 'statistics', component: { template: '<div />' } }, { path: '/runtimes', name: 'relays', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(wrapper.findAll('.page-header button').map(b => b.text())).toEqual(['使用统计', '运行时管理', '新建AI 员工'])
+    expect(wrapper.findAll('.el-table__header th').map(th => th.text())).not.toContain('平台')
+    await wrapper.get('[data-test="go-statistics"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/statistics')
+    await wrapper.get('[data-test="go-runtimes"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/runtimes')
   })
 
   it('asks before disabling an employee, naming it and the consequence, and sends nothing when cancelled', async () => {
@@ -172,18 +187,53 @@ describe('BotsView', () => {
     expect(wrapper.get('[data-test="quota-7d-b3"]').text()).toContain('30%')
   })
 
-  it('model filter lists only models that are not retired', async () => {
-    vi.mocked(catalog.list).mockResolvedValueOnce([
-      { provider: 'codex', model: 'codex/gpt-6-astra', display_name: null, is_default: false, retired: false, supports_xhigh: false, supports_max: false, sort_order: 1, backend: 'codex' },
-      { provider: 'codex', model: 'codex/gpt-5-old', display_name: null, is_default: false, retired: true, supports_xhigh: false, supports_max: false, sort_order: 2, backend: 'codex' },
-    ])
+  it('filters by machine and provider separately, one option per machine, each with an icon', async () => {
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [
+      { id: 'r1', name: 'MacStudio-A / claude', runtime_node_id: 'n1', runtime_name: 'MacStudio-A', model_provider: 'claude' },
+      { id: 'r2', name: 'MacStudio-A / codex', runtime_node_id: 'n1', runtime_name: 'MacStudio-A', model_provider: 'codex' },
+      { id: 'r3', name: 'cloud-b / claude', runtime_node_id: 'n2', runtime_name: 'cloud-b', model_provider: 'claude' },
+    ] as never, total: 3, page: 1, per_page: 200 })
     useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
     const wrapper = mount(BotsView, { attachTo: document.body, global: { plugins: [ElementPlus, i18n, router] } })
     await flushPromises()
-    const values = wrapper.findAllComponents({ name: 'ElOption' }).map((o) => o.props('value'))
-    expect(values).toContain('codex/gpt-6-astra')
-    expect(values).not.toContain('codex/gpt-5-old')
+    const select = (label: string) => wrapper.findAllComponents({ name: 'ElSelect' }).find((s) => s.props('placeholder') === label)!
+    const options = (label: string) => select(label).findAllComponents({ name: 'ElOption' })
+    expect(options('机器').map((o) => [o.props('label'), o.props('value')])).toEqual([['MacStudio-A', 'n1'], ['cloud-b', 'n2']])
+    expect(options('机器').map((o) => o.find('[data-device]').attributes('data-device'))).toEqual(['mac-studio', 'server'])
+    expect(options('底座').map((o) => o.props('value'))).toEqual(['claude', 'antigravity', 'codex', 'opencode'])
+    expect(options('底座')[2].find('img').attributes('src')).toBe('/providers/openai.svg')
+    select('机器').vm.$emit('update:modelValue', 'n1')
+    select('底座').vm.$emit('update:modelValue', 'codex')
+    await flushPromises()
+    expect(select('机器').find('.el-select__prefix [data-device="mac-studio"]').exists()).toBe(true)
+    expect(select('底座').find('.el-select__prefix img').attributes('src')).toBe('/providers/openai.svg')
+    vi.mocked(bots.list).mockClear()
+    await wrapper.findAll('button').find((b) => b.text() === '查询' || b.text() === '搜索')!.trigger('click')
+    await flushPromises()
+    expect(bots.list).toHaveBeenCalledWith(expect.objectContaining({ runtime_node_id: 'n1', provider: 'codex' }))
+    wrapper.unmount()
+  })
+
+  it('model filter lists only the models in use, under the names shown in the list', async () => {
+    const row = { provider: 'codex', is_default: false, retired: false, supports_xhigh: false, supports_max: false, sort_order: 1, backend: 'codex' as const }
+    vi.mocked(catalog.list).mockResolvedValueOnce([
+      { ...row, model: 'codex/gpt-6-astra', display_name: 'GPT-6 Astra' },
+      { ...row, model: 'codex/gpt-5-old', display_name: 'GPT-5 Old', retired: true },
+      { ...row, model: 'codex/gpt-unused', display_name: 'GPT Unused' },
+    ])
+    vi.mocked(bots.usedModels).mockResolvedValueOnce(['codex/gpt-6-astra', 'codex/gpt-5-old'])
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { attachTo: document.body, global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const select = wrapper.findAllComponents({ name: 'ElSelect' }).find((s) => s.props('placeholder') === '模型')!
+    // 停用但还有人在用的要列；没人用的不列；目录里没有的（本页那条）显示原始 ID。
+    expect(select.findAllComponents({ name: 'ElOption' }).map((o) => [o.props('label'), o.props('value')])).toEqual([
+      ['GPT-5 Old', 'codex/gpt-5-old'],
+      ['GPT-6 Astra', 'codex/gpt-6-astra'],
+      ['vllm/claude-sonnet-4-6', 'vllm/claude-sonnet-4-6'],
+    ])
     wrapper.unmount()
   })
 

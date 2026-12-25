@@ -46,7 +46,7 @@ async def test_pending_workspace_is_not_claimed(db_session):
 async def test_migration_retains_collected_memory_when_copy_fails(client, db_session, monkeypatch):
     from coreman.core.bots import workspace_transfer
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -97,7 +97,7 @@ async def test_migration_retains_collected_memory_when_copy_fails(client, db_ses
 async def test_switch_into_nonempty_unknown_directory_rejected(client, db_session, monkeypatch):
     from coreman.core.bots import workspace_transfer
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -122,7 +122,7 @@ async def test_switch_into_directory_marked_by_another_bot_rejected(
 ):
     from coreman.core.bots import workspace_transfer
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -152,7 +152,7 @@ async def test_existing_mode_takes_over_unmarked_shared_directory(
     from coreman.core.db.models import RuntimeNode
     from runtime_daemon.agent import Agent, OperationError
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     src_root, dst_root = tmp_path / "source", tmp_path / "skills"
     src_root.mkdir()
     dst_root.mkdir()
@@ -235,7 +235,7 @@ async def test_copy_moves_real_files_and_memory_before_binding(
     from coreman.core.db.models import RuntimeNode
     from runtime_daemon.agent import Agent, OperationError
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     src_root, dst_root = tmp_path / "source", tmp_path / "destination"
     src_root.mkdir()
     dst_root.mkdir()
@@ -338,7 +338,7 @@ async def test_copy_replaces_occupied_target_with_git_and_newer_memory(
     from coreman.core.db.models import BotSkill, RuntimeNode, Skill, SkillSource
     from runtime_daemon.agent import Agent, OperationError
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     src_root, dst_root = tmp_path / "source", tmp_path / "destination"
     src_root.mkdir()
     dst_root.mkdir()
@@ -430,7 +430,7 @@ async def test_copy_replaces_occupied_target_with_git_and_newer_memory(
 async def test_copy_never_replaces_directory_of_another_employee(client, db_session, monkeypatch):
     from coreman.core.bots import workspace_transfer
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -454,7 +454,7 @@ async def test_copy_never_replaces_directory_of_another_employee(client, db_sess
 async def test_copy_over_occupied_target_requires_upgraded_runtime(client, db_session, monkeypatch):
     from coreman.core.bots import workspace_transfer
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -507,14 +507,14 @@ async def test_migrating_destination_reservation_blocks_overlapping_new_workspac
 async def test_model_only_switch_and_toggle_cannot_interrupt_migration(client, db_session):
     from datetime import timedelta
 
-    bot, relay, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, relay, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     bot.workspace_state = "migrating"
     bot.workspace_deadline = utcnow() + timedelta(minutes=30)
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
     version = bot.version
     for endpoint, body in [
-        ("switch-relay", {"relay_server_id": str(relay.id), "model": "claude-sonnet-5-5"}),
+        ("switch-relay", {"relay_server_id": str(relay.id), "model": "claude-sonnet-5-6"}),
         ("toggle", {}),
     ]:
         response = await client.post(
@@ -528,7 +528,7 @@ async def test_model_only_switch_and_toggle_cannot_interrupt_migration(client, d
 async def test_expired_same_runtime_directory_migration_can_retry(client, db_session, monkeypatch):
     from coreman.core.bots import switch_relay
 
-    bot, relay, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, relay, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     bot.workspace_state = "migrating"
     bot.workspace_deadline = utcnow() - timedelta(minutes=1)
     await db_session.commit()
@@ -560,7 +560,7 @@ async def _real_agents(
     from runtime_daemon.agent import Agent, OperationError
 
     model = {"codex": "codex/gpt-6.1-sol", "opencode": "opencode/demo"}.get(
-        provider, "claude-sonnet-5-5"
+        provider, "claude-sonnet-5-6"
     )
     bot, old, _ = await seed_bot(db_session, model=model)
     old.model_provider = provider
@@ -995,7 +995,7 @@ async def test_initialize_failure_still_fences_tasks_until_retry(client, db_sess
     """初始化失败是原目录本身不可用（如工作说明冲突），和迁移失败不同：任务不认领，直到重试成功。"""
     from coreman.core.bots import workspace_transfer
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
 
@@ -3420,7 +3420,7 @@ FULL_COPY_CALLS = [
     ),
     (
         "workspace-pack",
-        ("action", "bot_id", "deadline", "manifest", "transfer_id", "working_dir"),
+        ("action", "bot_id", "deadline", "manifest", "refresh", "transfer_id", "working_dir"),
         {"action": "create", "paths": _COPIED, "working_dir": "source"},
     ),
     (
@@ -3817,6 +3817,112 @@ async def test_stale_mirror_on_the_target_is_cleared_even_when_no_mirror_travels
     assert "session-mirror-status" not in operations and "session-import" in operations
     await db_session.refresh(bot)
     assert (agents[target.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
+
+
+async def test_files_that_change_or_vanish_while_packing_do_not_restart_the_switch(
+    client, db_session, monkeypatch, tmp_path
+):
+    """隔离之后仍有后台进程在写文件：变了的只重取那几个，一遍增量做完，会话镜像照带。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    await _mirrored_claude_session(db_session, bot, agents[old.id])
+    await _turn_on_state_mirror(db_session)
+    source = tmp_path / "source" / bot.bot_key
+    (source / "gone.txt").write_text("马上就删")
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        if operation == "workspace-pack" and (payload or {}).get("action") == "create":
+            (source / "changed.txt").write_text("打包途中又改了一次")
+            (source / "gone.txt").unlink(missing_ok=True)
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    seen.clear()
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    exports = [p for op, p in seen if op == "workspace-export"]
+    assert len(exports) == 1 and exports[0]["state_mirror"] is True
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "changed.txt").read_text() == "打包途中又改了一次"
+    assert not (moved / "gone.txt").exists()
+
+
+@pytest.mark.parametrize("delta", ["on", "off"])
+@pytest.mark.parametrize("step", ["pack", "land"])
+async def test_a_pass_cut_off_by_a_node_restart_is_done_again(
+    client, db_session, monkeypatch, tmp_path, delta, step
+):
+    """节点接了命令之后重启：这一遍从头再做，仍是原来那种搬法，切换照样成功。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(
+        db_session, tmp_path, monkeypatch, setting=delta
+    )
+    cut = {
+        ("pack", "on"): ("workspace-pack", "create"),
+        ("pack", "off"): ("workspace-pack", "create"),
+        ("land", "on"): ("workspace-delta", "apply"),
+        ("land", "off"): ("workspace-unpack", "extract"),
+    }[step, delta]
+    real = workspace_transfer.call_agent
+    broken: list[bool] = []
+
+    async def call(relay, cipher, operation, payload=None):
+        if (operation, (payload or {}).get("action")) == cut and not broken:
+            broken.append(True)
+            raise workspace_transfer.AgentError("连接中断", code="control_lost")
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    assert broken == [True]
+    exports = [p for op, p in seen if op == "workspace-export"]
+    assert [p.get("delta") for p in exports] == [True if delta == "on" else None] * 2
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "changed.txt").read_text() == "新内容"
+    assert not (moved / "stale.txt").exists()
+    assert not list((tmp_path / "source").glob(".coreman-transfer-*"))
+    assert not list((tmp_path / "destination").glob(".coreman-transfer-*"))
+
+
+async def test_direct_pull_goes_on_after_the_source_restarts(
+    client, db_session, monkeypatch, tmp_path
+):
+    """目标正要拉时源节点重启，登记的包没了：请源节点重新开放后接着拉，不改走平台中转。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    nodes = _direct(monkeypatch, tmp_path, agents, ["office", "office"])
+    (tmp_path / "source" / bot.bot_key / "big.bin").write_bytes(os.urandom(1024 * 1024))
+    real = workspace_transfer.call_agent
+    restarted: list[bool] = []
+
+    async def call(relay, cipher, operation, payload=None):
+        if (payload or {}).get("action") == "fetch" and not restarted:
+            restarted.append(True)
+            stage = next((tmp_path / "source").glob(".coreman-transfer-*"))
+            agents[old.id].direct.withdraw(next(stage.glob("*.tar.gz"), stage / "pack.tar.gz"))
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    seen.clear()
+    try:
+        response = await _copy_switch(client, db_session, bot, target)
+    finally:
+        for node in nodes:
+            node.close()
+    assert response.status_code == 200, response.text
+    steps = _workspace_steps(seen)
+    assert steps.count(("workspace-unpack", "fetch")) == 2
+    assert steps.count(("workspace-pack", "serve")) == 1
+    assert ("workspace-pack", "read") not in steps
+    moved = tmp_path / "destination" / bot.bot_key / "big.bin"
+    assert moved.read_bytes() == (tmp_path / "source" / bot.bot_key / "big.bin").read_bytes()
 
 
 async def test_delta_sync_retries_without_the_mirror_when_it_changes_while_packing(
@@ -4472,6 +4578,35 @@ async def test_presync_can_be_cancelled_without_ever_fencing(db_session, monkeyp
     assert ("workspace-delta", "abort") in _workspace_steps(seen)
 
 
+async def test_a_switch_that_fails_after_presync_keeps_the_old_copy_registered(
+    db_session, monkeypatch, tmp_path
+):
+    """预同步做完、进了隔离才失败：目标上那份旧副本换成了才算又在用，登记还在。"""
+    from coreman.core.bots import stale_copies, switch_relay
+    from coreman.core.db.models import WorkspaceCopy
+    from coreman.core.errors import ApiError
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    directory = str(tmp_path / "destination" / bot.bot_key)
+    await stale_copies.register(
+        db_session, bot_id=bot.id, relay=target, working_dir=directory, now=utcnow()
+    )
+    await db_session.commit()
+
+    async def deploy(*_args, **_kwargs):
+        raise ApiError(502, 502, "记忆部署未完成，仍保留原运行时绑定")
+
+    monkeypatch.setattr(memory_transfer, "deploy", deploy)
+    with pytest.raises(switch_relay.SwitchError, match="记忆部署未完成"):
+        await _background_switch(db_session, bot, target, presync=True)
+    applies = [p for op, p in seen if op == "workspace-delta" and p["action"] == "apply"]
+    assert [p["final"] for p in applies] == [False, True]
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old.id and bot.workspace_state == "ready"
+    kept = await db_session.scalars(select(WorkspaceCopy.working_dir))
+    assert list(kept) == [directory]
+
+
 @pytest.mark.parametrize("change", ["directory", "model", "busy", "deleted"])
 async def test_presync_stops_when_the_employee_was_changed_meanwhile(
     db_engine, db_session, monkeypatch, tmp_path, change
@@ -4495,7 +4630,7 @@ async def test_presync_stops_when_the_employee_was_changed_meanwhile(
                 if change == "directory":
                     row.working_dir = row.working_dir + "-renamed"
                 elif change == "model":
-                    row.model = "claude-opus-5-5"
+                    row.model = "claude-opus-5-6"
                 elif change == "busy":
                     row.workspace_state = "busy"
                 else:
@@ -5077,7 +5212,7 @@ async def _other_switch(factory, bot, target_id, *, kind, monkeypatch):
                 other,
                 bot=row,
                 target=target,
-                model="claude-opus-5-5" if kind == "model-only" else None,
+                model="claude-opus-5-6" if kind == "model-only" else None,
                 actor=actor,
                 member_ids=set(),
                 ip=None,
@@ -5571,7 +5706,16 @@ ENV_OFF_DELTA_CALLS = [
     ),
     (
         "workspace-pack",
-        ("action", "bot_id", "deadline", "delta", "manifest", "transfer_id", "working_dir"),
+        (
+            "action",
+            "bot_id",
+            "deadline",
+            "delta",
+            "manifest",
+            "refresh",
+            "transfer_id",
+            "working_dir",
+        ),
         {"action": "create", "delta": True, "paths": _ENV_NEW, "working_dir": "source"},
     ),
     (
@@ -6903,7 +7047,7 @@ async def test_preview_says_which_tier_it_is_and_how_sessions_continue(
     from coreman.core.bots import workspace_transfer
     from coreman.core.db.models import ChatSession
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     codex = await add_node_relay(db_session, name="other", provider="codex")
     db_session.add(

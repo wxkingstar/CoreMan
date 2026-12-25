@@ -11,7 +11,7 @@ from tests.integration.worker_helpers import seed_bot
 
 
 async def test_background_switch_endpoint_queues_one_job(client, db_session):
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))

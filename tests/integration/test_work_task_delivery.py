@@ -7,7 +7,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import Task, WorkTask
+from coreman.core.db.models import Task, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import cards, delivery, flow, merge_review, patrol, service
 from tests.integration.test_work_task_group_create import BASE, _person
@@ -25,9 +25,10 @@ async def _ask_and_answer(db_session, row, lead, turn, person):
         turn,
         "ask_human",
         {
-            "question": "同意合并并发布吗？",
-            "options": ["同意", "先不"],
+            "question": "分支环境上看着对吗？",
+            "options": ["对", "不对"],
             "context": "PR 已过测试环境验证",
+            "must": "only_he",
             "to_user_id": str(person.id),
         },
     )
@@ -41,7 +42,7 @@ async def _ask_and_answer(db_session, row, lead, turn, person):
 PR = "https://github.com/o/r/pull/7"
 PREVIEW = "https://r-session-1.dev.example.com"
 REPORT = "https://files.example.com/review-7.html"
-REVIEW = {"report_url": REPORT, "report_commit": "a" * 40}
+REVIEW = {"report_url": REPORT, "report_commit": "a" * 40, "touches_money": False}
 
 
 async def _accept(db_session, row, lead, turn, person):
@@ -89,6 +90,31 @@ async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok")
     return question
 
 
+async def _release_card(db_session, row, lead, turn, person, *, env="production"):
+    """问发布，person 点同意。"""
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "同意发布吗？",
+            "context": "测试环境验证过",
+            "to_user_id": str(person.id),
+            "release_repo": "https://github.com/o/r",
+            "release_env": env,
+        },
+    )
+    assert asked.get("code"), asked
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    await service.answer(
+        db_session, question, person, ask_id=question.ask["id"], option="release_ok"
+    )
+    await db_session.flush()
+    return question
+
+
 async def test_development_task_ends_only_when_released(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -127,10 +153,15 @@ async def test_development_task_ends_only_when_released(
     )
     assert plain["error"] == "invalid_arguments" and "合并卡" in plain["message"]
     await _merge_card(db_session, row, lead, turn, bob)
-    for stage in ("merge_approved", "merged", "release_approved"):
-        args = {"stage": stage, "approver_id": str(bob.id)} if "approved" in stage else {}
-        args.setdefault("stage", stage)
-        assert (await _use(db_session, row, lead, turn, "record_stage", args))["ok"], stage
+    by = {"approver_id": str(bob.id)}
+    for args in ({"stage": "merge_approved", **by}, {"stage": "merged"}):
+        assert (await _use(db_session, row, lead, turn, "record_stage", args))["ok"], args
+    # 批准发布同样只认发布卡：同意合并的那次不算。
+    live = {"stage": "release_approved", **by}
+    unasked = await _use(db_session, row, lead, turn, "record_stage", live)
+    assert unasked["error"] == "invalid_arguments" and "发布卡" in unasked["message"]
+    await _release_card(db_session, row, lead, turn, bob)
+    assert (await _use(db_session, row, lead, turn, "record_stage", live))["ok"]
 
     # 上线要证据。
     missing = await _use(db_session, row, lead, turn, "record_stage", {"stage": "released"})
@@ -166,6 +197,17 @@ async def test_work_is_done_as_the_approver(db_session, monkeypatch: pytest.Monk
     )
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     assert child.principal_user_id == bob.id
+    # 他只答过问题：记下来，写测试系统时仍要他确认（见 systems_catalog.work_writes.direct）。
+    assert await _lent(db_session, child) == str(bob.id)
+
+
+async def _lent(db_session, child: WorkTask) -> str | None:
+    created = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == child.id, WorkTaskEvent.kind == "created"
+        )
+    )
+    return created.agent_detail.get("lent")
 
 
 async def test_wake_on_any_hands_back_the_first_result(db_session, monkeypatch: pytest.MonkeyPatch):
@@ -251,6 +293,21 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         db_session, row, lead, turn, "ask_human", {**base, "pr_url": PR, "preview_url": PREVIEW}
     )
     assert no_report["error"] == "invalid_arguments" and "评审报告" in no_report["message"]
+    task_page = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            **base,
+            "pr_url": PR,
+            "preview_url": PREVIEW,
+            **REVIEW,
+            "report_url": "https://coreman.example.com/work-tasks/T-12?tab=report",
+        },
+    )
+    assert task_page["error"] == "invalid_arguments" and "任务页" in task_page["message"]
     stale = await _use(
         db_session,
         row,
@@ -273,6 +330,7 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
             "preview_url": PREVIEW,
             "report_url": REPORT,
             "report_commit": "AAAAAAA",
+            "touches_money": False,
         },
     )
     question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
@@ -282,8 +340,12 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         "preview_url": PREVIEW,
         "report_url": REPORT,
         "report_commit": "aaaaaaa",
+        "money": "",
+        # 没配只读令牌：卡上写明没能核对。
+        "migrations_unknown": True,
         "title": "Return intake",
         "head": "a" * 40,
+        "base": "",
     }
     shown = str(cards.ask_elements(question, question.ask))
     assert PR in shown and PREVIEW in shown and "打开分支测试环境" in shown and "aaaaaaa" in shown
@@ -419,6 +481,7 @@ async def test_acceptance_is_bound_to_the_commit(db_session, monkeypatch: pytest
         "preview_url": PREVIEW,
         "report_url": REPORT,
         "report_commit": "b" * 40,
+        "touches_money": False,
     }
     stale = await _use(db_session, row, lead, turn, "ask_human", ask)
     assert stale["error"] == "invalid_arguments" and "按当前提交复验" in stale["message"]
@@ -474,6 +537,7 @@ async def test_light_lane_merge_approved_without_separate_acceptance(
             "to_user_id": str(bob.id),
             "pr_url": PR,
             "light": True,
+            "touches_money": False,
         },
     )
     assert asked.get("code"), asked

@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import io
 import json
+import sys
 import tarfile
 import tempfile
 import threading
@@ -318,6 +319,28 @@ async def test_turn_streams_and_releases_done_only_after_the_upload(tmp_path, mo
     assert turns.active == set() and turns.daemon.task_info == {}
 
 
+async def test_the_driver_is_reachable_for_follow_ups_only_while_the_turn_runs(
+    tmp_path, monkeypatch
+):
+    turns = make(tmp_path, Platform())
+    fake_sandbox(turns, monkeypatch, hang=True)
+    turn = asyncio.create_task(turns.run("call-1", "claude", request(tmp_path), Frames()))
+    async with asyncio.timeout(5):
+        while not turns.sockets:  # noqa: ASYNC110
+            await asyncio.sleep(0.01)
+    address = turns.sockets["claude", "s1"]
+    (run_dir,) = turns.daemon.socket_dir.glob("a*")
+    if sys.platform == "linux":
+        # 沙箱里的进程把路径换掉，连的还是原来那个驱动。
+        (run_dir / "d.sock").rename(run_dir / "old.sock")
+        (run_dir / "d.sock").symlink_to("/dev/null")
+    _reader, writer = await asyncio.open_unix_connection(address)
+    writer.close()
+    turn.cancel()
+    await asyncio.gather(turn, *turns.background, return_exceptions=True)
+    assert turns.sockets == {}
+
+
 async def test_restore_puts_the_transcript_back_before_the_driver_runs(tmp_path, monkeypatch):
     platform = Platform()
     source = tmp_path / "old"
@@ -480,6 +503,58 @@ def test_done_gate_holds_the_marker_even_when_split():
     assert gate.release() == b"data: [DONE]\n\ntrailing"
     plain = DoneGate()
     assert plain.feed(b"0123456789abcdefghij") + plain.release() == b"0123456789abcdefghij"
+
+
+@pytest.mark.parametrize("outcome", ["refreshed", "unchanged", "failed", "stuck"])
+async def test_expiring_claude_login_is_refreshed_before_refusing(tmp_path, monkeypatch, outcome):
+    """令牌快到期：同时来的几轮只在沙箱外探测一次，刷出新令牌就照常用，刷不出才拒绝。"""
+    turns = make(tmp_path, Platform())
+    fresh = turn_credentials.Credential(content=b"{}")
+    state = {"ready": False, "probes": 0}
+    release = threading.Event()
+
+    def read(*_a):
+        if not state["ready"]:
+            raise turn_credentials.Unavailable("credential_expiring")
+        return fresh
+
+    def probe():
+        state["probes"] += 1
+        if outcome == "failed":
+            raise OSError("down")
+        if outcome == "stuck":
+            release.wait(5)
+        state["ready"] = outcome == "refreshed"
+
+    monkeypatch.setattr(turn_credentials, "for_provider", read)
+    turns.daemon.agents = {"claude": SimpleNamespace(health_check=probe)}
+    if outcome == "stuck":
+        monkeypatch.setattr(assistant_turns, "REFRESH_DEADLINE", 0.05)
+    try:
+        if outcome == "refreshed":
+            got = await asyncio.gather(
+                *(turns._credential("claude", {}, tmp_path) for _ in range(3))
+            )
+            assert got == [fresh] * 3
+        else:
+            with pytest.raises(turn_credentials.Unavailable, match="credential_expiring"):
+                await turns._credential("claude", {}, tmp_path)
+    finally:
+        release.set()
+    assert state["probes"] == 1
+
+
+async def test_only_an_expiring_claude_login_triggers_a_probe(tmp_path, monkeypatch):
+    turns = make(tmp_path, Platform())
+    turns.daemon.agents = {}  # 去探测就会 KeyError
+    for provider, code in (("claude", "credential_missing"), ("codex", "credential_expiring")):
+
+        def read(*_a, code=code):
+            raise turn_credentials.Unavailable(code)
+
+        monkeypatch.setattr(turn_credentials, "for_provider", read)
+        with pytest.raises(turn_credentials.Unavailable, match=code):
+            await turns._credential(provider, {}, tmp_path)
 
 
 def test_messages_cover_every_refusal_code():

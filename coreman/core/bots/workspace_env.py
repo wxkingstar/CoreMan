@@ -67,6 +67,9 @@ NOTE_HOURS = 24
 # 不原样放进去。
 NOTE_PATH = re.compile(r"[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*")
 MAX_NOTE_PATH = 200
+# 这次换运行时没有复制文件，用的是目标上已有的一份目录：记到员工身上的是这个（见
+# `bound_note`），说的是另外一句。
+NOT_COPIED: dict[str, Any] = {"old": True}
 # 有锁文件时建议员工用的重装命令：由它自己在轮次里执行，平台与节点都不执行。
 REINSTALL = {"npm": "npm ci", "pnpm": "pnpm install --frozen-lockfile", "uv": "uv sync --frozen"}
 KINDS = {"node_modules": "node", ".venv": "python", "venv": "python"}
@@ -523,6 +526,12 @@ def current_note(bot: Bot, now: datetime) -> dict[str, Any] | None:
 
 def note_text(note: dict[str, Any]) -> str | None:
     """本轮块里的那一条。没有可说的返回 None。"""
+    if note.get("old") is True:
+        return (
+            "- 环境：这次换运行时没有把文件带过来，用的是这台机器上已有的一份工作目录，可能是"
+            "好几天前的样子。原来那份里没推送的改动、没交付的文件，这边没有：先 git fetch，从"
+            "已经推送的分支接着做（仓库不在就先拉下来），缺的重新做，不要当它还在。"
+        )
     items = note.get("left")
     more = note.get("more")
     hidden = more if type(more) is int and more > 0 else 0

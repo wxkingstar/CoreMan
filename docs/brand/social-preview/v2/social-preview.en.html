@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CoreMan Social Preview v2 (EN)</title>
+<!--
+  GitHub social preview source (1280 x 640).
+  Export:
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless \
+    --hide-scrollbars --force-device-scale-factor=1 --window-size=1280,640 \
+    --screenshot=social-preview.en.png social-preview.en.html
+-->
+<style>
+  :root {
+    --teal: #16756B;
+    --teal-deep: #0E4D46;
+    --paper: #F2F8F3;
+    --lime: #C4E58D;
+    --ink: #0C2F2B;
+    --muted: #4F6D68;
+    --line: #D5E6DC;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1280px; height: 640px; overflow: hidden; }
+  body {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: -apple-system, "SF Pro Display", "Helvetica Neue", "Inter", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    position: relative;
+  }
+
+  .panel {
+    position: absolute; top: 0; right: 0; bottom: 0; width: 580px;
+    background: var(--teal);
+    border-radius: 56px 0 0 56px;
+    overflow: hidden;
+  }
+  .panel .ring {
+    position: absolute; right: -190px; top: -130px; width: 660px; height: 660px;
+    border: 44px solid rgba(242, 248, 243, 0.06); border-radius: 50%;
+  }
+  .panel .dot {
+    position: absolute; right: 34px; bottom: 28px; width: 16px; height: 16px;
+    border-radius: 50%; background: var(--lime); opacity: 0.85;
+  }
+
+  .left { position: absolute; left: 72px; top: 76px; width: 588px; }
+  .brand { display: flex; align-items: center; gap: 24px; }
+  .brand svg { width: 96px; height: 96px; flex: none; }
+  .brand h1 { font-size: 84px; font-weight: 700; letter-spacing: -2.4px; line-height: 1; }
+  .tag-main {
+    margin-top: 34px; font-size: 40px; font-weight: 700;
+    color: var(--teal); letter-spacing: -0.6px; line-height: 1.2;
+  }
+  .tag-sub {
+    margin-top: 12px; font-size: 22px; font-weight: 500;
+    color: var(--muted); line-height: 1.35;
+  }
+
+  .chips {
+    position: absolute; left: 72px; bottom: 72px; width: 590px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .chip-row { display: flex; flex-wrap: nowrap; gap: 10px; }
+  .chip {
+    font-size: 18px; font-weight: 500; color: var(--teal-deep);
+    padding: 7px 16px; border: 2px solid var(--line); border-radius: 999px;
+    background: #FFFFFF; white-space: nowrap;
+  }
+  .chip.strong {
+    background: #E4F2EC; border-color: #BFE0D4; color: var(--teal-deep); font-weight: 600;
+  }
+
+  .flow {
+    position: absolute; right: 44px; top: 50%; transform: translateY(-50%);
+    width: 492px; display: flex; flex-direction: column; align-items: stretch;
+  }
+
+  .task-card {
+    background: rgba(14, 77, 70, 0.62);
+    border: 1.5px solid rgba(242, 248, 243, 0.18);
+    border-radius: 20px; padding: 16px 20px;
+  }
+  .task-head {
+    display: flex; align-items: center; gap: 10px; margin-bottom: 8px;
+  }
+  .task-id {
+    background: var(--lime); color: var(--ink); font-size: 13px; font-weight: 700;
+    padding: 3px 9px; border-radius: 999px; letter-spacing: 0.3px;
+  }
+  .task-src {
+    font-size: 14px; color: rgba(242, 248, 243, 0.8); font-weight: 500;
+  }
+  .task-title {
+    font-size: 19px; font-weight: 600; color: var(--paper); line-height: 1.35;
+  }
+
+  .connector {
+    height: 24px; display: flex; align-items: flex-start; padding: 1px 0 0 34px;
+  }
+  .connector .stem {
+    width: 2px; height: 17px; background: rgba(196, 229, 141, 0.65); position: relative;
+  }
+  .connector .stem::after {
+    content: ""; position: absolute; bottom: -2px; left: -3px;
+    width: 8px; height: 8px; border-right: 2px solid var(--lime); border-bottom: 2px solid var(--lime);
+    transform: rotate(45deg);
+  }
+
+  .agents-card {
+    background: var(--paper); border-radius: 22px; padding: 16px 20px;
+    box-shadow: 0 14px 32px rgba(12, 47, 43, 0.18);
+  }
+  .agent-row {
+    display: flex; align-items: center; gap: 14px; padding: 8px 0;
+  }
+  .agent-row + .agent-row {
+    margin-top: 8px; padding-top: 14px; border-top: 1.5px solid var(--line);
+  }
+  .agent-badge {
+    width: 42px; height: 42px; border-radius: 13px; flex: none;
+    display: grid; place-items: center; color: var(--paper);
+  }
+  .agent-badge.dev { background: var(--teal); }
+  .agent-badge.rev { background: var(--teal-deep); }
+  .agent-body { flex: 1; min-width: 0; }
+  .agent-top { display: flex; align-items: center; gap: 8px; }
+  .agent-name { font-size: 17px; font-weight: 700; color: var(--ink); }
+  .model-pill {
+    font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 999px;
+    background: #DEF0E9; color: var(--teal-deep);
+  }
+  .model-pill.codex { background: #E7EFEA; color: #244A44; border: 1px solid #C5DCD4; }
+  .agent-desc {
+    margin-top: 4px; font-size: 15px; color: var(--muted); line-height: 1.35;
+  }
+  .check {
+    width: 26px; height: 26px; border-radius: 50%; flex: none;
+    background: #DDF3E4; color: var(--teal); font-size: 15px; font-weight: 800;
+    display: grid; place-items: center;
+  }
+
+  .gate-card {
+    background: var(--teal-deep);
+    border: 1.5px solid rgba(196, 229, 141, 0.6);
+    border-radius: 20px; padding: 15px 18px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .gate-left { display: flex; flex-direction: column; gap: 5px; }
+  .gate-kicker {
+    font-size: 13px; font-weight: 600; color: var(--lime);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .gate-kicker .pip {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--lime); display: inline-block;
+  }
+  .gate-title { font-size: 16px; font-weight: 600; color: var(--paper); }
+  .gate-btn {
+    flex: none; background: var(--lime); color: var(--ink);
+    font-size: 14px; font-weight: 700; padding: 10px 15px; border-radius: 12px;
+    white-space: nowrap;
+  }
+
+  .meta {
+    margin-top: 16px; text-align: center;
+    font-size: 14px; font-weight: 500; color: rgba(242, 248, 243, 0.8);
+  }
+</style>
+</head>
+<body>
+  <div class="panel"><div class="ring"></div><div class="dot"></div></div>
+
+  <div class="left">
+    <div class="brand">
+      <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <rect width="64" height="64" rx="18" fill="#16756B"/>
+        <path d="M44.748 19.621a18.5 18.5 0 1 0 0 24.758" stroke="#F2F8F3" stroke-width="6.5" stroke-linecap="round"/>
+        <path d="M37.75 26v6.5M47.75 26v6.5" stroke="#F2F8F3" stroke-width="4.5" stroke-linecap="round"/>
+        <circle cx="44.748" cy="44.379" r="3.25" fill="#C4E58D"/>
+      </svg>
+      <h1>CoreMan</h1>
+    </div>
+    <p class="tag-main">Multi-Agent &amp; Human–AI<br>Collaboration Foundation</p>
+    <p class="tag-sub">Self-hosted AI employee teams in Feishu &amp; WeCom.</p>
+  </div>
+
+  <div class="chips">
+    <div class="chip-row">
+      <span class="chip strong">Feishu / Lark</span>
+      <span class="chip">WeCom</span>
+      <span class="chip strong">Self-hosted</span>
+    </div>
+    <div class="chip-row">
+      <span class="chip">Claude Code</span>
+      <span class="chip">Codex</span>
+      <span class="chip">OpenCode</span>
+      <span class="chip">Antigravity</span>
+    </div>
+  </div>
+
+  <div class="flow">
+    <div class="task-card">
+      <div class="task-head">
+        <span class="task-id">T-128</span>
+        <span class="task-src">Dispatcher · Auto-split subtasks</span>
+      </div>
+      <div class="task-title">Fix checkout discount bug &amp; release</div>
+    </div>
+
+    <div class="connector"><div class="stem"></div></div>
+
+    <div class="agents-card">
+      <div class="agent-row">
+        <div class="agent-badge dev">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+        </div>
+        <div class="agent-body">
+          <div class="agent-top">
+            <span class="agent-name">Engineer Agent</span>
+            <span class="model-pill">Claude Code</span>
+          </div>
+          <div class="agent-desc">Patched in worktree &amp; opened PR #42</div>
+        </div>
+        <div class="check">✓</div>
+      </div>
+
+      <div class="agent-row">
+        <div class="agent-badge rev">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+        </div>
+        <div class="agent-body">
+          <div class="agent-top">
+            <span class="agent-name">Cross-Model Reviewer</span>
+            <span class="model-pill codex">Codex</span>
+          </div>
+          <div class="agent-desc">E2E verified on preview · report attached</div>
+        </div>
+        <div class="check">✓</div>
+      </div>
+    </div>
+
+    <div class="connector"><div class="stem"></div></div>
+
+    <div class="gate-card">
+      <div class="gate-left">
+        <div class="gate-kicker"><span class="pip"></span>Human Boundary · Speaker-scoped Auth</div>
+        <div class="gate-title">Repo release gate · Awaiting owner</div>
+      </div>
+      <div class="gate-btn">Approve Merge</div>
+    </div>
+
+    <div class="meta">Runs on your machines · Private data · Auto quota failover</div>
+  </div>
+</body>
+</html>

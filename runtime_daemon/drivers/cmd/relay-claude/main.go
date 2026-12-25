@@ -36,7 +36,7 @@ var version = "2.3.1"
 // 1.1.6-not-in-repo incident made version numbers alone untrustworthy).
 var buildCommit = "unknown"
 
-var defaultModel = "claude-opus-5-5"
+var defaultModel = "claude-opus-5-6"
 
 // availableModels is what /v1/models returns. Extend as needed; the relay
 // passes any unknown model through to claude (so adding here is purely
@@ -44,8 +44,8 @@ var defaultModel = "claude-opus-5-5"
 // resolveModel still strips any "provider/" prefix a client sends.
 var availableModels = []openai.ModelInfo{
 	{ID: "claude-fable-5-1", Object: "model", Created: 1700000000, OwnedBy: "anthropic"},
-	{ID: "claude-opus-5-5", Object: "model", Created: 1700000000, OwnedBy: "anthropic"},
-	{ID: "claude-sonnet-5-5", Object: "model", Created: 1700000000, OwnedBy: "anthropic"},
+	{ID: "claude-opus-5-6", Object: "model", Created: 1700000000, OwnedBy: "anthropic"},
+	{ID: "claude-sonnet-5-6", Object: "model", Created: 1700000000, OwnedBy: "anthropic"},
 	{ID: "claude-haiku-5-5", Object: "model", Created: 1700000000, OwnedBy: "anthropic"},
 }
 
@@ -197,9 +197,13 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	sessionStore.LogRequest(sessionID, &req)
 
 	// A background phase needs a session to come back to and a platform that
-	// set its deadline; other turns keep closing stdin after the message.
+	// set its deadline. The other turns of a session only stay open to
+	// messages while they run.
 	var live *liveStart
-	if req.Stream && !hasTools && sessionID != "" && req.LiveDeadline > 0 {
+	if req.Stream && !hasTools && sessionID != "" {
+		live = &liveStart{}
+	}
+	if live != nil && req.LiveDeadline > 0 {
 		live = &liveStart{owner: req.LiveOwner, deadline: req.LiveDeadline, private: openai.PersonalPrivate(envVars)}
 		withCeiling := make(map[string]string, len(envVars)+1)
 		for k, v := range envVars {
@@ -264,6 +268,9 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"wecom_personal_tools_v1": true,
 			// Session history omits env vars, so the session owner may view it.
 			"owner_session_view_v1": true,
+			// POST /steer adds a message to the session's running turn.
+			"turn_steer_v1":       true,
+			"turn_steer_media_v1": true,
 			// The business system catalog MCP (coreman_systems) can be mounted.
 			"systems_catalog_v1": true,
 			// Business systems served as MCP servers (system_<key>) can be mounted.
@@ -298,7 +305,7 @@ func main() {
 	socketPath := flag.String("socket", "", "private Unix socket (Daemon transport)")
 	port := flag.String("port", "50009", "port to listen on")
 	proxy := flag.String("proxy", "", "HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:7890)")
-	model := flag.String("model", "", "default model name (e.g. claude-opus-5-5)")
+	model := flag.String("model", "", "default model name (e.g. claude-opus-5-6)")
 	sessionsDir := flag.String("sessions-dir", "sessions", "directory for session log files + attachments")
 	logFilePath := flag.String("log-file", "relay-claude.log", "log file path (use - for stdout only)")
 	showVersion := flag.Bool("version", false, "show version and exit")
@@ -356,6 +363,7 @@ func main() {
 	mux.HandleFunc("/live/stop_task", liveStopTaskHandler)
 	mux.HandleFunc("/live/close", liveCloseHandler)
 	mux.HandleFunc("/live/list", liveListHandler)
+	mux.HandleFunc("/steer", steerHandler)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")

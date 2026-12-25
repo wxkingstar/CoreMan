@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import approvals, keys, sealed, write_fuse
-from coreman.core.assistants.approvals import attachments, service, tower
+from coreman.core.assistants.approvals import attachments, detail, service, tower
 from coreman.core.db.models import (
     AssistantApproval,
     Bot,
@@ -144,6 +144,8 @@ class FakeTower:
 
     async def submit(self, cfg: tower.Config, **kw: Any) -> tower.Submitted:
         self._check()
+        # 带了结构化内容就必须是真的 Tower 收得下的。
+        assert kw["detail"] is None or detail.valid(kw["detail"], kw.get("effect", ""))
         updated = any(item["external_id"] == kw["external_id"] for item in self.submitted)
         self.submitted.append(kw)
         approval_id = "apv-" + kw["external_id"][-6:]

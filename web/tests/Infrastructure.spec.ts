@@ -10,13 +10,13 @@ import { credentials, systemBatches, systems } from '@/api/infrastructure'
 import { allSkills } from '@/api/skills'
 import { useAuthStore } from '@/stores/auth'
 
-vi.mock('@/api/admin', () => ({ bots: { list: vi.fn().mockResolvedValue({ items: [], total: 0 }) } }))
+vi.mock('@/api/admin', () => ({ bots: { list: vi.fn().mockResolvedValue({ items: [], total: 0 }) }, users: { list: vi.fn().mockResolvedValue({ items: [], total: 0 }), get: vi.fn(async (id: string) => ({ id, display_name: '爱丽丝', login_name: 'alice' })) } }))
 vi.mock('@/api/skills', () => ({ allSkills: vi.fn().mockResolvedValue([]) }))
 const guide = { id: 'sk1', name: 'lookup-guide', enabled: true, security_level: 'public', user_env_vars: {} }
 vi.mock('@/api/infrastructure', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/infrastructure')>(),
   systems: { providers: vi.fn(), list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), grants: vi.fn(), saveGrants: vi.fn(), catalog: vi.fn(), refreshCatalog: vi.fn() },
-  credentials: { clients: vi.fn(), keys: vi.fn(), create: vi.fn(), update: vi.fn(), rotate: vi.fn(), rotateKey: vi.fn(), silentWriteOptions: vi.fn(), groupRoutes: vi.fn(), groupRouteOptions: vi.fn() },
+  credentials: { clients: vi.fn(), keys: vi.fn(), create: vi.fn(), update: vi.fn(), rotate: vi.fn(), rotateKey: vi.fn(), silentWriteOptions: vi.fn(), groupRoutes: vi.fn(), groupRouteOptions: vi.fn(), addGroupRoute: vi.fn() },
   systemBatches: { list: vi.fn(), stop: vi.fn() },
 }))
 const erp = { key: 'erp', name: 'ERP', description: '', base_url: 'https://erp.example', openapi_url: '', enabled: true, sort_order: 0, default_for_all_bots: false, allowed_bot_ids: null, version: 1 }
@@ -157,7 +157,7 @@ describe('Infrastructure management', () => {
     wrapper.unmount()
   })
   it('shows a new client secret once and clears it when the dialog closes', async () => {
-    vi.mocked(credentials.create).mockResolvedValue({ app_key: 'client', name: 'Client', scopes: ['org'], bot_ids: [], silent_writes: [], enabled: true, version: 1, last_used_at: null, has_secret: true, secret: 'synthetic-one-time-secret' })
+    vi.mocked(credentials.create).mockResolvedValue({ app_key: 'client', name: 'Client', scopes: ['org'], bot_ids: [], silent_writes: [], task_creator_ids: [], enabled: true, version: 1, last_used_at: null, has_secret: true, secret: 'synthetic-one-time-secret' })
     const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
     await flushPromises()
     await wrapper.get('[data-test="create-client"]').trigger('click'); await flushPromises()
@@ -171,7 +171,7 @@ describe('Infrastructure management', () => {
     wrapper.unmount()
   })
   it('explains invalid client identifiers and allows correction before saving', async () => {
-    vi.mocked(credentials.create).mockResolvedValue({ app_key: 'test-client', name: '测试', scopes: ['push'], bot_ids: [], silent_writes: [], enabled: true, version: 1, last_used_at: null, has_secret: true, secret: 'test-secret' })
+    vi.mocked(credentials.create).mockResolvedValue({ app_key: 'test-client', name: '测试', scopes: ['push'], bot_ids: [], silent_writes: [], task_creator_ids: [], enabled: true, version: 1, last_used_at: null, has_secret: true, secret: 'test-secret' })
     const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
     await flushPromises()
     await wrapper.get('[data-test="create-client"]').trigger('click'); await flushPromises()
@@ -182,11 +182,26 @@ describe('Infrastructure management', () => {
     expect(document.body.textContent).toContain(i18n.global.t('infra.clientKeyHint'))
     vm.form.app_key = 'test-client'
     await vm.save(); await flushPromises()
-    expect(credentials.create).toHaveBeenCalledWith({ app_key: 'test-client', name: '测试', scopes: ['push'], bot_ids: [], silent_writes: [], enabled: true })
+    expect(credentials.create).toHaveBeenCalledWith({ app_key: 'test-client', name: '测试', scopes: ['push'], bot_ids: [], silent_writes: [], task_creator_ids: [], enabled: true })
+    wrapper.unmount()
+  })
+  it('picks who a client may create tasks as', async () => {
+    const client = { app_key: 'watch', name: '监控', scopes: ['work_tasks'], bot_ids: [], silent_writes: [], task_creator_ids: ['u1'], enabled: true, version: 3, last_used_at: null, has_secret: true }
+    vi.mocked(credentials.clients).mockResolvedValue({ items: [client], total: 1, page: 1, per_page: 50 })
+    vi.mocked(credentials.update).mockResolvedValue({ ...client, version: 4 })
+    const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: { task_creator_ids: string[] }; save: () => Promise<void>; edit: (row: typeof client) => Promise<void> }
+    await vm.edit(client); await flushPromises()
+    // 已登记的人显示名字，不是一串 id。
+    expect(document.querySelector('[data-test="client-task-creators"]')?.textContent).toContain('爱丽丝')
+    vm.form.task_creator_ids = ['u1', 'u2']
+    await vm.save(); await flushPromises()
+    expect(credentials.update).toHaveBeenCalledWith(expect.objectContaining({ app_key: 'watch', task_creator_ids: ['u1', 'u2'] }))
     wrapper.unmount()
   })
   it('saves the writes a tasks client may run silently', async () => {
-    const client = { app_key: 'intake', name: '录入', scopes: ['tasks'], bot_ids: [], silent_writes: ['profile_admin.saveDraft'], enabled: true, version: 3, last_used_at: null, has_secret: true }
+    const client = { app_key: 'intake', name: '录入', scopes: ['tasks'], bot_ids: [], silent_writes: ['profile_admin.saveDraft'], task_creator_ids: [], enabled: true, version: 3, last_used_at: null, has_secret: true }
     vi.mocked(credentials.clients).mockResolvedValue({ items: [client], total: 1, page: 1, per_page: 50 })
     vi.mocked(credentials.silentWriteOptions).mockResolvedValue([
       { ref: 'profile_admin.saveDraft', system: 'profile_admin', system_name: '资料录入', operation_id: 'saveDraft', summary: '保存草稿', method: 'POST', path: '/drafts', risk: 'write' },
@@ -249,15 +264,15 @@ describe('Infrastructure management', () => {
     wrapper.unmount()
   })
   it('uses translated scope labels in the client list', async () => {
-    vi.mocked(credentials.clients).mockResolvedValue({ items: [{ app_key: 'client', name: 'Client', scopes: ['org', 'push'], bot_ids: [], silent_writes: [], enabled: true, version: 1, last_used_at: null, has_secret: true }], total: 1, page: 1, per_page: 50 })
+    vi.mocked(credentials.clients).mockResolvedValue({ items: [{ app_key: 'client', name: 'Client', scopes: ['org', 'push'], bot_ids: [], silent_writes: [], task_creator_ids: [], enabled: true, version: 1, last_used_at: null, has_secret: true }], total: 1, page: 1, per_page: 50 })
     const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
     await flushPromises()
     expect(wrapper.find('.scope-tags').text()).toContain(i18n.global.t('infra.scopeNames.org'))
     expect(wrapper.find('.scope-tags').text()).toContain(i18n.global.t('infra.scopeNames.push'))
     wrapper.unmount()
   })
-  it('shows the six delivery modes and keeps the group dialog guide independent', async () => {
-    const client = { app_key: 'alerts', name: 'Alerts', scopes: ['tasks'], bot_ids: ['b1'], silent_writes: [], enabled: true, version: 1, last_used_at: null, has_secret: true }
+  it('shows the seven delivery modes and keeps the group dialog guide independent', async () => {
+    const client = { app_key: 'alerts', name: 'Alerts', scopes: ['tasks'], bot_ids: ['b1'], silent_writes: [], task_creator_ids: [], enabled: true, version: 1, last_used_at: null, has_secret: true }
     vi.mocked(credentials.clients).mockResolvedValue({ items: [client], total: 1, page: 1, per_page: 50 })
     vi.mocked(credentials.groupRoutes).mockResolvedValue([])
     vi.mocked(credentials.groupRouteOptions).mockResolvedValue({ bot_chats: [], alert_sources: [], service_users: [] })
@@ -277,6 +292,7 @@ describe('Infrastructure management', () => {
       ['true', 'false', '否', '是', '是'],
       ['false', 'true', '是', '否', '否'],
       ['true', 'true', '否', '否', '否'],
+      ['true', '省略', '否', '否', '否'],
     ])
     expect(wrapper.get('a[href*="business-system-tasks"]').attributes('href')).toBe('/docs/business-system-tasks#承接模式与参数速查')
     await wrapper.get('[data-test="client-groups"]').trigger('click')
@@ -284,10 +300,32 @@ describe('Infrastructure management', () => {
     expect(document.querySelector<HTMLDetailsElement>('.el-dialog .mode-guide')?.open).toBe(false)
     wrapper.unmount()
   })
+  it('adds a silent-only delivery without a group', async () => {
+    const client = { app_key: 'growth', name: 'Growth', scopes: ['tasks'], bot_ids: ['b1'], silent_writes: [], task_creator_ids: [], enabled: true, version: 1, last_used_at: null, has_secret: true }
+    vi.mocked(credentials.clients).mockResolvedValue({ items: [client], total: 1, page: 1, per_page: 50 })
+    vi.mocked(credentials.groupRoutes).mockResolvedValue([])
+    vi.mocked(credentials.groupRouteOptions).mockResolvedValue({ bot_chats: [], alert_sources: [], service_users: [{ id: 'svc', login_name: 'svc-demo', display_name: null }] })
+    vi.mocked(credentials.addGroupRoute).mockResolvedValue({ id: 'r1', bot_id: 'b1', bot_key: 'intake', bot_name: null, chat_id: null, service_user_id: 'svc', service_user: 'svc-demo', created_at: '2026-01-01T00:00:00Z' })
+    const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-test="client-groups"]').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { groupForm: { silent_only: boolean; service_user_id: string } }
+    expect(document.querySelector('[data-test="group-chat"]')).not.toBeNull()
+    vm.groupForm.silent_only = true
+    vm.groupForm.service_user_id = 'svc'
+    await flushPromises()
+    expect(document.querySelector('[data-test="group-chat"]')).toBeNull()
+    document.querySelector<HTMLButtonElement>('[data-test="group-add"]')!.click()
+    await flushPromises()
+    expect(credentials.addGroupRoute).toHaveBeenCalledWith('growth', { bot_id: 'b1', chat_id: null, service_user_id: 'svc' })
+    expect(document.querySelector('.el-dialog .el-table')?.textContent).toContain('仅静默')
+    wrapper.unmount()
+  })
   it('asks which AI employees a tasks client may drive and saves them', async () => {
     const { bots } = await import('@/api/admin')
     vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ id: 'b1', name: '录入助手', bot_key: 'intake', platform: 'feishu' }, { id: 'b2', name: '企微', bot_key: 'wx', platform: 'wecom' }], total: 2 } as never)
-    vi.mocked(credentials.create).mockResolvedValue({ app_key: 'intake', name: '录入', scopes: ['tasks'], bot_ids: ['b1'], silent_writes: [], enabled: true, version: 1, last_used_at: null, has_secret: true, secret: 's' })
+    vi.mocked(credentials.create).mockResolvedValue({ app_key: 'intake', name: '录入', scopes: ['tasks'], bot_ids: ['b1'], silent_writes: [], task_creator_ids: [], enabled: true, version: 1, last_used_at: null, has_secret: true, secret: 's' })
     const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
     await flushPromises()
     await wrapper.get('[data-test="create-client"]').trigger('click'); await flushPromises()
@@ -304,7 +342,7 @@ describe('Infrastructure management', () => {
     wrapper.unmount()
   })
   it('offers no retired cron scope and drops it when editing an old client', async () => {
-    const old = { app_key: 'old', name: 'Old', scopes: ['cron', 'org'], bot_ids: [] as string[], silent_writes: [] as string[], enabled: true, version: 3, last_used_at: null, has_secret: true }
+    const old = { app_key: 'old', name: 'Old', scopes: ['cron', 'org'], bot_ids: [] as string[], silent_writes: [] as string[], task_creator_ids: [] as string[], enabled: true, version: 3, last_used_at: null, has_secret: true }
     vi.mocked(credentials.clients).mockResolvedValue({ items: [old], total: 1, page: 1, per_page: 50 })
     vi.mocked(credentials.update).mockResolvedValue({ ...old, scopes: ['org'], version: 4 })
     const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
@@ -468,10 +506,28 @@ describe('Infrastructure management', () => {
     input.value = ''; input.dispatchEvent(new Event('input')); input.dispatchEvent(new Event('change')); await flushPromises()
     expect((vm.form as unknown as Record<string, unknown>).proxy_calls_per_turn).toBe(3000)
     vm.form.batch_write_max = 50000; vm.form.batch_interval_ms = 200; await flushPromises()
+    document.querySelector<HTMLElement>('[data-test="own-approval"]')!.click(); await flushPromises()
     document.querySelector<HTMLButtonElement>('[data-test="save-system"]')!.click(); await flushPromises()
-    expect(systems.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ batch_write_max: 50000, batch_interval_ms: 200, proxy_calls_per_turn: 3000 }))
+    expect(systems.update).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ batch_write_max: 50000, batch_interval_ms: 200, proxy_calls_per_turn: 3000, own_approval: true }))
     vm.form.token_delivery = 'env'; await flushPromises()
     expect(document.querySelector('[data-test="limit-batch_write_max"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('offers the write confirmation switch only for proxied test systems', async () => {
+    const proxied = { ...erp, token_delivery: 'proxy' as const, environment: 'test' as const }
+    vi.mocked(systems.list).mockResolvedValue({ ...page, items: [proxied] })
+    vi.mocked(systems.update).mockResolvedValue(proxied)
+    const wrapper = mount(SystemsView, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === i18n.global.t('common.edit'))!.trigger('click'); await flushPromises()
+    const vm = wrapper.vm as unknown as { form: { environment: string } }
+    vm.form.environment = 'sand'; await flushPromises()
+    expect(document.querySelector('[data-test="test-write-confirm"]')).toBeNull()
+    vm.form.environment = 'test'; await flushPromises()
+    document.querySelector<HTMLElement>('[data-test="test-write-confirm"]')!.click(); await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-test="save-system"]')!.click(); await flushPromises()
+    expect(systems.update).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ test_write_confirm: true }))
     wrapper.unmount()
   })
   it('creates an MCP system with a companion skill and drops the hidden OpenAPI URL', async () => {

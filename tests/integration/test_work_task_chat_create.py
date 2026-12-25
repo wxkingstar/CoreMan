@@ -144,7 +144,7 @@ async def test_a_task_is_created_only_after_the_person_confirms(db_session):
     )
     assert ask is not None and ask.bot_id == bot.id
     updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
-    assert "已请bob确认接受" in str(updated.payload["card"])
+    assert "卡片已发给bob，他做完点「已完成」" in str(updated.payload["card"])
     # 点过了：再点不会重复建。
     assert await _click(db_session, bot, turn, state.id, user="alice", verb="confirm") == "expired"
     assert len(list(await db_session.scalars(select(WorkTask.id)))) == 1
@@ -217,6 +217,49 @@ async def test_cancel_and_ai_assignee_starts_on_confirm(db_session):
         )
     )
     assert note is not None and note.bot_id == bot.id
+
+
+@pytest.mark.parametrize("role", ["member", "dispatcher"])
+async def test_search_finds_a_task_created_in_the_employees_private_chat(db_session, role):
+    bot, alice, _, turn = await _setup(db_session)
+    bot.group_role = role
+    doer, stranger = (
+        Bot(
+            bot_key=key,
+            name=key,
+            platform="feishu",
+            relay_server_id=bot.relay_server_id,
+            created_by=bot.created_by,
+            model=bot.model,
+            working_dir=f"/data/skills/{key}",
+            system_prompt="",
+            merged_system_prompt="",
+            credentials_enc=bot.credentials_enc,
+        )
+        for key in ("doer-bot", "stranger-bot")
+    )
+    db_session.add_all([doer, stranger])
+    await db_session.commit()
+    await chat_create.propose(
+        db_session, bot=bot, chat_task=turn, user=alice, args=_args("bot", doer.id)
+    )
+    await db_session.commit()
+    state = await db_session.scalar(select(InteractionState))
+    assert await _click(db_session, bot, turn, state.id, user="alice", verb="confirm") == (
+        "work_task_created"
+    )
+    row = await db_session.scalar(select(WorkTask))
+    assert row.assignee_bot_id == doer.id and row.requester_bot_id is None
+
+    async def codes(who: Bot, query: str = "商城促销") -> list[str]:
+        found = await tools.search_tasks(db_session, who, {"query": query})
+        return [t["code"] for t in found["tasks"]]
+
+    # 建它的私聊里的员工、接手的员工都能搜到；无关员工搜不到，关键词不对也搜不到。
+    assert await codes(bot) == [row.code]
+    assert await codes(doer) == [row.code]
+    assert await codes(stranger) == []
+    assert await codes(bot, "无关的词") == []
 
 
 @pytest.mark.usefixtures("assistant_master", "runtime_settings")

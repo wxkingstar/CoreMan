@@ -6,6 +6,7 @@ import RuntimeQuotaPanel from '@/components/home/RuntimeQuotaPanel.vue'
 import UsageTrend from '@/components/home/UsageTrend.vue'
 import WorkspaceSpacePanel from '@/components/home/WorkspaceSpacePanel.vue'
 import { accountRows } from '@/components/home/runtimeLevels'
+import { Opportunity } from '@element-plus/icons-vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { runtime } from '@/api/admin'
@@ -94,12 +95,21 @@ onMounted(load)
         <div class="eyebrow">
           COREMAN / {{ t('workspace.workspace') }}
         </div><h2>{{ t('workspace.greeting', { name: auth.user?.display_name ?? '' }) }}</h2>
-      </div><el-button
-        :loading="busy"
-        @click="load"
-      >
-        {{ t('common.refresh') }}
-      </el-button>
+      </div><div class="header-actions">
+        <router-link
+          class="advice-link"
+          data-test="home-advice"
+          :to="{ name: 'my-advice' }"
+        >
+          <el-icon><Opportunity /></el-icon>{{ t('menu.myAdvice') }}
+        </router-link>
+        <el-button
+          :loading="busy"
+          @click="load"
+        >
+          {{ t('common.refresh') }}
+        </el-button>
+      </div>
     </div>
     <el-alert
       v-if="showOnboardingBanner"
@@ -191,6 +201,9 @@ onMounted(load)
 </template>
 <style scoped>
 .page-header { display: flex; justify-content: space-between; align-items: center; }
+.header-actions { display: flex; flex-shrink: 0; align-items: center; gap: 12px; }
+.advice-link { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px; border: 1px solid var(--el-color-primary); border-radius: var(--el-border-radius-base); color: var(--el-color-primary); font-size: 14px; text-decoration: none; }
+.advice-link:hover { background: var(--el-color-primary-light-9); }
 .eyebrow { font-size: 11px; letter-spacing: 1.8px; color: var(--el-color-primary); margin-bottom: 10px; font-weight: 600; }
 .summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin: 24px 0 12px; }
 .summary-grid span { color: var(--cm-muted); } .summary-grid strong { display: block; font-size: 30px; letter-spacing: -1px; margin: 12px 0; line-height: 1.3; overflow-wrap: anywhere; }

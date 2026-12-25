@@ -1,6 +1,10 @@
+import json
+
 import httpx
+import pytest
 
 from coreman.core.relay.client import ChatRequest, RelayClient, RelayError
+from coreman.core.runtime_nodes.transport import SLOTLESS_EXTENSION
 
 
 def _client(handler):  # type: ignore[no-untyped-def]
@@ -119,3 +123,24 @@ def test_to_body_sends_worktree_only_in_dev_mode() -> None:
 
     assert "worktree" not in body(False)
     assert body(True)["worktree"] is True
+
+
+async def test_steer_tells_accepted_from_refused() -> None:
+    statuses = [200, 404, 409, 500]
+    seen: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/steer"
+        assert req.extensions[SLOTLESS_EXTENSION] is True
+        seen.append(json.loads(req.content))
+        return httpx.Response(statuses[len(seen) - 1], json={})
+
+    client = _client(handler)
+    assert await client.steer("s-1", "42", "只看本月的") is True
+    assert seen == [{"session_id": "s-1", "steer_id": "42", "text": "只看本月的"}]
+    parts = [{"type": "text", "text": "x"}]
+    assert await client.steer("s-1", "42", parts) is False
+    assert seen[-1] == {"session_id": "s-1", "steer_id": "42", "content": parts}
+    assert await client.steer("s-1", "42", "x") is False
+    with pytest.raises(RelayError):
+        await client.steer("s-1", "42", "x")

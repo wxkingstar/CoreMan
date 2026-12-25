@@ -31,13 +31,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import SYNTHETIC_PREFIX, WORK_SYNTHETIC_PREFIX, reply_to
 from coreman.core.api_tasks.service import feishu_user_id
-from coreman.core.bus import outbox
-from coreman.core.chat.liveness import clock
+from coreman.core.bus import outbox, tasks
+from coreman.core.chat.liveness import clock, escape_markdown
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
+    BackgroundRun,
     Bot,
     InboundEvent,
     OutboxItem,
+    Task,
     User,
     WorkTask,
     WorkTaskEvent,
@@ -45,7 +47,16 @@ from coreman.core.db.models import (
 from coreman.core.feishu_cards.compile import count_elements
 from coreman.core.feishu_cards.sanitize import MAX_BYTES, MAX_ELEMENTS
 from coreman.core.work_tasks import delivery
-from coreman.core.work_tasks.service import clip, name_of
+from coreman.core.work_tasks.service import (
+    ask_to,
+    awaited,
+    click_only,
+    clip,
+    is_notice,
+    name_of,
+    question_of,
+    rings,
+)
 
 ASK_PREFIX = "[问题]"
 LINE_MAX = 120
@@ -59,6 +70,8 @@ BURIED_AFTER = 10
 # 新的要人定的事接连冒出来（例如一口气问了三个问题）时：卡片发出后这么久之内、上面已经在问人，
 # 就原地更新，不再新发一张——刚发的那张就在最下面，被问的人已经被 @ 到了。
 REPOST_MIN_GAP = timedelta(minutes=2)
+# 在等他点、他在群里说的却是别的（多半来问进度）：卡片发出这么久以后才再挪，不跟着他每句话刷。
+SPOKEN_MIN_GAP = timedelta(minutes=10)
 # 进度条的格数。
 BAR_CELLS = 8
 
@@ -71,8 +84,64 @@ def is_paused(row: WorkTask) -> bool:
     return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "paused"
 
 
+async def pause_note(session: AsyncSession, root: WorkTask) -> str:
+    """暂停之后什么停了、什么没停：只停牵头的那一轮，员工手上正在做的那一轮会做完；平台已经触发的
+    发布、正在做的那一步也停不下来。"""
+    # ship 引用本模块。
+    from coreman.core.work_tasks import ship
+
+    keys = list(
+        await session.scalars(
+            select(func.concat("work:", WorkTask.code)).where(
+                WorkTask.root_id == root.id,
+                WorkTask.id != root.id,
+                WorkTask.assignee_bot_id.is_not(None),
+                WorkTask.status.in_(WORK_TASK_OPEN),
+            )
+        )
+    )
+    # 排着、在跑的回合，和说完一句、后台命令还没跑完的。
+    turns = select(Task.session_key).where(Task.session_key.in_(keys), Task.status.in_(tasks.OPEN))
+    behind = select(BackgroundRun.session_key).where(
+        BackgroundRun.session_key.in_(keys), BackgroundRun.state == "running"
+    )
+    doing = len(set(await session.scalars(turns.union(behind)))) if keys else 0
+    shipping = await session.scalars(
+        select(WorkTask.waiting_on)
+        .where(
+            WorkTask.root_id == root.id,
+            WorkTask.status == "waiting",
+            WorkTask.waiting_on["kind"].astext == "ship",
+        )
+        .order_by(WorkTask.id)
+    )
+    parts = ["不再派新活、不合并、不发布"]
+    if doing:
+        parts.append(f"正在做的 {doing} 件会把手上这一轮做完，做完不往下推")
+    batches = await session.scalar(
+        select(func.count())
+        .select_from(WorkTask)
+        .where(
+            WorkTask.root_id == root.id,
+            WorkTask.status == "waiting",
+            WorkTask.waiting_on["kind"].astext == "writes",
+        )
+    )
+    if batches:
+        parts.append("平台在测试系统里整批执行的写操作做完手上这一项就停")
+    parts += [line for raw in shipping if (line := ship.unstoppable(raw, datetime.now(UTC)))]
+    return "；".join(parts)
+
+
 def _key(root: WorkTask) -> str:
     return f"work-task:{root.id}:progress"
+
+
+async def _posted(session: AsyncSession, root: WorkTask) -> bool:
+    """已经发过进展卡：之后一直跟着更新，不停在旧的样子上。"""
+    return bool(
+        await session.scalar(select(OutboxItem.id).where(OutboxItem.dedupe_key == _key(root)))
+    )
 
 
 def is_question(row: WorkTask) -> bool:
@@ -143,8 +212,32 @@ async def _latest(session: AsyncSession, child: WorkTask, now: datetime) -> str:
 
 
 def held_by_person(row: WorkTask) -> bool:
-    """在成员手里还没交付：等他接手，或他接了正在处理。这时没有 AI 员工在跑，算在等人。"""
+    """在成员手里还没交付：等他点头或动手，或他自己正在做。这时没有 AI 员工在跑，算在等人。"""
     return row.assignee_user_id is not None and row.status in ("todo", "in_progress")
+
+
+def shipping(row: WorkTask) -> bool:
+    """合并卡、发布卡点过同意了，平台正在以他的身份合并、发布（见 ship）。"""
+    return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "ship"
+
+
+def _on_him(row: WorkTask) -> bool:
+    """平台替他合并、发布时停下来等人：填 GitHub 令牌、到发布服务确认，或发布在等别人确认。"""
+    waiting = row.waiting_on or {}
+    return (
+        waiting.get("state") == "token"
+        or "confirm_at" in (waiting.get("memo") or {})
+        or _blocked(row) is not None
+    )
+
+
+def _blocked(row: WorkTask) -> dict[str, Any] | None:
+    """发布被拦住、在等别人确认（见 `ship_wait`）；正在再发一次的时候不算。"""
+    waiting = row.waiting_on or {}
+    memo = waiting.get("memo") or {}
+    if "paused" in waiting or "run" in memo:
+        return None
+    return memo.get("blocked")
 
 
 def step_kind(child: WorkTask, asked: list[str]) -> str:
@@ -154,8 +247,8 @@ def step_kind(child: WorkTask, asked: list[str]) -> str:
     """
     if child.status in ("done", "cancelled"):
         return child.status
-    if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "ship":
-        return "running"
+    if shipping(child):
+        return "waiting_human" if _on_him(child) else "running"
     if is_question(child) or asked or child.status == "review":
         return "waiting_human"
     if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human":
@@ -182,16 +275,24 @@ async def _line_text(
     since = clock(child.claimed_at or child.created_at, now)
     if is_question(child):
         question = child.title.removeprefix("问：")
+        if is_notice(child):
+            return clip(f"📌 先定了：{question}（{who}可以改）", LINE_MAX)
         if child.status == "done":
             # 回答写在后面：群里的人要知道定了什么，不只是「答过了」。
             answer = f" → {child.summary}" if child.summary else ""
             return clip(f"✅ {who} 定了：{question}{answer}", LINE_MAX)
         if child.status == "cancelled":
             return clip(f"⏹ 不用{who}回答了：{question}", LINE_MAX)
-        if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "ship":
-            # 合并卡、发布卡点了同意，平台正在以他的身份合并、发布。
-            shipping = str((child.waiting_on or {}).get("human_text") or "平台正在处理")
-            return clip(f"⏳ {who} 同意了：{question} → {shipping}", LINE_MAX)
+        if shipping(child):
+            waiting = child.waiting_on or {}
+            if blocked := _blocked(child):
+                # 在等什么、等谁是运行里的原文：链接接在后面，不能被截断。
+                line = clip(f"🟡 {who} 同意了：{question}", 60) + " → 发布在等："
+                line += escape_markdown(clip(str(blocked["text"]), LINE_MAX))
+                return line + (f" · [运行记录]({blocked['url']})" if blocked.get("url") else "")
+            mark = "🟡" if _on_him(child) else "⏳"
+            doing = str(waiting.get("human_text") or "平台正在处理")
+            return clip(f"{mark} {who} 同意了：{question} → {doing}", LINE_MAX)
         text = clip(f"🟡 等 **{who}** 回答：{question}", LINE_MAX)
         return f"{text} · {clock(child.created_at, now)} 问的"
     head = f"{child.title} — {who}" if who else child.title
@@ -212,7 +313,8 @@ async def _line_text(
     if child.status == "review":
         return clip(f"🟡 {head}，等验收", LINE_MAX)
     if child.status == "todo" and child.assignee_user_id:
-        return clip(f"🟡 等 **{who}** 接手：{child.title}", LINE_MAX)
+        what = "批准" if (child.ask or {}).get("proposal") else "做"
+        return clip(f"🟡 等 **{who}** {what}：{child.title}", LINE_MAX)
     if held_by_person(child):
         text = clip(f"🟡 **{who}** 处理中：{child.title}", LINE_MAX)
         return f"{text} · {since} 开始"
@@ -325,8 +427,8 @@ def _bar(done: int, total: int) -> str:
 
 
 async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Rendered | None:
-    """按此刻的状态画卡；根任务下面什么都没有时返回 None（没有可列的，不发卡）。"""
-    from coreman.core.work_tasks import cards
+    """按此刻的状态画卡；根任务下面什么都没有、也没在问人时返回 None（没有可列的，不发卡）。"""
+    from coreman.core.work_tasks import aftercare, cards
 
     children = list(
         await session.scalars(
@@ -335,21 +437,31 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             .order_by(WorkTask.id)
         )
     )
-    if not children and (root.assignee_bot_id is None or _led(root)):
+    if (
+        not children
+        and (root.assignee_bot_id is None or _led(root))
+        and not root.ask  # 问的人在群里时不另发私聊卡，不画在这里他就看不到
+        and not await _posted(session, root)
+        and not await aftercare.offered(session, root)  # 「全部开工」要有地方点
+    ):
         return None
     bot_id = sender_id(root)
     now = datetime.now(UTC)
     asked = await asked_names(session, children)
     doing: list[str] = []
+    private: list[str] = []
     finished: list[str] = []
     step_states: list[list[Any]] = []
     steps_done = steps_total = 0
     for child in children:
         text, kind = await _line(session, child, asked.get(child.id, []), now)
         if is_question(child):
-            # 待答的问题画在「现在要你定」里；答过的进「已完成」。
+            # 待答的问题画在「现在要你定」里；点过同意、平台正在做的进「正在做」，
+            # 答过的进「已完成」。
             if kind in ("done", "cancelled"):
                 finished.append(text)
+            elif shipping(child):
+                (private if kind == "waiting_human" else doing).append(text)
             continue
         step_states.append([child.id, kind])
         if kind == "cancelled":
@@ -360,6 +472,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             steps_done += 1
             finished.append(text)
         else:
+            if child.status == "in_progress" and child.assignee_user_id and not child.ask:
+                # 早先接下的事没有卡：「要你做的」不在这张卡上，留一个打开它的链接。
+                text += f" · [要做什么]({cards.task_url(base_url, child.code)})"
             doing.append(text)
     closed = root.status in ("done", "cancelled")
     if not children and root.status in ("todo", "in_progress"):
@@ -371,7 +486,6 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     # ---- 现在要人定的 ----
     attn: list[str] = []
     need: list[dict[str, Any]] = []
-    private: list[str] = []
     principal = (
         await feishu_user_id(session, root.principal_user_id) if root.principal_user_id else None
     )
@@ -387,14 +501,15 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         person = name_of(await session.get(User, uuid.UUID(to))) if to else ""
         if found is None:
             # 被问的人不在这个群：问题私聊发给他了，这里只写在等谁。
-            private.append(
-                clip(f"🟡 等 **{person}** 回答（已私信）：{ask.get('question')}", LINE_MAX)
-            )
+            text = item.title if ask.get("own") else question_of(ask)
+            line = f"🟡 等 **{person}** {awaited(ask)}（已私信）：{text}"
+            private.append(clip(line, LINE_MAX))
             continue
-        mention, allowed = found
-        if principal and principal not in allowed:
-            allowed = [*allowed, principal]  # 代表人可以代答
-        attn.append(f"ask:{ask.get('id')}")
+        mention, people = found
+        allowed = await cards.answerers(session, ask, people, principal)
+        if rings(ask):
+            # 他说了自己做的：卡上留着「已完成」，不为它把卡挪到最新、再 @ 他一次。
+            attn.append(f"ask:{ask.get('id')}")
         questions.append((item, ask, mention, allowed))
     # 都是问同一个人：在「现在要你定」那一行点一次名，不在每个问题前面重复。
     one = questions[0][2] if len({q[2] for q in questions}) == 1 else ""
@@ -406,6 +521,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             number=number if len(questions) > 1 else 0,
             allowed=allowed,
             on=root,
+            base_url=base_url,
         )
     waiting = root.waiting_on or {}
     # 在等谁：卡住了交到谁手上就点谁，没写时点代表人。卡住要人处理或指定处理人时，上面已经
@@ -418,7 +534,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         who = found[0] if found else f"**{name_of(await session.get(User, owner))}**"
         text = clip(str(waiting.get("human_text") or "等你处理"), LINE_MAX)
         attn.append(f"wait:{text}")
-        need.append({"tag": "markdown", "content": f"{who} {text}（在群里回复就行）"})
+        # 写操作的确认卡只认点击，在群里回复不算。
+        how = "请在确认卡上点" if waiting.get("write_card") else "在群里回复就行"
+        need.append({"tag": "markdown", "content": f"{who} {text}（{how}）"})
     if root.status == "done":
         attn.append("done")
 
@@ -449,11 +567,17 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         elements.append(
             {"tag": "markdown", "content": f"{lead}**结果**：{root.summary or '已完成'}"}
         )
+        if following := (root.delivery or {}).get("next"):
+            link = f"[{following}]({cards.task_url(base_url, following)})"
+            elements.append(
+                {"tag": "markdown", "content": f"没做完的和后来报的，接着在 {link} 里做。"}
+            )
         # 交付后的安排：都已分流成任务、验收或知会，这里列出去向。完整汇报留在任务页。
-        from coreman.core.work_tasks import aftercare
-
         if lines := aftercare.lines(await aftercare.view(session, root), base_url):
             elements.append({"tag": "markdown", "content": "\n".join(["**交付后的安排**", *lines])})
+        if left := await aftercare.offered(session, root):
+            elements.append(aftercare.start_button(root, len(left)))
+            attn.append("follow")
     elif root.summary:
         elements.append({"tag": "markdown", "content": f"**目标**：{root.summary}"})
     stage = delivery.line(root)
@@ -500,7 +624,11 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     url = f"{base_url.rstrip('/')}/work-tasks/{root.code}"
     elements.append({"tag": "markdown", "content": f"[在任务页查看 {root.code}]({url})"})
     paused = is_paused(root)
-    if root.status in ("todo", "in_progress", "waiting") and root.assignee_bot_id is not None:
+    if paused:
+        note = await pause_note(session, root)
+        elements.append({"tag": "markdown", "content": f"**已暂停**：{note}"})
+    # 由人负责的那件没有「暂停」（他自己在做），叫调度员暂停过的要能在这里继续。
+    if root.status in ("todo", "in_progress", "waiting") and (root.assignee_bot_id or paused):
         verb, label = ("resume", "继续推进") if paused else ("pause", "暂停")
         elements.append(
             {
@@ -531,7 +659,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         "body": {"elements": elements},
     }
     content = fit_card(
-        content, root, base_url, [(mention, ask) for _, ask, mention, _ in questions]
+        content, root, base_url, [(mention, item, ask) for item, ask, mention, _ in questions]
     )
     sig = {
         "steps": step_states,
@@ -547,12 +675,14 @@ def fit_card(
     card: dict[str, Any],
     row: WorkTask,
     base_url: str,
-    asks: list[tuple[str, dict[str, Any]]],
+    asks: list[tuple[str, WorkTask, dict[str, Any]]],
 ) -> dict[str, Any]:
     """按整卡预算精简排版；仍放不下就换成去任务页操作的提醒，不能只展示一部分题就允许提交。
 
-    `asks` 是卡上的问题：（点名的那一段，问题），私聊的卡不用点名。
+    `asks` 是卡上的问题：（点名的那一段，问题在哪件事上，问题），私聊的卡不用点名。
     """
+    from coreman.core.work_tasks import cards
+
     elements = card["body"]["elements"]
 
     def fits() -> bool:
@@ -582,36 +712,50 @@ def fit_card(
     if fits():
         return card
 
-    # 只有长背景用折叠面板。仍超限时保留任务页入口，不截断问题或选项。
-    for i, element in enumerate(elements):
-        if element["tag"] == "collapsible_panel":
-            elements[i] = {"tag": "markdown", "content": "背景全文见任务页"}
-    return card if fits() else _overflow_card(card, row, base_url, asks)
+    # 员工写的背景、要看的、要做的：一段一段换成直达那一题的链接，放得下就停，其余的还看得到。
+    # 先换合并卡、发布卡上的（那里还有 PR 和报告可看），再从最长的开始。
+    # 仍超限时保留任务页入口，不截断问题或选项。
+    asked = {cards.words_id(item): (item, ask) for _, item, ask in asks}
+
+    def order(i: int) -> tuple[bool, int]:
+        ask = asked[elements[i]["element_id"]][1]
+        return bool(ask.get("merge") or ask.get("release")), len(str(elements[i]))
+
+    words = [i for i, element in enumerate(elements) if element.get("element_id") in asked]
+    for i in sorted(words, key=order, reverse=True):
+        header = elements[i].get("header")
+        label = header["title"]["content"].split("**")[1] if header else "背景"
+        url = cards.task_url(base_url, asked[elements[i]["element_id"]][0].code)
+        elements[i] = {"tag": "markdown", "content": f"[{label}全文见任务页]({url})"}
+        if fits():
+            return card
+    return _overflow_card(card, row, base_url, asks)
 
 
 def _overflow_card(
     card: dict[str, Any],
     row: WorkTask,
     base_url: str,
-    asks: list[tuple[str, dict[str, Any]]],
+    asks: list[tuple[str, WorkTask, dict[str, Any]]],
 ) -> dict[str, Any]:
     """飞书放不下整张卡时的提醒：点名、有哪些事要定，以及去任务页操作的按钮。"""
     from coreman.core.work_tasks import cards
 
     elements: list[dict[str, Any]] = []
     named = ""
-    for mention, ask in asks:
+    for mention, _, ask in asks:
         if mention and mention != named:
             named = mention
-            elements.append({"tag": "markdown", "content": f"{mention} 请你来定"})
+            said = "先按推荐定了，不用回复" if ask.get("notice") else "请你来定"
+            elements.append({"tag": "markdown", "content": f"{mention} {said}"})
         count = f"（共 {len(ask['items'])} 项）" if ask.get("items") else ""
         elements.append(
             {
                 "tag": "div",
-                "text": {"tag": "plain_text", "content": clip(ask["question"], 60) + count},
+                "text": {"tag": "plain_text", "content": clip(question_of(ask), 60) + count},
             }
         )
-    action = "作答" if asks else "查看"
+    action = "作答" if any(not ask.get("notice") for _, _, ask in asks) else "查看"
     elements += [
         {"tag": "markdown", "content": f"内容较多，飞书卡片放不下，请打开任务页{action}。"},
         cards._open_button(f"去任务页{action}", cards.task_url(base_url, row.code), True),
@@ -708,8 +852,36 @@ async def current_card(session: AsyncSession, root: WorkTask) -> OutboxItem | No
     return items.first()
 
 
-async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> None:
-    """`row` 所在的那件事有变化：没有进展卡就发一张，有就更新或挪到最新位置。"""
+async def bring_forward(
+    session: AsyncSession, root: WorkTask, user_ids: list[str], *, agreed: bool, base_url: str
+) -> bool:
+    """在等这些人定，他们在群里说了话：卡片多半已经被消息刷上去了，把进展卡挪到群里最新的位置，
+    按钮就在他刚说的话下面。返回挪了没有。
+
+    `agreed`：说的话像是同意。只认点击的卡（批准、合并、发布，见 service.click_only）打字不算，
+    马上挪；其余的隔久一点才挪一次。"""
+    asks = [row for row in await pending_asks(session, root) if str(ask_to(row)) in user_ids]
+    if not asks:
+        return False
+    typed_yes = agreed and any(click_only(row) for row in asks)
+    card = await current_card(session, root)
+    if card is None or _just_sent(card, REPOST_MIN_GAP if typed_yes else SPOKEN_MIN_GAP):
+        return False
+    await refresh(session, root, base_url=base_url, forward=True)
+    return True
+
+
+def _just_sent(card: OutboxItem, gap: timedelta = REPOST_MIN_GAP) -> bool:
+    return (card.sent_at or card.created_at) > datetime.now(UTC) - gap
+
+
+async def refresh(
+    session: AsyncSession, row: WorkTask, *, base_url: str, forward: bool = False
+) -> None:
+    """`row` 所在的那件事有变化：没有进展卡就发一张，有就更新或挪到最新位置。
+
+    `forward`：内容没变也挪到最新位置（见 bring_forward）。
+    """
     if not base_url:
         return
     root = await _root(session, row)
@@ -777,9 +949,9 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
         if not await session.scalar(
             select(WorkTask.id).where(WorkTask.parent_id == root.id).limit(1)
         ):
-            # 一位员工直接办的事：顺利办完的不发卡（回复里就有结果），停下来等人时才发，
-            # 之后原地更新到办完。
-            if root.status != "waiting":
+            # 一位员工直接办的事：顺利办完的不发卡（回复里就有结果），停下来等人、卡上有要人点的
+            # 才发，之后原地更新到办完。
+            if root.status != "waiting" and not root.ask and "follow" not in rendered.attn:
                 return
         await post(_key(root))
         return
@@ -803,6 +975,9 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
     message_id = (current.payload or {}).get("_feishu_message_id")
     if current.status != "sent" or not message_id:
         return
+    if forward:
+        await post(f"{_key(root)}:post:{items[-1].id}", current)
+        return
     shown = [item for item in items if not (item.payload or {}).get("_progress_stub")][-1]
     before = (shown.payload or {}).get("_progress") or {}
     if (shown.payload or {}).get("card") == rendered.card:
@@ -812,8 +987,8 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
     fresh = [key for key in rendered.attn if key not in (before.get("attn") or [])]
     changed = rendered.sig != before.get("sig")
     # 刚发的那张卡上已经有在问人的事：接着冒出来的问题原地加上，不再一问一张。
-    recent = (current.sent_at or current.created_at) > datetime.now(UTC) - REPOST_MIN_GAP
-    just_asked = recent and any(key.startswith("ask:") for key in before.get("attn") or [])
+    asking = any(key.startswith("ask:") for key in before.get("attn") or [])
+    just_asked = _just_sent(current) and asking
     if (fresh and not just_asked) or (changed and await _buried(session, root, current)):
         await post(f"{_key(root)}:post:{items[-1].id}", current)
         return

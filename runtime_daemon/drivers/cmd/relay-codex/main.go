@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -24,10 +25,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
+	"clawrelay-api/pkg/attachments"
 	"clawrelay-api/pkg/openai"
 	"clawrelay-api/pkg/proc"
 	"clawrelay-api/pkg/sessions"
@@ -113,17 +116,12 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Per-session attachment directory. Codex (unlike claude's bypassPermissions)
 	// won't read files outside its working dir, so uploads must be staged INSIDE
-	// it — see resolveCodexUploadDir. We git-ignore the staging root so the bot's
-	// working-dir git status stays clean, and remove this turn's files when the
-	// request finishes (codex resume only resends the latest message, so no
-	// cross-turn dedup is lost).
+	// it — see resolveCodexUploadDir. The files outlive the turn: codex resume
+	// only resends the latest message, so an earlier original is reachable
+	// solely through the path the thread remembers.
 	sessionDir := resolveCodexUploadDir(req.WorkingDir, sessionStore.AbsDir(), req.SessionID)
 	if sessionDir != "" && req.WorkingDir != "" {
-		uploadsRoot := filepath.Join(req.WorkingDir, ".relay_uploads")
-		if err := os.MkdirAll(uploadsRoot, 0755); err == nil {
-			_ = os.WriteFile(filepath.Join(uploadsRoot, ".gitignore"), []byte("*\n"), 0644)
-		}
-		defer os.RemoveAll(sessionDir)
+		attachments.PrepareUploads(req.WorkingDir)
 	}
 
 	// Look up an existing codex thread for this client session — this is the
@@ -164,6 +162,27 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		handleStreamResponse(w, r, input, chatID, created, model, includeUsage, req.WorkingDir, req.EnvVars, sessionID, rebuildFresh)
 	} else {
 		handleNonStreamResponse(w, r, input, chatID, created, model, req.WorkingDir, req.EnvVars, sessionID, rebuildFresh)
+	}
+}
+
+// steerHandler adds a user message to the turn a session is running. 200 only
+// says Codex took it; an x_runtime.steered frame in the turn's own stream says
+// the model has read it. A message that never gets that frame belongs in the
+// next turn.
+func steerHandler(w http.ResponseWriter, r *http.Request) {
+	sessionID, steerID, msg, ok := openai.ReadSteer(w, r)
+	if !ok {
+		return
+	}
+	switch err := steer(sessionID, steerID, msg); {
+	case errors.Is(err, errNoTurn):
+		openai.WriteError(w, http.StatusNotFound, "no_active_turn", err.Error())
+	case err != nil:
+		log.Printf("steer refused session_id=%s: %v", sessionID, err)
+		openai.WriteError(w, http.StatusConflict, "steer_refused", err.Error())
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"accepted":true}`))
 	}
 }
 
@@ -210,6 +229,9 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			// A resume_fallback note is used when a resumed thread has no rollout.
 			"resume_fallback_v1": true,
 			"session_fork_v1":    true,
+			// POST /steer adds a message to the session's running turn.
+			"turn_steer_v1":       true,
+			"turn_steer_media_v1": true,
 		},
 	})
 }
@@ -232,6 +254,7 @@ func main() {
 	model := flag.String("model", "", "default model name (e.g. gpt-6.2-sol, gpt-5.4, gpt-5.3-codex)")
 	sessionsDir := flag.String("sessions-dir", "sessions", "directory for session log files + attachments + thread bindings")
 	logFilePath := flag.String("log-file", "relay-codex.log", "log file path (use - for stdout only)")
+	keepIdle := flag.Duration("keep-idle", 30*time.Minute, "how long a session's codex app-server is kept after its turn (0 closes it at once)")
 	showVersion := flag.Bool("version", false, "show version and exit")
 	flag.Parse()
 
@@ -270,9 +293,18 @@ func main() {
 	sessionStore.StartCleanup(72*time.Hour, 1*time.Hour)
 	threads = newThreadMap(sessionStore.AbsDir())
 	meter = newUsageMeter(sessionStore.AbsDir())
+	startKeeping(*keepIdle)
+	// The daemon has moved on to a newer driver; this one only finishes its turns.
+	retired := make(chan os.Signal, 1)
+	signal.Notify(retired, syscall.SIGUSR1)
+	go func() {
+		<-retired
+		stopKeeping()
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", chatCompletionsHandler)
+	mux.HandleFunc("/steer", steerHandler)
 	mux.HandleFunc("/v1/models", modelsHandler)
 	mux.HandleFunc("/v1/stats", statsHandler)
 	mux.HandleFunc("/health", healthHandler)
@@ -298,6 +330,7 @@ func main() {
 	log.Printf("Starting relay-codex (Codex CLI → OpenAI) on %s", addr)
 	log.Printf("Endpoints:")
 	log.Printf("  POST /v1/chat/completions")
+	log.Printf("  POST /steer")
 	log.Printf("  GET  /v1/models")
 	log.Printf("  GET  /v1/stats")
 	log.Printf("  GET  /health")

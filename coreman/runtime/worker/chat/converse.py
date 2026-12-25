@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import functools
 from collections.abc import AsyncIterator
+from typing import Any
 
 from coreman.core.bus import outbox
-from coreman.core.chat import dispatch, group_observe, tool_trace
+from coreman.core.chat import dispatch, group_observe, liveness, quiet_notice, tool_trace
 from coreman.core.db import outage
 from coreman.core.db.models import Task
 from coreman.core.i18n.messages import msg
@@ -21,11 +22,13 @@ from coreman.core.relay.sse import (
     FinishEvent,
     ImageDelta,
     LiveJoinedEvent,
+    McpStatusEvent,
     PlanUpdate,
     RateLimitEvent,
     RelayErrorEvent,
     RuntimeObservationEvent,
     SseEvent,
+    SteeredEvent,
     TextDelta,
     ThinkingDelta,
     ToolUseStart,
@@ -35,7 +38,9 @@ from coreman.runtime.worker.chat import reply_files
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared
 from coreman.runtime.worker.chat.reply_images import ReplyImages
+from coreman.runtime.worker.chat.steering import Steering
 from coreman.runtime.worker.context import TaskContext
+from coreman.runtime.worker.mcp_status import log_mcp_status
 
 
 async def _guard_state(ctx: TaskContext) -> tuple[bool, str | None, bool, bool] | None:
@@ -64,6 +69,11 @@ async def next_event(gen: AsyncIterator[SseEvent]) -> SseEvent | None:
         return None
 
 
+def _clip(text: str, limit: int = 60) -> str:
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
 class ConverseStage(ChatStageBase):
     """消费 SSE。"""
 
@@ -76,6 +86,7 @@ class ConverseStage(ChatStageBase):
         )
         supervisor = pre.supervisor
         images = ReplyImages(pre.intake.bot, ctx.cipher)
+        steering = Steering(ctx, pre, client)
         stopping = asyncio.ensure_future(ctx.cancel_event.wait())
         pending: asyncio.Task[SseEvent | None] | None = None
         silent_since = ctx.clock()
@@ -93,6 +104,7 @@ class ConverseStage(ChatStageBase):
         observe = ctx.task.payload.get("origin") == "observe"
         dispatching = ctx.task.payload.get("origin") == dispatch.ORIGIN
         try:
+            await steering.start()
             while True:
                 if ctx.cancel_event.is_set():
                     out.cancelled, out.reason = True, ctx.cancel_reason
@@ -140,6 +152,13 @@ class ConverseStage(ChatStageBase):
                         return out
                     silent_since = now
                     self._apply(ctx, pre, out, event)
+                    if isinstance(event, SteeredEvent) and (
+                        said := await steering.read(event.steer_id)
+                    ):
+                        out.steered.append(said)
+                        pre.writer.set_thinking_line(
+                            msg("steered_line", ctx.locale, text=_clip(said))
+                        )
                     if isinstance(event, ImageDelta):
                         out.text_events += 1
                         writer = pre.writer
@@ -152,6 +171,14 @@ class ConverseStage(ChatStageBase):
                     # 静默只提醒、不中断：工具跑十几分钟不吐字是正常的，中断才是事故。
                     ctx.log.warning("sse_silent", seconds=int(now - silent_since))
                     silent_since = now
+                    quiet = pre.writer.quiet_seconds()
+                    if (
+                        not out.quiet_noticed
+                        and quiet >= liveness.QUIET_NOTIFY_SECONDS
+                        and quiet_notice.applies_to(ctx.task)
+                    ):
+                        out.quiet_noticed = True
+                        await self._quiet_notice(ctx, pre, int(quiet // 60))
                     if pre.writer.check_stuck():
                         # 命令行很久没有任何事件、又不在已知长等待里：卡片标「疑似卡住」，先不中断。
                         ctx.log.warning("cli_suspected_stuck")
@@ -176,6 +203,7 @@ class ConverseStage(ChatStageBase):
             return out
         finally:
             stopping.cancel()
+            await steering.close()
             if pending is not None:
                 # 先把还在等下一帧的那个 Task 停掉，生成器才关得动；关掉 = 断开 = 让 relay 停任务。
                 pending.cancel()
@@ -230,6 +258,40 @@ class ConverseStage(ChatStageBase):
         # 带去重键：库短暂不可用时等它恢复再排，不会回两句。
         await outage.retry(write, what="observe_ack")
 
+    async def _quiet_notice(self, ctx: TaskContext, pre: Prepared, minutes: int) -> None:
+        """很久没有新动作：引用提问那条消息发一张卡，说停在哪一步，让他选继续等还是停下。"""
+        bot, message_id = pre.intake.bot, pre.intake.inbound.reply_context.get("message_id")
+        target: dict[str, Any] = {"chat_id": pre.intake.chat_id}
+        reply = bot.platform == "feishu" and bool(message_id)
+        if reply:
+            target["message_id"] = message_id
+
+        async def write() -> None:
+            async with ctx.session_factory() as session:
+                waiting = await quiet_notice.waiting_behind(session, ctx.task)
+                card = quiet_notice.notice_card(
+                    bot.platform,
+                    ctx.task.id,
+                    minutes=minutes,
+                    step=pre.writer.step or str(pre.writer.activity.get("label") or ""),
+                    waiting=len(waiting),
+                    locale=ctx.locale,
+                )
+                await outbox.add(
+                    session,
+                    bot_id=bot.id,
+                    platform=bot.platform,
+                    kind="send",
+                    dedupe_key=f"{ctx.task.id}:quiet_notice",
+                    target=target,
+                    payload={"card": card, **({"_reply": True} if reply else {})},
+                )
+                await session.commit()
+
+        # 带去重键：库短暂不可用时等它恢复再排，换进程接手也不会发两张。
+        await outage.retry(write, what="quiet_notice")
+        ctx.log.info("quiet_notice_sent", minutes=minutes)
+
     def _apply(self, ctx: TaskContext, pre: Prepared, out: Outcome, event: SseEvent) -> None:
         if isinstance(event, BackgroundTasksEvent | BackgroundEvent | LiveJoinedEvent):
             self._apply_background(ctx, pre, out, event)
@@ -238,6 +300,11 @@ class ConverseStage(ChatStageBase):
             out.runtime_seat_id = event.seat_id
             out.state_mirrored = event.state_mirror
             return
+        if isinstance(event, McpStatusEvent):
+            log_mcp_status(ctx.log, event)
+            return
+        if isinstance(event, SteeredEvent):
+            return  # 要写库，由消费循环处理
         if isinstance(event, ActualModelEvent):
             out.actual_model = event.model
             return

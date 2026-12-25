@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"log"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -48,7 +52,7 @@ func stubCompaction(t *testing.T) (release chan struct{}, calls *int) {
 	t.Helper()
 	release, calls = make(chan struct{}), new(int)
 	old := runCompaction
-	runCompaction = func(ctx context.Context, threadID, path, workingDir, model string) error {
+	runCompaction = func(ctx context.Context, threadID, path, workingDir, model, systemPrompt string) error {
 		*calls++
 		<-release
 		return nil
@@ -60,15 +64,15 @@ func stubCompaction(t *testing.T) (release chan struct{}, calls *int) {
 func TestEnsureCompactionOnlyAboveThreshold(t *testing.T) {
 	release, calls := stubCompaction(t)
 	writeContextRollout(t, "t-low", 300000, 475000)
-	if job := ensureCompaction("t-low", "", ""); job != nil {
+	if job := ensureCompaction("t-low", "", "", ""); job != nil {
 		t.Fatal("63% of the window must not compact")
 	}
 	writeContextRollout(t, "t-high", 400000, 475000)
-	job := ensureCompaction("t-high", "", "")
+	job := ensureCompaction("t-high", "", "", "")
 	if job == nil {
 		t.Fatal("84% of the window must compact")
 	}
-	if again := ensureCompaction("t-high", "", ""); again != job {
+	if again := ensureCompaction("t-high", "", "", ""); again != job {
 		t.Fatal("a running compaction is shared, not started twice")
 	}
 	close(release)
@@ -81,13 +85,13 @@ func TestEnsureCompactionOnlyAboveThreshold(t *testing.T) {
 func TestLeavingClientDoesNotStopCompaction(t *testing.T) {
 	release, _ := stubCompaction(t)
 	writeContextRollout(t, "t-leave", 400000, 475000)
-	job := ensureCompaction("t-leave", "", "")
+	job := ensureCompaction("t-leave", "", "", "")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if awaitCompaction(ctx, job, nil) {
 		t.Fatal("a gone client must stop waiting")
 	}
-	if ensureCompaction("t-leave", "", "") != job {
+	if ensureCompaction("t-leave", "", "", "") != job {
 		t.Fatal("the compaction must keep running for the next turn")
 	}
 	close(release)
@@ -139,7 +143,7 @@ func TestStreamWaitsForCompactionWithNotice(t *testing.T) {
 		t.Fatalf("a retry notice is not a failure:\n%s", body)
 	}
 	// The rollout now reports a compacted context: nothing runs after the turn.
-	if job := ensureCompaction("t-stream", dir, ""); job != nil {
+	if job := ensureCompaction("t-stream", dir, "", ""); job != nil {
 		t.Fatal("compacted thread must not compact again")
 	}
 }
@@ -165,7 +169,7 @@ done
 `)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	err := compactViaAppServer(ctx, "t", "", t.TempDir(), "")
+	err := compactViaAppServer(ctx, "t", "", t.TempDir(), "", "")
 	if err == nil || !strings.Contains(err.Error(), "without a compaction") {
 		t.Fatal(err)
 	}
@@ -181,8 +185,46 @@ done
 `)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := compactViaAppServer(ctx, "t", "", t.TempDir(), ""); err == nil || !strings.Contains(err.Error(), "thread not found") {
+	if err := compactViaAppServer(ctx, "t", "", t.TempDir(), "", ""); err == nil || !strings.Contains(err.Error(), "thread not found") {
 		t.Fatal(err)
+	}
+}
+
+// Compacting drops the thread's developer instructions unless thread/resume
+// brings them. The fake keeps that request in $RESUMELOG.
+func TestAppServerCompactionSendsSystemPrompt(t *testing.T) {
+	for name, prompt := range map[string]string{"with rules": "规则一：\"引号\"\n规则二：反斜杠 \\", "without rules": ""} {
+		t.Run(name, func(t *testing.T) {
+			fakeCodex(t, `while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+    *'"method":"thread/resume"'*) printf '%s\n' "$line" > "$RESUMELOG"; echo '{"id":2,"result":{}}' ;;
+    *'"method":"thread/compact/start"'*) echo '{"id":3,"result":{}}'; echo '{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"c"}}}' ;;
+  esac
+done
+`)
+			resumeLog := filepath.Join(t.TempDir(), "resume.json")
+			t.Setenv("RESUMELOG", resumeLog)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := compactViaAppServer(ctx, "t", "", t.TempDir(), "", prompt); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(resumeLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var sent struct {
+				Params map[string]any `json:"params"`
+			}
+			if err := json.Unmarshal(raw, &sent); err != nil {
+				t.Fatal(err)
+			}
+			got, present := sent.Params["developerInstructions"]
+			if present != (prompt != "") || present && got != prompt {
+				t.Fatalf("present=%v developerInstructions=%v, want %q", present, got, prompt)
+			}
+		})
 	}
 }
 
@@ -197,17 +239,77 @@ func TestIsCodexRetryNotice(t *testing.T) {
 
 func TestFailedCompactionIsNotRetriedRightAway(t *testing.T) {
 	old := runCompaction
-	runCompaction = func(ctx context.Context, threadID, path, workingDir, model string) error {
+	runCompaction = func(ctx context.Context, threadID, path, workingDir, model, systemPrompt string) error {
 		return context.DeadlineExceeded
 	}
 	t.Cleanup(func() { runCompaction = old })
 	writeContextRollout(t, "t-fail", 400000, 475000)
-	job := ensureCompaction("t-fail", "", "")
+	job := ensureCompaction("t-fail", "", "", "")
 	if job == nil {
 		t.Fatal("must try once")
 	}
 	<-job.done
-	if ensureCompaction("t-fail", "", "") != nil {
+	if ensureCompaction("t-fail", "", "", "") != nil {
 		t.Fatal("a failed thread must not make the next turn wait again")
+	}
+}
+
+// A compaction starts before or after a turn, streamed or not. Every time the
+// thread gets the system prompt of that turn.
+func TestCompactionGetsTheTurnsSystemPrompt(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		for name, used := range map[string][2]int{"before the turn": {400000, 80000}, "after the turn": {80000, 400000}} {
+			t.Run(fmt.Sprintf("stream=%v %s", stream, name), func(t *testing.T) {
+				withSessionState(t)
+				fakeCodex(t, appServerStub(resumeAs("t-prompt"), `echo '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":'"$USED"'},"model_context_window":475000}}}' >> "$ROLLOUT"
+`+answerOn("t-prompt", "answer")))
+				t.Setenv("ROLLOUT", writeContextRollout(t, "t-prompt", used[0], 475000))
+				t.Setenv("USED", strconv.Itoa(used[1]))
+				var prompts []string
+				old := runCompaction
+				runCompaction = func(ctx context.Context, threadID, path, workingDir, model, systemPrompt string) error {
+					prompts = append(prompts, systemPrompt)
+					return nil
+				}
+				t.Cleanup(func() { runCompaction = old })
+				if err := threads.Set("s-prompt", "t-prompt"); err != nil {
+					t.Fatal(err)
+				}
+				body := fmt.Sprintf(`{"model":"codex/gpt-6.2-sol","stream":%v,"session_id":"s-prompt","messages":[`+
+					`{"role":"system","content":"RULES"},{"role":"user","content":"hi"}]}`, stream)
+				rec := httptest.NewRecorder()
+				chatCompletionsHandler(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+				if !strings.Contains(rec.Body.String(), "answer") {
+					t.Fatal(rec.Body.String())
+				}
+				// The compaction after a turn outlives the request.
+				compactMu.Lock()
+				job := compactJobs["t-prompt"]
+				compactMu.Unlock()
+				if job != nil {
+					<-job.done
+				}
+				if len(prompts) != 1 || prompts[0] != "RULES" {
+					t.Fatalf("compactions got %q, want the turn's system prompt once", prompts)
+				}
+			})
+		}
+	}
+}
+
+func TestCompactionLogsOmitSystemPrompt(t *testing.T) {
+	dir := fakeCodex(t, codexWithAppServer)
+	t.Setenv("ROLLOUT", writeContextRollout(t, "t-log", 400000, 475000))
+	t.Setenv("RELAY_DEBUG", "1")
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	defer log.SetOutput(os.Stderr)
+	job := ensureCompaction("t-log", dir, "", "SYSTEM-PROMPT-MARKER")
+	if job == nil {
+		t.Fatal("84% of the window must compact")
+	}
+	<-job.done
+	if logs := buf.String(); !strings.Contains(logs, "done in") || strings.Contains(logs, "SYSTEM-PROMPT-MARKER") {
+		t.Fatalf("want a finished compaction without the system prompt in the logs:\n%s", logs)
 	}
 }

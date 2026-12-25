@@ -338,6 +338,8 @@ coreman systems show crm
 coreman systems create crm --name CRM --base-url https://crm.example.com --openapi-url https://crm.example.com/openapi.json
 coreman systems set crm --delivery proxy --test-url https://crm.example.com/api/me
 coreman systems set browser --secrets-url http://browser-bridge.demo.svc --secrets-key -   # 浏览器取密接口：服务端地址与服务密钥（从标准输入读，只写不读）
+coreman systems set crm --own-approval on   # 系统自带审批：契约声明 approval: system 的 write 操作不再发确认卡
+coreman systems set auth_test --test-write-confirm on   # 测试环境写入也要确认：任务里写测试系统本来直接执行，登录、权限类系统打开
 coreman systems create crm_test --name 'CRM（测试环境）' --environment test --base-url https://crm.test.example.com
 coreman systems enable|disable crm
 coreman systems allow crm sales_bot support_bot
@@ -443,7 +445,7 @@ coreman runtimes link-revoke 3f2a
 
 `evacuate` 把节点上的 AI 员工全部换到别的节点（AI 委员会与平台管理员；节点须在线）：每位员工排一个切换作业，同一台节点的作业一个一个做，进度与结果用 `coreman bots auto-switch-log` 或 `coreman bots switch-job` 查看。默认只换到同一种 AI 的运行时，`--cross-backend` 才允许换到另一种 AI（模型会变）。个人助理不迁，只报个数。迁出不会替你排空节点：节点没在排空时多打一行提醒（别的切换仍可能把员工换到它上面），要让它保持空着先 `coreman runtimes set <节点> --draining on`。怎么挑目标、哪些员工迁不了、停掉节点之前要看什么，见 `docs/features/runtime-auto-switch.md`。
 
-`workspace-copies` 列出的旧副本：复制换机留下的由平台自动登记，换走 7 天后瘦身（只留 `.git`、被跟踪的文件和凭据文件）、30 天后整个删除；节点自己报上来的（阶段「待确认」）要先 `workspace-copy-confirm` 才开始计时。全平台开关 `coreman settings set workspace_copy_cleanup=off|on`，详见 [工作目录定期清理](features/workspace-cleanup.md)。
+`workspace-copies` 列出的旧副本：复制换机留下的由平台自动登记，换走 7 天后瘦身（只留 `.git`、被跟踪的文件和凭据文件）、30 天后整个删除；节点自己报上来的、换走时没有把文件带过去的（`not_copied`：手动切换用了 `--mode existing`，或节点断线时平台替它换走）是「待确认」，要先 `workspace-copy-confirm` 才开始计时；后一种在确认之前不能把文件复制回那个目录，要接着用它用 `--mode existing`。全平台开关 `coreman settings set workspace_copy_cleanup=off|on`，详见 [工作目录定期清理](features/workspace-cleanup.md)。
 
 `rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止（到这次重置前不超，排在它上面的员工按整周的用量加起来也不超），5 小时用量到预警线的账号不再接新员工；超载往外挪人时严格按底座优先级逐层挑（先同一种 AI，再 Antigravity、Codex），单人超过 90% 上限的大户优先同底座减压或高优先有计量底座承接，只有所有有计量 AI 都没有余量了才落到 OpenCode；同一个账号上的员工最近 7 天逐小时的用量叠起来，最忙的 5 小时（去掉最忙的一天）也不超过它一个 5 小时窗口的 90%，只是这一条会超的员工只在同一种 AI 里换、不换 AI，挪了也降不到线内就一个都不挪；尽量不动现有绑定。只是为了换到更优先的 AI 的员工，去处装完不超过 70%，用量不到全部员工合计 1% 的不挪，而且 `--apply` 默认不动它们，加 `--with-priority` 才一起换。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
 
@@ -751,7 +753,9 @@ coreman clients set demo-app --scope relay --enabled off      # --scope 替换�
 coreman clients rotate-secret demo-app --yes                 # 旧密钥立即失效
 coreman clients silent-write-options                         # 可登记为静默执行的写操作
 coreman clients set intake --silent-write profile_admin.updateDraft   # 替换静默清单；--no-silent-write 清空
+coreman clients set monitor --scope work_tasks --task-creator alice    # 替换能以谁的名义建任务；--no-task-creator 清空
 coreman clients group-options --bot ops-bot                  # 群承接可选的群与服务账号
+coreman clients group-add growth --bot demo-bot --silent-only --service-user svc-demo   # 「仅静默」承接，不要群
 coreman clients group-add monitor --bot ops-bot --chat oc_xxx --service-user svc-ops
 coreman clients groups monitor
 coreman clients group-remove monitor <配置 id> --yes
@@ -762,7 +766,9 @@ coreman clients token-providers
 
 调用方密钥只在 `create` 和 `rotate-secret` 时打印这一次，请立即保存；不给 `--secret-file` 时随机生成。
 
-群承接：调用方为某个 AI 员工配了群承接后，驱动它时不再指定员工，任务以配置的服务账号（必须是在用的 service 账号）在群的主会话里运行，确认卡发到群里按点卡人身份执行。AI 员工要先在调用方的可驱动列表里（`--bot`）。详见 [API 驱动 AI 员工](features/api-tasks.md#群承接模式)。
+群承接：调用方为某个 AI 员工配了群承接后，驱动它时不再指定员工，任务以配置的服务账号（必须是在用的 service 账号）在群的主会话里运行，确认卡发到群里按点卡人身份执行。AI 员工要先在调用方的可驱动列表里（`--bot`）。`--silent-only` 代替 `--chat` 是「仅静默」承接：不要群，只接受 `silent: true` 的任务，飞书里什么都不发。详见 [API 驱动 AI 员工](features/api-tasks.md#群承接模式)。
+
+任务创建人：`work_tasks` 接口组让业务系统给人建任务，创建人只能是这里登记的成员（在职、有邮箱），留空时一件都不能建。对方不接、有话要问、做完了都会通知创建人。详见 [基础设施接口](infrastructure-api.md)。
 
 静默清单：业务系统代员工发起任务时可以带 `silent: true`，只有清单里的写操作能不经员工确认直接执行。只登记「写进 AI 结果槽、之后人在业务系统里复核」的接口，涉及资金、收款账户的不要登记。详见 [API 驱动 AI 员工](features/api-tasks.md#静默执行)。
 
@@ -791,21 +797,31 @@ coreman tasks list [--view all|needs_me|created|watching] [--status todo] [--ass
 # 默认只列人建的顶层的事；--records 把自动记下的接口任务、求助记录也列出来，--unfinished 只看还没结束的
 coreman tasks show T-12                     # 现在在等什么、待回答的问题、子任务、产出、事件、运行记录、完整汇报
 coreman tasks stats [--days 30]             # 积压、各来源处理时长、交接次数、AI 员工一次验收通过率
+coreman tasks signals [--days 1]            # 叫醒快慢、没人管的事、判断模型新旧问法的差别（1-30 天，只读）
 
 # 新建与指派
 coreman tasks create "整理供应商名单" [--summary 一句话] [--brief 文字 | --brief-file brief.md] \
   [--assignee bob] [--reviewer alice] [--review on|off] [--priority normal|high|urgent] [--due 2026-12-01T18:00] [--start]
 coreman tasks assign T-12 sales_bot [--note 交接说明] [--review on|off] [--start]
+coreman tasks assign T-12 bob [--mode card] [--card T-12-Q1]   # AI 员工牵头的事：只换个人点这张卡，AI 继续牵头
+coreman tasks assign T-12 bob --mode whole [--children stop|keep]  # 整件事由他负责，AI 停下
 coreman tasks start T-12                            # 叫任务上的 AI 员工开工或接着做，以你的身份做（同任务页的「开工」）
+coreman tasks start-follow-ups T-12                 # 交付后安排给 AI 员工、还没开工的一起开工（同结果卡上的「全部开工」）
 
 # --start：交给 AI 员工时马上开工。开不了（例如你还没私聊过它，结果没处回报）时任务照样建好、派好，原因写到标准错误。
 
 # 处理
-coreman tasks answer T-12 accept                    # 接受；拒绝要写理由：answer T-12 decline "这周排不开"
+coreman tasks answer T-12 done ["放进共享表了"]       # 派给你的事做完了；结果说明可以不写
+coreman tasks answer T-12 try_ai ["先核对清单"]       # 交给 AI 试试，以你的身份做（show 的选项里有才行）
+coreman tasks answer T-12 decline "不归我管"         # 不该我做，要写理由；写了方案的是「不同意」
+coreman tasks answer T-12 accept                    # 写了方案的：我自己做，做完再答 done
+coreman tasks answer T-12 transfer "这块归他管" --to bob  # 转给别的同事；提出人会收到通知
+coreman tasks answer T-12 other "要开到什么时候？"      # 有话要问：转给提出人回复，回复后再回到你手上
+coreman tasks answer T-12 reassign --to bob          # 说不该他做、退回来了（提出人）：改派；again "补充说明" 再问一次、self 自己做、cancel 取消
 coreman tasks answer T-12 reject "要按渠道拆开"      # 验收退回；通过是 pass；其他是 other "说明"
 coreman tasks answer T-12-Q1 items --pick q2=b --note q2="先放这里"   # 逐条答复：没写的按推荐
 coreman tasks comment T-12 "推荐 A 场地"
-coreman tasks complete T-12 ["交付说明"] [--yes]      # 下面有子任务正在执行时要加 --yes
+coreman tasks complete T-12 ["结果说明"] [--yes]      # 你手上的事已完成；下面有子任务正在执行时要加 --yes
 coreman tasks reopen T-12 ["原因"]
 coreman tasks cancel T-12 ["原因"] --yes
 coreman tasks update T-12 [--title …] [--summary …] [--brief-file …] [--priority …] [--due … | --no-due] \
@@ -822,7 +838,11 @@ coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理�
 - `answer` 默认回答任务当前的问题，选项 key 见 `show` 的「选项」行；问题已经变了会报错，重新 `show` 一下再答。
 - 截止时间不带时区时按本机时区。
 - 完成或取消一件任务时，它下面还没结束的子任务（含孙任务）一并取消；正在执行的先叫停。`complete` 遇到正在执行的子任务会先列出来，确认后加 `--yes`；`cancel` 本来就要 `--yes`。取消的子任务可以 `reopen`。
+- AI 员工牵头的事转给成员：不写 `--mode` 时，有卡在等人就只换个人点那张卡（几张卡要用 `--card` 写明哪件任务上的），
+  没有就是整件事由他负责。整件事由他负责时，下面还有没结束的子任务或没答的问题要写 `--children`：`stop` 停掉，
+  `keep` 继续、有了结果私聊告诉他。合并卡、发布卡只能换给放行名单里的人。
 - 指派给 AI 员工的任务不会自动开工：在飞书里对它说「做 T-12」叫它开工（`show` 的「现在」一行会提示），命令行不提供开工操作。
+- AI 员工已经开工的任务：`update` 改了标题、一句话说明、背景与要求、截止时间，`attachments-upload` 传了附件，`comment` 补了话，员工都会接着做（接连改的合成一轮）；`reopen` 当场重新开工。改派、取消时，原来那位员工正在跑的一轮会停掉。员工正有一轮以你的身份在跑时，从命令行改的当作它自己改的，不当场叫它：改的内容跟下一轮一起交，评论和附件只记在经过里；要它马上知道，在任务页上写。平台已经动手合并、触发了发布的那一刻，这件任务和它的上级不能取消；还在等构建、复测的可以。
 - `followup` 的序号见 `show` 里「还要人处理的事」，从 1 开始；所有登录成员都能勾，`--as-task` 建出的新任务发起人是你，两边互相写上编号。
 - 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和管理员（AI 委员会、平台管理员）。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。
 
@@ -832,14 +852,18 @@ coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理�
 
 ```bash
 coreman repo-gates list
-coreman repo-gates set example-org/web-app --kind external --approver alice --approver bob [--note 备注]
+coreman repo-gates set example-org/web-app --kind external --approver alice --approver bob [--note 备注] \
+  [--release 'sand=promote.yml,tag={tag}' --release 'prod=prod.yml,tag={tag},migrate:run-migrations=true' [--no-verify] | --no-releases]
 coreman repo-gates remove example-org/web-app
 ```
 
 - 仓库写 `<组织>/<仓库>`，也可以贴仓库链接；保存时统一成小写。
-- `--kind`：`external` 面向外部用户，`internal` 内部系统。
+- `--kind`：`external` 面向外部用户，由研发放行；`internal` 内部系统，由系统负责人放行。放行人没存 GitHub 令牌时，平台只对 `external` 的仓库私信请他填一次；`internal` 的只经 `WORK_TASK_SHIP_SYSTEM` 合并、发布，不请他填。
 - `--approver` 可重复，至少一位（登录名、邮箱、姓名或 id）。名单里任何一位点同意都算数；先后决定默认先问谁、没人答时提醒谁。`set` 整条覆盖，调整顺序就按新的顺序重写一遍。
-- 没登记的仓库照旧由调度员决定问谁。
+- `--release 环境=流程文件[,输入=值…]` 登记发布步骤，可重复，先后就是发布的先后：在默认分支上触发这个 workflow 文件，输入的值里 `{tag}` 是要发的版本、`{env}` 是环境名，填完是空的不传。登记后，放行人点一次同意，平台就以他的身份合并并发布到第一个环境，跟到跑完；后面的环境验证过再逐个问。最后一个环境就是正式环境，按钮和说明写「上线（正式环境）」。不写保持原来登记的，`--no-releases` 清掉。
+- `--release` 里 `migrate:` 开头的输入（如 `migrate:run-migrations=true`）只在这次带表结构改动（PR 改到了数据库迁移文件）、放行人在发布卡上看过并点了同意时才加上。没登记的，发布卡写明「平台发布时不会执行表结构改动，要先由人执行」。发布服务（`WORK_TASK_SHIP_SYSTEM`）带不了这些输入：放行人都没有 GitHub 令牌、只经它发布的仓库不要登记，登记了遇到表结构改动就发不出去。
+- 只登记了一个环境的仓库（一步就到正式环境），点了「同意，合并并上线」后，平台合并、等主干构建好，先派一位 AI 员工在测试环境复测，通过了才接着上线，不再问人；没通过、60 分钟没有结论的停下交回。没有测试环境的仓库加 `--no-verify` 关掉。
+- 没登记的仓库照旧由调度员决定问谁。默认那一条 `*` 不能登记发布步骤。
 
 ## 调度员知识库
 

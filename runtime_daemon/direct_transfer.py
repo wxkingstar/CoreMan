@@ -127,9 +127,18 @@ class DirectTransfer:
             self.packs[token] = (path, now + TOKEN_TTL)
         return True
 
+    def serving(self, token: str, path: Path) -> bool:
+        """这个令牌是不是已经登记给这个压缩包（守护进程重启过就不在了）。"""
+        return self.lookup(token) == path
+
     def withdraw(self, path: Path) -> None:
         with self.lock:
             self.packs = {k: v for k, v in self.packs.items() if v[0] != path}
+
+    def busy(self) -> bool:
+        """还有登记着、可能正被另一台节点下载的压缩包。"""
+        with self.lock:
+            return any(expires > time.monotonic() for _, expires in self.packs.values())
 
     def lookup(self, token: str) -> Path | None:
         with self.lock:
@@ -197,7 +206,16 @@ class DirectTransfer:
 
 def status(dest: Path) -> dict:
     with _statuses_lock:
-        return dict(_statuses.get(str(dest)) or {"received": 0, "done": False, "error": None})
+        known = _statuses.get(str(dest))
+        if known is None:
+            # start_fetch 先登记再返回：没有记录说明开始拉取之后守护进程重启过，没有谁在拉了。
+            return {
+                "received": 0,
+                "done": False,
+                "error": "目标节点在拉取途中重启",
+                "restarted": True,
+            }
+        return dict(known)
 
 
 def _set(dest: Path, **values: object) -> None:
@@ -207,27 +225,43 @@ def _set(dest: Path, **values: object) -> None:
         )
 
 
-def start_fetch(address: str, token: str, expected_fp: str, size: int, dest: Path) -> None:
-    """目标节点：后台从源节点拉压缩包到 `dest`，进度用 status() 查。失败时删掉不完整的文件，
-    平台可以接着按块中转写同一个位置。"""
+def start_fetch(
+    address: str,
+    token: str,
+    expected_fp: str,
+    size: int,
+    dest: Path,
+    *,
+    keep: bool = False,
+    resume: bool = False,
+) -> None:
+    """目标节点：后台从源节点拉压缩包到 `dest`，进度用 status() 查。失败时删掉不完整的文件；
+    `keep` 时留着，平台可以带 `resume` 再来一次、从断点接着拉。"""
     with _statuses_lock:
         _statuses[str(dest)] = {"received": 0, "done": False, "error": None}
-    dest.unlink(missing_ok=True)
+    if not resume:
+        dest.unlink(missing_ok=True)
     threading.Thread(
         target=_fetch,
-        args=(address, token, expected_fp, size, dest),
+        args=(address, token, expected_fp, size, dest, keep),
         daemon=True,
         name="coreman-direct-fetch",
     ).start()
 
 
-def _fetch(address: str, token: str, expected_fp: str, size: int, dest: Path) -> None:
+def _fetch(
+    address: str, token: str, expected_fp: str, size: int, dest: Path, keep: bool = False
+) -> None:
     try:
         fetch(address, token, expected_fp, size, dest)
     except (OSError, DirectError, http.client.HTTPException, ssl.SSLError) as exc:
-        dest.unlink(missing_ok=True)
+        if not keep:
+            dest.unlink(missing_ok=True)
         message = str(exc) if isinstance(exc, DirectError) else "连不上源节点的局域网下载口"
-        _set(dest, error=message, received=0)
+        if keep:
+            _set(dest, error=message)
+        else:
+            _set(dest, error=message, received=0)
     else:
         _set(dest, done=True, received=size)
 

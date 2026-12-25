@@ -12,7 +12,7 @@ from coreman.core.relay.client import ChatRequest, RelayClient, UnsandboxedPoolR
 from coreman.core.runtime_nodes.transport import SANDBOX_EXTENSION, TOTAL_TIMEOUT_EXTENSION
 
 BASE = {
-    "model": "claude-opus-5-5",
+    "model": "claude-opus-5-6",
     "system_prompt": "sys",
     "user_content": "hi",
     "working_dir": "/data/demo-bot",
@@ -24,7 +24,7 @@ BASE = {
 
 def test_standard_body_is_exactly_what_it_was() -> None:
     assert ChatRequest(**BASE).to_body() == {
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "messages": [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "hi"},

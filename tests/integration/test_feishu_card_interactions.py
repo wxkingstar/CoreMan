@@ -704,6 +704,10 @@ async def test_busy_card_toast_knows_whether_the_sender_clicked(db_session, db_e
         await tap("busy_wait", "b5", task_id="busy@999999"),
     ]
     assert outcomes == ["busy_wait", "busy_stop", "not_requester", "not_requester", "busy_wait"]
+    # 「很久没有新进展」提醒卡同样只认提问人。
+    quiet = f"quiet@{queued.id}"
+    assert await tap("quiet_stop", "q1", task_id=quiet) == "quiet_stop"
+    assert await tap("quiet_stop", "q2", user_id="someone", task_id=quiet) == "not_requester"
     assert [toast_of(o) for o in outcomes[:4]] == [
         "好的，排在后面",
         "正在停下上一条…",
@@ -712,7 +716,7 @@ async def test_busy_card_toast_knows_whether_the_sender_clicked(db_session, db_e
     ]
     # 每次点击都入队交给 worker 核对（toast 只是提示）。
     kinds = [t.kind for t in (await db_session.scalars(select(Task))).all()]
-    assert kinds.count("card_action") == 5
+    assert kinds.count("card_action") == 7
 
 
 async def test_choice_card_toast_knows_whether_the_asker_clicked(db_session, db_engine):

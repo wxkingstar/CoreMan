@@ -17,6 +17,9 @@ import (
 // Tests run against 1.x unless they ask for 2.x: the recorded frames and fake
 // CLIs of the older tests are 1.x.
 func TestMain(m *testing.M) {
+	if fakeOpencodeMain() {
+		return
+	}
 	detectGeneration = func() int { return 1 }
 	os.Exit(m.Run())
 }
@@ -206,7 +209,8 @@ func TestV2ObservedModelReadsSessionMessages(t *testing.T) {
 
 func TestV2GoneSessionRebuildsBeforeRunning(t *testing.T) {
 	useGeneration(t, 2)
-	dir := fakeOpencode(t, `echo "$@" >> "$(dirname "$0")/calls.txt"
+	dir := fakeOpencode(t, `[ "$1" = serve ] && FAKE_OPENCODE_DIR="$(dirname "$0")" exec "`+os.Args[0]+`" "$@"
+echo "$@" >> "$(dirname "$0")/calls.txt"
 /bin/cat >/dev/null
 echo '{"type":"step_start","sessionID":"ses_new","part":{"type":"step-start"}}'
 echo '{"type":"text","sessionID":"ses_new","part":{"type":"text","text":"fresh"}}'
@@ -313,7 +317,7 @@ esac
 	var imported []map[string]any
 	data, _ := os.ReadFile(filepath.Join(dir, "imported.json"))
 	if json.Unmarshal(data, &imported) != nil || len(imported) != 1 || imported[0]["id"] != id || imported[0]["integrationID"] != "opencode-go" ||
-		imported[0]["value"].(map[string]any)["key"] != "sk-test-seat" {
+		imported[0]["active"] != true || imported[0]["value"].(map[string]any)["key"] != "sk-test-seat" {
 		t.Fatalf("imported=%s", data)
 	}
 	if _, err := os.Stat(strings.TrimPrefix(lines[1], "auth import ")); !os.IsNotExist(err) {

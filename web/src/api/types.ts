@@ -384,11 +384,13 @@ export interface DrainIn { instance_id?: string; bot_key?: string }
 export type RepoGateKind = 'external' | 'internal'
 /** 放行人按登记的顺序给出；已停用的照样列出，`active` 为 false。 */
 export interface RepoGateApprover { id: string; name: string; active: boolean }
+/** 发到一个环境跑哪个 workflow 文件；输入的值里 {tag} 是要发的版本。`migrate_inputs`：带表结构改动时才加上的输入；`verify` 是 false 的合并后不先复测。 */
+export interface RepoRelease { env: string; workflow: string; inputs: Record<string, string>; migrate_inputs?: Record<string, string>; verify?: boolean }
 export interface RepoGateOut {
-  repo: string; kind: RepoGateKind; approvers: RepoGateApprover[]; note: string
+  repo: string; kind: RepoGateKind; approvers: RepoGateApprover[]; note: string; releases: RepoRelease[]
   updated_by: string | null; updated_at: string | null
 }
-export interface RepoGateIn { kind: RepoGateKind; approvers: string[]; note: string }
+export interface RepoGateIn { kind: RepoGateKind; approvers: string[]; note: string; releases: RepoRelease[] }
 
 // ---- 公告 ----
 

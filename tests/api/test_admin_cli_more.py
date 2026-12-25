@@ -45,7 +45,7 @@ def cli(api_settings, db_engine, capsys):  # type: ignore[no-untyped-def]
 
 
 async def test_background_switch_job_status_and_cancel(cli, db_session):
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     await add_node_relay(db_session, name="target")
     await db_session.commit()
 

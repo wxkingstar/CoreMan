@@ -13,11 +13,13 @@ async def test_catalog_seeded(db_session: AsyncSession) -> None:
     assert set(by_provider) == {"claude", "codex", "opencode", "antigravity"}
     assert {r.model for r in by_provider["claude"] if not r.retired} == {
         "claude-fable-5-1",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-haiku-5-5",
     }
     assert {r.model for r in by_provider["claude"] if r.retired} == {
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
         "claude-opus-5",
         "claude-sonnet-5",
         "claude-haiku-4-5-20251001",
@@ -32,7 +34,7 @@ async def test_catalog_seeded(db_session: AsyncSession) -> None:
         "codex/gpt-5.6-terra",
         "codex/gpt-5.6-luna",
     }
-    assert [r.model for r in by_provider["claude"] if r.is_default] == ["claude-opus-5-5"]
+    assert [r.model for r in by_provider["claude"] if r.is_default] == ["claude-opus-5-6"]
     assert [r.model for r in by_provider["codex"] if r.is_default] == ["codex/gpt-6.1-sol"]
     assert [r.model for r in by_provider["opencode"] if r.is_default] == [
         "opencode/opencode-go/kimi-k3"

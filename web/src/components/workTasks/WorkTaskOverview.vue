@@ -19,7 +19,7 @@ import { formatClock } from '@/utils/format'
 
 const props = defineProps<{ detail: WorkTaskDetail }>()
 const emit = defineEmits<{
-  answered: [code: string, detail: WorkTaskDetail]; start: []
+  answered: [code: string, detail: WorkTaskDetail]; start: []; follow: []
 }>()
 const { t } = useI18n()
 const router = useRouter()
@@ -45,7 +45,7 @@ const stateText = computed(() => t(`workTasks.overview.states.${view.value.state
  */
 const showNow = computed(() => {
   const d = props.detail
-  if (d.status === 'shadow') return true
+  if (d.status === 'shadow' || d.can_resume) return true
   if (closed.value || view.value.asks.length) return false
   return !(d.agent.waiting_on?.kind === 'task' && view.value.doing.length)
 })
@@ -54,6 +54,12 @@ const running = computed(() =>
   props.detail.status === 'in_progress' && props.detail.claimed_at ? props.detail.claimed_at : null,
 )
 const canAnswer = computed(() => view.value.asks.some(ask => ask.can_answer))
+/** 调度员先定下、发给他看的那件事：不用答，要改才点。 */
+const settled = computed(() => view.value.asks.some(ask => ask.notice))
+const asksLabel = computed(() => {
+  if (settled.value) return t('workTasks.overview.settled')
+  return canAnswer.value ? t('workTasks.overview.needYou') : t('workTasks.overview.needOthers')
+})
 /** 进度条一步一格：做完的、在做的（在等人的另一种颜色）、还没开始的。 */
 const segments = computed(() => [
   ...Array.from({ length: view.value.steps_done }, () => 'done'),
@@ -229,6 +235,19 @@ async function copyDrive(): Promise<void> {
           {{ t('workTasks.wake') }}
         </el-button>
       </span>
+      <span
+        v-else-if="detail.can_resume"
+        class="drive-actions"
+      >
+        <el-button
+          type="primary"
+          size="small"
+          data-test="resume-paused"
+          @click="emit('start')"
+        >
+          {{ t('workTasks.resumePaused') }}
+        </el-button>
+      </span>
     </div>
 
     <div
@@ -263,6 +282,15 @@ async function copyDrive(): Promise<void> {
         />
       </p>
       <p
+        v-if="detail.continued_in"
+        data-test="overview-continued"
+      >
+        <WorkTaskText
+          :text="t('workTasks.overview.continuedIn', { code: detail.continued_in })"
+          :linked="detail.linked"
+        />
+      </p>
+      <p
         v-if="detail.artifacts.length"
         class="artifacts"
       >
@@ -289,9 +317,9 @@ async function copyDrive(): Promise<void> {
     >
       <h4
         class="label"
-        :class="{ attention: canAnswer }"
+        :class="{ attention: canAnswer && !settled }"
       >
-        {{ canAnswer ? t('workTasks.overview.needYou') : t('workTasks.overview.needOthers') }}
+        {{ asksLabel }}
       </h4>
       <div class="asks">
         <template
@@ -303,6 +331,7 @@ async function copyDrive(): Promise<void> {
             :code="ask.code"
             :ask="ask"
             :on-behalf="!ask.mine"
+            :running="ask.code === detail.code ? detail.running_descendants : undefined"
             @answered="d => emit('answered', ask.code, d)"
           />
           <p
@@ -310,7 +339,7 @@ async function copyDrive(): Promise<void> {
             class="waiting-line"
           >
             <WorkTaskStatusIcon status="waiting" />
-            <span><span class="wait">{{ t('workTasks.overview.waitingAnswer', { name: ask.to?.name ?? '' }) }}</span>{{ ask.question }}</span>
+            <span><span class="wait">{{ t(ask.acceptance ? 'workTasks.overview.waitingAccept' : 'workTasks.overview.waitingAnswer', { name: ask.to?.name ?? '' }) }}</span>{{ ask.question }}</span>
           </p>
         </template>
       </div>
@@ -348,6 +377,19 @@ async function copyDrive(): Promise<void> {
             </div>
           </li>
         </ul>
+        <div
+          v-if="view.follow?.length && detail.can_manage"
+          class="follow"
+        >
+          <el-button
+            type="primary"
+            size="small"
+            data-test="start-follow-ups"
+            @click="emit('follow')"
+          >
+            {{ t('workTasks.startFollowUps', { n: view.follow.length }) }}
+          </el-button>
+        </div>
       </section>
 
       <section
@@ -468,7 +510,7 @@ async function copyDrive(): Promise<void> {
                 <span class="step-title">{{ item.question }}</span>
               </div>
               <div class="note answer">
-                <span>{{ t('workTasks.overview.answer') }}{{ item.answer }}</span>
+                <span>{{ item.notice ? t('workTasks.overview.settledAs') : t('workTasks.overview.answer') }}{{ item.answer }}</span>
               </div>
             </div>
             <span class="c-side side-pair"><span>{{ item.by }}</span><span v-if="item.at">{{ formatClock(item.at, now) }}</span></span>
@@ -603,6 +645,7 @@ async function copyDrive(): Promise<void> {
 .group, .group > ul { display: contents; }
 .group > .label { grid-column: 1 / -1; margin: 20px 0 2px; }
 .group:first-child > .label { margin-top: 0; }
+.follow { grid-column: 1 / -1; margin-top: 6px; }
 .row {
   display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: baseline;
   list-style: none; padding: 9px 10px; margin: 0 -10px; border-radius: 8px; cursor: pointer;

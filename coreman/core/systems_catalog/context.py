@@ -70,6 +70,9 @@ class Context:
     # None = any), and whether those run at once as the member without a card (`silent`).
     caller_writes: frozenset[str] | None = None
     silent_writes: bool = False
+    # A work task's turn acting as the member (`work_writes.direct`): writes to test systems, and
+    # writes listed on an approval card he clicked, run without another card.
+    in_work: bool = False
     # A personal assistant's turn with the owner absent (`kinds.unattended`): reads only.
     owner_absent: bool = False
     # Owner absent, but the turn may submit approvals (`approvals.proxied.may_stage`): writes to
@@ -262,7 +265,21 @@ def permissions_unknown(ctx: Context, loaded: service.Loaded, codes: service.Hel
 
 
 def visible(op: dict[str, Any], codes: service.Held | None) -> bool:
-    return codes is None or codes.allows(op.get("permission") or [])
+    if codes is None:
+        return True
+    if op.get("permission_any"):
+        return codes.allows_any(op["permission_any"])
+    return codes.allows(op.get("permission") or [])
+
+
+def required_codes(op: dict[str, Any]) -> list[str]:
+    """The codes the operation asks for: all of them, or one of them (see `match_any`)."""
+    return list(op.get("permission_any") or op.get("permission") or [])
+
+
+def match_any(op: dict[str, Any]) -> dict[str, str]:
+    """Marks codes of which one is enough, next to a list of them in a tool result."""
+    return {"permission_match": "any"} if op.get("permission_any") else {}
 
 
 async def access(
@@ -301,12 +318,18 @@ def unavailable(system: BusinessSystem) -> dict[str, Any]:
     }
 
 
-def no_system(key: str) -> dict[str, Any]:
-    return {
-        "error": "system_not_available",
-        "system": key,
-        "message": "本轮没有这个业务系统的访问权限。不带参数调用 systems_browse 查看可用系统。",
-    }
+# 缺授权时：说清找谁开。以前员工会改成请同事手工造数据、代为操作，绕了远路还要人动手。
+ASK_ADMIN = (
+    "做任务时用 report_stuck 写明请平台管理员给哪位 AI 员工开哪个系统（要写就写明「允许写入」），"
+    "不要改成请同事造数据或代为操作。"
+)
+
+
+def no_system(ctx: Context, key: str) -> dict[str, Any]:
+    message = "本轮没有这个业务系统的访问权限。不带参数调用 systems_browse 查看可用系统。"
+    if not (ctx.anonymous or ctx.own_agent):
+        message += f"确实要用的，由平台管理员在 AI 员工的「系统权限」里添加。{ASK_ADMIN}"
+    return {"error": "system_not_available", "system": key, "message": message}
 
 
 def operation_not_found(system: BusinessSystem, operation_id: str) -> dict[str, Any]:
@@ -350,7 +373,8 @@ def permission_denied(
     `status`: the business system itself refused (403) although the catalog check passed or
     could not be made.
     """
-    required = list(op.get("permission") or [])
+    required = required_codes(op)
+    any_of = bool(op.get("permission_any"))
     missing = (
         [code for code in required if not codes.covers(code)] if codes is not None else required
     )
@@ -359,9 +383,17 @@ def permission_denied(
     else:
         message = "这个操作存在，但当前用户没有它要求的权限，平台没有调用业务系统。"
     if missing and status is None:
-        message += f"缺少权限码：{'、'.join(missing)}。"
+        message += (
+            f"需要以下权限码中的任意一个：{'、'.join(missing)}。"
+            if any_of
+            else f"缺少权限码：{'、'.join(missing)}。"
+        )
     elif required:
-        message += f"这个操作要求的权限码：{'、'.join(required)}。"
+        message += (
+            f"这个操作要求以下权限码中的任意一个：{'、'.join(required)}。"
+            if any_of
+            else f"这个操作要求的权限码：{'、'.join(required)}。"
+        )
     else:
         message += "目录里没有声明这个操作的权限码，按返回内容里的提示向用户说明。"
     return {
@@ -370,6 +402,7 @@ def permission_denied(
         "operation_id": operation_id,
         "required": required,
         "missing": missing,
+        **match_any(op),
         "message": message,
         "next": APPLY_RULES,
     }

@@ -23,7 +23,7 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.platforms.feishu import FeishuError
-from coreman.core.work_tasks import agent_tools, chat_create, group_create, tools
+from coreman.core.work_tasks import agent_tools, chat_create, gate, group_create, tools
 from coreman.runtime.worker import work_task_create_cards
 from tests.integration.worker_helpers import seed_bot
 
@@ -189,6 +189,53 @@ async def _click(
     return result
 
 
+async def test_several_requirement_owners_join_and_are_registered(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """对方说了还有别人也能定需求：卡上写全，都拉进群，都登记成需求负责人。"""
+    lead, cipher, alice, bob, staff, turn = await _setup(db_session)
+    carol, dave = await _person(db_session, "carol"), await _person(db_session, "dave")
+    await db_session.commit()
+    fake = FakeFeishu()
+    monkeypatch.setattr(group_create, "make_client", fake)
+    cap = tools.Capability(turn.id, lead.id, alice.id, "chat", private=True)
+
+    async def propose(others: Any) -> dict[str, Any]:
+        args = {
+            **_args(staff, [bob, carol], need=str(dave.id)),
+            "other_requirement_owners": others,
+        }
+        return await tools.invoke(db_session, cap, lead, "create_task_group", args)
+
+    for wrong in ("requester", [str(uuid.uuid4())], ["requester"] * gate.OWNERS_MAX):
+        assert (await propose(wrong)).get("status") != "pending_confirmation"
+    # 主的写重了不算两位。
+    made = await propose(["requester", str(carol.id), str(dave.id)])
+    assert made["status"] == "pending_confirmation", made
+    state = await db_session.scalar(select(InteractionState))
+    sent = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
+    flat = json.dumps(sent.payload["card"], ensure_ascii=False)
+    assert "需求负责人：dave、alice、carol\\n技术负责人：bob" in flat
+    # 负责人一定进群，不在可去掉的名单里。
+    assert state.state["people"] == []
+
+    await _click(
+        db_session,
+        lead,
+        cipher,
+        turn,
+        state.id,
+        user="alice",
+        verb="confirm",
+        selected={"bots": [], "people": []},
+    )
+    row = await db_session.scalar(select(WorkTask))
+    assert gate.requirement_owners(row) == [str(dave.id), str(alice.id), str(carol.id)]
+    assert row.principal_user_id == bob.id
+    assert row.brief.startswith("需求负责人：dave、alice、carol\n技术负责人：bob\n")
+    assert fake.calls[1]["json"] == {"id_list": ["ou_dave", "ou_carol", "ou_bob"]}
+
+
 async def test_only_a_dispatcher_offers_the_group_tool(db_session):
     lead, _, alice, bob, staff, turn = await _setup(db_session)
     names = {t["name"] for t in tools.definitions(private=True, dispatcher=True)}
@@ -328,6 +375,14 @@ def _single(employee: Bot, **extra: Any) -> dict[str, Any]:
     }
 
 
+def test_an_explicit_request_for_a_group_goes_to_the_group_tool():
+    # 对方说了要建群：一位员工能做完也用 create_task_group，不再出让人二选一的卡。
+    assert "always use create_task_group, even if one AI employee" in group_create.POLICY
+    listed = {t["name"]: t for t in tools.definitions(private=True, dispatcher=True)}
+    assert "对方说了要建群" in listed["create_task_group"]["description"]
+    assert "用 create_task_group" in listed["create_task"]["description"]
+
+
 async def test_one_employee_card_lets_the_person_pick_a_group(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -349,7 +404,18 @@ async def test_one_employee_card_lets_the_person_pick_a_group(
     await db_session.commit()
     sent = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
     flat = json.dumps(sent.payload["card"], ensure_ascii=False)
-    assert "确认并开工" in flat and "建群开工" in flat and "建群时的技术负责人：bob" in flat
+    assert "建群时的技术负责人：bob" in flat
+    # 建不建群两个按钮一样醒目，字面上就分得清。
+    buttons = [
+        (e["text"]["content"], e["type"])
+        for e in sent.payload["card"]["body"]["elements"]
+        if e["tag"] == "button"
+    ]
+    assert buttons == [
+        ("建群开工", "primary"),
+        ("不建群，直接开工", "primary"),
+        ("取消", "default"),
+    ]
     state = await db_session.scalar(select(InteractionState))
 
     assert (

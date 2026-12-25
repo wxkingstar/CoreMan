@@ -103,8 +103,32 @@ async def test_discovery_uses_selected_app_and_filters_tenant_scopes():
         {"code": 0, "data": {"app": {"scopes": [{"scope": "im:chat:read"}]}}},
     ],
 )
-async def test_discovery_failures_never_fall_back_to_global_permissions(body):
-    http = AsyncMock(side_effect=[{"code": 0, "tenant_access_token": "t"}, body])
+async def test_discovery_failures_never_fall_back_to_global_permissions(body, monkeypatch):
+    monkeypatch.setattr(permissions, "_RETRY_DELAYS", (0, 0))
+    http = AsyncMock(side_effect=[{"code": 0, "tenant_access_token": "t"}, body, body, body])
+    with pytest.raises(PermissionsError, match="^app_scopes_unavailable$"):
+        await app_user_scopes("cli_app", "secret", http=http)
+
+
+@pytest.mark.asyncio
+async def test_discovery_retries_when_feishu_fails(monkeypatch):
+    monkeypatch.setattr(permissions, "_RETRY_DELAYS", (0, 0))
+    app = {"scopes": [{"scope": "docx:document", "token_types": ["user"]}]}
+    busy = {"code": 2200, "msg": "Internal Error"}
+    http = AsyncMock(
+        side_effect=[
+            busy,
+            {"code": 0, "tenant_access_token": "t"},
+            busy,
+            busy,
+            {"code": 0, "data": {"app": app}},
+        ]
+    )
+    assert await app_user_scopes("cli_app", "secret", http=http) == [
+        "docx:document",
+        "offline_access",
+    ]
+    http = AsyncMock(side_effect=[{"code": 0, "tenant_access_token": "t"}, busy, busy, busy])
     with pytest.raises(PermissionsError, match="^app_scopes_unavailable$"):
         await app_user_scopes("cli_app", "secret", http=http)
 

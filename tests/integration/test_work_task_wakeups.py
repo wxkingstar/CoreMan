@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from coreman.core.db.models import (
     Bot,
@@ -227,28 +227,6 @@ async def test_relay_error_retries_twice_an_hour_then_waits_for_a_person(db_sess
 async def _node(db_session, bot: Bot) -> RuntimeNode:
     relay = await db_session.get(RelayServer, bot.relay_server_id)
     return await db_session.get(RuntimeNode, relay.runtime_node_id)
-
-
-async def test_node_back_online_resumes_the_task(db_session):
-    bot, row, _, _, _, _ = await _started(db_session)
-    turn = await _turn(db_session, row)
-    await _settle(db_session, row, bot, turn, "节点断了", code="run_interrupted")
-    row = await _fresh(db_session, row)
-    assert row.waiting_on["kind"] == "human" and row.waiting_on["auto"]["cause"] == "offline"
-
-    now = datetime.now(UTC)
-    node = await _node(db_session, bot)
-    node.heartbeat_at = now - timedelta(minutes=10)
-    await db_session.commit()
-    assert await wakeups.tick(db_session, now) == 0
-    later = now + timedelta(minutes=3)
-    await db_session.execute(
-        update(RuntimeNode).where(RuntimeNode.id == node.id).values(heartbeat_at=later)
-    )
-    assert await wakeups.tick(db_session, later) == 1
-    await db_session.commit()
-    (queued,) = await _queued(db_session, row)
-    assert queued.payload["work_trigger"] == "runtime"
 
 
 async def test_node_upgrade_resumes_a_task_stuck_on_a_missing_command(db_session):

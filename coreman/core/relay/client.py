@@ -31,11 +31,18 @@ from coreman.core.runtime_nodes.transport import (
 _AUTH_MARKERS = ("not logged in", "/login", "401")
 
 
+# 节点上的模型登录令牌正在更换，这一轮没有开始（节点回 503 的错误码）。
+CREDENTIAL_EXPIRING = "credential_expiring"
+# 驱动回 409 时的错误码（见 `LiveConflictError`）。
+LIVE_CONFLICTS = ("live_owner_mismatch", "not_live", "live_busy")
+
+
 class RelayError(Exception):
     """访问 relay 接口失败。
 
     Attributes:
-        unavailable: 节点不会接这次调用时的原因（`NODE_OFFLINE` / `NODE_DRAINING`），其余为 None。
+        unavailable: 节点不会接这次调用时的原因（`NODE_OFFLINE` / `NODE_DRAINING` /
+            `CREDENTIAL_EXPIRING`），其余为 None。
             只多带这个标记、不另起异常类型：类型名和原因文本照旧，按它们做的重试与健康判断不受影响
     """
 
@@ -358,7 +365,7 @@ class RelayClient:
             ) as resp:
                 if resp.status_code != 200:
                     body = (await resp.aread())[:500].decode(errors="replace")
-                    if resp.status_code == 409 and (code := _error_code(body)):
+                    if resp.status_code == 409 and (code := _error_code(body)) in LIVE_CONFLICTS:
                         raise LiveConflictError(code)
                     if resp.status_code == 500 and (reason := _prepare_failure(body)) is not None:
                         raise WorkspacePrepareError(reason)
@@ -366,6 +373,8 @@ class RelayClient:
                     if resp.status_code == 503 and body in NODE_UNAVAILABLE:
                         # 提交时节点就不接单（离线、停用、排空）。
                         refused.unavailable = body
+                    elif resp.status_code == 503 and _error_code(body) == CREDENTIAL_EXPIRING:
+                        refused.unavailable = CREDENTIAL_EXPIRING
                     raise refused
                 lines = resp.aiter_lines()
                 while not parser.done:
@@ -442,6 +451,37 @@ class RelayClient:
         if not parser.done:
             raise RelayError("live_attach_eof")
 
+    async def steer(
+        self, session_id: str, steer_id: str, content: str | list[dict[str, Any]]
+    ) -> bool:
+        """`POST /steer`：把一句话送进会话正在跑的那一轮；返回 CLI 收下没有。
+
+        收下不等于模型读到：读到时那一轮的流里会来一个 `SteeredEvent`。没有正在跑的一轮（404）、
+        或这一轮此刻不收（409）返回 False。同一个 `steer_id` 重发不会插两次。带图片、文件时
+        `content` 是 content parts，节点要声明 `turn_steer_media_v1`。
+
+        Raises:
+            RelayError: 其余 HTTP 错误或连接失败
+        """
+        try:
+            r = await self._http.post(
+                "/steer",
+                json={
+                    "session_id": session_id,
+                    "steer_id": steer_id,
+                    ("text" if isinstance(content, str) else "content"): content,
+                },
+                timeout=httpx.Timeout(30.0),
+                extensions={SLOTLESS_EXTENSION: True},
+            )
+        except httpx.HTTPError as exc:
+            raise RelayError(f"连接失败: {type(exc).__name__}") from exc
+        if r.status_code in (404, 409):
+            return False
+        if r.status_code >= 300:
+            raise RelayError(f"HTTP {r.status_code}: {r.text[:200]}")
+        return True
+
     async def live_control(self, action: str, body: dict[str, Any]) -> bool:
         """`POST /live/stop_task` 或 `/live/close`；返回是否生效，会话不在后台阶段返回 False。
 
@@ -476,7 +516,7 @@ def _error_code(body: str) -> str | None:
         return None
     error = parsed.get("error") if isinstance(parsed, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
-    return code if code in ("live_owner_mismatch", "not_live", "live_busy") else None
+    return code if isinstance(code, str) else None
 
 
 async def _next_line(lines: AsyncIterator[str], deadline: float) -> str | None:

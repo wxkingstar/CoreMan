@@ -16,10 +16,10 @@ from coreman.core.db.models import EFFORT_LEVELS, ModelCatalog, RelayServer
 from coreman.core.runtime_nodes.common import BACKENDS as BACKENDS
 from coreman.core.runtime_nodes.common import Backend as Backend
 
-# 官方文档里各模型在 high 之上还支持哪些思考档位（2026-09-19 核对；Opus 5.5、GPT-6 Sol
-# 于 2026-09-27 补，GPT-6.1 Sol 于 2026-10-04 补，Sonnet 5.5、Haiku 5.5 于 2026-10-09 补，
+# 官方文档里各模型在 high 之上还支持哪些思考档位（2026-09-19 核对；GPT-6 Sol
+# 于 2026-09-27 补，GPT-6.1 Sol 于 2026-10-04 补，Haiku 5.5 于 2026-10-09 补，
 # GPT-6.2 Sol / Astra 于 2026-11-18 补：官方页面未列档位，按上一代预填；GPT-6.3 Astra 于
-# 2026-12-12 补）。
+# 2026-12-12 补，Opus 5.6、Sonnet 5.6 于 2026-12-22 补）。
 # Claude：platform.claude.com/docs/en/build-with-claude/effort。Claude Code 的 --effort 用同一套
 #   档位，模型不支持时降到不超过它的最高档（Opus 4.6 的 xhigh 按 high 跑）；Opus 4.5 只有
 #   low/medium/high，Haiku 4.5、Sonnet 4.5 不支持 effort 参数。
@@ -36,13 +36,13 @@ EXTRA_EFFORTS: dict[str, frozenset[str]] = {
     "claude-mythos-5-1": _XHIGH_MAX,
     "claude-mythos-5": _XHIGH_MAX,
     "claude-mythos-preview": _MAX,
-    "claude-opus-5-5": _XHIGH_MAX,
+    "claude-opus-5-6": _XHIGH_MAX,
     "claude-opus-5": _XHIGH_MAX,
     "claude-opus-4-8": _XHIGH_MAX,
     "claude-opus-4-7": _XHIGH_MAX,
     "claude-opus-4-6": _MAX,
     "claude-opus-4-5": _NONE,
-    "claude-sonnet-5-5": _XHIGH_MAX,
+    "claude-sonnet-5-6": _XHIGH_MAX,
     "claude-sonnet-5": _XHIGH_MAX,
     "claude-sonnet-4-6": _MAX,
     "claude-sonnet-4-5": _NONE,
@@ -69,6 +69,8 @@ ANTIGRAVITY_EXTRA_EFFORTS: dict[str, frozenset[str]] = {
     "gemini-4-neon": _XHIGH,
     "gemini-4-hydrogen": _XHIGH,
 }
+# OpenCode Go 套餐的模型名前缀。
+OPENCODE_GO = "opencode/opencode-go/"
 # 快照日期后缀：claude-haiku-4-5-20251001、gpt-5.2-2025-12-11。
 _SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
 
@@ -92,8 +94,26 @@ def catalog_sorted(rows: Sequence[ModelCatalog]) -> list[ModelCatalog]:
     return sorted(rows, key=lambda r: (-r.sort_order, r.model))
 
 
+def usable_catalog(
+    provider: str, reported: Sequence[str] | None, catalog: Sequence[ModelCatalog]
+) -> list[ModelCatalog]:
+    """去掉节点登录的套餐用不了的目录行。
+
+    OpenCode 能登录不同服务商的套餐，节点只上报已登录套餐的模型。上报了别的套餐、一个
+    OpenCode Go 模型都没有，说明这台没登录 Go，去掉目录里的 Go 模型。其余情况不动：上报的
+    列表不是账号白名单，管理员手工加的模型照样能用。
+    """
+    if provider != "opencode" or not reported:
+        return list(catalog)
+    if any(m.startswith(OPENCODE_GO) for m in reported):
+        return list(catalog)
+    return [r for r in catalog if not r.model.startswith(OPENCODE_GO)]
+
+
 def effective_models(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> list[str]:
-    """relay 的有效模型集：inherit 取 provider 下未退役的全部，restricted 取白名单与目录的交集。"""
+    """relay 的有效模型集：inherit 取 provider 下未退役的全部，restricted 取白名单与目录的交集；
+    都不含节点登录的套餐用不了的模型。"""
+    catalog = usable_catalog(relay.model_provider, relay.supported_models, catalog)
     mine = [r for r in catalog_sorted(catalog) if r.provider == relay.model_provider]
     if relay.supported_models_mode == "restricted":
         known = {r.model for r in mine}  # 含已退役
@@ -108,6 +128,21 @@ def default_model(provider: str, catalog: Sequence[ModelCatalog]) -> str | None:
         if r.is_default:
             return r.model
     return mine[0].model if mine else None
+
+
+def reported_default_model(
+    provider: str, reported: Sequence[str] | None, catalog: Sequence[ModelCatalog]
+) -> str | None:
+    """上报了这些模型的节点用的默认模型：目录默认它用不了时，取它上报的、目录里排最前的一个。"""
+    usable = usable_catalog(provider, reported, catalog)
+    if len(usable) == len(catalog):
+        return default_model(provider, catalog)
+    return default_model(provider, [r for r in usable if r.model in (reported or [])])
+
+
+def relay_default_model(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> str | None:
+    """这个实例的默认模型，见 reported_default_model。"""
+    return reported_default_model(relay.model_provider, relay.supported_models, catalog)
 
 
 def supports_effort(model: str, effort: str, catalog: Sequence[ModelCatalog]) -> bool:

@@ -71,6 +71,7 @@ from coreman.api.routers import (
     runtime_rebalance,
     runtime_seats,
     self_reminders,
+    session_states,
     skill_catalog,
     skill_local,
     skill_mcp_pool,
@@ -88,6 +89,7 @@ from coreman.api.routers import (
     work_task_tools,
     work_tasks,
     workspace_archives,
+    workspace_files,
     workspace_usage,
 )
 from coreman.api.routers import settings as settings_router
@@ -156,6 +158,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(infra_org.router)
     app.include_router(infra_memories.router)
     app.include_router(workspace_archives.router)
+    app.include_router(workspace_files.router)
+    app.include_router(session_states.router)
     app.include_router(workspace_usage.router)
     from coreman.api.routers import bot_collaboration, bot_collaboration_admin
 
@@ -165,9 +169,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(wecom_app_callback.router)
     app.include_router(infra_notify.router)
     app.include_router(infra_push.router)
-    from coreman.api.routers import api_tasks, bot_api_access
+    from coreman.api.routers import api_tasks, bot_api_access, infra_work_tasks
 
     app.include_router(api_tasks.router)
+    app.include_router(infra_work_tasks.router)
     app.include_router(bot_api_access.router)
     app.include_router(infra_system_test.router)
     app.include_router(systems_catalog.router)
@@ -195,12 +200,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(knowledge_admin.router)
 
     from coreman.api.routers import (
+        me_advice,
         me_assistant,
         me_assistant_followups,
         me_assistant_notes,
         me_assistant_transfer,
     )
 
+    app.include_router(me_advice.router)
     app.include_router(me_assistant.router)
     app.include_router(me_assistant_followups.router)
     app.include_router(me_assistant_notes.router)

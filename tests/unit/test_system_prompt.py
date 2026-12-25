@@ -1,4 +1,5 @@
 import uuid
+from itertools import product
 from typing import Any, cast
 
 from coreman.core.crypto import Cipher
@@ -311,9 +312,22 @@ def test_dev_mode_section_only_when_enabled_and_before_custom_prompt() -> None:
     assert "Never push to or rebase the default branch" in out
 
 
+def test_read_only_checkout_replaces_development_and_rule_documents() -> None:
+    out = build_system_prompt(
+        segments=SEG,
+        backend="claude",
+        verbosity_level=4,
+        bot_prompt="你是开发",
+        tag=TAG,
+        read_only_checkout=True,
+    )
+    assert out.index("# Read-only Code") < out.index("# Scratch Files") < out.index("你是开发")
+    assert "# Development Mode" not in out and "# Rule Documents" not in out
+
+
 def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
     for backend in ("claude", "codex", "opencode", "antigravity"):
-        for dev_mode in (False, True):
+        for dev_mode, file_storage in product((False, True), repeat=2):
             out = build_system_prompt(
                 segments=SEG,
                 backend=backend,
@@ -321,18 +335,52 @@ def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
                 bot_prompt="你是开发",
                 tag=TAG,
                 dev_mode=dev_mode,
+                file_storage=file_storage,
             )
             section = out.index("# Preinstalled Tools")
-            assert out.index("# Scratch Files") < section < out.index("你是开发")
+            storage = "# File Storage" if file_storage else "# Scratch Files"
+            assert out.index(storage) < section < out.index("你是开发")
             # 缺包时建的环境要继承节点已装的包，不是从零装一遍
-            assert "python3 -m venv --system-site-packages tmp/venv" in out
+            venv = '"$TMPDIR/venv"' if file_storage else "tmp/venv"
+            assert f"python3 -m venv --system-site-packages {venv}" in out
             assert "command -v <tool>" in out
             # 节点的 Docker 是共用的：另起 dockerd 曾删掉共用网桥，让整台机的构建坏了几天
             assert "Never start another Docker daemon" in out[section:]
 
 
+def test_file_storage_rules_only_where_the_node_offers_them() -> None:
+    for backend in ("claude", "codex", "opencode", "antigravity"):
+        out = build_system_prompt(
+            segments=SEG,
+            backend=backend,
+            verbosity_level=4,
+            bot_prompt="你是开发",
+            tag=TAG,
+            file_storage=True,
+        )
+        assert "# Scratch Files" not in out
+        section = out[out.index("# File Storage") : out.index("# Preinstalled Tools")]
+        assert "`$TMPDIR`" in section
+        assert "coreman-files put <path>" in section
+        # 旧笔记里还写着 tmp/，不说清楚就会照着继续往工作目录里放
+        assert "is the old place for such files" in section
+        assert "Before you finish a task, store what will be needed again" in section
+        # 回复里的附件由平台从工作目录读回来，放在 $TMPDIR 里发不出去
+        assert "`outputs/`" in section
+        # 哪些会被清掉，两种说法里都要有
+        assert "<name>.archived.md" in section
+
+    old = build_system_prompt(
+        segments=SEG, backend="claude", verbosity_level=4, bot_prompt="", tag=TAG
+    )
+    assert "<name>.archived.md" in old
+    assert "$TMPDIR" not in old and "coreman-files" not in old
+
+
 def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
-    def build(dev_mode: bool, dev_preview: bool) -> str:
+    from coreman.core.runtime_nodes.dev_preview import rule_text
+
+    def build(dev_mode: bool, dev_preview: str) -> str:
         return build_system_prompt(
             segments=SEG,
             backend="codex",
@@ -343,26 +391,40 @@ def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
             dev_preview=dev_preview,
         )
 
-    assert "# Development Preview" not in build(True, False)
-    assert "# Development Preview" not in build(False, True)
-    out = build(True, True)
-    assert (
-        out.index("# Development Mode") < out.index("# Development Preview") < out.index("你是开发")
-    )
-    assert "coreman-dev up" in out
-    assert "reload mode" in out and "polling" in out
-    # 前端一律用生产构建：dev server 逐个下发源码模块，远距离打开会长时间白屏。
-    assert "Serve the frontend as a production build" in out and "vite build --watch" in out
-    assert "build.emptyOutDir" in out and "check the build log" in out
-    assert "do\n   not run checks first" in out
-    assert "relative to the repository root, not to `dev/`" in out
-    assert "before any\n   other checks" in out
-    assert "Pushing to the draft does not need the\n   full checks" in out
-    assert "gh pr create --draft" in out and "change summary" in out
-    assert "all changes to one repository go into one pull request" in out
-    assert "never a shared one" in out
-    assert "checks that\n   person's own authorization" in out
-    assert "git switch <branch>" in out
+    assert "# Development Preview" not in build(True, "")
+    assert "# Development Preview" not in build(False, rule_text(True))
+    for guide in (True, False):
+        out = build(True, rule_text(guide))
+        preview = out.index("# Development Preview")
+        assert out.index("# Development Mode") < preview < out.index("你是开发")
+        assert "{setup}" not in out
+        assert "coreman-dev up" in out
+        assert "do\n   not run checks first" in out
+        assert "check the build log" in out
+        # 连着测试环境的库和消息队列：这两条不能只写在搭建约定里，平时改 dev/ 也要守。
+        assert "message queue consumers and scheduled jobs turned off" in out
+        assert "never write credentials into the repository" in out
+        assert "before any\n   other checks" in out
+        # 全量检查只在开发模式第 2 步说一次；预览里再说一遍时写成过“转正式之前本机跑”，两边打架。
+        assert "that is the one full\n   run" in out[:preview]
+        assert "full checks" not in out[preview:] and "full check suite" not in out[preview:]
+        assert "gh pr create --draft" in out and "change summary" in out
+        assert "all changes to one repository go into one pull request" in out
+        assert "never a shared one" in out
+        assert "checks that\n   person's own authorization" in out
+        assert "git switch <branch>" in out
+        # 搭建约定：节点能打印时只指过去，旧节点写全。
+        assert ("run `coreman-dev guide` and follow it" in out) is guide
+        for rule in (
+            "reload mode",
+            "WATCHFILES_FORCE_POLLING",
+            # 前端一律用生产构建：dev server 逐个下发源码模块，远距离打开会长时间白屏。
+            "Serve the frontend as a production build",
+            "vite build --watch",
+            "build.emptyOutDir",
+            "relative to the repository root, not to `dev/`",
+        ):
+            assert (rule in out) is not guide, rule
 
 
 def test_memory_section_only_for_codex_with_a_memory_directory() -> None:

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from coreman.core.assistants import message_range
 from coreman.core.db.models import FeishuPersonalGrant, OutboxItem
 from coreman.core.db.session import make_session_factory
+from coreman.core.feishu_open import webpage
 from coreman.core.feishu_personal import permissions, revocation
 from coreman.core.feishu_personal import service as personal
 from coreman.core.timeutils import utcnow
@@ -110,6 +111,7 @@ async def test_group_only_reauthorizes_without_direct_chats_and_the_watch_finish
     assert [tokens["access_token"] for tokens in revoked] == [who.token]
     card = await db_session.scalar(select(OutboxItem).where(OutboxItem.bot_id == who.bot.id))
     assert card is not None and card.target == {"chat_id": who.chat_id}
+    assert webpage(url) in str(card.payload["card"])
     factory = make_session_factory(db_engine)
     # 本人还没点授权：这一轮只查授权，不轮询、不算失败。
     pending = personal._http
@@ -189,3 +191,82 @@ async def test_the_card_changes_the_range_only_for_the_owner(
     assert await handle(db_session, ctx, who.bot, inbound(who.pid), forged) == "ignored"  # type: ignore[arg-type]
     assert await handle(db_session, ctx, who.bot, inbound(who.pid), value) == "range_changed"  # type: ignore[arg-type]
     assert changed == ["group"]
+
+
+async def test_an_expired_authorization_can_be_renewed_with_the_same_range(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who = await assistant(db_session)
+    authorizing(monkeypatch, who)
+    grant = await grant_row(db_session, who)
+    grant.message_range, grant.status, grant.token_enc = "group", "expired", None
+    await db_session.commit()
+
+    def buttons(connected: bool) -> list[Any]:
+        card = assistant_range.card(
+            CIPHER, who.bot.id, 7, time.time(), "group", connected=connected
+        )
+        return [item for item in card["body"]["elements"] if item["tag"] == "button"]
+
+    assert [item["text"]["content"] for item in buttons(True)] == [
+        "全部会话",
+        "只单聊",
+        "不读消息",
+    ]
+    renew = buttons(False)[1]
+    assert (renew["text"]["content"], renew["type"]) == (
+        "按现在的范围重新授权（只群聊）",
+        "primary",
+    )
+    ctx = SimpleNamespace(cipher=CIPHER, log=SimpleNamespace(warning=lambda *a, **k: None))
+    inbound = SimpleNamespace(
+        id=1,
+        chat_id=who.chat_id,
+        reply_context={"message_id": "om_card"},
+        sender_platform_user_id=who.pid,
+    )
+    value = renew["behaviors"][0]["value"]
+    assert (
+        await assistant_range.handle(db_session, ctx, who.bot, inbound, value)  # type: ignore[arg-type]
+        == "range_changed"
+    )
+    grant = await grant_row(db_session, who)
+    assert (grant.message_range, grant.status) == ("group", "pending")
+
+
+async def test_a_failed_scope_lookup_tells_the_owner_and_keeps_the_grant(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who = await assistant(db_session)
+    _, revoked = authorizing(monkeypatch, who)
+
+    async def unavailable(*_: Any, **__: Any) -> list[str]:
+        raise permissions.PermissionsError()
+
+    monkeypatch.setattr(permissions, "app_user_scopes", unavailable)
+    before = (await grant_row(db_session, who)).message_range
+    card = assistant_range.card(CIPHER, who.bot.id, 7, time.time(), before)
+    value = next(
+        item["behaviors"][0]["value"]
+        for item in card["body"]["elements"]
+        if item["tag"] == "button" and item["text"]["content"] == "不读消息"
+    )
+    ctx = SimpleNamespace(cipher=CIPHER, log=SimpleNamespace(warning=lambda *a, **k: None))
+    inbound = SimpleNamespace(
+        id=1,
+        chat_id=who.chat_id,
+        reply_context={"message_id": "om_card"},
+        sender_platform_user_id=who.pid,
+    )
+    assert (
+        await assistant_range.handle(db_session, ctx, who.bot, inbound, value)  # type: ignore[arg-type]
+        == "range_app_scopes_unavailable"
+    )
+    await db_session.commit()
+    grant = await grant_row(db_session, who)
+    assert (grant.message_range, grant.status) == (before, "connected")
+    assert revoked == []
+    sent = (await db_session.scalars(select(OutboxItem).order_by(OutboxItem.id.desc()))).first()
+    assert sent is not None and sent.kind == "card_update"
+    await db_session.refresh(sent)  # 库里是密文，单独读这一条才解开
+    assert sent.payload["card"]["body"]["elements"][0]["content"] == assistant_range.FAILED

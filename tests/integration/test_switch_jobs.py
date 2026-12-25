@@ -54,7 +54,7 @@ async def test_switch_job_waits_for_the_running_turn(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ):
     """员工手上有一轮在跑：作业先隔离（不再认领新任务），等这一轮结束再迁移，不再 409。"""
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     user = await db_session.get(User, bot.created_by)
     chat = await tasks.enqueue(db_session, NewTask(bot_id=bot.id, kind="chat"))
@@ -96,7 +96,7 @@ async def test_switch_job_waits_for_the_running_turn(
 async def test_drain_fences_new_claims_and_can_be_cancelled(
     db_engine: AsyncEngine, db_session: AsyncSession
 ):
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await tasks.enqueue(db_session, NewTask(bot_id=bot.id, kind="chat"))
     await db_session.commit()
@@ -180,7 +180,7 @@ async def test_only_console_jobs_ask_for_a_presync(
     from coreman.core.bots import auto_switch_act
     from coreman.runtime.worker import relay_switch
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     user = await db_session.get(User, bot.created_by)
     job = await _job(db_session, bot, user, target.id)
@@ -229,7 +229,7 @@ async def test_a_failing_job_touches_the_presync_phase_only_when_it_owns_it(
     from coreman.core.bots import workspace_delta
     from coreman.runtime.worker import relay_switch
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     user = await db_session.get(User, bot.created_by)
     job = await _job(db_session, bot, user, target.id)

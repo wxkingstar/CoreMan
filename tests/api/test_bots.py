@@ -13,6 +13,7 @@ from coreman.core.db.models import (
     BotMember,
     InboundEvent,
     ModelCatalog,
+    PlatformApp,
     RelayServer,
     Task,
     Team,
@@ -30,7 +31,7 @@ def _bot_body(**over: object) -> dict[str, object]:
         "name": "销售助手",
         "description": "卖货",
         "relay_server_id": None,
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "working_dir": "/data/skills/sales_bot",
         "system_prompt": "你是销售",
         "verbosity_level": 2,
@@ -387,6 +388,77 @@ async def test_list_scopes_and_filters(client: httpx.AsyncClient, db_session: As
     assert (
         await client.get("/api/admin/bots", params={"scope": "all", "enabled": "false"})
     ).json()["data"]["total"] == 0
+
+
+async def test_list_filters_by_machine_and_provider(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    team = await _team(db_session)
+    relays = {
+        "a1": RelayServer(name="m1-claude", model_provider="claude"),
+        "a2": RelayServer(name="m1-codex", model_provider="codex"),
+        "b1": RelayServer(name="m2-claude", model_provider="claude"),
+    }
+    db_session.add_all(relays.values())
+    for relay in relays.values():
+        await attach_node(db_session, relay)
+    relays["a2"].runtime_node_id = relays["a1"].runtime_node_id
+    await db_session.commit()
+    user = await login_as(client, db_session, role="member", team_id=team.id)
+    for key in (*relays, "none"):
+        body = _bot_body(bot_key=key, credentials={"bot_id": f"id-{key}", "secret": "s-value"})
+        assert (await client.post("/api/admin/bots", json=body)).status_code == 201
+    for bot in (await db_session.execute(select(Bot).where(Bot.created_by == user.id))).scalars():
+        if bot.bot_key in relays:
+            bot.relay_server_id = relays[bot.bot_key].id
+    await db_session.commit()
+
+    async def keys(**params: str) -> list[str]:
+        r = await client.get("/api/admin/bots", params=params)
+        assert r.status_code == 200, r.text
+        assert r.json()["data"]["total"] == len(r.json()["data"]["items"])
+        return sorted(b["bot_key"] for b in r.json()["data"]["items"])
+
+    machine = str(relays["a1"].runtime_node_id)
+    assert await keys(runtime_node_id=machine) == ["a1", "a2"]
+    assert await keys(provider="claude") == ["a1", "b1"]
+    assert await keys(runtime_node_id=machine, provider="codex") == ["a2"]
+    assert await keys() == ["a1", "a2", "b1", "none"]
+
+
+async def test_used_models_lists_each_visible_model_once(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    team = await _team(db_session)
+    user = await login_as(client, db_session, role="member", team_id=team.id)
+    other = User(login_name="other-owner", display_name="别人", source="sync")
+    apps = {
+        key: PlatformApp(
+            platform="feishu",
+            name=key,
+            capabilities=["assistant"],
+            app_id=f"cli_{key}",
+            secret_enc="x",
+        )
+        for key in ("mine", "hidden")
+    }
+    db_session.add_all([other, *apps.values()])
+    await db_session.commit()
+    for key in ("b1", "b2", "b3", "mine", "hidden"):
+        body = _bot_body(bot_key=key, credentials={"bot_id": f"id-{key}", "secret": "s-value"})
+        assert (await client.post("/api/admin/bots", json=body)).status_code == 201
+    models = {"b1": "m-1", "b2": "m-1", "b3": "m-2", "mine": "m-3", "hidden": "m-4"}
+    owners = {"mine": user.id, "hidden": other.id}
+    for bot in (await db_session.execute(select(Bot))).scalars():
+        bot.model = models[bot.bot_key]
+        if bot.bot_key in owners:
+            # 个人助理只对所有者可见，别人助理用的模型不能出现。
+            bot.kind, bot.platform = "assistant", "feishu"
+            bot.owner_id, bot.platform_app_id = owners[bot.bot_key], apps[bot.bot_key].id
+    await db_session.commit()
+    r = await client.get("/api/admin/bots/models")
+    assert r.status_code == 200, r.text
+    assert r.json()["data"] == ["m-1", "m-2", "m-3"]
 
 
 async def test_list_active_tasks(client: httpx.AsyncClient, db_session: AsyncSession) -> None:

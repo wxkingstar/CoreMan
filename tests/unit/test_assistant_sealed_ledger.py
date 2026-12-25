@@ -51,6 +51,8 @@ ENTITY_SELECTS = {
     "coreman/core/work_tasks/runtime_switch.py": 1,
     # 引用回复载入原任务：原任务会话第一轮和最后一轮的回复，session.scalar（自动还原）
     "coreman/core/api_tasks/recall.py": 1,
+    # 「给我的建议」：只取普通员工（Bot.kind == standard）的非私密对话，没有封存
+    "coreman/core/usage_advice.py": 1,
     # 调度单：同一份内容有没有在途的单，session.scalar（自动还原）
     "coreman/core/assistants/approvals/dispatching.py": 1,
     # 审批单：去重、决定与平台自动撤回是 session.scalar（自动还原）；列表、清理附件与取合单的
@@ -108,6 +110,12 @@ ENTITY_SELECTS = {
     "coreman/core/systems_catalog/confirm.py": 4,
     # 浏览器审批续接按机器人与原入站事件或任务取原任务，session.scalar 自动还原。
     "coreman/core/assistants/extension_tools.py": 1,
+    # 任务页看写操作全文、查这件事有没有正在写测试系统的一批；个人助理不接任务，没有封存的行
+    "coreman/core/systems_catalog/work_writes.py": 2,
+    # 没送到的任务卡：只取失败的出站项里平台写的明文记号；个人助理不接任务
+    "coreman/core/work_tasks/reach.py": 1,
+    # 验收卡原地更新：取发出去的那张卡的消息编号（下划线开头的明文键）；个人助理不接任务
+    "coreman/core/work_tasks/review_pass.py": 1,
     # 首次授权与上传确认去重，session.scalar 只读状态。
     "coreman/core/feishu_personal/browser_files.py": 1,
     # 成员本机写操作走 Tower：决定是 session.scalar；改发飞书取整行（公共机器人不是个人助理，
@@ -128,6 +136,8 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/chat/api.py": 1,  # session.scalar
     "coreman/runtime/worker/chat/feishu_quote.py": 2,  # session.scalar
     "coreman/runtime/worker/chat/queued_batch.py": 1,  # 显式还原
+    "coreman/core/chat/steering.py": 1,  # 显式还原；中途插话，个人助理不支持
+    "coreman/runtime/worker/chat/steering.py": 2,  # 同上；另一处取等待提示卡，只读消息编号
     "coreman/runtime/worker/chat/lead_in.py": 1,  # 显式还原；@ 之前刚发的附件消息
     "coreman/runtime/worker/chat/wecom_personal.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/choice_flow.py": 1,  # session.scalar
@@ -138,7 +148,6 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/skill_install.py": 1,  # session.scalar
     "coreman/runtime/worker/systems_write_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/member_write_cards.py": 1,  # 交互状态，session.scalar
-    "coreman/runtime/worker/systems_batch_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/cloud_write_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/work_task_create_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/work_task_group_cards.py": 1,  # 解散确认的交互状态，session.scalar
@@ -152,12 +161,29 @@ ENTITY_SELECTS = {
     # 依据消息撤回后找重发：读同一人在群里的入站事件 parts（调度员与执行员工不是个人助理，
     # 载荷不封存）
     "coreman/core/work_tasks/sources.py": 1,
+    # 按批收尾：排在后面的任务回合换到新的一批，只改会话键和载荷里的任务编号（调度员不是
+    # 个人助理，载荷不封存）
+    "coreman/core/work_tasks/batches.py": 1,
+    # 任务会话的一轮断了：取它、取后面排着的和等着重来的，看并改载荷里的说明；交付前看断掉的
+    # 一轮还排着没有（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/turns.py": 4,
+    # 新来的说明并进任务会话里排着的一轮：读并改载荷里的说明（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/folding.py": 1,
+    # 牵头的转来补充时看那件任务的一轮在不在跑：只读明文的触发方式（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/lead_note.py": 1,
+    # 一轮收尾时排在它后面的那一轮：把先前定下来的写进说明（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/people.py": 1,
     # 自动切换记录页的排队中切换：取还没结束的 relay_switch 作业读载荷里的 auto；只列普通
     # 员工（Bot.kind == standard），个人助理的载荷不在其中
     "coreman/api/routers/auto_switch.py": 1,
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {
+    # 巡检的新问法：取子任务正在跑的那一轮的计划与活动；个人助理不接任务，没有封存的行
+    "coreman/core/work_tasks/judging.py": 2,
+    # 没人管的事：进展卡上画着哪些要人处理的，和那一轮出不出声；
+    # 都是任务平台写的明文键，不属于个人助理
+    "coreman/core/work_tasks/nobody.py": 2,
     # 本人点击的文件确认卡，只用明文记账键 _feishu_message_id 匹配送达记录。
     "coreman/runtime/worker/browser_file_cards.py": 1,
     # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录
@@ -191,9 +217,17 @@ COLUMN_REFERENCES = {
     "coreman/core/assistants/notes.py": 1,  # 列索引时 defer 掉正文，不读它
     "coreman/core/assistants/transcripts.py": 1,  # 上传时 defer 掉旧的转录，不读它
     # 明文键 serialize_session、stale_hold；提前等额度的任务按 quota_wait_since 筛：只有普通员工的
-    # 载荷里这个键是明文，个人助理的筛不到，照旧等到原定时间
-    "coreman/core/bus/tasks.py": 4,
+    # 载荷里这个键是明文，个人助理的筛不到，照旧等到原定时间；work_redo 只有任务会话的一轮才有
+    "coreman/core/bus/tasks.py": 5,
+    "coreman/core/work_tasks/turns.py": 1,  # 明文键 work_original：只有任务会话的一轮才有
+    "coreman/core/work_tasks/folding.py": 1,  # 明文键 work_task_id：只有任务会话的一轮才有
+    # 明文键 work_triggered_by / work_trigger / work_redo：只有任务会话的一轮才有
+    "coreman/core/work_tasks/people.py": 4,
+    # 过期没点的卡：任务会话里发的（个人助理不接任务，不封存），按 user_id / undelivered 取；
+    # 已发出的卡只取明文键 _feishu_message_id
+    "coreman/core/work_tasks/expiry.py": 3,
     "coreman/core/chat/busy_choice.py": 1,  # 明文键 platform_user_id
+    "coreman/core/chat/quiet_notice.py": 1,  # 明文键 platform_user_id
     # 后台阶段的观察任务、排队消息：明文键 run_id / background_hold；个人助理不进后台阶段
     "coreman/core/chat/background_runs.py": 4,
     # 只处理群消息，助理不收群消息；别的机器人卡片的存档只取普通机器人的行（没有封存）
@@ -208,11 +242,17 @@ COLUMN_REFERENCES = {
     "coreman/core/feishu_docs/consent.py": 1,  # 下划线开头的明文键
     # 知识库读群对话：入站消息和对话记录都只取普通机器人的行（没有封存），个人助理的一概不读
     "coreman/core/kb/chats.py": 3,
+    # 「给我的建议」读本人对话：只取普通员工（Bot.kind == standard）的行，个人助理的不读
+    "coreman/core/usage_advice.py": 4,
     "coreman/core/knowledge/installation.py": 1,  # 明文键 skill_id
     "coreman/core/personal_schedules.py": 1,  # 明文键 user_id
     "coreman/core/reminders.py": 1,  # 明文键 user_id
     # 确认卡过期时找到发出去的那张卡：只按下划线开头的明文键（消息编号）取值
     "coreman/core/systems_catalog/confirm.py": 1,
+    # 任务页看写操作全文、查正在写测试系统的一批：按暂存批次和任务回合的明文键筛；个人助理不接任务
+    "coreman/core/systems_catalog/work_writes.py": 4,
+    # 没送到的任务卡：按出站项里平台写的明文记号筛；个人助理不接任务
+    "coreman/core/work_tasks/reach.py": 2,
     # 成员本机写操作待确认数：按明文键 user_id 计数（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_writes.py": 1,
     # 私聊建任务待确认数：按明文键 user_id 计数（个人助理不接任务工具）
@@ -221,16 +261,22 @@ COLUMN_REFERENCES = {
     "coreman/core/work_tasks/group_create.py": 1,
     # 调度员代切运行时待确认数：同上，按明文键 user_id 计数（只有调度员有这个工具）
     "coreman/core/work_tasks/runtime_switch.py": 1,
+    # 因为节点断了给他排的切换作业做完没有：按明文载荷键 auto.trigger 筛 relay_switch 作业；
+    # 个人助理不接任务
+    "coreman/core/work_tasks/wakeups.py": 1,
     # 成员本机写操作改发飞书：按明文键 route、fallback_refused 筛选（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_tower.py": 2,
-    # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工
-    "coreman/runtime/gateway_common/inbound.py": 11,
+    # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工；
+    # 更新已发的排队卡片：下划线开头的消息编号与 card.task_id 的明文镜像
+    "coreman/runtime/gateway_common/inbound.py": 15,
     "coreman/runtime/gateway_feishu/assistant_inbound.py": 1,  # 下划线开头的明文键
     # 下划线开头的明文键；任务提问卡点击按消息编号与 card.task_id 的明文镜像核对（同 card_actions）
     "coreman/runtime/gateway_feishu/reply_buttons.py": 4,
     "coreman/runtime/gateway_feishu/transport.py": 2,  # 下划线开头的明文键
     "coreman/runtime/scheduler/reaper.py": 1,  # 任务报错：取值后 open_value
-    "coreman/runtime/worker/busy_choice.py": 1,  # 明文键 platform_user_id
+    "coreman/runtime/worker/busy_choice.py": 2,  # 明文键 platform_user_id
+    # 批准之后的那一轮排上了没有：按载荷键 work_trigger 筛；个人助理不接任务，没有封存的行
+    "coreman/runtime/worker/chat/work.py": 1,
     # 判断任务的明文载荷键 mentioned：只有群聊调度员的判断任务带，个人助理不旁听群聊
     "coreman/runtime/worker/group_observe.py": 1,
     # 停下前的确认卡：下划线开头的明文键（消息编号、目标任务）
@@ -239,11 +285,15 @@ COLUMN_REFERENCES = {
     "coreman/runtime/worker/chat/feishu_quote.py": 4,  # 两处取值后 open_value，两处明文键过滤
     # 等确认的消息到期收卡：只取下划线开头的明文键（消息编号），按 card.task_id 的明文镜像筛
     "coreman/runtime/worker/chat/queued_batch.py": 2,
+    # 中途插话：明文键 platform_user_id
+    "coreman/core/chat/steering.py": 1,
+    "coreman/runtime/worker/chat/steering.py": 1,
     "coreman/runtime/worker/choice_flow.py": 1,  # card.task_id 的明文镜像
 }
 # 文件 → 提到内容列的裸 SQL 条数。
 RAW_STATEMENTS = {
-    "coreman/core/bus/tasks.py": 1,  # 认领：只读明文键
+    # 认领：只读明文键；久等的任务各在等什么：载荷的明文键与 activity 的明文键 at
+    "coreman/core/bus/tasks.py": 2,
     "coreman/core/escalations/media_recovery.py": 1,  # 只读明文键
     "coreman/runtime/worker/chat/feishu_docs.py": 1,  # `payload || …` 追加明文键 doc_links
     # `payload || …` / `payload - …` 加减明文键 solo_group；只对普通员工（个人助理不判断）
@@ -301,8 +351,9 @@ WRITE_STATEMENTS = {
     "coreman/core/assistants/watch_inbox.py": 6,
     "coreman/core/bus/outbox.py": 8,  # add 封存载荷；其余只写状态与 last_error
     "coreman/core/bus/streams.py": 6,  # update_state / complete 封存；其余只写元数据
-    # enqueue / finish 封存；其余只写状态（含逐个与整批两条心跳），或把等额度的任务的 run_after 提前
-    "coreman/core/bus/tasks.py": 8,
+    # enqueue / finish 封存；其余只写状态（含逐个与整批两条心跳），或把等额度、等重来的任务的
+    # run_after 提前
+    "coreman/core/bus/tasks.py": 9,
     # 交互状态：open_state 经 ORM 新建（flush 钩子封存）、patch_state 两条（助理的封存后写回）；
     # 其余只写状态
     "coreman/core/chat/interactions.py": 5,
@@ -320,6 +371,8 @@ WRITE_STATEMENTS = {
     "coreman/core/work_tasks/group_create.py": 1,
     # 任务群解散确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
     "coreman/core/work_tasks/group_manage.py": 1,
+    # 按批收尾：上一批没点的解散群确认卡作废，只写状态
+    "coreman/core/work_tasks/batches.py": 1,
     # 调度员代切运行时确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
     "coreman/core/work_tasks/runtime_switch.py": 1,
     # 业务系统写操作确认：经 ORM 新建与修改，flush 钩子封存（暂存的请求另以任务为 AAD 加密）

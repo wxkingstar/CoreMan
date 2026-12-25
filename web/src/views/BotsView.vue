@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { errorMessage } from '@/utils/errors'
+import FilterPanel from '@/components/FilterPanel.vue'
 import LoadState from '@/components/LoadState.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
@@ -12,7 +13,7 @@ import { useCompactLayout } from '@/composables/useCompactLayout'
 import QuotaBar from '@/components/QuotaBar.vue'
 import RuntimeDeviceIcon from '@/components/RuntimeDeviceIcon.vue'
 import { formatDateTime } from '@/utils/format'
-import { providerIcon, providerLabel } from '@/utils/models'
+import { BACKENDS, providerIcon, providerLabel } from '@/utils/models'
 import { quotaWindows } from '@/utils/runtimeTelemetry'
 import { useAuthStore } from '@/stores/auth'
 import BotForm from '@/views/BotForm.vue'
@@ -35,7 +36,8 @@ type BotFilters = {
   keyword: string
   platform: Platform | null
   enabled: boolean | null
-  relay_server_id: string | null
+  runtime_node_id: string | null
+  provider: string | null
   model: string | null
 }
 
@@ -44,7 +46,8 @@ const paged = usePaged<BotOut, BotFilters>((q) => bots.list(q), {
   keyword: '',
   platform: null,
   enabled: null,
-  relay_server_id: null,
+  runtime_node_id: null,
+  provider: null,
   model: null,
 })
 
@@ -59,13 +62,20 @@ const switchingBot = ref<BotOut | null>(null)
 const canCreate = computed(() => auth.user?.role !== 'member' || !!auth.user?.team_id)
 const hasTeam = computed(() => !!auth.user?.team_id)
 const visibleScopes = computed(() => SCOPES.filter((s) => s !== 'team' || hasTeam.value))
-// 筛选只列目录里还在用的模型，已停用的不列。
-const modelOptions = computed(() => [...new Set(catalogRows.value.filter((r) => !r.retired).map((r) => r.model))])
+// 筛选只列有 AI 员工在用的模型，名称与列表里显示的一致；并上本页的，刚改过模型不用刷新也能选到。
+const usedModels = ref<string[]>([])
+const modelOptions = computed(() => [...new Set([...usedModels.value, ...paged.items.value.map((b) => b.model)])]
+  .map((model) => ({ model, label: modelLabel(model) }))
+  .sort((a, b) => a.label.localeCompare(b.label)))
+
+// 同一台机器上每种底座各有一个运行时实例，筛选机器时按节点去重。
+const machineOptions = computed(() => [...new Map(relayList.value.filter((r) => r.runtime_node_id).map((r) => [r.runtime_node_id!, r.runtime_name ?? r.name]))].map(([id, name]) => ({ id, name })))
+const selectedMachine = computed(() => machineOptions.value.find((m) => m.id === paged.filters.runtime_node_id))
 
 const relayById = computed(() => new Map(relayList.value.map((r) => [r.id, r])))
 const catalogByModel = computed(() => new Map(catalogRows.value.map((r) => [r.model, r])))
 
-/** 目录里有展示名就用展示名（如 Claude Opus 5.5），原始模型 ID 放到悬停提示。 */
+/** 目录里有展示名就用展示名（如 Claude Opus 5.6），原始模型 ID 放到悬停提示。 */
 function modelLabel(model: string): string {
   return catalogByModel.value.get(model)?.display_name || model
 }
@@ -122,7 +132,12 @@ function fail(e: unknown): void {
   ElMessage.error(errorMessage(e))
 }
 
+// 手机上筛选区收起时，按钮上写明用了几个条件；归属范围在上面单独可见，不算。
+const filtersOpen = ref(false)
+const activeFilters = computed(() => Object.entries(paged.filters).filter(([k, v]) => k !== 'scope' && v !== null && v !== '').length)
+
 function search(): void {
+  filtersOpen.value = false
   paged.page.value = 1
   paged.load()
 }
@@ -226,9 +241,10 @@ async function onSaved(): Promise<void> {
 onMounted(async () => {
   await paged.load()
   try {
-    const [relayPage, rows] = await Promise.all([relays.list({ is_active: true, per_page: 200 }), catalog.list()])
+    const [relayPage, rows, models] = await Promise.all([relays.list({ is_active: true, per_page: 200 }), catalog.list(), bots.usedModels()])
     relayList.value = relayPage.items
     catalogRows.value = rows
+    usedModels.value = models
   } catch (e) {
     fail(e)
   }
@@ -242,126 +258,199 @@ onMounted(async () => {
       <p class="cm-page-intro">
         {{ t('workspace.intro.bots') }}
       </p>
-      <el-tooltip
-        :disabled="canCreate"
-        :content="t('bots.needTeam')"
-        placement="top"
-      >
-        <span>
-          <el-button
-            type="primary"
-            :disabled="!canCreate"
-            data-test="create-bot"
-            @click="openCreate"
-          >
-            {{ t('bots.create') }}
-          </el-button>
-        </span>
-      </el-tooltip>
+      <div class="header-actions">
+        <el-button
+          data-test="go-statistics"
+          @click="router.push({ name: 'statistics' })"
+        >
+          {{ t('menu.statistics') }}
+        </el-button>
+        <el-button
+          data-test="go-runtimes"
+          @click="router.push({ name: 'relays' })"
+        >
+          {{ t('menu.relays') }}
+        </el-button>
+        <el-tooltip
+          :disabled="canCreate"
+          :content="t('bots.needTeam')"
+          placement="top"
+        >
+          <span>
+            <el-button
+              type="primary"
+              :disabled="!canCreate"
+              data-test="create-bot"
+              @click="openCreate"
+            >
+              {{ t('bots.create') }}
+            </el-button>
+          </span>
+        </el-tooltip>
+      </div>
     </div>
 
-    <el-radio-group
-      v-model="paged.filters.scope"
-      class="scope"
-      @change="search"
+    <FilterPanel
+      v-model:open="filtersOpen"
+      :active="activeFilters"
     >
-      <el-radio-button
-        v-for="s in visibleScopes"
-        :key="s"
-        :data-test="'scope-' + s"
-        :value="s"
+      <template #beside>
+        <el-radio-group
+          v-model="paged.filters.scope"
+          @change="search"
+        >
+          <el-radio-button
+            v-for="s in visibleScopes"
+            :key="s"
+            :data-test="'scope-' + s"
+            :value="s"
+          >
+            {{ t(`bots.scope.${s}`) }}
+          </el-radio-button>
+        </el-radio-group>
+      </template>
+      <el-form
+        :inline="true"
+        @submit.prevent
       >
-        {{ t(`bots.scope.${s}`) }}
-      </el-radio-button>
-    </el-radio-group>
-
-    <el-form
-      :inline="true"
-      @submit.prevent
-    >
-      <el-form-item :label="t('bots.keyword')">
-        <el-input
-          v-model="paged.filters.keyword"
-          clearable
-          style="width: 180px"
-          @keyup.enter="search"
-        />
-      </el-form-item>
-      <el-form-item :label="t('bots.platform')">
-        <el-select
-          v-model="paged.filters.platform"
-          clearable
-          :placeholder="t('bots.platform')"
-          style="width: 120px"
-        >
-          <el-option
-            v-for="p in PLATFORMS"
-            :key="p"
-            :label="t(`platforms.${p}`)"
-            :value="p"
+        <el-form-item :label="t('bots.keyword')">
+          <el-input
+            v-model="paged.filters.keyword"
+            clearable
+            style="width: 180px"
+            @keyup.enter="search"
           />
-        </el-select>
-      </el-form-item>
-      <el-form-item :label="t('bots.status')">
-        <el-select
-          v-model="paged.filters.enabled"
-          clearable
-          :placeholder="t('bots.status')"
-          style="width: 120px"
-        >
-          <el-option
-            :label="t('common.enabled')"
-            :value="true"
-          />
-          <el-option
-            :label="t('common.disabled')"
-            :value="false"
-          />
-        </el-select>
-      </el-form-item>
-      <el-form-item :label="t('bots.relay')">
-        <el-select
-          v-model="paged.filters.relay_server_id"
-          clearable
-          :placeholder="t('bots.relay')"
-          style="width: 180px"
-        >
-          <el-option
-            v-for="r in relayList"
-            :key="r.id"
-            :label="r.name"
-            :value="r.id"
-          />
-        </el-select>
-      </el-form-item>
-      <el-form-item :label="t('bots.model')">
-        <el-select
-          v-model="paged.filters.model"
-          clearable
-          filterable
-          :placeholder="t('bots.model')"
-          style="width: 220px"
-        >
-          <el-option
-            v-for="m in modelOptions"
-            :key="m"
-            :label="m"
-            :value="m"
-          />
-        </el-select>
-      </el-form-item>
-      <el-form-item>
-        <el-button
-          type="primary"
-          @click="search"
-        >
-          {{ t('common.search') }}
-        </el-button>
-        <el-button @click="resetFilters">
-          {{ t('common.reset') }}
-        </el-button>
-      </el-form-item>
-    </el-form>
+        </el-form-item>
+        <el-form-item :label="t('bots.platform')">
+          <el-select
+            v-model="paged.filters.platform"
+            clearable
+            :placeholder="t('bots.platform')"
+            style="width: 120px"
+          >
+            <el-option
+              v-for="p in PLATFORMS"
+              :key="p"
+              :label="t(`platforms.${p}`)"
+              :value="p"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('bots.status')">
+          <el-select
+            v-model="paged.filters.enabled"
+            clearable
+            :placeholder="t('bots.status')"
+            style="width: 120px"
+          >
+            <el-option
+              :label="t('common.enabled')"
+              :value="true"
+            />
+            <el-option
+              :label="t('common.disabled')"
+              :value="false"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('bots.machine')">
+          <el-select
+            v-model="paged.filters.runtime_node_id"
+            clearable
+            filterable
+            :placeholder="t('bots.machine')"
+            style="width: 200px"
+            data-test="filter-machine"
+          >
+            <template
+              v-if="selectedMachine"
+              #prefix
+            >
+              <RuntimeDeviceIcon :name="selectedMachine.name" />
+            </template>
+            <el-option
+              v-for="m in machineOptions"
+              :key="m.id"
+              :label="m.name"
+              :value="m.id"
+            >
+              <span class="filter-option">
+                <RuntimeDeviceIcon :name="m.name" />{{ m.name }}
+              </span>
+            </el-option>
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('bots.provider')">
+          <el-select
+            v-model="paged.filters.provider"
+            clearable
+            :placeholder="t('bots.provider')"
+            style="width: 170px"
+            data-test="filter-provider"
+          >
+            <template
+              v-if="paged.filters.provider"
+              #prefix
+            >
+              <img
+                class="provider-icon"
+                :class="'provider-' + paged.filters.provider"
+                :src="providerIcon(paged.filters.provider)"
+                alt=""
+                width="16"
+                height="16"
+              >
+            </template>
+            <el-option
+              v-for="p in BACKENDS"
+              :key="p"
+              :label="providerLabel(p)"
+              :value="p"
+            >
+              <span class="filter-option">
+                <img
+                  class="provider-icon"
+                  :class="'provider-' + p"
+                  :src="providerIcon(p)"
+                  alt=""
+                  width="16"
+                  height="16"
+                >{{ providerLabel(p) }}
+              </span>
+            </el-option>
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('bots.model')">
+          <el-select
+            v-model="paged.filters.model"
+            clearable
+            filterable
+            :placeholder="t('bots.model')"
+            style="width: 220px"
+            data-test="filter-model"
+          >
+            <el-option
+              v-for="m in modelOptions"
+              :key="m.model"
+              :label="m.label"
+              :value="m.model"
+              :title="m.model"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item>
+          <el-button
+            type="primary"
+            @click="search"
+          >
+            {{ t('common.search') }}
+          </el-button>
+          <el-button @click="resetFilters">
+            {{ t('common.reset') }}
+          </el-button>
+        </el-form-item>
+      </el-form>
+    </FilterPanel>
 
     <LoadState
       :error="paged.error.value"
@@ -370,9 +459,11 @@ onMounted(async () => {
     <el-table
       v-loading="paged.loading.value"
       :data="paged.items.value"
+      class="cm-list bot-list"
     >
       <el-table-column
         min-width="200"
+        class-name="cm-r1 cm-grow bot-name"
         :label="t('bots.name')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -391,17 +482,8 @@ onMounted(async () => {
         </template>
       </el-table-column>
       <el-table-column
-        :label="t('bots.platform')"
-        width="100"
-      >
-        <template #default="{ row }: { row: BotOut }">
-          <el-tag size="small">
-            {{ t(`platforms.${row.platform}`) }}
-          </el-tag>
-        </template>
-      </el-table-column>
-      <el-table-column
         min-width="230"
+        class-name="cm-r2 cm-grow bot-relay"
         :label="t('bots.relay')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -445,6 +527,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="170"
+        class-name="cm-r2 cm-grow bot-model"
         :label="t('bots.model')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -468,6 +551,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="140"
+        class-name="cm-r3 cm-sub"
         :label="t('bots.team')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -476,6 +560,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="140"
+        class-name="cm-r3 cm-sub cm-dot"
         :label="t('bots.creator')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -484,6 +569,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="150"
+        class-name="cm-r1 bot-active"
         :label="t('bots.activeTasks')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -512,6 +598,7 @@ onMounted(async () => {
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r1"
         :label="t('bots.status')"
         width="90"
       >
@@ -525,6 +612,7 @@ onMounted(async () => {
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r3 cm-end bot-actions"
         :label="t('common.actions')"
         width="240"
         :fixed="compact ? false : 'right'"
@@ -655,10 +743,17 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.scope { margin-bottom: 12px; }
+.header-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.header-actions .el-button + .el-button { margin-left: 0; }
+/* 窄屏放不下时按钮单独占一行，不挤标题。 */
+@media (max-width: 640px) {
+  .page-header.cm-page-header > .header-actions { grid-column: 1 / -1; grid-row: 3; justify-self: start; }
+}
 .muted { color: var(--el-text-color-secondary); font-size: 12px; }
 .active-btn { padding: 0; border: 0; background: none; cursor: pointer; }
 .cell-line { display: flex; align-items: center; gap: 6px; }
+.filter-option { display: inline-flex; align-items: center; gap: 8px; }
+:global(html.dark .provider-icon.provider-codex), :global(html.dark .provider-icon.provider-opencode) { filter: invert(1); }
 .health-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--el-color-info-light-5); }
 .health-healthy { background: var(--el-color-success); }
 .health-down { background: var(--el-color-danger); }
@@ -674,9 +769,25 @@ onMounted(async () => {
 .backend-codex { background: rgb(16 163 127 / 12%); color: #0b7a5f; }
 .backend-opencode { background: #27272a; color: #fafafa; }
 .backend-opencode img { filter: invert(1); }
-:global(html.dark) .backend-antigravity { color: #7ea6ff; }
-:global(html.dark) .backend-codex { color: #3fcf9f; }
-:global(html.dark) .backend-codex img { filter: invert(1); }
-:global(html.dark) .backend-opencode { background: #e4e4e7; color: #18181b; }
-:global(html.dark) .backend-opencode img { filter: none; }
+:global(html.dark .backend-antigravity) { color: #7ea6ff; }
+:global(html.dark .backend-codex) { color: #3fcf9f; }
+:global(html.dark .backend-codex img) { filter: invert(1); }
+:global(html.dark .backend-opencode) { background: #e4e4e7; color: #18181b; }
+:global(html.dark .backend-opencode img) { filter: none; }
+/* 手机：名称、任务、开关一行；运行时与模型左右并排；团队、创建者与操作一行。 */
+@media (max-width: 767px) {
+  .cm-page-intro { display: none; }
+  .bot-list :deep(.bot-name .el-button) { --cm-field-height: 24px; padding: 0; font-size: 15px; font-weight: 600; }
+  .bot-list :deep(.bot-name .muted) { display: none; }
+  .bot-list :deep(.bot-active) { white-space: nowrap; }
+  .bot-list :deep(.bot-active .active-btn + .muted) { display: none; }
+  .bot-list :deep(.el-table__body .el-table__row > td.cm-r2) { align-self: flex-start; font-size: 13px; }
+  .bot-list :deep(.el-table__body .el-table__row > td.bot-relay) { flex-grow: 1.35; }
+  .bot-list :deep(.cell-line) { gap: 5px; }
+  .bot-list :deep(.cm-r2 .cell-line > span:not(.health-dot)), .bot-list :deep(.bot-model .cell > div) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bot-list :deep(.quota-reset) { display: none; }
+  .bot-list :deep(.bot-actions .el-button) { --cm-field-height: 26px; margin: 0; padding: 0 7px; border: 0; background: none; color: var(--el-color-primary); font-size: 13px; }
+  .bot-list :deep(.bot-actions .el-button:last-child) { margin-right: -7px; }
+  .bot-list :deep(.bot-actions .el-button--danger) { color: var(--el-color-danger); }
+}
 </style>

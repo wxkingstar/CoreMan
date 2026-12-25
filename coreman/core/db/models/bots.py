@@ -104,8 +104,8 @@ class Bot(TimestampMixin, Base):
     workspace_target_dir: Mapped[str | None] = mapped_column(Text)
     # 换运行时估计什么时候换好（增量同步第二遍开始后才有）；网关据此在提示里说大约还要多久。
     workspace_eta: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # 上一次换运行时没带过去的依赖目录，绑在换到的实例与目录上（见 workspace_env.bound_note）；
-    # 各会话换过来之后的第一轮开头说一次。
+    # 上一次换运行时没带过去的（依赖目录，或者整份文件都没带），绑在换到的实例与目录上（见
+    # workspace_env.bound_note）；各会话换过来之后的第一轮开头说一次。
     workspace_env_note: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     # git_* 六列已不再读取（Git 备份改由 AI 员工自己提交，管理台只读呈现），下个版本删除。
     git_url: Mapped[str | None] = mapped_column(Text)

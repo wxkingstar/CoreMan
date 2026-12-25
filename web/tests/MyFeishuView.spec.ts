@@ -22,6 +22,8 @@ describe('own Feishu authorizations', () => {
     expect(w.text()).toContain(i18n.global.t('myFeishu.privateOnly'))
     for (const status of ['connected', 'pending', 'expired', 'revoked']) expect(w.text()).toContain(i18n.global.t(`myFeishu.status.${status}`))
     expect(w.find('[data-test="connect"]').exists()).toBe(false)
+    for (const status of ['expired', 'revoked']) expect(w.get(`[data-test="reconnect-${status}"]`).text()).toContain(i18n.global.t('myFeishu.reconnectHint', { name: row.bot_name, command: '连接飞书' }))
+    expect(w.find('[data-test="reconnect-connected"]').exists()).toBe(false)
     expect(w.find('[data-test="revoke-revoked"]').exists()).toBe(false)
     expect(w.text()).toContain(i18n.global.t('myFeishu.pendingExpiresAt'))
     expect(w.text()).toContain(i18n.global.t('myFeishu.expiresAt'))

@@ -16,13 +16,24 @@ import (
 var children = struct {
 	sync.Mutex
 	stopping bool
-	active   map[*exec.Cmd]chan struct{}
-}{active: make(map[*exec.Cmd]chan struct{})}
+	active   map[*exec.Cmd]child
+}{active: make(map[*exec.Cmd]child)}
+
+type child struct {
+	done      chan struct{} // closed once reaped
+	interrupt func()
+}
 
 var shutdownGrace = 12 * time.Second
 
 // Start registers under the shutdown lock: a concurrent shutdown cannot miss a fork.
 func Start(cmd *exec.Cmd) error {
+	return StartWith(cmd, func() { InterruptGroup(cmd) })
+}
+
+// StartWith is Start for a CLI that must be asked to stop in its own way.
+// Shutdown calls interrupt, which must not block, instead of sending SIGINT.
+func StartWith(cmd *exec.Cmd, interrupt func()) error {
 	children.Lock()
 	defer children.Unlock()
 	if children.stopping {
@@ -31,16 +42,16 @@ func Start(cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	children.active[cmd] = make(chan struct{})
+	children.active[cmd] = child{done: make(chan struct{}), interrupt: interrupt}
 	return nil
 }
 
 func Wait(cmd *exec.Cmd) error {
 	err := cmd.Wait()
 	children.Lock()
-	if done, ok := children.active[cmd]; ok {
+	if c, ok := children.active[cmd]; ok {
 		delete(children.active, cmd)
-		close(done)
+		close(c.done)
 	}
 	children.Unlock()
 	return err
@@ -50,8 +61,8 @@ func Wait(cmd *exec.Cmd) error {
 func Shutdown(grace time.Duration) {
 	children.Lock()
 	children.stopping = true
-	for cmd := range children.active {
-		InterruptGroup(cmd)
+	for _, c := range children.active {
+		c.interrupt()
 	}
 	children.Unlock()
 	deadline := time.Now().Add(grace)
@@ -60,9 +71,9 @@ func Shutdown(grace time.Duration) {
 		n := len(children.active)
 		if time.Now().After(deadline) {
 			var pending []chan struct{}
-			for cmd := range children.active {
+			for cmd, c := range children.active {
 				KillGroup(cmd)
-				pending = append(pending, children.active[cmd])
+				pending = append(pending, c.done)
 			}
 			children.Unlock()
 			timer := time.NewTimer(2 * time.Second)

@@ -3,9 +3,11 @@
 CLI 用假脚本：Claude 打印授权链接后从终端读认证码，Codex 打印设备码后等浏览器那边完成。
 """
 
+import base64
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -16,7 +18,7 @@ from pathlib import Path
 import pytest
 
 import runtime_daemon.daemon as module
-from runtime_daemon.agent import OperationError
+from runtime_daemon.agent import Agent, OperationError
 from runtime_daemon.seats import DEFAULT, SeatLogins, Seats, cli_env
 from tests.unit.runtime_daemon_support import make_daemon
 
@@ -411,6 +413,40 @@ def test_rotation_keeps_the_old_driver_until_its_requests_finish(daemon):
     old.wait(timeout=10)
 
 
+def test_retired_codex_driver_is_told_to_keep_no_processes(daemon, monkeypatch):
+    signals = []
+    for provider in ("claude", "codex"):
+        daemon.drivers[provider] = old = sleeping_process()
+        monkeypatch.setattr(
+            old, "send_signal", lambda sig, name=provider: signals.append((name, sig))
+        )
+        daemon.task_info[provider] = {"provider": provider, "driver_gen": 0}
+        daemon.rotate_driver(provider)
+    assert signals == [("codex", signal.SIGUSR1)]
+
+
+@pytest.mark.parametrize(
+    ("provider", "config", "extra"),
+    [
+        ("codex", {}, []),
+        ("codex", {"codex_keep_idle": False}, ["--keep-idle", "0"]),
+        ("claude", {"codex_keep_idle": False}, []),
+    ],
+)
+def test_keeping_codex_processes_can_be_switched_off(
+    tmp_path, monkeypatch, provider, config, extra
+):
+    instance = make_daemon(tmp_path)
+    instance.socket_dir = tmp_path / "run"
+    instance.config.update(config)
+    commands = []
+    monkeypatch.setattr(
+        module.subprocess, "Popen", lambda command, **_: commands.append(command) or object()
+    )
+    instance._start_driver(provider)
+    assert commands[0][commands[0].index("--log-file") :] == ["--log-file", "-", *extra]
+
+
 def test_activating_a_seat_switches_the_driver_and_reports_seats(daemon, monkeypatch):
     statuses = {}
 
@@ -652,6 +688,21 @@ def test_codex_seat_quota_probe_reads_limits_with_the_seat_environment(daemon, m
         "seat_id": seat,
         "source": "probe",
     }
+    agent.stop.set()
+
+
+def test_codex_limits_carry_the_account_signed_in_on_that_seat(daemon, monkeypatch):
+    agent = module.RuntimeAgent(daemon, "codex", "relay-codex")
+    seat = daemon.seats.create("codex", "B")
+    env = daemon.seats.env("codex", seat)
+    window = {"seven_day": {"used_percentage": 3}}
+    monkeypatch.setattr(Agent, "codex_limits", lambda self, env=None: dict(window))
+    # 读不到账号：不带这个字段，平台按心跳认。
+    assert agent.codex_limits(env) == window
+    claims = base64.urlsafe_b64encode(json.dumps({"email": "b@example.com"}).encode()).decode()
+    auth = {"tokens": {"id_token": f"x.{claims.rstrip('=')}.x"}}
+    (Path(env["CODEX_HOME"]) / "auth.json").write_text(json.dumps(auth))
+    assert agent.codex_limits(env) == {**window, "account": "b@example.com"}
     agent.stop.set()
 
 

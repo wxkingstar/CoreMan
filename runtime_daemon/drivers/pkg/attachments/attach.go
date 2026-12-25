@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Saved describes one decoded attachment on disk.
@@ -77,6 +78,16 @@ func parseParts(content json.RawMessage) []contentPart {
 		return nil
 	}
 	return parts
+}
+
+// Has reports whether a message's content carries attachments.
+func Has(content json.RawMessage) bool {
+	for _, p := range parseParts(content) {
+		if p.Type == "image_url" || p.Type == "file_url" {
+			return true
+		}
+	}
+	return false
 }
 
 // Image is one image_url part carried as a base64 `data:` URI.
@@ -203,9 +214,12 @@ func write(sessionDir, prefix, ext, b64Data string) (string, error) {
 	var filePath string
 	if sessionDir != "" {
 		os.MkdirAll(sessionDir, 0755)
+		now := time.Now()
+		_ = os.Chtimes(sessionDir, now, now) // in use: see sweepUploads
 		hash := sha256.Sum256([]byte(b64Data))
 		filePath = filepath.Join(sessionDir, fmt.Sprintf("%s-%s%s", prefix, hex.EncodeToString(hash[:8]), ext))
 		if _, err := os.Stat(filePath); err == nil {
+			_ = os.Chtimes(filePath, now, now) // sent again: keep it longer
 			return filePath, nil
 		}
 	} else {

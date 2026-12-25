@@ -58,8 +58,9 @@ type sseTranslator struct {
 
 	streamDeltaSent bool
 	streamUsage     *openai.UsageInfo
-	sawResult       bool // a result event reached feed (finish chunk emitted)
-	sawRateLimit    bool // a rate_limit_event updated the quota during this request
+	usage           *claudeUsage // summed over the chat's results
+	sawResult       bool         // a result event reached feed (finish chunk emitted)
+	sawRateLimit    bool         // a rate_limit_event updated the quota during this request
 	seenToolIDs     map[string]bool
 	// pendingTools: streamed tool_use blocks whose start is held until the
 	// block's arguments are complete, so the start can say what the tool does.
@@ -73,6 +74,12 @@ type sseTranslator struct {
 
 	toolBlocks map[int]*toolBlock
 	plan       taskPlan
+
+	// proc is the process with an open stdin the lines come from, if any: it
+	// knows which echoed messages are steers.
+	proc *claudeProc
+	// more: the result being fed does not end the chat (see resultDecision).
+	more bool
 
 	aggType  string
 	aggBuf   strings.Builder
@@ -161,6 +168,16 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 		t.sawRateLimit = true
 	}
 
+	if event.Type == "system" && event.Subtype == "init" {
+		// A server that failed to connect has no tools this turn; the platform
+		// logs it, since a sandboxed node keeps no logs of its own.
+		if servers := platformMCPs(event.MCPServers); len(servers) > 0 {
+			log.Printf("MCP servers: %v", servers)
+			w.Write(runtimeFrame("mcp_servers", servers)) //nolint:errcheck
+			flusher.Flush()
+		}
+	}
+
 	if event.Type == "stream_event" && event.Event != nil {
 		var streamEvt streamAPIEvent
 		if err := json.Unmarshal(event.Event, &streamEvt); err != nil {
@@ -245,6 +262,15 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 		}
 		if streamEvt.Type == "content_block_stop" && t.askUserIdx >= 0 && streamEvt.Index == t.askUserIdx {
 			t.askUserComplete = true
+		}
+		return outcomeContinue
+	}
+
+	if event.Type == "user" && event.IsReplay {
+		if id := t.proc.steerIDOf(event.UUID); id != "" {
+			t.flushAggLog()
+			w.Write(runtimeFrame("steered", id)) //nolint:errcheck
+			flusher.Flush()
 		}
 		return outcomeContinue
 	}
@@ -369,7 +395,7 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 	}
 
 	if event.Type == "result" {
-		t.sawResult = true
+		t.sawResult = !t.more
 		meterResult(t.sessionID, &event)
 
 		// Error results (is_error / subtype=error_*) used to be
@@ -379,7 +405,8 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 		// Surface it as a content delta when nothing has been streamed yet.
 		// finish_reason stays "stop" — upstream client only accepts the
 		// standard OpenAI values.
-		if event.IsError || strings.HasPrefix(event.Subtype, "error") {
+		// With more to come, the turn that follows decides how the chat ended.
+		if !t.more && (event.IsError || strings.HasPrefix(event.Subtype, "error")) {
 			log.Printf("result reports error: subtype=%s is_error=%v chat=%s session=%s model=%s",
 				event.Subtype, event.IsError, t.chatID, t.sessionID, t.model)
 
@@ -410,7 +437,25 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 				t.model, eu.InputTokens, eu.OutputTokens,
 				eu.CacheReadInputTokens, eu.CacheCreationInputTokens, event.TotalCostUSD,
 				len(event.ModelUsage))
-			t.streamUsage = openai.BuildUsageInfo(eu.InputTokens, eu.OutputTokens, eu.CacheReadInputTokens, eu.CacheCreationInputTokens)
+			if t.usage == nil {
+				t.usage = &claudeUsage{}
+			}
+			t.usage.InputTokens += eu.InputTokens
+			t.usage.OutputTokens += eu.OutputTokens
+			t.usage.CacheReadInputTokens += eu.CacheReadInputTokens
+			t.usage.CacheCreationInputTokens += eu.CacheCreationInputTokens
+			t.streamUsage = openai.BuildUsageInfo(t.usage.InputTokens, t.usage.OutputTokens, t.usage.CacheReadInputTokens, t.usage.CacheCreationInputTokens)
+		}
+
+		if t.more {
+			if t.streamDeltaSent {
+				// Keep the reply so far and the one that follows apart.
+				t.emit(w, flusher, openai.ChatCompletionResponse{
+					ID: t.chatID, Object: "chat.completion.chunk", Created: t.created, Model: t.model,
+					Choices: []openai.ChatCompletionChoice{{Index: 0, Delta: openai.NewChatMessage("assistant", "\n\n")}},
+				})
+			}
+			return outcomeContinue
 		}
 
 		finishReason := "stop"

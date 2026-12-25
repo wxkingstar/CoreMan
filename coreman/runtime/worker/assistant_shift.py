@@ -14,7 +14,7 @@ from datetime import datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants import cold_start, runtime
+from coreman.core.assistants import cold_start, own_turn, runtime
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.bus import outbox, tasks
 from coreman.core.db.models import AssistantSettings, Bot
@@ -22,13 +22,8 @@ from coreman.core.prompting import Speaker
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker.context import TaskContext
 
-ON = frozenset({"上班", "/上班"})
-OFF = frozenset({"下班", "/下班"})
+ON, OFF, SKIP = own_turn.SHIFT_ON, own_turn.SHIFT_OFF, own_turn.SKIP
 COMMANDS = ON | OFF
-# 只在冷启动进行中才截下；其余时候是一句普通的话。
-SKIP = frozenset({"跳过", "/跳过"})
-# 不并进正在跑的一轮的词：留给它们自己那一轮去截下（`chat/queued_batch.py`）。
-RESERVED = COMMANDS | SKIP
 _WEEKDAYS = "一二三四五六日"
 NOT_WATCHING = "冷启动还没做完，我还没开始看消息；做完或发「跳过」之后才开始。"
 

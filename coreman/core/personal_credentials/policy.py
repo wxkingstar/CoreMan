@@ -28,6 +28,8 @@ CARD_PREFIX = "credential@"
 CAPABILITY_AAD = "personal_credentials.capability.v1"
 CAPABILITY_GRACE = 300
 REQUEST_TTL = timedelta(hours=1)
+# 平台自己请他填的（不是哪一轮对话在等）：留得久一些，不用赶着填。
+PLATFORM_REQUEST_TTL = timedelta(days=3)
 # 一次性交付的值最长留多久：正常在续接轮结束时就擦掉，这是续接任务迟迟没跑完时的兜底。
 HANDOFF_MAX_AGE = timedelta(hours=2)
 MAX_FIELDS = 20

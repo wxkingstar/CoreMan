@@ -131,12 +131,16 @@ async def remember_links(
     text_value: str,
     parts: list[dict[str, Any]] | None = None,
 ) -> None:
-    """记下提问人这条消息（含引用、合并转发）里的文档链接：可以以他的身份读取的只有这些。"""
+    """记下提问人这条消息（含引用、合并转发）里的文档链接：可以以他的身份读取的只有这些。
+    中途插进来的一条接在前面的后面。"""
     quoted = [part for part in parts or [] if part.get("type") == "quote"]
     found = [link.token for link in links.find("\n".join([text_value, *_quoted_texts(quoted)]))]
     if not found:
         return
     await session.execute(
-        text("UPDATE tasks SET payload = payload || CAST(:extra AS jsonb) WHERE id = :id"),
-        {"extra": json.dumps({"doc_links": found}), "id": task_id},
+        text(
+            "UPDATE tasks SET payload = payload || jsonb_build_object('doc_links', "
+            "COALESCE(payload->'doc_links', '[]'::jsonb) || CAST(:found AS jsonb)) WHERE id = :id"
+        ),
+        {"found": json.dumps(found), "id": task_id},
     )

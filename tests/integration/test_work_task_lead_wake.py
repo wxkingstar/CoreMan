@@ -30,6 +30,8 @@ async def _waiting_on_person(db_session, monkeypatch):
             "title": "确认退货口径",
             "brief": "确认口径",
             "assignee": {"type": "human", "id": str(carol.id)},
+            "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     assert made.get("code"), made

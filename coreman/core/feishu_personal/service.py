@@ -277,11 +277,14 @@ async def begin_selection(session: AsyncSession, cipher: Cipher, scope: Scope) -
 
 
 async def _scopes_for_level(row: FeishuPersonalGrant, secret: str, level: str) -> list[str]:
-    available = (
-        list(permissions.MESSAGE_SCOPES)
-        if level == "messages_readonly"
-        else await permissions.app_user_scopes(row.app_id, secret, http=_http)
-    )
+    try:
+        available = (
+            list(permissions.MESSAGE_SCOPES)
+            if level == "messages_readonly"
+            else await permissions.app_user_scopes(row.app_id, secret, http=_http)
+        )
+    except permissions.PermissionsError as exc:
+        raise PersonalError(exc.code) from exc
     if level == "all" and not {"im:message", "im:message.send_as_user"}.issubset(available):
         raise PersonalError("app_send_permission_missing")
     if level == "messages_readonly" and not (

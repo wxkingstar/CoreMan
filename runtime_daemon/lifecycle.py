@@ -29,6 +29,9 @@ from pathlib import Path
 # sysexits EX_CONFIG: retrying cannot fix it. systemd's RestartPreventExitStatus and the
 # chroot supervisor both stop on this status instead of restarting every 10 seconds.
 EXIT_CONFIG = 78
+# The daemon made way for a release switch. Any failure status will do: if the process that
+# switches releases died meanwhile, the service manager brings the daemon back.
+EXIT_SWITCH = 75
 SERVICE_NAME = "coreman-runtime"
 LAUNCHD_LABEL = "org.coreman.runtime"
 PROVIDERS = ("claude", "codex", "opencode", "antigravity")
@@ -36,6 +39,11 @@ PROVIDERS = ("claude", "codex", "opencode", "antigravity")
 SOCKET_PATH_LIMIT = 100
 BUNDLE_LIMIT = 150 * 1024 * 1024
 UNPACKED_LIMIT = 400 * 1024 * 1024
+MANIFEST_NAME = "SOURCE-MANIFEST.json"
+# Held by the background process that waits to switch releases: the daemon exits at its next
+# idle moment for as long as the lock is held, and only one such process can run. The kernel
+# drops it if that process dies.
+SWITCH_LOCK = "switch.lock"
 
 
 class FatalConfigError(RuntimeError):
@@ -65,8 +73,8 @@ def manage_command_path(config_path: Path) -> Path:
     return config_path.parent / "bin/coreman-runtime"
 
 
-def manage_command_script(config_path: Path, release: Path) -> str:
-    """The install_service entry for operators, independent of the caller's directory.
+def manage_command(config_path: Path, release: Path) -> list[str]:
+    """The install_service entry point of ``release``, independent of the caller's directory.
 
     ``runtime_daemon`` is not installed into the venv, so ``python -m`` only finds it from
     inside the release. ``-I`` keeps the current directory and PYTHON* variables out of
@@ -77,7 +85,11 @@ def manage_command_script(config_path: Path, release: Path) -> str:
         "from runtime_daemon.install_service import main; raise SystemExit(main())"
     )
     command = [str(release / ".venv/bin/python"), "-I", "-c", loader, str(release)]
-    command += ["--config", str(config_path)]
+    return [*command, "--config", str(config_path)]
+
+
+def manage_command_script(config_path: Path, release: Path) -> str:
+    command = manage_command(config_path, release)
     return (
         "#!/bin/sh\n"
         "# CoreMan Runtime 管理命令（升级、卸载、重新注册服务），运行 --help 查看用法。\n"
@@ -254,7 +266,8 @@ def lock_held(path: Path) -> bool:
         return False
     with path.open("a") as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Shared, so that two processes looking at once do not take each other for the owner.
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         fcntl.flock(handle, fcntl.LOCK_UN)
@@ -270,12 +283,17 @@ def wait_for_unlock(path: Path, timeout: float, *, sleep: Callable[[float], obje
 
 
 @contextlib.contextmanager
-def install_lock(data_dir: Path) -> Iterator[None]:
+def install_lock(data_dir: Path, wait: float = 0) -> Iterator[None]:
+    deadline = time.monotonic() + wait
     with (data_dir / "install.lock").open("a") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise InstallError("另一个安装、升级或卸载操作正在进行，请稍后重试") from None
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise InstallError("另一个安装、升级或卸载操作正在进行，请稍后重试") from None
+            time.sleep(0.5)
         yield
 
 
@@ -392,6 +410,96 @@ def check_release(release: Path) -> None:
             )
     except (OSError, subprocess.SubprocessError) as exc:
         raise InstallError("新版本自检失败，安装包可能与本机平台不匹配或已损坏") from exc
+
+
+def manifest_digest(content: str | bytes) -> str | None:
+    try:
+        value = json.loads(content)["source_digest"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def release_digest(release: Path) -> str | None:
+    """Digest of the daemon sources a release was built from; None when it is not recorded."""
+    try:
+        return manifest_digest((release / MANIFEST_NAME).read_bytes())
+    except OSError:
+        return None
+
+
+def bundle_digest(data: bytes) -> str | None:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        try:
+            member = archive.extractfile(MANIFEST_NAME)
+        except KeyError:
+            return None
+        return manifest_digest(member.read()) if member else None
+
+
+def prepared_path(data_dir: Path) -> Path:
+    return data_dir / "prepared.json"
+
+
+def read_prepared(data_dir: Path) -> Path | None:
+    """The checked release waiting for ``--activate``, or None."""
+    try:
+        release = Path(json.loads(prepared_path(data_dir).read_text())["release"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return release if release.is_dir() else None
+
+
+def write_prepared(data_dir: Path, release: Path) -> None:
+    write_private(prepared_path(data_dir), json.dumps({"release": str(release)}))
+
+
+def discard_prepared(data_dir: Path) -> None:
+    release = read_prepared(data_dir)
+    prepared_path(data_dir).unlink(missing_ok=True)
+    if release is not None:
+        shutil.rmtree(release, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Switching to the prepared release in the background
+# ---------------------------------------------------------------------------
+
+
+def read_record(path: Path) -> dict | None:
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def pending_path(data_dir: Path) -> Path:
+    """Present while a switch is waiting for an idle moment; survives a reboot."""
+    return data_dir / "switch.json"
+
+
+def result_path(data_dir: Path) -> Path:
+    return data_dir / "switch-result.json"
+
+
+def write_result(data_dir: Path, outcome: str, detail: str = "") -> None:
+    """Record how the last switch ended: ``switched``, ``failed`` or ``expired``."""
+    record = {"outcome": outcome, "detail": detail, "finished_at": time.time()}
+    write_private(result_path(data_dir), json.dumps(record, ensure_ascii=False))
+
+
+def switch_report(data_dir: Path) -> dict | None:
+    """What the heartbeat tells the platform about the last requested switch."""
+    if pending_path(data_dir).exists():
+        return {"outcome": "waiting", "detail": ""}
+    record = read_record(result_path(data_dir))
+    if record is None:
+        return None
+    return {
+        "outcome": str(record.get("outcome")),
+        "detail": str(record.get("detail") or "")[:300],
+    }
 
 
 def prune_releases(data_dir: Path, keep: Iterable[Path]) -> list[Path]:

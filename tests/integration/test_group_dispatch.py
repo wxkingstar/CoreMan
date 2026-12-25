@@ -738,23 +738,21 @@ async def test_new_task_note_carries_results_of_related_finished_tasks(db_sessio
     new = await _untracked_task(db_session, assignee, first.created_by, brief="加个渠道维度")
     new.related_codes = [done.code, running.code]
     await db_session.commit()
-    handed = SimpleNamespace(task=SimpleNamespace(payload={"work_task_id": new.id}))
-    text = await work.note(
-        db_session,
-        handed,
-        SimpleNamespace(session_key=dispatch.work_session_key(new.code), chat_type="group"),
+    handed = SimpleNamespace(task=SimpleNamespace(id=0, payload={"work_task_id": new.id}))
+    intake = SimpleNamespace(
+        session_key=dispatch.work_session_key(new.code),
+        chat_type="group",
+        speaker=SimpleNamespace(user_id=new.principal_user_id),
     )
+    text = await work.note(db_session, handed, intake)
     assert "上周退货率 4.2%，主要是渠道 A" in text
+    assert "\\n" not in text  # 分行是真的换行，不是反斜杠加 n
     assert running.code not in text
     assert "接着找你" not in text
 
     # 不是交接、是发起人接着问的那一轮：提醒员工问的可能是另一件事。
-    asked = SimpleNamespace(task=SimpleNamespace(payload={}))
-    text = await work.note(
-        db_session,
-        asked,
-        SimpleNamespace(session_key=dispatch.work_session_key(new.code), chat_type="group"),
-    )
+    asked = SimpleNamespace(task=SimpleNamespace(id=0, payload={}))
+    text = await work.note(db_session, asked, intake)
     assert "接着找你" in text
 
 
@@ -916,6 +914,10 @@ async def test_live_dispatcher_leads_a_goal_in_its_own_task_session(
     turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
     assert "这件事由你牵头" in turn and LEAD["brief"] in turn
     assert "调度员写的要求" not in turn
+    # 牵头的规则在 system prompt 里给一次。每轮块会留在会话历史里，写进去就是每叫一次多一份。
+    system = body["messages"][0]
+    assert system["role"] == "system" and dispatch.LEAD_POLICY.strip() in system["content"]
+    assert "少问、问对人、一次问全" in dispatch.LEAD_POLICY and "少问、问对人" not in turn
     assert reply.reply_context["message_id"] == "om1"
     assert reply.final_text.endswith("处理") and "🟡 卡住了，等" in reply.final_text
     assert "回复已生成" not in reply.final_text
@@ -1596,6 +1598,69 @@ async def test_others_talking_in_a_pinned_task_group_make_a_discussion_turn(
     assert goal.principal_user_id == goal.requester_user_id
 
 
+@pytest.mark.parametrize("first", ["u1", "u2"])
+async def test_the_next_batch_counts_everyone_who_spoke(db_engine, db_session, monkeypatch, first):
+    """上一批交付以后又报来问题，走的是调度回合：这一批里有负责人之外的人说过话，最后说话的是负责人
+    也不算他一个人交代的，新一批先当讨论汇总。"""
+    from coreman.core.bus import instances, tasks
+    from coreman.core.db.models import Task
+    from coreman.runtime.worker.chat_handler import ChatTaskHandler
+    from tests.fakes import fake_relay
+
+    async def human_count(bot, chat_id, cipher):
+        return 5
+
+    async def employees(session, dispatcher, chat_id, requester_id, cipher):
+        return [], []
+
+    monkeypatch.setattr(dispatch, "human_count", human_count)
+    monkeypatch.setattr(dispatch, "employees", employees)
+    bot = await dispatcher_bot(db_session, "on")
+    goal = await _own_task_group(db_session, bot)
+    carol = await _person(db_session, "u2", "carol")
+    goal.status, goal.closed_at, goal.waiting_on = "done", datetime.now(UTC), None
+    goal.goal_kind, goal.principal_pinned = "development", True
+    goal.delivery = {"stage": "released", "history": [], "merges": {}}
+    await db_session.commit()
+    await say(db_session, bot, "om1", "退款上限也改成不限制", user=first)
+    await say(db_session, bot, "om2", "导出少一列，修一下", mentions_bot=True, user="u1")
+    observes = await tasks_of(db_session, bot, "group_observe")
+    await quiet_down(db_session, bot)
+    await run_observe(db_engine, db_session, observes[-1], FakeDecider(0.0))
+    answer = plan(action="append", task_code=goal.code, note="还有两处要改", reason="接着报")
+    monkeypatch.setitem(
+        fake_relay.SCENARIOS,
+        "dispatch_plan",
+        lambda: [
+            fake_relay._text(answer),
+            fake_relay.FINISH,
+            fake_relay._chunk(None, usage=fake_relay.USAGE),
+            fake_relay.DONE,
+        ],
+    )
+    await instances.register(
+        db_session, instance_id="worker-test", service="worker", version="dev", capacity=8
+    )
+    await db_session.commit()
+    turn = await tasks.claim(db_session, lane="normal", instance_id="worker-test")
+    await db_session.commit()
+    assert turn.payload["origin"] == "dispatch" and turn.payload["platform_user_id"] == "u1"
+    ctx = build_ctx_for(db_engine, turn, fake_relay.FakeRelay("dispatch_plan"))
+    await ChatTaskHandler().run(ctx)
+    await ctx.chat_logs.drain(5)
+    await db_session.refresh(goal)
+    queued = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{goal.delivery['next']}", Task.status == "queued"
+        )
+    )
+    if first == "u1":
+        assert "work_mode" not in queued.payload
+    else:
+        assert queued.payload["work_mode"] == "discussion"
+        assert queued.payload["work_speakers"] == [str(goal.principal_user_id), str(carol.id)]
+
+
 async def test_discussion_waits_for_final_and_keeps_the_original_sender(
     db_engine, db_session, monkeypatch
 ):
@@ -1610,9 +1675,7 @@ async def test_discussion_waits_for_final_and_keeps_the_original_sender(
     goal.principal_pinned = True
     await say(db_session, bot, "om1", "现在什么进度？", user="u2")
     event = await db_session.scalar(select(InboundEvent))
-    await dispatch.hand_off(
-        db_session, goal, event_id=event.id, requester_pid="u2", discussion=[]
-    )
+    await dispatch.hand_off(db_session, goal, event_id=event.id, requester_pid="u2", discussion=[])
     await db_session.commit()
     _, _, stream = await _run_work_turn(db_engine, db_session, monkeypatch, bot.id, "正在测试")
     assert stream.reply_context["_observe"]

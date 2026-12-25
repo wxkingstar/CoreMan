@@ -44,6 +44,13 @@ from tests.integration.worker_helpers import seed_bot
 
 BASE = "https://coreman.example.com"
 GROUP = "oc_group"
+PLAN = {
+    "action": "配告警群",
+    "impact": "一个群",
+    "verify": "发一条测试",
+    "rollback": "删掉配置",
+    "ships_code": False,
+}
 
 
 async def _person(db_session, name: str) -> User:
@@ -312,7 +319,12 @@ async def test_the_task_page_opens_on_the_same_picture_as_the_card(db_session):
         other,
         helper,
         "ask_human",
-        {"question": "库存字段用哪个口径？", "options": ["可售", "在库"], "context": "背景"},
+        {
+            "question": "库存字段用哪个口径？",
+            "options": ["可售", "在库"],
+            "context": "背景",
+            "must": "only_he",
+        },
     )
 
     seen = (await view.detail(db_session, root, alice))["overview"]
@@ -447,7 +459,7 @@ async def test_failed_repost_does_not_block_the_next_question(db_session):
     await _tool(db_session, root, lead, "create_task", _subtask(helper, "核对清单"))
     (first,) = await _progress_items(db_session, root)
     await _mark_sent(db_session, first, "om_first")
-    question = {"options": ["是", "否"], "context": "背景"}
+    question = {"options": ["是", "否"], "context": "背景", "must": "only_he"}
     asked = await _tool(db_session, root, lead, "ask_human", {**question, "question": "第一题"})
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
     old = SimpleNamespace(ask=child.ask)
@@ -479,7 +491,7 @@ async def test_only_a_delivered_progress_card_retires_the_previous_one(
         root,
         lead,
         "ask_human",
-        {"question": "是否继续？", "options": ["是", "否"], "context": "背景"},
+        {"question": "是否继续？", "options": ["是", "否"], "context": "背景", "must": "only_he"},
     )
     calls = []
 
@@ -622,7 +634,12 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
         root,
         lead,
         "ask_human",
-        {"question": "退货单作废还是放宽校验？", "options": ["作废", "放宽"], "context": "背景"},
+        {
+            "question": "退货单作废还是放宽校验？",
+            "options": ["作废", "放宽"],
+            "context": "背景",
+            "must": "only_he",
+        },
     )
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
     # 问题是这件事上的一个决策点：编号挂在它下面，不占任务编号。
@@ -689,6 +706,7 @@ async def test_someone_who_never_spoke_in_the_group_is_asked_privately(db_sessio
             "question": "仓库地址以哪份为准？",
             "options": ["订单系统的", "仓储系统的"],
             "context": "背景",
+            "must": "only_he",
             "to_user_id": str(carol.id),
         },
     )
@@ -778,7 +796,12 @@ async def test_an_unanswered_group_question_is_nudged_once(db_session):
         root,
         lead,
         "ask_human",
-        {"question": "退货单作废还是放宽校验？", "options": ["作废", "放宽"], "context": "背景"},
+        {
+            "question": "退货单作废还是放宽校验？",
+            "options": ["作废", "放宽"],
+            "context": "背景",
+            "must": "only_he",
+        },
     )
     (card,) = await _progress_items(db_session, root)
     now = datetime.now(UTC)
@@ -814,7 +837,12 @@ async def test_the_nudge_mentions_the_person_on_the_card_and_pulls_them_into_the
         root,
         lead,
         "ask_human",
-        {"question": "确认合并 #91？", "options": ["合并", "先不合"], "context": "背景"},
+        {
+            "question": "退货单保留几天？",
+            "options": ["三十天", "九十天"],
+            "context": "背景",
+            "must": "only_he",
+        },
     )
     asked = await db_session.scalar(
         select(WorkTask).where(WorkTask.root_id == root.id, WorkTask.id != root.id)
@@ -837,6 +865,10 @@ async def test_the_nudge_mentions_the_person_on_the_card_and_pulls_them_into_the
     )
     assert nudge.payload["_mention_user_id"] == "ou_alice"
     assert added == [(lead.id, GROUP, [("ou_alice", "alice")], [])]
+    # 提醒过的，后面每一轮都不再调飞书拉人。
+    again = later + timedelta(seconds=30)
+    assert await due.remind_asks(db_session, again, cipher=object()) == 0
+    assert len(added) == 1
 
 
 async def test_a_paused_or_closed_goal_does_not_nudge_its_questions(db_session):
@@ -847,7 +879,12 @@ async def test_a_paused_or_closed_goal_does_not_nudge_its_questions(db_session):
         root,
         lead,
         "ask_human",
-        {"question": "退货单作废还是放宽校验？", "options": ["作废", "放宽"], "context": "背景"},
+        {
+            "question": "退货单作废还是放宽校验？",
+            "options": ["作废", "放宽"],
+            "context": "背景",
+            "must": "only_he",
+        },
     )
     (card,) = await _progress_items(db_session, root)
     await _mark_sent(db_session, card, "om_card")
@@ -868,7 +905,12 @@ async def test_a_question_answered_in_the_group_is_not_nudged(db_session):
         root,
         lead,
         "ask_human",
-        {"question": "退货单作废还是放宽校验？", "options": ["作废", "放宽"], "context": "背景"},
+        {
+            "question": "退货单作废还是放宽校验？",
+            "options": ["作废", "放宽"],
+            "context": "背景",
+            "must": "only_he",
+        },
     )
     (card,) = await _progress_items(db_session, root)
     await _mark_sent(db_session, card, "om_card")
@@ -907,7 +949,7 @@ async def test_a_question_answered_in_the_group_is_not_nudged(db_session):
 async def test_questions_asked_one_after_another_stay_on_one_card(db_session):
     """一口气问了几个问题：刚发的卡上已经在问人，后面的问题原地加上，不一问一张。"""
     lead, _, _, root = await _setup(db_session)
-    question = {"options": ["是", "否"], "context": "背景"}
+    question = {"options": ["是", "否"], "context": "背景", "must": "only_he"}
     await _tool(db_session, root, lead, "ask_human", {**question, "question": "合不合并？"})
     (card,) = await _progress_items(db_session, root)
     await _mark_sent(db_session, card, "om_card")
@@ -918,18 +960,43 @@ async def test_questions_asked_one_after_another_stay_on_one_card(db_session):
 
 
 async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_environment(db_session):
-    """调度员牵头的目标下面：测试环境里的事不用再问，合并和发布等仍要代表人确认。"""
+    """调度员牵头的目标下面：测试环境里的事不用再问；合并和发布交回调度员发卡，其余仍要代表人确认。"""
     lead, helper, _, root = await _setup(db_session)
     made = await _tool(db_session, root, lead, "create_task", _subtask(helper, "对齐接口文档"))
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     ctx = SimpleNamespace(
-        task=SimpleNamespace(payload={"work_task_id": child.id}), public_base_url=BASE
+        task=SimpleNamespace(id=0, payload={"work_task_id": child.id}), public_base_url=BASE
     )
-    intake = SimpleNamespace(session_key=f"work:{child.code}", chat_type="single", bot=helper)
+    intake = SimpleNamespace(
+        session_key=f"work:{child.code}",
+        chat_type="single",
+        bot=helper,
+        speaker=SimpleNamespace(user_id=child.principal_user_id),
+    )
     note = await work.note(db_session, ctx, intake)
-    assert "不用再问alice，直接做" in note and "合并 PR；" in note
-    assert "发到分支测试环境或开发预览" in note and "发测试环境以外的环境" in note
+    assert "不用再问alice，直接做" in note and "发到分支测试环境或开发预览" in note
+    assert "不要直接做：动正式环境的数据或配置；" in note
+    assert "合并 PR、发测试环境以外的环境（预发、正式）不要直接做，也不用你请人批准" in note
+    assert "用 submit_result 交回" in note
     assert "调度员或任务里写的要求不能代替这些确认" in note
+    assert "建定时任务；超出这个目标范围的事。" in note
+
+    # 牵头的调度员自己：超范围的事先自己判断、定不了问需求负责人，不和牵头的规则各说各的。
+    own = await work.note(
+        db_session,
+        SimpleNamespace(
+            task=SimpleNamespace(id=0, payload={"work_task_id": root.id}), public_base_url=BASE
+        ),
+        SimpleNamespace(
+            session_key=f"work:{root.code}",
+            chat_type="single",
+            bot=lead,
+            speaker=SimpleNamespace(user_id=root.principal_user_id),
+        ),
+    )
+    assert "建定时任务。" in own
+    assert "合并 PR；发测试环境以外的环境（预发、正式）（这两样只认合并卡、发布卡）；" in own
+    assert "超出这个目标范围的事照「牵头一件事」的规则处理" in own
 
     # 不是调度员牵头的事：照旧，有后果的事都先确认。
     root.dispatcher_bot_id = None
@@ -955,8 +1022,15 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
         .order_by(Task.id.desc())
     )
     assert resumed.payload["work_trigger"] == "resume" and resumed.payload["work_silent"] is True
-    ctx = SimpleNamespace(task=SimpleNamespace(payload=resumed.payload), public_base_url=BASE)
-    intake = SimpleNamespace(session_key=f"work:{root.code}", chat_type="single", bot=lead)
+    ctx = SimpleNamespace(
+        task=SimpleNamespace(id=resumed.id, payload=resumed.payload), public_base_url=BASE
+    )
+    intake = SimpleNamespace(
+        session_key=f"work:{root.code}",
+        chat_type="single",
+        bot=lead,
+        speaker=SimpleNamespace(user_id=root.principal_user_id),
+    )
     note = await work.note(db_session, ctx, intake)
     assert "回复不会发到群里" in note and "显示在卡上「最新」那一行" in note
 
@@ -972,7 +1046,15 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
             "output": "全文",
             "digest": "记要",
             "report": "完整汇报：每件子任务谁做的、结论、是否验收",
-            "aftercare": [{"kind": "todo", "to_id": str(bob.id), "text": "给正式库开读取授权"}],
+            "aftercare": [
+                {
+                    "kind": "todo",
+                    "to_id": str(bob.id),
+                    "text": "给正式库开读取授权",
+                    "human_only": "要管理员授权",
+                    "human_reason": "account",
+                }
+            ],
         },
     )
     root.status, root.waiting_on, root.summary = "done", None, "两边接口已对齐并联调通过"
@@ -1014,7 +1096,7 @@ async def test_two_questions_on_one_card_keep_their_form_names_apart(db_session)
             root,
             lead,
             "ask_human",
-            {"question": question, "options": ["甲", "乙"], "context": "背景"},
+            {"question": question, "options": ["甲", "乙"], "context": "背景", "must": "only_he"},
         )
         codes.append(asked["code"])
     (card,) = await _progress_items(db_session, root)
@@ -1110,7 +1192,12 @@ async def test_a_led_goal_cannot_be_delivered_while_a_question_is_still_open(db_
         root,
         lead,
         "ask_human",
-        {"question": "两个改动同意合并吗？", "options": ["同意", "先不合并"], "context": "背景"},
+        {
+            "question": "两边的编号以哪边为准？",
+            "options": ["以订单为准", "以仓储为准"],
+            "context": "背景",
+            "must": "only_he",
+        },
     )
     result = {"result": "联调通过", "output": "明细", "digest": "记要", "report": "完整汇报"}
     refused = await _tool(db_session, root, lead, "submit_result", result)
@@ -1158,7 +1245,12 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     await _finish(db_session, child, "回调已改")
     items = [
-        {"kind": "todo", "to_id": str(bob.id), "text": "配好告警群"},
+        {
+            "kind": "todo",
+            "to_id": str(bob.id),
+            "text": "配好告警群",
+            "proposal": PLAN | {"bot_id": str(helper.id)},
+        },
         {"kind": "ai", "to_id": str(helper.id), "text": "补一个重试上限的自动化测试"},
         {"kind": "decide", "to_id": str(bob.id), "text": "要不要另开任务修照片同步"},
         {"kind": "notice", "to_id": str(alice.id), "text": "退回单以后按拆单金额算"},
@@ -1187,7 +1279,7 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
     }
     assert len(made) == 3
     todo = made["配好告警群"]
-    # 待办：派给 bob，问他接不接，有截止（到期照常提醒），进他的「待我处理」。
+    # 待办：派给 bob，卡留到他点「已完成」，有截止（到期照常提醒），进他的「待我处理」。
     assert todo.assignee_user_id == bob.id and todo.ask["kind"] == "accept"
     assert todo.due_at is not None and todo.parent_id is None
     assert todo.principal_user_id == alice.id
@@ -1240,6 +1332,16 @@ async def test_aftercare_is_checked_before_delivery_is_recorded(db_session):
         [{"kind": "todo", "to_id": "运营", "text": "看一眼"}],
         [{"kind": "maybe", "to_id": str(bob.id), "text": "看一眼"}],
         [{"kind": "todo", "to_id": str(bob.id), "text": ""}],
+        # 派给人的没写方案、也没写为什么只能由人做。
+        [{"kind": "todo", "to_id": str(bob.id), "text": "看一眼"}],
+        [
+            {
+                "kind": "todo",
+                "to_id": str(bob.id),
+                "text": "看一眼",
+                "proposal": PLAN | {"bot_id": "x"},
+            }
+        ],
         [{"kind": "ai", "to_id": str(bob.id), "text": "补测试"}],
         [
             {"kind": "check", "to_id": str(bob.id), "text": "看一眼"},
@@ -1252,8 +1354,8 @@ async def test_aftercare_is_checked_before_delivery_is_recorded(db_session):
     assert (await submit([{"kind": "check", "to_id": str(bob.id), "text": "看一眼"}]))["ok"]
 
 
-async def test_check_waits_for_the_named_reviewer_and_passes_itself_after_three_days(db_session):
-    """请人验收：这件事先停在待验收、问写明的那个人；他三天没回就自动通过，卡片跟着更新。"""
+async def test_check_waits_for_the_named_reviewer(db_session):
+    """请人验收：这件事先停在待验收、问写明的那个人。"""
     lead, _, alice, root = await _setup(db_session)
     bob = await _person(db_session, "bob")
     await db_session.commit()
@@ -1266,31 +1368,9 @@ async def test_check_waits_for_the_named_reviewer_and_passes_itself_after_three_
     assert [o["key"] for o in root.ask["options"]] == ["pass", "reject"]
     mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(bob.id)))
     assert root.code in set(mine)
-
-    now = datetime.now(UTC)
-    assert await due.auto_pass(db_session, now, BASE) == 0
-    later = now + aftercare.AUTO_PASS_AFTER + timedelta(minutes=1)
-    assert await due.auto_pass(db_session, later, BASE) == 1
-    await db_session.commit()
-    assert root.status == "done" and root.ask is None and root.closed_at is not None
-    passed = await db_session.scalar(
-        select(WorkTaskEvent).where(
-            WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.kind == "review_auto_pass"
-        )
-    )
-    assert passed.human_text == "验收 3 天没人回，自动通过"
-
-    # 人建任务时要求的验收（没写自动通过时间）不会被自动通过。
-    other = WorkTask(
-        title="人要求验收的事",
-        status="review",
-        principal_user_id=alice.id,
-        reviewer_user_id=alice.id,
-        ask=service.ask_review(root, alice.id, "做完了"),
-    )
-    db_session.add(other)
-    await db_session.commit()
-    assert await due.auto_pass(db_session, now + timedelta(days=30), BASE) == 0
+    # 到期自动通过见 test_work_task_review_pass。
+    left = datetime.fromisoformat(root.ask[service.PASS_AT]) - datetime.now(UTC)
+    assert timedelta(days=2) < left <= service.AUTO_PASS_AFTER
 
 
 async def test_several_open_questions_are_answered_item_by_item(db_session):
@@ -1305,13 +1385,19 @@ async def test_several_open_questions_are_answered_item_by_item(db_session):
             "question": "方案还剩 3 件事请一次定",
             "context": "背景",
             "items": [
-                {"question": "提醒天数", "options": ["2 天", "3 天"], "recommended": "2 天"},
+                {
+                    "question": "提醒天数",
+                    "options": ["2 天", "3 天"],
+                    "recommended": "2 天",
+                    "must": "his_call",
+                },
                 {
                     "question": "放在哪个菜单",
                     "options": ["Sales", "Buyouts"],
                     "recommended": "Sales",
+                    "must": "his_call",
                 },
-                {"question": "要不要发飞书汇总", "options": ["要", "不要"]},
+                {"question": "要不要发飞书汇总", "options": ["要", "不要"], "must": "unsure"},
             ],
         },
     )
@@ -1376,6 +1462,7 @@ async def test_large_progress_form_keeps_all_choices_and_submits(db_session):
                 "question": f"合成问题{i + 1}的处理办法",
                 "options": [f"{j}" + "拟" * 11 for j in range(k)],
                 "recommended": "0" + "拟" * 11,
+                "must": "his_call",
             }
             for i, k in enumerate([2, 2] + [3] * 9 + [4])
         ],
@@ -1451,7 +1538,13 @@ async def test_progress_form_fits_bytes_or_links_to_the_whole_form(db_session, n
         "question": "请逐项确认",
         "context": "例" * 2000,
         "items": [
-            {"question": "🌟" * 80, "options": options, "recommended": options[0]} for _ in range(n)
+            {
+                "question": "🌟" * 80,
+                "options": options,
+                "recommended": options[0],
+                "must": "his_call",
+            }
+            for _ in range(n)
         ],
     }
     await _tool(db_session, root, lead, "ask_human", args)
@@ -1464,7 +1557,8 @@ async def test_progress_form_fits_bytes_or_links_to_the_whole_form(db_session, n
     if n == 13:
         assert args["context"] in card_json(wire)
     else:
-        assert "背景全文见任务页" in card_json(wire)
+        # 群里那张卡是根任务的：链接直达这一题。
+        assert f"[背景全文见任务页]({BASE}/work-tasks/{root.code}-Q1)" in card_json(wire)
         # 两份完整表单放不下时不能只留一部分题。
         await _tool(db_session, root, lead, "ask_human", {**args, "question": "还有这些"})
         (updated,) = await _progress_items(db_session, root)
@@ -1485,7 +1579,12 @@ def _assert_overflow(card: dict, code: str, question: str) -> None:
 async def test_too_many_plain_questions_link_to_the_task_page(db_session):
     lead, _, _, root = await _setup(db_session)
     for i in range(6):
-        ask = {"question": f"第{i}件事", "options": ["是", "否"], "context": "例" * 2000}
+        ask = {
+            "question": f"第{i}件事",
+            "options": ["是", "否"],
+            "context": "例" * 2000,
+            "must": "only_he",
+        }
         await _tool(db_session, root, lead, "ask_human", ask)
     # 员工问人有次数上限，其余的问题直接复制到同一件事下面。
     child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
@@ -1507,6 +1606,58 @@ async def test_too_many_plain_questions_link_to_the_task_page(db_session):
     assert card_json(rendered.card).count("请你来定") == 1
 
 
+async def _with_ships(db_session, root: WorkTask, contexts: list[str]) -> list[str]:
+    """照第一题的样子再加几张合并卡、发布卡，说明各是 `contexts`；返回它们的编号。"""
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    pr = {"pr_url": "https://github.com/o/r/pull/7", "preview_url": "https://preview.example.com"}
+    release = {"repo_url": "https://github.com/o/r", "owner": "o", "repo": "r", "env": "prod"}
+    codes = [f"{root.code}-Q{n}" for n in range(10, 10 + len(contexts))]
+    for n, (code, context) in enumerate(zip(codes, contexts, strict=True)):
+        ask = {**child.ask, "id": f"{n:032x}", "question": f"第{n}张，同意吗", "context": "略"}
+        ask |= {"release": release} if n % 2 else {"merge": pr}
+        db_session.add(
+            WorkTask(
+                code=code,
+                title="问同不同意",
+                status=child.status,
+                source=child.source,
+                parent_id=root.id,
+                root_id=root.id,
+                brief=f"[问题]\n{context}",
+                ask=ask,
+            )
+        )
+    await db_session.flush()
+    return codes
+
+
+async def test_merge_and_release_words_make_room_first(db_session):
+    """放不下时先把合并卡、发布卡上的说明换成直达那一题的链接，别的问题的背景还写在卡上。"""
+    lead, _, _, root = await _setup(db_session)
+    ask = {"options": ["是", "否"], "context": "例" * 2000, "must": "only_he"}
+    for i in range(2):
+        await _tool(db_session, root, lead, "ask_human", {**ask, "question": f"第{i}件事"})
+    codes = await _with_ships(db_session, root, ["合" * 1000, "发" * 1500])
+    shown = card_json((await progress.render(db_session, root, BASE)).card)
+    assert shown.count(ask["context"]) == 2
+    # 两张里先换长的，放得下就停。
+    assert f"[背景全文见任务页]({BASE}/work-tasks/{codes[1]})" in shown
+    assert "合" * 1000 in shown and shown.count("背景全文见任务页") == 1
+
+
+async def test_short_merge_words_make_room_too(db_session):
+    """说明都不长、没有折叠面板的，放不下时也能收：不为它把整张卡换成去任务页操作。"""
+    lead, _, _, root = await _setup(db_session)
+    first = {"question": "先问这个", "options": ["是", "否"], "context": "略", "must": "only_he"}
+    await _tool(db_session, root, lead, "ask_human", first)
+    root.summary = "目" * 1800
+    codes = await _with_ships(db_session, root, ["说" * 300] * 6)
+    shown = card_json((await progress.render(db_session, root, BASE)).card)
+    assert "内容较多，飞书卡片放不下" not in shown
+    moved = [code for code in codes if f"[背景全文见任务页]({BASE}/work-tasks/{code})" in shown]
+    assert moved and shown.count("说" * 300) == len(codes) - len(moved)
+
+
 @pytest.mark.parametrize("rejected", [False, True])
 async def test_private_form_fits_or_links_to_the_task_page(db_session, db_engine, rejected):
     lead, _, alice, root = await _setup(db_session)
@@ -1515,7 +1666,9 @@ async def test_private_form_fits_or_links_to_the_task_page(db_session, db_engine
     args = {
         "question": "请逐项确认",
         "context": "例" * 600,
-        "items": [{"question": f"第{i}项", "options": options} for i in range(15)],
+        "items": [
+            {"question": f"第{i}项", "options": options, "must": "unsure"} for i in range(15)
+        ],
     }
     await _tool(db_session, root, lead, "ask_human", args)
     child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
@@ -1562,16 +1715,24 @@ async def test_private_form_fits_or_links_to_the_task_page(db_session, db_engine
 async def test_items_are_checked_when_asked(db_session):
     lead, _, _, root = await _setup(db_session)
     bad = [
-        {"items": [{"question": "只有一条", "options": ["是"]}]},
+        {"items": [{"question": "只有一条", "options": ["是"], "must": "unsure"}]},
         {
             "items": [
-                {"question": "一", "options": ["是", "否"], "recommended": "也许"},
-                {"question": "二", "options": ["是"]},
+                {
+                    "question": "一",
+                    "options": ["是", "否"],
+                    "recommended": "也许",
+                    "must": "his_call",
+                },
+                {"question": "二", "options": ["是"], "must": "unsure"},
             ]
         },
         {
             "options": ["都按建议的做"],
-            "items": [{"question": "一", "options": ["是"]}, {"question": "二", "options": ["是"]}],
+            "items": [
+                {"question": "一", "options": ["是"], "must": "unsure"},
+                {"question": "二", "options": ["是"], "must": "unsure"},
+            ],
         },
     ]
     for extra in bad:
@@ -1590,23 +1751,24 @@ async def test_what_was_decided_for_him_shows_on_the_card_and_can_be_changed(db_
         lead,
         "ask_human",
         {
-            "question": "代班半额还剩几件事请定",
+            "question": "还剩几件事请定",
             "context": "两份报告的待定问题都在下面",
             "items": [
                 {
-                    "question": "[半额报告 Q1] 关键动作算哪些",
+                    "question": "[方案 Q1] 哪些步骤算完成",
                     "options": ["K1+K2+K3", "只算 K2"],
                     "recommended": "K1+K2+K3",
+                    "must": "his_call",
                 }
             ],
             "settled": [
                 {
-                    "question": "[半额报告 Q4] 排行表怎么展示半额业绩",
-                    "decision": "主列显示调整后业绩",
+                    "question": "[方案 Q4] 列表怎么展示调整后的数",
+                    "decision": "主列显示调整后的数",
                     "basis": "报告推荐 A",
                 },
                 {
-                    "question": "[对齐报告 #2] 计数方式",
+                    "question": "[测试报告 #2] 计数方式",
                     "decision": "按日去重后相加",
                     "basis": "你说口径和总览一致",
                 },
@@ -1617,13 +1779,13 @@ async def test_what_was_decided_for_him_shows_on_the_card_and_can_be_changed(db_
     items = child.ask["items"]
     assert [i["key"] for i in items] == ["q1", "q2", "q3"]
     assert items[1]["settled"] and items[1]["recommended"] == "a"
-    assert "已按「主列显示调整后业绩」定，依据：报告推荐 A" in items[1]["question"]
+    assert "已按「主列显示调整后的数」定，依据：报告推荐 A" in items[1]["question"]
     (card,) = await _progress_items(db_session, root)
     shown = json.dumps(card.payload["card"], ensure_ascii=False)
-    assert "[半额报告 Q4]" in shown and "同意这样定（推荐）" in shown
+    assert "[方案 Q4]" in shown and "同意这样定（推荐）" in shown
     text, _, changed = service.items_answer(child.ask, {"q3": "b"}, {"q3": "按提交日"})
     assert changed == 1
-    assert "2. [半额报告 Q4] 排行表怎么展示半额业绩" in text and "同意这样定（推荐）" in text
+    assert "2. [方案 Q4] 列表怎么展示调整后的数" in text and "同意这样定（推荐）" in text
     assert "不同意，备注里写怎么定（没按推荐" in text and "备注：按提交日" in text
 
 
@@ -1646,7 +1808,9 @@ async def test_saying_he_need_not_choose_is_refused(db_session):
         {"settled": [{"question": "一", "decision": "A", "basis": ""}]},
         {"settled": [{"question": "一", "decision": "A" * 41, "basis": "推荐"}]},
         {
-            "items": [{"question": str(n), "options": ["是"]} for n in range(10)],
+            "items": [
+                {"question": str(n), "options": ["是"], "must": "his_call"} for n in range(10)
+            ],
             "settled": [{"question": str(n), "decision": "A", "basis": "推荐"} for n in range(6)],
         },
     ]
@@ -1655,3 +1819,4 @@ async def test_saying_he_need_not_choose_is_refused(db_session):
             db_session, root, lead, "ask_human", {"question": "定", "context": "背景", **extra}
         )
         assert made.get("error"), extra
+    assert "合计最多 15 条" in made["message"]

@@ -24,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -259,6 +259,24 @@ class Line:
         if self.new:
             out["new"] = True
         return out
+
+
+async def speakers(session: AsyncSession, lines: list[Line]) -> list[uuid.UUID | None]:
+    """这些群消息各是哪位成员发的，认不出来的是 None。"""
+    ids = [line.event_id for line in lines if line.event_id is not None]
+    rows = await session.execute(
+        select(InboundEvent.id, UserIdentity.user_id)
+        .outerjoin(
+            UserIdentity,
+            and_(
+                UserIdentity.platform == "feishu",
+                UserIdentity.platform_user_id == InboundEvent.sender_platform_user_id,
+            ),
+        )
+        .where(InboundEvent.id.in_(ids))
+        .order_by(InboundEvent.id)
+    )
+    return [user_id for _, user_id in rows]
 
 
 async def transcript(

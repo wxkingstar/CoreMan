@@ -17,9 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants import sealed
 from coreman.core.bus import outbox
 from coreman.core.bus.tasks import NewTask, enqueue
-from coreman.core.chat import topics
-from coreman.core.chat.commands import GATEWAY_COMMANDS, classify_command, is_cancel_word
-from coreman.core.db.models import InboundEvent, Task
+from coreman.core.chat import steering, topics
+from coreman.core.chat.commands import (
+    GATEWAY_COMMANDS,
+    asks_progress,
+    classify_command,
+    is_cancel_word,
+)
+from coreman.core.db.models import InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
 from coreman.core.timeutils import utcnow
@@ -341,6 +346,12 @@ async def _enqueue_task(
         helper_reply = await is_helper_reply(
             session, bot.id, message.reply_context, message.sender.platform_user_id
         )
+    if (
+        new.kind == "chat"
+        and not helper_reply
+        and await _told_progress(session, bot, message, str(key), event_id)
+    ):
+        return None
     if message.platform == "feishu" and message.chat_type == "group" and not helper_reply:
         from coreman.core.chat.bot_collaboration import admit_human
 
@@ -376,11 +387,23 @@ async def _enqueue_task(
         and not helper_reply
         and await _hold_for_background(session, bot, message, new)
     )
+    steer = (
+        migration is None
+        and not topic_offer
+        and not new.payload.get("serialize_session")
+        and not helper_reply
+        and await _steers(session, bot, message, new)
+    )
+    if steer:
+        # 正在做的就是这个人交代的事：这句补进那一轮，不发选择卡。没赶上就排在它后面照常处理。
+        new.payload["serialize_session"] = True
+        new.payload[steering.STEER_KEY] = True
     if (
         message.chat_type == "group"
         and new.kind == "chat"
         and not helper_reply
         and not background_offer
+        and not steer
     ):
         await _queue_behind_others(
             session, bot, message, new, event_id, quiet=migration is not None
@@ -401,6 +424,15 @@ async def _enqueue_task(
         await _notice_migrating(session, bot, message, new.session_key, migration)
     if task is not None and offer:
         await _offer_busy_choice(session, bot, message, task.id, event_id)
+    elif (
+        task is not None
+        and migration is None
+        and not steer
+        and message.platform == "feishu"
+        and new.kind == "chat"
+        and new.payload.get("serialize_session")
+    ):
+        await _refresh_busy_choice(session, bot, message, task, event_id)
     if task is not None and background_offer:
         await _offer_background_choice(session, bot, message, task.id, event_id, new)
     if task is not None and topic_offer:
@@ -415,6 +447,60 @@ async def _enqueue_task(
             payload={"card": topics.offer_card(task.id), "_reply": True},
         )
     return task
+
+
+async def _told_progress(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, key: str, event_id: int
+) -> bool:
+    """正在做他交代的事时他问「到哪了」：直接回进度，不排队、不打断、不进模型。"""
+    if not asks_progress(text_of(message)) or message.reply_context.get("parent_id"):
+        return False
+    if any(part.type != "text" for part in message.parts):
+        return False
+    sender = message.sender.platform_user_id or ""
+    if not await steering.working_for(session, bot.id, key, sender):
+        return False
+    from coreman.core.chat import busy_choice
+
+    view = await busy_choice.progress_snapshot(
+        session, bot.id, key, sender, before_task_id=2**63 - 1
+    )
+    if view is None:
+        return False
+    target: dict[str, Any] = {"chat_id": message.chat_id}
+    payload: dict[str, Any] = {"text": busy_choice.asked_text(view)}
+    message_id = message.reply_context.get("message_id")
+    if message.platform == "feishu" and message_id:
+        target["message_id"] = message_id
+        payload["_reply"] = True
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform=message.platform,
+        kind="send",
+        dedupe_key=f"inbound:{event_id}:progress",
+        target=target,
+        payload=payload,
+    )
+    return True
+
+
+async def _steers(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, new: NewTask
+) -> bool:
+    """这条能不能插进他自己正在跑的那一轮。"""
+    context = message.reply_context
+    needs = steering.needs([part.model_dump() for part in message.parts], context)
+    if new.kind != "chat" or needs is None:
+        return False
+    key = str(new.session_key)
+    sender = message.sender.platform_user_id or ""
+    if not await steering.can_join(session, bot.id, key, sender, text_of(message), needs):
+        return False
+    parent = context.get("parent_id")
+    return not parent or await steering.quotes_this_talk(
+        session, bot.id, message.chat_id, key, str(parent)
+    )
 
 
 async def _hold_for_background(
@@ -561,6 +647,7 @@ async def _offer_busy_choice(
         message.sender.platform_user_id or "",
         before_task_id=task_id,
         min_running=60,
+        markdown=message.platform == "feishu",
     )
     payload: dict[str, Any] = {
         "card": busy_choice.offer_card(message.platform, task_id, progress=progress)
@@ -578,6 +665,74 @@ async def _offer_busy_choice(
         dedupe_key=f"inbound:{event_id}:busy",
         target=target,
         payload=payload,
+    )
+
+
+async def _refresh_busy_choice(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, task: Task, event_id: int
+) -> None:
+    """这个人已经有一张「上一条还在处理」的卡，又接着发：不再发新卡，把那张卡换成此刻的状态。
+
+    写上一条跑了多久、停在哪一步、前面还有几条，按钮照旧（点过「等它做完」的也重新给出「停下」）。
+    只有飞书能随时改已经发出的卡；企微的卡只能在点击的回调里改。
+    """
+    from sqlalchemy import func, select
+
+    from coreman.core.bus import tasks
+    from coreman.core.chat import busy_choice
+
+    sender = message.sender.platform_user_id or ""
+    in_line = (
+        Task.bot_id == bot.id,
+        Task.session_key == task.session_key,
+        Task.kind == "chat",
+        Task.cancel_requested_at.is_(None),
+        Task.id < task.id,
+    )
+    offered = await session.scalar(
+        select(Task.id)
+        .where(
+            *in_line,
+            Task.status == "queued",
+            Task.payload["busy_offer"].astext == "true",
+            Task.payload["platform_user_id"].astext == sender,
+        )
+        .order_by(Task.id.desc())
+        .limit(1)
+    )
+    if offered is None:
+        return
+    card_id = busy_choice.card_task_id(offered)
+    message_id = await session.scalar(
+        select(OutboxItem.payload["_feishu_message_id"].astext)
+        .where(
+            OutboxItem.bot_id == bot.id,
+            OutboxItem.kind == "send",
+            OutboxItem.status == "sent",
+            OutboxItem.payload["card"]["task_id"].astext == card_id,
+        )
+        .order_by(OutboxItem.id)
+        .limit(1)
+    )
+    view = await busy_choice.progress_snapshot(
+        session, bot.id, str(task.session_key), sender, before_task_id=offered
+    )
+    if not message_id or view is None:
+        # 卡还没发出去（马上就到，内容是新的），或者上一条已经做完、正被停下：不改。
+        return
+    ahead = await session.scalar(
+        select(func.count()).select_from(Task).where(*in_line, Task.status.in_(tasks.OPEN))
+    )
+    progress = busy_choice.view_text(view, markdown=True)
+    progress += "\n" + msg("busy_refresh_ahead", n=ahead)
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="card_update",
+        dedupe_key=f"inbound:{event_id}:busy_refresh",
+        target={"message_id": message_id, "chat_id": message.chat_id, "task_id": card_id},
+        payload={"card": busy_choice.offer_card("feishu", offered, progress=progress)},
     )
 
 

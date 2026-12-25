@@ -28,6 +28,7 @@ from coreman.core.db.models import (
     UserIdentity,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskSignal,
 )
 from coreman.core.knowledge.git_auth import SOURCE_TOKEN_AAD
 from tests.api.conftest import MASTER_KEY
@@ -296,6 +297,20 @@ async def test_api_clients_and_jwt_keys(cli, db_session):
     assert code == 0, err
     row = await db_session.get(ApiClient, "demo-app")
     assert row is not None and (row.name, row.scopes, row.enabled) == ("演示", ["relay"], False)
+    alice = await add_user(db_session, "alice", "member")
+    alice.email = "alice@example.test"
+    await db_session.commit()
+    code, _, err = await cli(
+        "clients", "set", "demo-app", "--scope", "work_tasks", "--task-creator", "alice",
+        "--as", "ops",
+    )  # fmt: skip
+    assert code == 0, err
+    await db_session.refresh(row)
+    assert row.task_creator_ids == [alice.id]
+    code, _, err = await cli("clients", "set", "demo-app", "--no-task-creator", "--as", "ops")
+    assert code == 0, err
+    await db_session.refresh(row)
+    assert row.task_creator_ids == []
     code, out, _ = await cli("clients", "list", "--as", "ops")
     assert "demo-app" in out and first not in out
     code, _, err = await cli("clients", "rotate-secret", "demo-app", "--as", "ops")
@@ -355,6 +370,13 @@ async def test_api_client_group_routes(cli, db_session):
     assert code == 0, err
     db_session.expire_all()
     assert await db_session.scalar(select(ApiClientGroupRoute)) is None
+    code, out, err = await cli(
+        "clients", "group-add", "monitor", "--bot", "sales_bot", "--silent-only",
+        "--service-user", "svc-ops", "--as", "ops",
+    )  # fmt: skip
+    assert code == 0 and "仅静默" in out, err
+    code, out, _ = await cli("clients", "groups", "monitor", "--as", "ops")
+    assert code == 0 and "仅静默" in out
 
 
 async def test_audit_stats_chats_and_tasks(cli, db_session):
@@ -584,7 +606,7 @@ async def test_tasks_person_to_person_flow(cli, db_session, tmp_path):
         "--as",
         "alice",
     )
-    assert code == 0 and "todo" in out and "等鲍勃回答" in out, err
+    assert code == 0 and "todo" in out and "等鲍勃做" in out, err
     row = await db_session.scalar(select(WorkTask).where(WorkTask.title == "整理供应商名单"))
     assert row is not None and row.priority == "high" and row.brief.startswith("列出上季度")
     assert row.due_at == datetime(2026, 12, 1, 10, tzinfo=UTC)
@@ -596,16 +618,20 @@ async def test_tasks_person_to_person_flow(cli, db_session, tmp_path):
     code, out, _ = await cli("tasks", "list", "--assignee", "user:bob", "--as", "alice")
     assert task in out
     code, out, _ = await cli("tasks", "show", task, "--as", "bob")
-    assert code == 0 and "待回答（accept，问 鲍勃）" in out and "accept=接受" in out
+    assert code == 0 and "待回答（accept，问 鲍勃）" in out and "done=已完成" in out
+    assert "decline=不该我做" in out and "接受" not in out
     assert "代表人" in out and "爱丽丝" in out
 
-    # 拒绝要写理由：命令行先拦下。
+    # 不该我做要写理由：命令行先拦下。
     code, _, err = await cli("tasks", "answer", task, "decline", "--as", "bob")
     assert code == 1 and "要写一句说明" in err
     code, out, err = await cli("tasks", "answer", task, "accept", "--as", "bob")
     assert code == 0 and "in_progress" in out, err
+    # 旧脚本里的 accept 照收：等于自己做，问题还在他手上，再来一次也不报错。
+    code, out, _ = await cli("tasks", "show", task, "--as", "bob")
+    assert "做完点「已完成」" in out
     code, _, err = await cli("tasks", "answer", task, "accept", "--as", "bob")
-    assert code == 1 and "没有待回答的问题" in err
+    assert code == 0, err
 
     code, out, err = await cli("tasks", "comment", task, "推荐 A 供应商", "--as", "carol")
     assert code == 0, err
@@ -639,6 +665,21 @@ async def test_tasks_person_to_person_flow(cli, db_session, tmp_path):
     assert "推荐 A 供应商" in out and "卡罗尔" in out
     code, out, err = await cli("tasks", "stats", "--days", "7", "--as", "alice")
     assert code == 0 and "按来源" in out and "web" in out, err
+    db_session.add(
+        WorkTaskSignal(
+            work_task_id=row.id,
+            kind="stuck",
+            source="check",
+            occurred_at=datetime.now(UTC),
+            note="no_card",
+        )
+    )
+    await db_session.commit()
+    code, out, err = await cli("tasks", "signals", "--as", "alice")
+    assert code == 0 and "最近 1 天" in out and "他手里却没有卡" in out, err
+    assert "判断模型" in out and "叫起来之后什么都没做的" in out
+    code, out, err = await cli("tasks", "signals", "--days", "7", "--json", "--as", "alice")
+    assert code == 0 and json.loads(out)["nobody"]["by_reason"][0]["count"] == 1, err
 
 
 async def test_tasks_hand_to_an_agent_and_resolve_assignee(cli, db_session):
@@ -679,4 +720,4 @@ async def test_tasks_hand_to_an_agent_and_resolve_assignee(cli, db_session):
     code, out, err = await cli(
         "tasks", "assign", data["code"], "user:sales", "--note", "改人做", "--as", "alice"
     )
-    assert code == 0 and "等销售回答" in out, err
+    assert code == 0 and "等销售做" in out, err

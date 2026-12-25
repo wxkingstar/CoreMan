@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -283,6 +284,8 @@ def test_both_drivers_declare_additive_personal_tools():
     assert {"resume_fallback_v1", "system_mcp_v1"} <= set(module.DRIVER_CAPABILITIES["opencode"])
     for provider in module.PROVIDERS:
         assert "session_fork_v1" in module.DRIVER_CAPABILITIES[provider]
+        assert "turn_steer_v1" in module.DRIVER_CAPABILITIES[provider]
+        assert "turn_steer_media_v1" in module.DRIVER_CAPABILITIES[provider]
 
 
 @pytest.mark.parametrize("advertised", [None, "true", True])
@@ -455,6 +458,14 @@ async def test_delta_sync_capability_is_declared_by_the_daemon_for_every_backend
     assert healing_daemon.capabilities[provider]["workspace_delta_v1"] is True
 
 
+async def test_file_storage_is_offered_except_on_assistant_only_nodes(healing_daemon):
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities["claude"]["workspace_files_v1"] is True
+    healing_daemon.assistant_only = True
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities["claude"]["workspace_files_v1"] is False
+
+
 async def test_ping_of_a_daemon_instance_reports_delta_sync(healing_daemon):
     await healing_daemon.discover()
     assert healing_daemon.agents["claude"].dispatch({"type": "ping"})["workspace_delta"] == 1
@@ -486,6 +497,16 @@ async def test_env_capability_is_declared_by_the_daemon_for_every_backend(
     declare_capabilities(healing_daemon, monkeypatch, provider, {})
     await healing_daemon.discover()
     assert healing_daemon.capabilities[provider]["workspace_env_v1"] is True
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_dev_preview_is_declared_with_its_setup_guide(healing_daemon, running):
+    """隧道在跑才声明预览；搭建约定由 coreman-dev guide 打印，一起声明，平台就不再写进提示词。"""
+    healing_daemon.dev_preview = SimpleNamespace(capability=lambda: running)
+    await healing_daemon.discover()
+    capability = healing_daemon.capabilities["claude"]
+    assert capability["dev_preview_v1"] is running
+    assert capability["dev_preview_guide_v1"] is running
 
 
 async def test_ping_of_a_daemon_instance_reports_the_env_capability(healing_daemon):

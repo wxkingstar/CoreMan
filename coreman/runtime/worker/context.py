@@ -48,6 +48,8 @@ class TaskContext:
     public_base_url: str = ""
     # 云服务代理的部署配置齐全；不齐则不下发代理地址与令牌。
     cloud_proxy_ready: bool = False
+    # 部署配了 S3 存储：会话状态可以存进去（见 core/session_states.py）。
+    session_store_ready: bool = False
     # 云服务代理的放行策略（地域服务的 endpoint 等）；个人助理的能力清单按它列放行的产品。
     cloud_proxy_policy: CloudProxyPolicy | None = None
     # 部署配置的外部签发方密钥（BOT_JWT_*）；有则业务系统令牌用它签。
@@ -88,6 +90,8 @@ class TaskContext:
     dispatch_codes: set[str] = field(default_factory=set)
     # 消息提到、不在本群最近任务里的任务编号：adopt 只能接手这些。
     dispatch_referenced: set[str] = field(default_factory=set)
+    # 调度回合处理的这一批消息都是谁发的（认不出的是 None），见 `dispatch.record` 的 speakers。
+    dispatch_speakers: list[Any] = field(default_factory=list)
     # 只改绑定之后接手会话原生记录的结果：（relay 会话，原实例，接到的实例，接没接到）。
     # `rebound_tried` 为真表示这一轮已经过了「先接过来再重开一次」的机会，之后不再重开。
     rebound_result: tuple[uuid.UUID, uuid.UUID, uuid.UUID, bool] | None = None
@@ -100,6 +104,8 @@ class TaskContext:
     dispatch_present: dict[tuple[str, uuid.UUID | None], tuple[list[Any], list[str]]] = field(
         default_factory=dict
     )
+    # 被 @ 时从飞书补拉的群聊记录（见 `core/chat/group_history`）；None = 没补，用平台自己存的。
+    group_history: list[Any] | None = None
     # init=False：由 __post_init__ 绑好任务字段再交出去，调用方不该也不能自己传。
     log: structlog.stdlib.BoundLogger = field(init=False, repr=False, compare=False)
 

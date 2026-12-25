@@ -505,7 +505,6 @@ def test_workspace_confinement(tmp_path):
         "double.txt",
         "/etc/secret.txt",
         ".secret.txt",
-        "script.py",
     ):
         with pytest.raises((ValueError, OSError)):
             fixture.run(root, {"action": "inspect", "path": bad})
@@ -827,6 +826,63 @@ def test_describe_binary_tool_matches_workflow():
     assert set(adapted["required"]) == {"operation_id", "workspace_path"}
     assert set(adapted["properties"]) == {"operation_id", "workspace_path", "name"}
     assert "content_base64" not in str(bf.describe({"name": "personal_file_upload"}))
+
+
+@pytest.mark.parametrize(
+    "name", ["release.ipa", "报告.docx", "archive.tar.gz", "script.py", "setup.exe", "README"]
+)
+def test_any_type_moves_both_ways(tmp_path, name):
+    from runtime_daemon.browser_files import Files
+
+    files = Files()
+    payload = b"MZ\0data"
+    (tmp_path / name).write_bytes(payload)
+    meta = files.run(tmp_path, {"action": "inspect", "path": name})
+    read = {"action": "read", "path": name, "version": meta["version"], "offset": 0}
+    data = files.run(tmp_path, {**read, "length": len(payload)})["data"]
+    assert base64.b64decode(data) == payload
+    (tmp_path / "in").mkdir()
+    args = {"path": f"in/{name}", "transfer_id": "t"}
+    files.run(tmp_path, {**args, "action": "check"})
+    files.run(tmp_path, {**args, "action": "start", "size": len(payload)})
+    files.run(tmp_path, {**args, "action": "write", "offset": 0, "data": data})
+    files.run(tmp_path, {**args, "action": "finish", "sha256": meta["sha256"]})
+    saved = tmp_path / "in" / name
+    assert saved.read_bytes() == payload and not saved.stat().st_mode & 0o111
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "server.pem",
+        "AuthKey.P8",
+        "release.jks",
+        "vault.kdbx",
+        "prod.env",
+        "id_ecdsa",
+        "ID_ED25519_SK",
+        "movie.mp4.crdownload",
+        "data.part",
+    ],
+)
+def test_secrets_and_partial_downloads_stay_in_workspace(tmp_path, name):
+    from runtime_daemon.browser_files import Files
+
+    (tmp_path / name).write_bytes(b"x")
+    with pytest.raises(ValueError, match="invalid_path"):
+        Files().run(tmp_path, {"action": "inspect", "path": name})
+
+
+@pytest.mark.parametrize("prefix", [b"", b"\n", b"\xef\xbb\xbf"])
+def test_private_key_content_stays_in_workspace(tmp_path, prefix):
+    from runtime_daemon.browser_files import Files
+
+    kind = b"PRIVATE" + b" KEY"
+    (tmp_path / "note.txt").write_bytes(prefix + b"-----BEGIN RSA " + kind + b"-----\nsynthetic\n")
+    with pytest.raises(ValueError, match="file_denied"):
+        Files().run(tmp_path, {"action": "inspect", "path": "note.txt"})
+    (tmp_path / "ok.txt").write_bytes(b"-----BEGIN CERTIFICATE-----\n")
+    assert Files().run(tmp_path, {"action": "inspect", "path": "ok.txt"})["size"]
 
 
 def test_daemon_rejects_oversize_before_reading(tmp_path):

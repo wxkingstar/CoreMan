@@ -2,12 +2,14 @@
 import { errorMessage } from '@/utils/errors'
 import LoadState from '@/components/LoadState.vue'
 import ApiTaskModes from '@/components/ApiTaskModes.vue'
+import UserPicker from '@/components/UserPicker.vue'
 import { useListQuery } from '@/composables/useListQuery'
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { credentials, type ApiClient, type ApiClientGroupRoute, type GroupRouteOptions, type JwtKey, type SilentWriteOption } from '@/api/infrastructure'
-import { bots as botsApi } from '@/api/admin'
+import { bots as botsApi, users as usersApi } from '@/api/admin'
+import type { UserOut } from '@/api/types'
 import { formatDateTime } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 const { t } = useI18n()
@@ -17,14 +19,16 @@ const rows = ref<ApiClient[]>([]), keys = ref<JwtKey[]>([])
 const tab = ref('clients')
 const page = ref(1), total = ref(0), busy = ref(false), visible = ref(false), secret = ref('')
 const editing = ref<ApiClient | null>(null)
-const form = reactive({ app_key: '', name: '', scopes: [] as string[], bot_ids: [] as string[], silent_writes: [] as string[], enabled: true })
+const form = reactive({ app_key: '', name: '', scopes: [] as string[], bot_ids: [] as string[], silent_writes: [] as string[], task_creator_ids: [] as string[], enabled: true })
+// 已登记的任务创建人：名字要单独取，选择器里才不显示成一串 id。
+const creators = ref<UserOut[]>([])
 // 允许静默执行的写操作：从经平台代理的业务系统目录里选，也可直接输入「系统标识.operationId」。
 const silentOptions = ref<SilentWriteOption[]>([])
 // `tasks` 接口组能驱动的 AI 员工：只有飞书 AI 员工能代员工下任务。
 const botOptions = ref<{ id: string; label: string }[]>([])
 const formRef = ref<FormInstance>()
 const formSession = ref(0)
-const scopes = ['relay', 'org', 'notify', 'push', 'systems', 'memories', 'escalations', 'tasks']
+const scopes = ['relay', 'org', 'notify', 'push', 'systems', 'memories', 'escalations', 'tasks', 'work_tasks']
 function fail(e: unknown) { if (e !== 'cancel' && e !== 'close') ElMessage.error(errorMessage(e)) }
 const listLoading = ref(false), listError = ref('')
 const { persist: persistQuery } = useListQuery({ page, tab }, () => { void load() })
@@ -40,7 +44,9 @@ async function edit(row: ApiClient | null) {
   formSession.value += 1
   editing.value = row
   // 已下线的接口组（如旧的 cron）不再提供勾选，编辑时丢弃，保存才不会被后端当作未知接口组拒绝。
-  Object.assign(form, row ? { ...row, scopes: row.scopes.filter((s) => scopes.includes(s)), bot_ids: [...(row.bot_ids ?? [])], silent_writes: [...(row.silent_writes ?? [])] } : { app_key: '', name: '', scopes: [], bot_ids: [], silent_writes: [], enabled: true })
+  Object.assign(form, row ? { ...row, scopes: row.scopes.filter((s) => scopes.includes(s)), bot_ids: [...(row.bot_ids ?? [])], silent_writes: [...(row.silent_writes ?? [])], task_creator_ids: [...(row.task_creator_ids ?? [])] } : { app_key: '', name: '', scopes: [], bot_ids: [], silent_writes: [], task_creator_ids: [], enabled: true })
+  creators.value = []
+  try { creators.value = await Promise.all(form.task_creator_ids.map((id) => usersApi.get(id))) } catch (e) { fail(e) }
   try { await loadBotOptions() } catch (e) { fail(e) }
   try { silentOptions.value = await credentials.silentWriteOptions() } catch (e) { fail(e) }
   visible.value = true
@@ -54,7 +60,7 @@ async function save() {
     form.name = form.name.trim()
     if (!await formRef.value?.validate().catch(() => false)) return
     if (editing.value) await credentials.update({ ...editing.value, ...form })
-    else secret.value = (await credentials.create({ app_key: form.app_key, name: form.name, scopes: form.scopes, bot_ids: form.bot_ids, silent_writes: form.silent_writes, enabled: form.enabled })).secret
+    else secret.value = (await credentials.create({ app_key: form.app_key, name: form.name, scopes: form.scopes, bot_ids: form.bot_ids, silent_writes: form.silent_writes, task_creator_ids: form.task_creator_ids, enabled: form.enabled })).secret
     visible.value = false; ElMessage.success(t('common.saved')); await load()
   } catch (e) { fail(e) } finally { busy.value = false }
 }
@@ -68,7 +74,7 @@ async function rotateKey() {
   try { await ElMessageBox.confirm(t('infra.rotateKeyWarning')); busy.value = true; await credentials.rotateKey(); await load() }
   catch (e) { fail(e) } finally { busy.value = false }
 }
-// 群承接：配了之后调用方驱动这个 AI 员工时以服务账号在群里跑，不再指定员工。
+// 服务账号承接：配了群，调用方驱动这个 AI 员工时以服务账号在群里跑，不再指定员工；「仅静默」不要群。
 const groupClient = ref<ApiClient | null>(null)
 const groupRows = ref<ApiClientGroupRoute[]>([])
 const groupOptions = ref<GroupRouteOptions>({ bot_chats: [], alert_sources: [], service_users: [] })
@@ -77,7 +83,7 @@ const extraAlertChats = computed(() => {
   const known = new Set(groupOptions.value.bot_chats.map((c) => c.chat_id))
   return [...new Set(groupOptions.value.alert_sources.map((s) => s.chat_id))].filter((c) => !known.has(c))
 })
-const groupForm = reactive({ bot_id: '', chat_id: '', service_user_id: '' })
+const groupForm = reactive({ bot_id: '', silent_only: false, chat_id: '', service_user_id: '' })
 const groupBusy = ref(false)
 async function loadBotOptions() {
   if (botOptions.value.length) return
@@ -86,7 +92,7 @@ async function loadBotOptions() {
 }
 async function openGroups(row: ApiClient) {
   groupClient.value = row
-  Object.assign(groupForm, { bot_id: row.bot_ids[0] ?? '', chat_id: '', service_user_id: '' })
+  Object.assign(groupForm, { bot_id: row.bot_ids[0] ?? '', silent_only: false, chat_id: '', service_user_id: '' })
   try {
     await loadBotOptions()
     groupRows.value = await credentials.groupRoutes(row.app_key)
@@ -110,7 +116,7 @@ async function addGroup() {
   if (!client || groupBusy.value) return
   groupBusy.value = true
   try {
-    const row = await credentials.addGroupRoute(client.app_key, { bot_id: groupForm.bot_id, chat_id: groupForm.chat_id.trim(), service_user_id: groupForm.service_user_id })
+    const row = await credentials.addGroupRoute(client.app_key, { bot_id: groupForm.bot_id, chat_id: groupForm.silent_only ? null : groupForm.chat_id.trim(), service_user_id: groupForm.service_user_id })
     const chatName = row.chat_name ?? groupOptions.value.bot_chats.find((c) => c.chat_id === row.chat_id)?.name ?? null
     groupRows.value = [...groupRows.value, { ...row, chat_name: chatName }]
     groupForm.chat_id = ''
@@ -396,6 +402,20 @@ onMounted(load)
           </p>
           <ApiTaskModes />
         </template>
+        <template v-if="form.scopes.includes('work_tasks')">
+          <el-form-item
+            :label="t('infra.taskCreators')"
+            data-test="client-task-creators"
+          >
+            <UserPicker
+              v-model="form.task_creator_ids"
+              :initial="creators"
+            />
+          </el-form-item>
+          <p class="field-hint">
+            {{ t('infra.taskCreatorsHint') }}
+          </p>
+        </template>
         <el-form-item :label="t('infra.enabled')">
           <el-switch v-model="form.enabled" />
         </el-form-item>
@@ -448,7 +468,7 @@ onMounted(load)
               </div>
             </template>
             <template v-else>
-              {{ row.chat_id }}
+              {{ row.chat_id ?? t('infra.groupRouteSilentOnly') }}
             </template>
           </template>
         </el-table-column>
@@ -499,7 +519,29 @@ onMounted(load)
             />
           </el-select>
         </el-form-item>
-        <el-form-item :label="t('infra.groupRouteChat')">
+        <el-form-item :label="t('infra.groupRouteMode')">
+          <el-radio-group
+            v-model="groupForm.silent_only"
+            data-test="group-mode"
+          >
+            <el-radio :value="false">
+              {{ t('infra.groupRouteInGroup') }}
+            </el-radio>
+            <el-radio :value="true">
+              {{ t('infra.groupRouteSilentOnly') }}
+            </el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <p
+          v-if="groupForm.silent_only"
+          class="field-hint"
+        >
+          {{ t('infra.groupRouteSilentHint') }}
+        </p>
+        <el-form-item
+          v-if="!groupForm.silent_only"
+          :label="t('infra.groupRouteChat')"
+        >
           <el-select
             v-model="groupForm.chat_id"
             filterable
@@ -555,7 +597,7 @@ onMounted(load)
         <el-button
           type="primary"
           :loading="groupBusy"
-          :disabled="!groupForm.bot_id || !groupForm.chat_id.trim() || !groupForm.service_user_id"
+          :disabled="!groupForm.bot_id || (!groupForm.silent_only && !groupForm.chat_id.trim()) || !groupForm.service_user_id"
           data-test="group-add"
           @click="addGroup"
         >

@@ -7,6 +7,8 @@ from coreman.core.relay.models import (
     effective_models,
     fit_effort,
     known_effort_flags,
+    relay_default_model,
+    reported_default_model,
     supports_effort,
 )
 
@@ -101,7 +103,8 @@ def test_fit_effort_steps_down_to_highest_supported() -> None:
 @pytest.mark.parametrize(
     ("model", "xhigh", "max_"),
     [
-        ("claude-opus-5-5", True, True),
+        ("claude-opus-5-6", True, True),
+        ("claude-sonnet-5-6", True, True),
         ("claude-opus-5", True, True),
         ("claude-sonnet-5", True, True),
         ("claude-fable-5-1", True, True),
@@ -125,3 +128,60 @@ def test_fit_effort_steps_down_to_highest_supported() -> None:
 )
 def test_known_effort_flags(model: str, xhigh: bool, max_: bool) -> None:
     assert known_effort_flags(model) == {"supports_xhigh": xhigh, "supports_max": max_}
+
+
+GO = "opencode/opencode-go/"
+PLAN = "opencode/google-ai-plan/"
+OPENCODE_CATALOG = [
+    ModelCatalog(
+        provider="opencode", model=GO + "a", is_default=True, retired=False, sort_order=100
+    ),
+    ModelCatalog(
+        provider="opencode", model=PLAN + "b", is_default=False, retired=False, sort_order=5
+    ),
+    ModelCatalog(
+        provider="opencode", model=PLAN + "c", is_default=False, retired=False, sort_order=9
+    ),
+    ModelCatalog(
+        provider="opencode", model=PLAN + "old", is_default=False, retired=True, sort_order=99
+    ),
+    ModelCatalog(
+        provider="opencode",
+        model="opencode/custom/d",
+        is_default=False,
+        retired=False,
+        sort_order=50,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("reported", "default", "has_go"),
+    [
+        # 只登录了别的套餐：不给 Go 模型，默认取它上报的、目录里排最前的未退役模型。
+        ([PLAN + "b", PLAN + "c", PLAN + "old"], PLAN + "c", False),
+        ([PLAN + "b"], PLAN + "b", False),
+        # 登录了 Go（含两种都登录）、或还没上报：照旧用目录默认。
+        ([GO + "z"], GO + "a", True),
+        ([GO + "z", PLAN + "b"], GO + "a", True),
+        ([], GO + "a", True),
+        (None, GO + "a", True),
+    ],
+)
+def test_opencode_default_follows_signed_in_plan(reported, default, has_go) -> None:
+    relay = RelayServer(
+        name="o",
+        model_provider="opencode",
+        supported_models_mode="inherit",
+        supported_models=reported,
+    )
+    assert reported_default_model("opencode", reported, OPENCODE_CATALOG) == default
+    assert relay_default_model(relay, OPENCODE_CATALOG) == default
+    models = effective_models(relay, OPENCODE_CATALOG)
+    assert (GO + "a" in models) is has_go
+    # 管理员手工加的其他服务商模型不受影响。
+    assert "opencode/custom/d" in models
+
+
+def test_other_backends_ignore_reported_models() -> None:
+    assert reported_default_model("claude", ["x"], CATALOG) == "vllm/claude-sonnet-4-6"

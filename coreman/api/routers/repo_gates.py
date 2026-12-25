@@ -1,17 +1,18 @@
 """仓库放行登记（repo_gates）：这个仓库的合并、上线由谁点同意。
 
 仅 ai_committee / platform_admin 可用。名单里任何一位点同意都算数，顺序决定默认先问谁、
-没人答时提醒谁；没登记的仓库照旧由调度员决定问谁。
+没人答时提醒谁；没登记的仓库照旧由调度员决定问谁。还可以按先后登记发布步骤（哪个环境跑哪个
+workflow 文件）：登记了的，放行人点同意后平台自己合并、发布。
 """
 
 from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -30,10 +31,39 @@ router = APIRouter(
 _MANAGERS = require_roles("ai_committee", "platform_admin")
 
 
+_Inputs = dict[
+    Annotated[str, Field(pattern=r"^[\w-]{1,60}$")], Annotated[str, Field(max_length=200)]
+]
+
+
+class RepoReleaseIn(BaseModel):
+    """发到一个环境：在默认分支上触发这个 workflow 文件。输入的值里可以写 {tag}（要发的版本）和
+    {env}；填完是空的不传。`migrate_inputs`：这次带表结构改动、放行人点了同意时再加上的输入。
+    `verify`：只登记了一个环境的仓库，合并后先派 AI 在测试环境复测、通过了才上线（默认）；没有测试
+    环境的关掉。"""
+
+    model_config = ConfigDict(extra="forbid")
+    env: str = Field(pattern=r"^[\w.-]{1,40}$")
+    workflow: str = Field(pattern=r"^[\w.-]{1,100}\.ya?ml$")
+    inputs: _Inputs = Field(default_factory=dict, max_length=10)
+    migrate_inputs: _Inputs = Field(default_factory=dict, max_length=10)
+    verify: bool = True
+
+    def saved(self) -> dict[str, Any]:
+        """存进登记的样子：没填执行表结构改动用的输入、照默认复测的就不写。"""
+        skip = {
+            *(() if self.migrate_inputs else ("migrate_inputs",)),
+            *(("verify",) if self.verify else ()),
+        }
+        return self.model_dump(exclude=skip)
+
+
 class RepoGateIn(BaseModel):
     kind: Literal["external", "internal"]
     approvers: list[uuid.UUID] = Field(min_length=1)
     note: str = Field(default="", max_length=200)
+    # 按先后登记的发布步骤；不传就保持原来的（旧版命令行整条覆盖时不会清掉）。
+    releases: list[RepoReleaseIn] | None = Field(default=None, max_length=5)
 
     @field_validator("approvers")
     @classmethod
@@ -41,12 +71,21 @@ class RepoGateIn(BaseModel):
         """去重，保留第一次出现的顺序。"""
         return list(dict.fromkeys(value))
 
+    @field_validator("releases")
+    @classmethod
+    def _one_per_env(cls, value: list[RepoReleaseIn] | None) -> list[RepoReleaseIn] | None:
+        envs = [item.env for item in value or []]
+        if len(set(envs)) != len(envs):
+            raise ValueError("同一个环境只能登记一次")
+        return value
+
 
 def _snapshot(row: RepoGate) -> dict[str, Any]:
     return {
         "kind": row.kind,
         "approvers": [str(uid) for uid in row.approvers or []],
         "note": row.note,
+        "releases": row.releases or [],
     }
 
 
@@ -71,6 +110,7 @@ async def _out(session: AsyncSession, rows: list[RepoGate]) -> list[dict[str, An
                 for uid in row.approvers or []
             ],
             "note": row.note,
+            "releases": row.releases or [],
             "updated_by": str(row.updated_by) if row.updated_by else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         }
@@ -105,6 +145,8 @@ async def upsert_repo_gate(
     known = set(await session.scalars(select(User.id).where(User.id.in_(body.approvers))))
     if len(known) != len(body.approvers):
         raise ApiError(422, 422, "放行人里有不存在的用户")
+    if name == gate.DEFAULT and body.releases:
+        raise ApiError(422, 422, "默认那一条管的是没登记的仓库，不能登记发布步骤")
     row = await session.get(RepoGate, name)
     before = _snapshot(row) if row is not None else {}
     if row is None:
@@ -113,6 +155,8 @@ async def upsert_repo_gate(
     row.kind = body.kind
     row.approvers = body.approvers
     row.note = body.note
+    if body.releases is not None:
+        row.releases = [item.saved() for item in body.releases]
     row.updated_by = actor.id
     row.updated_at = datetime.now(UTC)
     await record_audit(

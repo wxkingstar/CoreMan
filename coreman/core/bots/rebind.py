@@ -32,6 +32,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core import session_states
 from coreman.core.api_tasks.service import CLIENT_SESSION_PREFIX, active_client_session_keys
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bots import workspace_transfer
@@ -150,10 +151,11 @@ async def confirm(
         or await chat_logs.running_on(session, bot.id, target.id)
     ):
         return {}
+    stored = await session_states.latest_on(session, bot.id, old, target, utcnow())
     try:
         async with asyncio.timeout(CONFIRM_SECONDS):
             both = await workspace_transfer.mirrored_on_both(
-                bot, old, target, bot.working_dir, directory, set(stamps), cipher
+                bot, old, target, bot.working_dir, directory, set(stamps), cipher, stored
             )
     except (AgentError, ApiError, TimeoutError, ValueError) as exc:
         log.info("rebind_confirm_failed", bot_id=str(bot.id), error=type(exc).__name__)
@@ -199,14 +201,15 @@ async def ready(
     assert old.runtime_node_id is not None and target.runtime_node_id is not None
     # 先问镜像、最后才记探测结论：记录那一行的锁要到调用方提交才放，不能带着它去连节点。
     confirmed = await confirm(session, bot, old, target, directory, cipher) if same else {}
-    try:
-        # 记下这两台节点是不是同一份目录：自动切换排候选时据此分层。
-        async with session.begin_nested():
-            await node_links.record(
-                session, old.runtime_node_id, target.runtime_node_id, same, utcnow()
-            )
-    except Exception:  # noqa: BLE001 记不上不影响这次切换
-        log.warning("runtime_node_link_not_recorded", exc_info=True)
+    if directory == await workspace_transfer.planned_path(session, bot, target):
+        try:
+            # 记下这两台节点是不是同一份目录：自动切换排候选时据此分层。自选的目录说明不了。
+            async with session.begin_nested():
+                await node_links.record(
+                    session, old.runtime_node_id, target.runtime_node_id, same, utcnow()
+                )
+        except Exception:  # noqa: BLE001 记不上不影响这次切换
+            log.warning("runtime_node_link_not_recorded", exc_info=True)
     if not same:
         return None
     return Ready(old.id, bot.working_dir, directory, confirmed)
@@ -305,6 +308,7 @@ async def catch_up(
                 and not await chat_logs.running_on(session, bot.id, source.id)
                 and not await chat_logs.running_on(session, bot.id, target.id)
             )
+            stored = await session_states.latest_on(session, bot.id, source, target, utcnow())
             # 读完就把连接还回去：下面连节点可能要几十秒。
             await session.commit()
             async with asyncio.timeout(CATCH_UP_SECONDS):
@@ -318,6 +322,7 @@ async def catch_up(
                             bot.working_dir,
                             {relay_session_id},
                             cipher,
+                            stored,
                         ):
                             return True
                     except AgentError:
@@ -332,6 +337,7 @@ async def catch_up(
                     bot.working_dir,
                     cipher,
                     only={relay_session_id},
+                    stored=stored,
                     budget=CATCH_UP_SECONDS,
                 )
             return relay_session_id in carried

@@ -28,9 +28,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # 更新方法见 scripts/update-shard-durations.py。
 SHARD_DURATIONS = Path(__file__).with_name("shard_durations.json")
 BUSINESS_TABLES = [
+    "usage_advice",
     "workspace_copies",
     "workspace_usage",
     "work_task_feishu_grants",
+    "work_task_signals",
     "repo_gates",
     "github_webhook_events",
     "knowledge_chats",
@@ -318,6 +320,12 @@ def model_catalog_seed() -> list[dict[str, object]]:
                 "sort_order": (len(listed) - index) * 10,
             }
         )
+    upgrade = scripts.get_revision("0217")
+    assert upgrade is not None
+    for old, (new, display_name) in upgrade.module.REPLACEMENTS.items():
+        previous = next(r for r in rows if r["model"] == old)
+        rows.append({**previous, "model": new, "display_name": display_name})
+        previous.update(retired=True, is_default=False)
     return rows
 
 

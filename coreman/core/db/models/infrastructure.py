@@ -90,6 +90,12 @@ class BusinessSystem(TimestampMixin, Base):
     proxy_calls_per_turn: Mapped[int] = mapped_column(Integer, server_default=text("3000"))
     # 批量执行时每项发出前等多久（毫秒），用来给业务系统限速。
     batch_interval_ms: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    # 平台代理：契约里声明 `approval: system` 的 write 操作由系统自己审批，平台不再发确认卡。
+    # 声明来自业务系统，信不信由管理员在这里决定。
+    own_approval: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # 平台代理、测试环境：任务里的写操作本来直接执行；登录、权限这类改了会影响所有人的测试系统
+    # 打开它，仍然先发确认卡。
+    test_write_confirm: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     __mapper_args__ = {"version_id_col": version}
 
@@ -327,6 +333,10 @@ class ApiClient(TimestampMixin, Base):
     bot_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(Uuid()), server_default=text("'{}'"))
     # `tasks` 接口组里允许静默执行（不发确认卡）的写操作，`<业务系统标识>.<operationId>`。
     silent_writes: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'"))
+    # `work_tasks` 接口组能以谁的名义建任务（创建人）；空表示一个都不能。
+    task_creator_ids: Mapped[list[uuid.UUID]] = mapped_column(
+        ARRAY(Uuid()), server_default=text("'{}'")
+    )
     enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(Integer, server_default=text("1"))

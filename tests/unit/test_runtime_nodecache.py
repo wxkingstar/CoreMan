@@ -1,4 +1,4 @@
-"""节点级清理：Go 构建缓存的容量上限、过期的原生会话记录。"""
+"""节点级清理：Go 构建缓存的容量上限、过期的原生会话记录、换机留下的暂存目录。"""
 
 import json
 import os
@@ -103,9 +103,28 @@ def test_only_one_instance_per_node_runs_a_round(tmp_path, monkeypatch):
         "go_cache_bytes": 0,
         "claude_records": 0,
         "codex_records": 0,
+        "transfer_stages": 0,
     }
     assert nodecache.run(*args, now=NOW + 60) is None
     assert nodecache.run(*args, now=NOW + nodecache.INTERVAL + 1) is not None
+
+
+def test_stages_of_interrupted_transfers_are_removed_without_another_transfer(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(nodecache.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setenv("GOCACHE", str(tmp_path / "go-build"))
+    root = tmp_path / "workspace"
+    stale, running, employee = (
+        root / name for name in (".coreman-transfer-old", ".coreman-transfer-new", "demo-bot")
+    )
+    for path, hours in ((stale, 7), (running, 1), (employee, 48)):
+        path.mkdir(parents=True)
+        (path / "pack").write_text("x")
+        os.utime(path, (NOW - hours * HOUR, NOW - hours * HOUR))
+    counts = nodecache.run(tmp_path, root, tmp_path / "projects", tmp_path / "sessions", now=NOW)
+    assert counts["transfer_stages"] == 1
+    assert not stale.exists() and running.exists() and employee.exists()
 
 
 @pytest.mark.parametrize("raw,expected", [("0", 0), ("1.5", int(1.5 * 1024**3)), ("x", None)])

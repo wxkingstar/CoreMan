@@ -24,6 +24,8 @@ LIST_MAX = 5
 class Cascaded:
     closed: list[str] = field(default_factory=list)
     stopped: list[str] = field(default_factory=list)  # 关之前还在执行的
+    # 点过同意、平台还没做完的合并和发布：做到哪了、什么停不下来。
+    dropped: list[str] = field(default_factory=list)
 
     def line(self, verb: str) -> str:
         """记在上级任务上、也回给关它的人的一句话；没取消任何子任务时为空。"""
@@ -32,6 +34,7 @@ class Cascaded:
         text = f"{verb}，下面 {len(self.closed)} 件没结束的子任务一并取消：{_codes(self.closed)}"
         if self.stopped:
             text += f"；其中 {_codes(self.stopped)} 正在执行，已叫停"
+        text += "".join(f"；{line}" for line in self.dropped)
         return text
 
 
@@ -59,19 +62,31 @@ async def close_descendants(
     actor_type: str,
     actor_id: str | None,
     base_url: str = "",
+    because: str = "",
 ) -> Cascaded:
-    """`row` 刚完成或取消：取消它下面还开着的任务，停掉在跑的那一轮，收掉问人的卡片。"""
+    """`row` 刚完成或取消：取消它下面还开着的任务，停掉在跑的那一轮，收掉问人的卡片。
+    `because`：这件本身没结束、只停掉下面的（整件事转交给人时选了停掉），写明原因。"""
     result = Cascaded()
-    if row.status not in CLOSED:
+    if row.status not in CLOSED and not because:
         return result
     from coreman.core.bus import tasks as bus
     from coreman.core.chat import background_runs
     from coreman.core.chat.dispatch import work_session_key
-    from coreman.core.work_tasks import cards
+    from coreman.core.work_tasks import cards, progress, ship
 
     verb = "完成" if row.status == "done" else "取消"
+    head = because or f"上级任务 {row.code} 已{verb}"
     at = now()
     for child in await open_descendants(session, row):
+        halfway, short, was = "", "", child.waiting_on or {}
+        if progress.shipping(child):
+            # 平台可能刚做完一步（合并了、发布触发了）：锁住重读，按最新的说。
+            await session.refresh(child, with_for_update=True)
+            if child.status not in WORK_TASK_OPEN:
+                continue
+            was = child.waiting_on or {}
+            if progress.shipping(child):
+                halfway, short = ship.dropped(child), ship.dropped(child, brief=True)
         live: list[int] = []
         if child.assignee_bot_id is not None:
             live = list(
@@ -84,7 +99,7 @@ async def close_descendants(
                 )
             )
             for turn_id in live:
-                await bus.request_cancel(session, turn_id, f"上级任务 {row.code} 已{verb}")
+                await bus.request_cancel(session, turn_id, head)
             await background_runs.close_for_session(
                 session, child.assignee_bot_id, work_session_key(child.code), "user"
             )
@@ -92,7 +107,7 @@ async def close_descendants(
             result.stopped.append(child.code)
         before_ask = child.ask
         child.status, child.ask, child.waiting_on, child.closed_at = "cancelled", None, None, at
-        text = f"上级任务 {row.code} 已{verb}，这件随之取消；还要做的话可以重开"
+        text = f"{head}，这件随之取消；" + (short or "还要做的话可以重开")
         add_event(
             session,
             child,
@@ -100,8 +115,16 @@ async def close_descendants(
             actor_type=actor_type,
             actor_id=actor_id,
             human_text=clip(text, 200),
-            detail={"reason": text, "cascade_from": row.code},
+            detail={
+                "reason": text,
+                "cascade_from": row.code,
+                **({"platform": halfway} if halfway else {}),
+            },
         )
+        if halfway:
+            result.dropped.append(f"{child.code} {short}")
+            told = f"{head}，你同意的这件随之取消；{halfway}"
+            await ship.tell_dropped(session, child, was, told, actor_id, base_url)
         if before_ask and before_ask.get("id") and base_url:
             # 发出去的「等你处理」卡收掉；不再逐件通知取消（关上级的人已经知道）。
             await cards.close_ask(session, child, before_ask["id"], text, base_url)
@@ -113,9 +136,12 @@ async def close_descendants(
             kind="cascade",
             actor_type=actor_type,
             actor_id=actor_id,
-            human_text=clip(result.line(f"{row.code} 已{verb}"), 200),
+            human_text=clip(result.line(because or f"{row.code} 已{verb}"), 200),
             detail={"closed": result.closed, "stopped": result.stopped},
         )
+    for line in result.dropped:
+        # 上面那一行放不下：平台手上做到一半的一件一条。
+        add_event(session, row, kind="cascade", actor_type="system", actor_id=None, human_text=line)
     return result
 
 

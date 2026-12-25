@@ -13,6 +13,7 @@ import pytest
 
 from runtime_daemon import agent as agent_module
 from runtime_daemon import daemon as module
+from runtime_daemon import scratch
 from runtime_daemon.daemon import Daemon
 
 
@@ -92,7 +93,7 @@ async def test_standard_turn_reaches_the_resident_driver_unchanged(node):
     received: list[dict] = []
     server = await fake_driver(node.socket_path("claude"), received)
     body = {
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "messages": [{"role": "user", "content": "hi"}],
         "stream": True,
         "working_dir": "bot-1",
@@ -106,11 +107,17 @@ async def test_standard_turn_reaches_the_resident_driver_unchanged(node):
     assert frames[-1]["done"] is True and not frames[-1].get("error")
     assert received[0] == {"request_line": "POST /v1/chat/completions HTTP/1.1"}
     forwarded = received[1]
-    # 与接入助理之前一样：工作目录换成绝对路径、记忆目录写进 settings，其余字段原样。
+    # 工作目录换成绝对路径、记忆目录写进 settings、环境变量加上临时区那几个，其余字段原样。
     assert forwarded["working_dir"] == str(Path(node.config["workspace_root"]) / "bot-1")
     assert set(forwarded) == {*body, "settings"}
-    assert {k: forwarded[k] for k in body if k != "working_dir"} == {
-        k: v for k, v in body.items() if k != "working_dir"
+    changed = ("working_dir", "env_vars")
+    assert {k: forwarded[k] for k in body if k not in changed} == {
+        k: v for k, v in body.items() if k not in changed
+    }
+    workspace = Path(node.config["workspace_root"]) / "bot-1"
+    assert forwarded["env_vars"] == {
+        **body["env_vars"],
+        **scratch.turn_env(node.data_dir, workspace.resolve(), "bot-1", "claude"),
     }
     assert "autoMemoryDirectory" in json.loads(forwarded["settings"])
     # 回给平台的帧：状态、席位帧、原样转发的流，没有别的。
@@ -618,6 +625,22 @@ async def test_a_failing_assistant_stop_still_terminates_drivers(node, monkeypat
     node.drivers["claude"] = FakeDriver(events)  # type: ignore[assignment]
     await asyncio.wait_for(node.stop_work(), 2)
     assert events == ["terminate"]
+
+
+async def test_shutdown_hands_running_operations_back_but_not_conversations(node, monkeypatch):
+    """节点操作（换机的打包等）关停时告诉平台不做了，平台不用等到超时；这一问又领到的也交还。"""
+    sent: list[dict] = []
+
+    async def api(path, body, **_kw):
+        sent.append(body)
+        return {"commands": [{"id": "late"}] if len(sent) == 1 else []}
+
+    monkeypatch.setattr(node, "api", api)
+    for identity in ("operation", "chat"):
+        node.tasks[identity] = asyncio.ensure_future(asyncio.sleep(60))
+    node.operations = {"operation", "finished"}
+    await asyncio.wait_for(node.stop_work(), 2)
+    assert [body["abandoned"] for body in sent] == [["operation"], ["late"]]
 
 
 # ---- 在跑的轮次登记工作目录：删目录前靠它判断「还在用」 ----------------------------------

@@ -158,12 +158,13 @@ async def run_pass(
     """一遍同步：源出清单 → 目标比对 → 只传有变化的 → 目标就地落位。
 
     `final=False` 是预同步：员工还在改文件，打包途中变了的跳过不算失败。`final=True` 是隔离之后
-    那一遍：任何文件对不上都失败，做完目标写标记、整理指令文件、修好 worktree 的路径。
+    那一遍：打包途中变了的文件重取一份（两端都报 workspace_resume 时），仍对不上就失败，做完目标
+    写标记、整理指令文件、修好 worktree 的路径。
     `planned(字节数, 项数)` 在算出要传多少之后、开始传之前调用。
 
     会话状态镜像只随最后一遍走（那时手上的轮次都结束了，没有谁还会改它），而且要两端都报
     `workspace_state`：这一遍的每一步都带 `state_mirror`，源节点照整包复制的规矩挑会话镜像。
-    带着镜像打包时节点报「源文件在复制时发生变化」，抛 `transfer.MirrorChanged`。
+    带着镜像打包时镜像变了（见 `transfer.mirror_changed`），抛 `transfer.MirrorChanged`。
 
     `until`（clock() 的时刻）是这一遍的时限：每条命令都带上剩下的整秒数 deadline（至少 1，
     至多 MAX_DEADLINE），节点到点就停下，平台按它定这条命令等多久（见 agent_client.call_agent）。
@@ -251,7 +252,7 @@ async def run_pass(
     pack_timings: dict[str, float] = {}
     moving = clock()
     try:
-        await transfer.transfer_pack(
+        need = await transfer.transfer_pack(
             source,
             target,
             cipher,
@@ -262,11 +263,12 @@ async def run_pass(
             route=route,
             extra=remaining,
             raw_pack=raw_pack,
+            resume=transfer.resumable(source_ping, target_ping),
             timings=pack_timings,
             progress=progress,
         )
     except AgentError as exc:
-        if state and exc.detail == transfer.SOURCE_CHANGED:
+        if state and transfer.mirror_changed(exc):
             raise transfer.MirrorChanged from exc
         raise
     moved = clock() - moving
@@ -311,6 +313,22 @@ async def run_pass(
         unpack_s=pack_timings.get("unpack_s", 0.0),
         apply_s=apply_s,
     )
+
+
+async def steady_pass(bot: Bot, *args: Any, **kwargs: Any) -> Pass:
+    """`run_pass`，节点中途断了、或有文件当时正在变时从头再做（最多 `transfer.PASS_ATTEMPTS` 次）。
+    已经落位的不用再传；沿用同一个迁移标识，目标比对时会把上一次的暂存清掉。"""
+    attempt = 1
+    while True:
+        try:
+            return await run_pass(bot, *args, **kwargs)
+        except AgentError as exc:
+            if attempt >= transfer.PASS_ATTEMPTS or not transfer.worth_again(exc):
+                raise
+            attempt += 1
+            log.warning(
+                "workspace_delta_retry", bot_id=str(bot.id), code=exc.code, detail=exc.detail
+            )
 
 
 async def discard_stage(
@@ -385,7 +403,7 @@ async def presync(
         started.append(True)
 
         async def one(carry: Sequence[str], limit: float) -> Pass:
-            return await run_pass(
+            return await steady_pass(
                 bot,
                 source,
                 target,
@@ -488,7 +506,7 @@ async def presync(
             409, 409, "切换已取消，原绑定已保留" if stopped else "迁移状态已变化，请刷新后重试"
         )
     # 提交时放掉了目标目录的占用检查锁：重新占上，和没做预同步时进入隔离的状态一样。
-    await reserve_workspace(session, target.id, directory, bot_id=bot.id)
+    await reserve_workspace(session, target.id, directory, bot_id=bot.id, moving=True)
     if result is not None:
         log.info(
             "workspace_presynced",
@@ -631,7 +649,7 @@ async def sync_fenced(
                     try:
                         # 带着依赖目录的那一遍只用到上面那个时间窗的终点（节点也按它停下）。
                         async with asyncio.timeout_at(carry_end if using else None) as part:
-                            result = await run_pass(
+                            result = await steady_pass(
                                 bot,
                                 source,
                                 target,

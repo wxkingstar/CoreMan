@@ -1,19 +1,25 @@
 import json
 
+import structlog
+from structlog.testing import capture_logs
+
 from coreman.core.relay.sse import (
     ActualModelEvent,
     AskUserQuestionEvent,
     FinishEvent,
+    McpStatusEvent,
     PlanUpdate,
     RateLimitEvent,
     RelayErrorEvent,
     RuntimeObservationEvent,
     SseParser,
+    SteeredEvent,
     TextDelta,
     ThinkingDelta,
     ToolUseStart,
     UsageEvent,
 )
+from coreman.runtime.worker.mcp_status import log_mcp_status
 
 
 def test_observed_model_is_separate_from_compatibility_model():
@@ -241,3 +247,44 @@ def test_node_says_whether_the_turn_will_be_mirrored() -> None:
     assert parser.feed_line('data: {"x_runtime":{"seat_id":"default"},"choices":[]}') == [
         RuntimeObservationEvent("default")
     ]
+
+
+def test_mcp_connection_results_are_read_and_malformed_entries_dropped():
+    parser = SseParser("claude")
+    servers = [
+        {"name": "coreman_feishu_personal", "status": "failed"},
+        {"name": "coreman_systems", "status": "connected"},
+        {"name": "bad name", "status": "failed"},
+        {"name": "coreman_feishu_docs"},
+        "x",
+    ]
+    frame = {"x_runtime": {"mcp_servers": servers}, "choices": []}
+    (event,) = parser.feed_line("data: " + json.dumps(frame))
+    assert event == McpStatusEvent(
+        (("coreman_feishu_personal", "failed"), ("coreman_systems", "connected"))
+    )
+    assert event.failed == {"coreman_feishu_personal": "failed"}
+    assert not any(parser.counts.values())
+    for junk in ("x", [], {"name": "a"}):
+        line = "data: " + json.dumps({"x_runtime": {"mcp_servers": junk}, "choices": []})
+        assert parser.feed_line(line) == []
+
+
+def test_only_unconnected_mcp_servers_are_logged_as_warnings():
+    with capture_logs() as logs:
+        log_mcp_status(structlog.get_logger(), McpStatusEvent((("a", "connected"),)))
+        log_mcp_status(
+            structlog.get_logger(), McpStatusEvent((("a", "connected"), ("b", "pending")))
+        )
+    assert [(entry["event"], entry["log_level"]) for entry in logs] == [
+        ("mcp_connected", "info"),
+        ("mcp_not_connected", "warning"),
+    ]
+    assert logs[1]["failed"] == {"b": "pending"}
+
+
+def test_steered_message_is_reported_when_the_model_read_it() -> None:
+    parser = SseParser("codex")
+    line = 'data: {"x_runtime":{"steered":"42"},"choices":[]}'
+    assert parser.feed_line(line) == [SteeredEvent("42")]
+    assert parser.feed_line('data: {"x_runtime":{"steered":42},"choices":[]}') == []

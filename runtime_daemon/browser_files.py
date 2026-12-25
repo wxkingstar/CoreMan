@@ -14,7 +14,24 @@ from .workspace import NOFOLLOW_DIR, forbidden, hash_fd, open_dirs_at, open_regu
 
 LIMIT = 200 << 20
 BLOCK = 1 << 20
-EXTENSIONS = {".csv", ".xlsx", ".pdf", ".txt", ".png", ".jpeg", ".jpg"}
+# 送出工作区时，除 workspace.secret_name 之外再拦下的名字：密钥、证书容器、密码库和没下载完的文件。
+# 和 Looply Browser 送出文件的规则一致。取进工作区只看 forbidden。
+SEND_DENIED = tuple(
+    ".p8 .pk8 .ppk .jks .keystore .kdbx .keychain .keychain-db .ovpn .env"
+    " .crdownload .part .partial .download .opdownload .tmp".split()
+)
+SSH_KEYS = {"id_dsa", "id_ecdsa", "id_ecdsa_sk", "id_ed25519_sk"}
+
+
+def _sendable(name):
+    name = name.lower()
+    return not name.endswith(SEND_DENIED) and name not in SSH_KEYS
+
+
+def _private_key(fd):
+    head = os.pread(fd, 256, 0).removeprefix(b"\xef\xbb\xbf").lstrip()
+    line = head.split(b"\n", 1)[0]
+    return line.startswith(b"-----BEGIN ") and b"PRIVATE KEY" in line
 
 
 def _version(info):
@@ -54,10 +71,11 @@ class Files:
             or not name.isprintable()
             or forbidden(name)
             or any(not p or p.startswith(".") for p in parts)
-            or Path(name).suffix.lower() not in EXTENSIONS
         ):
             raise ValueError("invalid_path")
         action = data["action"]
+        if action in {"inspect", "read"} and not _sendable(parts[-1]):
+            raise ValueError("invalid_path")
         with ExitStack() as stack:
             top = os.open(root, NOFOLLOW_DIR)
             stack.callback(os.close, top)
@@ -74,6 +92,7 @@ class Files:
                     or info.st_size > LIMIT
                     or info.st_dev != os.fstat(top).st_dev
                     or info.st_mode & 0o111
+                    or _private_key(fd)
                 ):
                     raise ValueError("file_denied")
                 version = _version(info)

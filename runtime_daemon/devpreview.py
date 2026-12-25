@@ -4,7 +4,7 @@
 - 下载并核对固定版本的 frpc，常驻运行，断了重启；隧道经 wss 连到网关后面的 frps；
 - 每 30 分钟回收：worktree 没了就删容器和卷，闲置超时就停容器，每天清一次旧镜像和构建缓存。
 
-AI 员工在 worktree 根目录用 `coreman-dev up|down|status|logs|list`（守护进程写进 cli-bin）。
+AI 员工在 worktree 根目录用 `coreman-dev up|down|status|logs|list|guide`（守护进程写进 cli-bin）。
 状态都在 `<数据目录>/dev-preview/` 下：state.json（预览 → 端口）、
 proxies/*.toml（每个预览一段 frpc 配置）。
 """
@@ -48,6 +48,34 @@ RECLAIM_SECONDS = 1800
 RESTART_POLICY = "on-failure:5"
 PRUNE_SECONDS = 24 * 3600
 NAME = re.compile(r"[^a-z0-9]+")
+# `dev/` 目录的搭建约定：`guide` 打印，`up` 找不到 compose 文件时也带上。平台给还没有 `guide`
+# 的旧节点用同一份（coreman/core/prompting/defaults.py 的 DEV_SETUP_GUIDE），改动要两边一起改。
+SETUP_GUIDE = """\
+`dev/compose.yaml` holds only this repository's services plus one entry service listening on
+`127.0.0.1:${DEV_PORT}` that routes paths the way the test environment does. Every service
+reads settings from `env_file: ${DEV_ENV_FILE}` and has a healthcheck. Run services from the
+mounted source so changes go live without rebuilding images:
+- Bind-mount the source (`.`: compose runs with the repository root as its project
+  directory, so every relative path in `dev/compose.yaml`, build contexts included, is
+  relative to the repository root, not to `dev/`) into the containers. Start the backend in
+  its reload mode (for example `uvicorn --reload`, `air` for Go, `nodemon`). Keep
+  dependencies inside the image or a named volume (for example `node_modules`) so the mount
+  does not hide them.
+- Serve the frontend as a production build, never from a dev server such as `vite dev`:
+  users open the URL from far away and over slow links, and a dev server sends every source
+  module as a separate request (often hundreds), which leaves the page blank for minutes.
+  Run the build in watch mode (for example `vite build --watch`, with the same build settings
+  as the test environment) and serve its output directory from a static server or the entry,
+  so each saved change is rebuilt within seconds; the user refreshes the page to see it.
+  Empty the output directory before each rebuild (Vite `build.emptyOutDir`) so old bundles do
+  not pile up.
+- File change events may not reach containers on this node, so turn on polling in every
+  watcher (for example `WATCHFILES_FORCE_POLLING=true`; for the frontend build, the watcher's
+  polling option of the bundler version in the repository), set only from `dev/` or
+  development-only settings.
+- A small dev Dockerfile under `dev/` is fine when the repository's Dockerfiles only build
+  production images.
+"""
 
 
 class PreviewError(RuntimeError):
@@ -358,10 +386,7 @@ def current_tree() -> Path:
 def cmd_up(settings: Settings, path: str) -> int:
     tree = current_tree()
     if not (tree / COMPOSE_FILE).is_file():
-        raise PreviewError(
-            f"仓库里没有 {COMPOSE_FILE}：按开发环境约定生成（只含本仓库的服务和一个入口，"
-            "入口监听 127.0.0.1:${DEV_PORT}，环境变量从 ${DEV_ENV_FILE} 读）"
-        )
+        raise PreviewError(f"仓库里没有 {COMPOSE_FILE}，按下面的约定生成后再 up：\n\n{SETUP_GUIDE}")
     if not settings.env_file.is_file():
         raise PreviewError(f"节点缺少开发环境变量文件 {settings.env_file}，请联系管理员")
     key = str(tree)
@@ -497,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
     logs.add_argument("service", nargs="?")
     logs.add_argument("--tail", type=int, default=200)
     sub.add_parser("list", help="本节点所有开发环境")
+    sub.add_parser("guide", help="dev/ 目录的搭建约定")
     args = parser.parse_args(argv)
     config_path = Path(args.config)
     try:
@@ -516,6 +542,9 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(settings)
         if args.command == "logs":
             return cmd_logs(settings, args.service, args.tail)
+        if args.command == "guide":
+            print(SETUP_GUIDE, end="")
+            return 0
         return cmd_list(settings)
     except PreviewError as exc:
         print(f"失败：{exc}", file=sys.stderr)
