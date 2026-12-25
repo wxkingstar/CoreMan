@@ -22,9 +22,21 @@ def test_known_fields_are_forwarded(daemon):
     assert daemon.validate_command(steer({**BODY, "env_vars": {"A": "b"}})) == BODY
 
 
+def test_attachments_are_forwarded(daemon):
+    body = {k: v for k, v in BODY.items() if k != "text"}
+    body["content"] = [
+        {"type": "text", "text": "照图上的改"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}},
+    ]
+    assert daemon.validate_command(steer(body)) == body
+
+
 @pytest.mark.parametrize(
     "change",
     [
+        {"content": []},
+        {"content": "x"},
+        {"content": [{"type": "tool_result"}]},
         {"session_id": "../x"},
         {"session_id": None},
         {"steer_id": ""},
@@ -39,12 +51,14 @@ def test_malformed_bodies_are_refused(daemon, change):
         daemon.validate_command(steer({**BODY, **change}))
 
 
-def test_other_backends_and_assistant_nodes_refuse_it(daemon):
-    with pytest.raises(ValueError, match="请求路径不支持"):
-        daemon.validate_command(steer(BODY, provider="claude"))
+async def test_an_assistant_turn_gets_it_in_its_own_sandbox(daemon, monkeypatch):
+    drivers = FakeDrivers(monkeypatch)
     daemon.assistant_only = True
-    with pytest.raises(Exception, match="assistant_only"):
-        daemon.validate_command(steer(BODY))
+    daemon.assistant.sockets["codex", "s-1"] = "/run/a1/d.sock"
+    sent = await run(daemon, steer(BODY))
+    assert sent[0]["status_code"] == 200
+    assert drivers.requests == [("d.sock", "POST", "/steer", BODY)]
+    assert (await run(daemon, steer(BODY, provider="claude")))[0]["status_code"] == 404
 
 
 async def test_it_goes_to_the_driver_running_the_turn(daemon, monkeypatch):

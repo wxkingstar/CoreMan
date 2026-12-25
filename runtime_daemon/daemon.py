@@ -110,6 +110,8 @@ DRIVER_CAPABILITIES = {
         "system_mcp_v1",
         "session_fork_v1",
         "tool_trace_v1",
+        "turn_steer_v1",
+        "turn_steer_media_v1",
     ),
     "codex": (
         "feishu_personal_tools_v1",
@@ -122,6 +124,7 @@ DRIVER_CAPABILITIES = {
         "system_mcp_v1",
         "session_fork_v1",
         "turn_steer_v1",
+        "turn_steer_media_v1",
     ),
     "opencode": (
         "feishu_personal_tools_v1",
@@ -133,6 +136,8 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "turn_steer_v1",
+        "turn_steer_media_v1",
     ),
     "antigravity": (
         "feishu_personal_tools_v1",
@@ -144,6 +149,8 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "turn_steer_v1",
+        "turn_steer_media_v1",
     ),
 }
 CONTROL_LEASE_SECONDS = 40.0
@@ -180,7 +187,7 @@ RETRYABLE_ENROLL_STATUSES = {408, 429}
 # 助理专用实例（config.json 里 assistant_only 为 true）只接这些节点命令：平台对助理所在节点会发的
 # 探活、状态、额度、席位，开通与换运行时用到的目录检查与初始化，以及停用或换走之后删除助理的工作
 # 目录。其余命令（读写或执行工作目录里的内容、导出内容、遍历所有工作目录）一律以固定代码拒绝。
-# 经驱动的读请求只留探活与模型列表。
+# 经驱动的其它请求只留探活、模型列表与中途插话。
 ASSISTANT_ONLY_OPERATIONS = frozenset(
     {
         "ping",
@@ -197,7 +204,7 @@ ASSISTANT_ONLY_OPERATIONS = frozenset(
         SEAT_QUOTA_PROBE,
     }
 )
-ASSISTANT_ONLY_READS = frozenset({("GET", "/health"), ("GET", "/v1/models")})
+ASSISTANT_ONLY_PATHS = frozenset({("GET", "/health"), ("GET", "/v1/models"), steer.PATH})
 
 # 出站代理变量：大小写两套都写，curl 等程序只认小写的那两个。HTTPS 在前，读取时优先它。
 PROXY_ENV_KEYS: tuple[str, ...] = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
@@ -649,8 +656,8 @@ def assistant_only_refusal(
 ) -> str | None:
     """助理专用实例对一条请求的裁决：不接就返回固定代码。
 
-    聊天请求必须带 `sandbox: true`（只在沙箱里跑）；节点命令只接名单上的；经驱动的读请求只留
-    探活与模型列表。给了工作目录根时，工作目录落在保留目录（健康探测目录、回收站）里的一律拒绝：
+    聊天请求必须带 `sandbox: true`（只在沙箱里跑）；节点命令只接名单上的；经驱动的其它请求只留
+    探活、模型列表与中途插话。给了工作目录根时，工作目录落在保留目录（健康探测目录、回收站）里的一律拒绝：
     沙箱里的助理能写自己的工作目录，探测在沙箱外跑。
     """
     if path == "/v1/chat/completions":
@@ -658,7 +665,7 @@ def assistant_only_refusal(
     elif path == "/":
         refused = None if data.get("type") in ASSISTANT_ONLY_OPERATIONS else "assistant_only"
     else:
-        return None if (method, path) in ASSISTANT_ONLY_READS else "assistant_only"
+        return None if (method, path) in ASSISTANT_ONLY_PATHS else "assistant_only"
     if refused is None and root is not None and reserved(root, data.get("working_dir")):
         return "reserved_directory"
     return refused
@@ -1093,6 +1100,12 @@ class RuntimeAgent(Agent):
             self.last_model_check = time.time()
             return status
         return None
+
+    def codex_limits(self, env: dict[str, str] | None = None) -> dict:
+        """带上读额度时登录的账号：平台按它记账，不靠可能已经过期的心跳。"""
+        account = login_account("codex", {}, env)
+        limits = super().codex_limits(env)
+        return {**limits, "account": account} if account else limits
 
     def probe_rate_limits(self, *, standby: bool = True) -> None:
         with self.daemon.driver_lock:
@@ -1876,7 +1889,7 @@ class Daemon:
         )
         # 后台阶段会话只有 claude 驱动有。
         live_path = (method, path) in live.PATHS and provider == "claude"
-        steer_path = (method, path) == steer.PATH and provider in steer.PROVIDERS
+        steer_path = (method, path) == steer.PATH
         if not (session_events or live_path or steer_path) and (method, path) not in {
             ("GET", "/health"),
             ("GET", "/v1/models"),
@@ -2223,7 +2236,7 @@ class Daemon:
 
     async def execute_steer(self, provider: str, data: dict, frames: FrameBatcher) -> None:
         """给会话正在跑的那一轮补一句话。那一轮可能还在换代前的旧驱动上，按它登记的代次转发；
-        本机没有这个会话在跑的一轮就回 404，平台把这句话留给下一轮。"""
+        个人助理的一轮在自己的沙箱里。本机没有这个会话在跑的一轮就回 404，这句话留给下一轮。"""
         gen = next(
             (
                 info["driver_gen"]
@@ -2234,12 +2247,17 @@ class Daemon:
             ),
             None,
         )
-        if gen is None:
+        socket = (
+            self.assistant.sockets.get((provider, data["session_id"]))
+            if gen is None
+            else str(self.socket_path(provider, gen))
+        )
+        if socket is None:
             await frames.add(status_code=404, content_type="application/json")
             await frames.finish()
             return
         async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(self.socket_path(provider, gen))),
+            transport=httpx.AsyncHTTPTransport(uds=socket),
             base_url="http://runtime",
             timeout=steer.TIMEOUT,
         ) as local:

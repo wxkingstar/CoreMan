@@ -1,4 +1,4 @@
-"""Add non-resendable, private Looply file decisions."""
+"""Add non-resendable, private browser file decisions."""
 
 from alembic import op
 

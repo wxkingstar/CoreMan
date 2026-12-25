@@ -6,7 +6,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import RuntimeAccount, RuntimeAccountReading
+from coreman.core.db.models import RuntimeAccount, RuntimeAccountReading, RuntimeNode
 from coreman.core.relay import accounts
 from coreman.core.relay.quota import Quota, QuotaWindow, save_quota
 from tests.fakes.runtime_node import add_node, add_node_relay
@@ -150,6 +150,54 @@ async def test_first_report_after_upgrade_continues_from_the_instance_numbers(db
     # 实例上原有的 5 小时数值作为历史留在账号行里，不是从空白开始。
     assert row.observation["windows"]["five_hour"]["used_percentage"] == 30
     assert row.observation["windows"]["five_hour"]["status"] == "not_provided"
+
+
+async def test_report_from_a_node_whose_heartbeat_stopped_is_ignored(db_session):
+    """心跳停了、守护进程还在定时上报：清单里还是旧账号，读数可能已经是别的账号的。"""
+    stale = await relay_on(db_session, "a", caps("ops@example.com"))
+    live = await relay_on(db_session, "b", caps("ops@example.com"))
+    node = await db_session.get(RuntimeNode, stale.runtime_node_id)
+    node.heartbeat_at = datetime.now(UTC) - timedelta(days=2)
+    await db_session.flush()
+    await save_quota(db_session, live.id, Quota(seven_day=QuotaWindow(used_percentage=3)))
+    wrote = await save_quota(
+        db_session, stale.id, Quota(seat_id="default", seven_day=QuotaWindow(used_percentage=90))
+    )
+    assert wrote is False
+    for relay in (stale, live):
+        await db_session.refresh(relay)
+        assert relay.rate_limit_7d_used_pct == 3
+    row = await account(db_session, "ops@example.com")
+    assert row is not None and row.seven_day_used_pct == 3
+    # 心跳恢复后照常记。
+    node.heartbeat_at = datetime.now(UTC)
+    await db_session.flush()
+    assert await save_quota(db_session, stale.id, Quota(seven_day=QuotaWindow(used_percentage=4)))
+    await db_session.refresh(live)
+    assert live.rate_limit_7d_used_pct == 4
+
+
+async def test_reported_account_wins_over_the_heartbeat(db_session):
+    """节点刚换了登录、心跳还没跟上：读数记到上报的账号，不动心跳里那个账号。"""
+    switched = await relay_on(db_session, "a", caps("old@example.com"))
+    new = await relay_on(db_session, "b", caps("new@example.com"))
+    await save_quota(db_session, switched.id, Quota(seven_day=QuotaWindow(used_percentage=3)))
+    node = await db_session.get(RuntimeNode, switched.runtime_node_id)
+    node.heartbeat_at = datetime.now(UTC) - timedelta(days=2)
+    await db_session.flush()
+    assert await save_quota(
+        db_session,
+        switched.id,
+        Quota(account="New@Example.com", seven_day=QuotaWindow(used_percentage=90)),
+    )
+    await db_session.refresh(switched)
+    await db_session.refresh(new)
+    assert switched.rate_limit_7d_used_pct == 3
+    assert new.rate_limit_7d_used_pct == 90
+    old_row = await account(db_session, "old@example.com")
+    new_row = await account(db_session, "new@example.com")
+    assert old_row is not None and old_row.seven_day_used_pct == 3
+    assert new_row is not None and new_row.seven_day_used_pct == 90
 
 
 async def test_failed_read_stays_on_the_reporting_instance(db_session):

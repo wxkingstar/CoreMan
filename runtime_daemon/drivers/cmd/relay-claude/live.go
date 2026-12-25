@@ -103,7 +103,7 @@ func dropLive(s *liveSession) {
 // chat request.
 type liveStart struct {
 	owner    string
-	deadline int64
+	deadline int64 // 0: no background phase
 	private  bool
 }
 
@@ -399,11 +399,14 @@ func (s *liveSession) route(line string) {
 	}
 	s.mu.Unlock()
 
-	if chat != nil && typ == "result" && !chat.gotContent && !chat.finished {
+	var d resultDecision
+	if typ == "result" {
+		d = s.p.takeResult()
+	}
+	if chat != nil && d.unjoined && !chat.gotContent && !chat.finished {
 		// The turn that was running when the chat joined ended without
 		// taking the message in; the message gets its own turn next, so the
 		// chat stays open. This result closes that turn on attach.
-		s.p.takeResult()
 		t := newSSETranslator(openai.GenerateChatID(), time.Now().Unix(), s.model, s.id, identityMeter{}, "")
 		t.private = s.private
 		w := &frameWriter{send: s.sendAttachContent, dropDone: true}
@@ -418,18 +421,19 @@ func (s *liveSession) route(line string) {
 	}
 	if chat != nil {
 		if typ == "result" {
-			if s.p.takeResult() && !chat.finished {
+			if d.open && !d.more && !chat.finished {
 				tasks, _ := s.p.tasks.snapshot()
 				chat.send(runtimeFrame("background", map[string]any{"tasks": tasksOrEmpty(tasks), "deadline": s.deadline}))
 			}
 		}
+		chat.t.more = d.more
 		if chat.t.feed(chat.w, chat.w, line, chat.includeUsage) == outcomeAskUserDone {
 			// The translator already ended the chat stream; stop the turn
 			// (interrupt stops the background tasks too).
 			chat.finished = true
 			s.stopTurn("stopped")
 		}
-		if typ != "result" {
+		if typ != "result" || d.more {
 			return
 		}
 		chat.t.flushAggLog()
@@ -456,9 +460,6 @@ func (s *liveSession) route(line string) {
 	}
 	t, w := s.attachT, s.attachW
 	s.mu.Unlock()
-	if typ == "result" {
-		s.p.takeResult()
-	}
 	if t.feed(w, w, line, true) == outcomeAskUserDone {
 		s.stopTurn("stopped")
 	}
@@ -590,6 +591,7 @@ func (s *liveSession) close(reason string) {
 		state = "expired"
 	}
 	s.setEndState(state)
+	s.p.withdraw()
 	for _, id := range s.p.tasks.running() {
 		if err := s.p.stopTask(id); err != nil {
 			log.Printf("[live] session %s: stop_task %s: %v", s.id, id, err)
@@ -706,6 +708,7 @@ func joinLive(w http.ResponseWriter, r *http.Request, s *liveSession, req *opena
 	chat := &liveChat{frames: make(chan []byte, 256), gone: make(chan struct{}), includeUsage: includeUsage}
 	chat.t = newSSETranslator(chatID, time.Now().Unix(), s.model, s.id, identityMeter{}, "")
 	chat.t.private = s.private
+	chat.t.proc = s.p
 	chat.w = &frameWriter{send: func(b []byte) { chat.gotContent = true; chat.send(b) }}
 
 	s.mu.Lock()
@@ -726,6 +729,7 @@ func joinLive(w http.ResponseWriter, r *http.Request, s *liveSession, req *opena
 	s.attachT, s.attachW = nil, nil
 	s.attachContent = false
 	s.chat = chat
+	messageID := s.p.beginTurn()
 	s.mu.Unlock()
 
 	flusher, ok := startSSE(w)
@@ -738,7 +742,7 @@ func joinLive(w http.ResponseWriter, r *http.Request, s *liveSession, req *opena
 	w.Write(runtimeFrame("live_joined", map[string]any{"tasks": tasksOrEmpty(tasks)}))
 	flusher.Flush()
 	log.Printf("[live] session %s: chat %s joined (owner=%q)", s.id, chatID, s.owner)
-	if err := s.p.writeLine([]byte(userMessageLine(prompt))); err != nil {
+	if err := s.p.writeLine([]byte(userMessageLine(prompt, messageID))); err != nil {
 		log.Printf("[live] session %s: writing the message failed: %v", s.id, err)
 		// The pump ends this chat when the process exits.
 	}

@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,22 @@ def _is_socket(path: Path) -> bool:
         return stat.S_ISSOCK(os.lstat(path).st_mode)
     except OSError:
         return False
+
+
+@contextlib.contextmanager
+def _pinned(path: Path) -> Iterator[str]:
+    """给定此刻这个 socket 的一个连接地址，之后路径上换成别的东西也还是连它。
+
+    中途插话时 CLI 已经在跑，它能改写本轮的 socket 目录；路径不能再信。沙箱只在 Linux 上有。
+    """
+    if not hasattr(os, "O_PATH"):
+        yield str(path)
+        return
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        yield f"/proc/self/fd/{fd}"
+    finally:
+        os.close(fd)
 
 
 class Refused(Exception):
@@ -254,6 +271,8 @@ class AssistantTurns:
         self.code = "not_tested"
         self.active: set[str] = set()
         self.file_turns: dict[str, tuple[str, Path, Path]] = {}
+        # 在跑的轮次的驱动 socket，按（AI，会话）：中途插话送到那里。
+        self.sockets: dict[tuple[str, str], str] = {}
         # 在跑的轮次各自的工作目录（主机上的真实路径）：删目录前核对没有轮次正在用它。
         self.workdirs: dict[str, Path] = {}
         # 轮次准入（登记工作目录并核对它还在原处）与删工作目录（核对 in_use 并改名进回收站）互斥：
@@ -856,8 +875,17 @@ class AssistantTurns:
     ) -> None:
         if not _is_socket(layout.driver_socket):
             raise Refused("sandbox_start_failed")
+        key = (plan.provider, plan.session_id)
+        with _pinned(layout.driver_socket) as address:
+            self.sockets[key] = address
+            try:
+                await self._forward(address, plan, frames, gate)
+            finally:
+                del self.sockets[key]
+
+    async def _forward(self, address: str, plan: TurnPlan, frames: Any, gate: DoneGate) -> None:
         async with httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(layout.driver_socket)),
+            transport=httpx.AsyncHTTPTransport(uds=address),
             base_url="http://runtime",
             timeout=httpx.Timeout(120, connect=10),
         ) as local:

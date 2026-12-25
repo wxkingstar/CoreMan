@@ -71,6 +71,35 @@ for line in sys.stdin:
                     break
             ok({"stopReason": "cancelled", "usage": {"inputTokens": 5, "outputTokens": 1, "cachedReadTokens": 0, "cachedWriteTokens": 0}})
             continue
+        if mode.startswith("steer"):
+            say = lambda kind, text: update(sid, {"sessionUpdate": kind, "content": {"type": "text", "text": text}})
+            used = lambda: update(sid, {"sessionUpdate": "usage_update", "used": 9, "size": 99, "_meta": {"antigravity": {"turnUsage": {"inputTokens": 1}}}})
+            usage = lambda n: {"inputTokens": n, "outputTokens": 1, "cachedReadTokens": 0, "cachedWriteTokens": 0}
+            call = {"toolCallId": "call_1", "name": "run_command", "title": "sleep", "rawInput": {}}
+            say("agent_message_chunk", "first")
+            if mode != "steer-text":
+                used()
+                update(sid, dict(call, sessionUpdate="tool_call", status="in_progress"))
+            m2 = json.loads(sys.stdin.readline())
+            log.write(json.dumps({"msg": m2}) + "\n"); log.flush()
+            ok({"stopReason": "end_turn", **({} if mode == "steer-text" else {"usage": usage(100)})})
+            rid = m2["id"]
+            if mode == "steer-stop":
+                m3 = json.loads(sys.stdin.readline())
+                log.write(json.dumps({"msg": m3}) + "\n"); log.flush()
+                ok({"stopReason": "cancelled"})
+                continue
+            if mode == "steer-error":
+                err(-32603, "quota exceeded")
+                continue
+            if mode == "steer-text":
+                say("agent_message_chunk", " part"); used()
+            else:
+                update(sid, dict(call, sessionUpdate="tool_call_update", status="completed", rawOutput={"output": "ok"},
+                                 content=[{"type": "content", "content": {"type": "text", "text": "ok"}}]))
+            say("agent_message_chunk", "second"); used()
+            ok({"stopReason": "end_turn", "usage": usage(7)})
+            continue
         if mode == "permission":
             out({"jsonrpc": "2.0", "id": "p1", "method": "session/request_permission", "params": {"sessionId": sid, "options": [
                 {"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "deny", "name": "Deny", "kind": "reject_once"}]}})
@@ -80,7 +109,8 @@ for line in sys.stdin:
         call = {"toolCallId": "call_1", "name": "run_command", "kind": "execute", "title": "ls",
                 "rawInput": {"CommandLine": "ls", "toolSummary": "List the files"}}
         update(sid, dict(call, sessionUpdate="tool_call", status="in_progress"))
-        update(sid, dict(call, sessionUpdate="tool_call_update", status="completed", rawOutput={"output": "a.txt\n", "exit_code": 0}))
+        update(sid, dict(call, sessionUpdate="tool_call_update", status="completed", rawOutput={"output": "a.txt\n", "exit_code": 0},
+                         content=[{"type": "content", "content": {"type": "text", "text": "a.txt\n"}}]))
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "The directory "}})
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "contains a.txt."}})
         if mode == "exit":

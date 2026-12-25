@@ -64,7 +64,7 @@ coreman systems create lookup --name Lookup --delivery mcp --mcp-url https://mcp
 
 ## 可选的私聊证明
 
-下文说明旧版签发。Looply 文件与浏览器私聊的新版签发、部署顺序与回退见[接入说明](looply-files.md)。
+下文说明旧版签发。个人文件与浏览器私聊的新版签发、部署顺序与回退见[接入说明](browser-files.md)。
 
 需要区分发言者私聊与群聊的 MCP 服务可以启用附加证明。默认关闭。先部署支持下列格式的接收端，再给 worker 配置三个环境变量。建议用密钥管理服务注入，禁止把签名密钥配置在机器人、技能或运行时节点上。
 

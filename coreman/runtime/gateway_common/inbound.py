@@ -18,7 +18,12 @@ from coreman.core.assistants import sealed
 from coreman.core.bus import outbox
 from coreman.core.bus.tasks import NewTask, enqueue
 from coreman.core.chat import steering, topics
-from coreman.core.chat.commands import GATEWAY_COMMANDS, classify_command, is_cancel_word
+from coreman.core.chat.commands import (
+    GATEWAY_COMMANDS,
+    asks_progress,
+    classify_command,
+    is_cancel_word,
+)
 from coreman.core.db.models import InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
@@ -341,6 +346,12 @@ async def _enqueue_task(
         helper_reply = await is_helper_reply(
             session, bot.id, message.reply_context, message.sender.platform_user_id
         )
+    if (
+        new.kind == "chat"
+        and not helper_reply
+        and await _told_progress(session, bot, message, str(key), event_id)
+    ):
+        return None
     if message.platform == "feishu" and message.chat_type == "group" and not helper_reply:
         from coreman.core.chat.bot_collaboration import admit_human
 
@@ -381,10 +392,7 @@ async def _enqueue_task(
         and not topic_offer
         and not new.payload.get("serialize_session")
         and not helper_reply
-        and _steerable_text(new, message)
-        and await steering.can_join(
-            session, bot.id, str(key), message.sender.platform_user_id or ""
-        )
+        and await _steers(session, bot, message, new)
     )
     if steer:
         # 正在做的就是这个人交代的事：这句补进那一轮，不发选择卡。没赶上就排在它后面照常处理。
@@ -441,14 +449,57 @@ async def _enqueue_task(
     return task
 
 
-def _steerable_text(new: NewTask, message: InboundMessage) -> bool:
-    """只有纯文字能中途插话；图片、引用、斜杠命令要走各自的入口。"""
-    return (
-        new.kind == "chat"
-        and bool(text_of(message).strip())
-        and not text_of(message).lstrip().startswith("/")
-        and all(part.type == "text" for part in message.parts)
-        and not message.reply_context.get("parent_id")
+async def _told_progress(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, key: str, event_id: int
+) -> bool:
+    """正在做他交代的事时他问「到哪了」：直接回进度，不排队、不打断、不进模型。"""
+    if not asks_progress(text_of(message)) or message.reply_context.get("parent_id"):
+        return False
+    if any(part.type != "text" for part in message.parts):
+        return False
+    sender = message.sender.platform_user_id or ""
+    if not await steering.working_for(session, bot.id, key, sender):
+        return False
+    from coreman.core.chat import busy_choice
+
+    view = await busy_choice.progress_snapshot(
+        session, bot.id, key, sender, before_task_id=2**63 - 1
+    )
+    if view is None:
+        return False
+    target: dict[str, Any] = {"chat_id": message.chat_id}
+    payload: dict[str, Any] = {"text": busy_choice.asked_text(view)}
+    message_id = message.reply_context.get("message_id")
+    if message.platform == "feishu" and message_id:
+        target["message_id"] = message_id
+        payload["_reply"] = True
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform=message.platform,
+        kind="send",
+        dedupe_key=f"inbound:{event_id}:progress",
+        target=target,
+        payload=payload,
+    )
+    return True
+
+
+async def _steers(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, new: NewTask
+) -> bool:
+    """这条能不能插进他自己正在跑的那一轮。"""
+    context = message.reply_context
+    needs = steering.needs([part.model_dump() for part in message.parts], context)
+    if new.kind != "chat" or needs is None:
+        return False
+    key = str(new.session_key)
+    sender = message.sender.platform_user_id or ""
+    if not await steering.can_join(session, bot.id, key, sender, text_of(message), needs):
+        return False
+    parent = context.get("parent_id")
+    return not parent or await steering.quotes_this_talk(
+        session, bot.id, message.chat_id, key, str(parent)
     )
 
 

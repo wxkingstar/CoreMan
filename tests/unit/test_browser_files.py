@@ -68,7 +68,7 @@ def private(assistant=False):
 def test_private_v2_proof():
     actor = private(True)
     token = proof.file_proof(actor, "ana", "test.payload.signature", 1700000000)
-    # Shared fixture with looply-mcp's Go verifier (dummy JWT and signing key).
+    # Shared fixture with the private MCP Go verifier (dummy JWT and signing key).
     assert token == (
         "cmpriv2.eyJzdWIiOiJhbmEiLCJlbXBsb3llZV9pZCI6IjAwMDAwMDAwLTAwMDAtMDAwMC0wMDAw"
         "LTAwMDAwMDAwMDAwMSIsImNoYXRfaWQiOiJjaGF0IiwidGFza19pZCI6IjciLCJleHAiOjE3MDAw"

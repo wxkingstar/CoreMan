@@ -180,11 +180,12 @@ func buildClaudeArgs(req *openai.ChatCompletionRequest, model string, prompt []p
 	if req.SessionID != "" {
 		args = append(args, "--resume", req.SessionID)
 	}
-	return args, userMessageLine(prompt)
+	return args, userMessageLine(prompt, "")
 }
 
-// userMessageLine is one stream-json user message line for claude's stdin.
-func userMessageLine(prompt []promptBlock) string {
+// userMessageLine is one stream-json user message line for claude's stdin. A
+// uuid makes its echo recognizable (see steer.go).
+func userMessageLine(prompt []promptBlock, uuid string) string {
 	// A text-only turn stays a plain string; blocks are needed only for images.
 	var content any = prompt
 	switch {
@@ -193,10 +194,14 @@ func userMessageLine(prompt []promptBlock) string {
 	case len(prompt) == 1 && prompt[0].Type == "text":
 		content = prompt[0].Text
 	}
-	input, _ := json.Marshal(map[string]any{
+	message := map[string]any{
 		"type":    "user",
 		"message": map[string]any{"role": "user", "content": content},
-	})
+	}
+	if uuid != "" {
+		message["uuid"] = uuid
+	}
+	input, _ := json.Marshal(message)
 	return string(input) + "\n"
 }
 
@@ -243,6 +248,9 @@ func claudeStderrReason(line string) string {
 // stdin pipe stays open after it (see claudeProc); otherwise stdin ends right
 // after the message, as it always did.
 func launchClaude(args []string, prompt, workingDir string, envVars map[string]string, watchdogTimeout time.Duration, keepStdin bool) (*claudeProc, <-chan string, <-chan claudeProcessResult, error) {
+	if keepStdin {
+		args = append(args[:len(args):len(args)], "--replay-user-messages")
+	}
 	cmd := exec.Command("claude", args...)
 	// Own process group so KillGroup can reap the whole tree (node wrapper +
 	// native claude binary) instead of orphaning the native child.
@@ -279,8 +287,12 @@ func launchClaude(args []string, prompt, workingDir string, envVars map[string]s
 	if p.stdin != nil {
 		// The first message is written off the caller's goroutine: a large
 		// message (base64 images) can exceed the pipe buffer.
+		// Holding writeMu from here keeps it ahead of any other line.
+		p.turnOpen = true
+		p.writeMu.Lock()
 		go func() {
-			if err := p.writeLine([]byte(prompt)); err != nil {
+			defer p.writeMu.Unlock()
+			if _, err := io.WriteString(p.stdin, prompt); err != nil {
 				log.Printf("writing first message to claude stdin: %v", err)
 			}
 		}()
@@ -540,9 +552,13 @@ func startClaudeStreamOpts(args []string, prompt, workingDir string, envVars map
 					Type    string          `json:"type"`
 					Subtype string          `json:"subtype"`
 					Status  json.RawMessage `json:"status"`
+					Replay  bool            `json:"isReplay"`
 				}
 				if json.Unmarshal([]byte(line), &evt) != nil {
 					continue
+				}
+				if evt.Replay {
+					continue // our own message echoed, not content
 				}
 				if evt.Type == "init" || evt.Type == "system" {
 					if evt.Type == "system" {

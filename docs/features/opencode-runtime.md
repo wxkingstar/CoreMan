@@ -18,7 +18,7 @@
 
 ## 驱动做了什么
 
-`runtime_daemon/drivers/cmd/relay-opencode` 与 relay-codex 同形，每一轮跑一次 `opencode run --format json`（2.x 加 `--standalone --auto`：起一个私有服务，不连、也不拉起节点上常驻的 OpenCode 服务；权限策略没禁止的直接放行，不会停下来等人确认）：
+`runtime_daemon/drivers/cmd/relay-opencode` 与 relay-codex 同形，每一轮跑一次 `opencode run --format json`（2.x 加 `--standalone --auto`：起一个私有服务，不连、也不拉起节点上常驻的 OpenCode 服务；权限策略没禁止的直接放行，不会停下来等人确认。会话的一轮改由驱动起同样的私有服务，`run` 用 `--server` 连它，这样中途插话能送进去，见 [IM reply lifecycle](../im-reply-lifecycle.md)）：
 
 - **工作目录**：2.x 按环境变量 `PWD` 而不是进程的当前目录认项目目录（实测），驱动启动 `opencode` 时两者一起设。
 

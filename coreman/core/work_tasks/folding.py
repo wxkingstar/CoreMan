@@ -16,6 +16,7 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
+from coreman.core.chat import steering
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import Task, User, WorkTask
 from coreman.core.work_tasks import turns
@@ -132,6 +133,8 @@ async def fold(
             or payload.get("work_trigger") in ("approved", "approval")
             or turns.limited(turn)
             or payload.get(_QUIET)
+            # 正在往跑着的那一轮里送，送出去的话不能再变（见 lead_note）。
+            or payload.get(steering.STEER_KEY)
             or (payload.get("work_silent") and not silent)
             # 一轮里只有一个人的话。群里说的那一轮按身份认：他自己又补的一句可以并。
             or (

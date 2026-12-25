@@ -30,6 +30,20 @@ async def _say(
     chat: str = "group",
     parts: list[dict] | None = None,
 ) -> Task:
+    task = await _ask(session, bot, text, user=user, chat=chat, parts=parts)
+    assert task is not None
+    return task
+
+
+async def _ask(
+    session: AsyncSession,
+    bot: Bot,
+    text: str | None = "",
+    *,
+    user: str = "zs",
+    chat: str = "group",
+    parts: list[dict] | None = None,
+) -> Task | None:
     mid = f"m-{uuid.uuid4()}"
     message = InboundMessage(
         platform=bot.platform,
@@ -45,7 +59,6 @@ async def _say(
     snapshot = SimpleNamespace(id=bot.id, bot_key=bot.bot_key, welcome_message=None)
     task = await enqueue_inbound(session, snapshot, message, lease_generation=1)
     await session.commit()
-    assert task is not None
     return task
 
 

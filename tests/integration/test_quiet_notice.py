@@ -2,6 +2,8 @@
 
 import asyncio
 import uuid
+from collections.abc import Iterator
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, tasks
 from coreman.core.chat import liveness, quiet_notice
-from coreman.core.db.models import Bot, OutboxItem, Task
+from coreman.core.db.models import Bot, OutboxItem, Task, TaskStream
 from coreman.core.i18n.messages import msg
 from coreman.core.wecom.messages import InboundMessage
 from coreman.runtime.gateway_common.inbound import enqueue_inbound
@@ -60,6 +62,45 @@ async def test_a_silent_turn_sends_one_notice(
     assert card["task_id"] == quiet_notice.card_task_id(task.id)
     assert "find . -name a" in card["sub_title_text"]
     assert [b["key"] for b in card["button_list"]] == [quiet_notice.WAIT, quiet_notice.STOP]
+
+
+async def test_the_last_words_before_a_long_command_are_shown(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """话刚说完就去跑一条长命令：被节流挡下的后半句自己补写，不等下一帧。"""
+    bot, _, _ = await seed_bot(db_session)
+    task = await chat_task(db_session, bot, "改一下")
+    fake = FakeRelay("words_then_command")
+
+    class ThenSilent(list[str]):
+        def __iter__(self) -> Iterator[str]:
+            for index, frame in enumerate(super().__iter__()):
+                fake.chunk_delay = 30.0 if index == 2 else 0.0
+                yield frame
+
+    script = ThenSilent(
+        [
+            _text("收到，从第"),
+            _text("二条起改成 B。"),
+            _tool("Bash", "t1", '{"command": "sleep 45"}'),
+            _text("做完了"),
+            FINISH,
+            DONE,
+        ]
+    )
+    monkeypatch.setitem(SCENARIOS, "words_then_command", lambda: script)
+    ctx = build_ctx(db_engine, task, relay_client_factory=lambda _r: fake.client())
+    timing = replace(FAST, wecom_background_after=60, pre_warning=60)
+    run = asyncio.create_task(ChatTaskHandler(timing=timing).run(ctx))
+    try:
+        await asyncio.sleep(3)
+        stream = await db_session.get(TaskStream, task.id, populate_existing=True)
+        assert stream is not None
+        assert stream.pending_text.endswith("收到，从第二条起改成 B。")
+        assert "sleep 45" in stream.activity["step"]
+    finally:
+        run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
 
 
 async def test_turns_nobody_is_waiting_on_get_no_notice(
@@ -144,7 +185,7 @@ async def test_stop_moves_on_to_the_next_message(
 ) -> None:
     bot, _, _ = await seed_bot(db_session)
     task = await _running(db_session, bot)
-    following = await _say(db_session, bot, "好了吗")
+    following = await _say(db_session, bot, "再查一下库存")
     # 别人点了不算。
     assert await _click(db_engine, db_session, bot, task, quiet_notice.STOP, user="ls") is None
     await db_session.refresh(task)

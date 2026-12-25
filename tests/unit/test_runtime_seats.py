@@ -3,6 +3,7 @@
 CLI 用假脚本：Claude 打印授权链接后从终端读认证码，Codex 打印设备码后等浏览器那边完成。
 """
 
+import base64
 import json
 import os
 import shutil
@@ -17,7 +18,7 @@ from pathlib import Path
 import pytest
 
 import runtime_daemon.daemon as module
-from runtime_daemon.agent import OperationError
+from runtime_daemon.agent import Agent, OperationError
 from runtime_daemon.seats import DEFAULT, SeatLogins, Seats, cli_env
 from tests.unit.runtime_daemon_support import make_daemon
 
@@ -687,6 +688,21 @@ def test_codex_seat_quota_probe_reads_limits_with_the_seat_environment(daemon, m
         "seat_id": seat,
         "source": "probe",
     }
+    agent.stop.set()
+
+
+def test_codex_limits_carry_the_account_signed_in_on_that_seat(daemon, monkeypatch):
+    agent = module.RuntimeAgent(daemon, "codex", "relay-codex")
+    seat = daemon.seats.create("codex", "B")
+    env = daemon.seats.env("codex", seat)
+    window = {"seven_day": {"used_percentage": 3}}
+    monkeypatch.setattr(Agent, "codex_limits", lambda self, env=None: dict(window))
+    # 读不到账号：不带这个字段，平台按心跳认。
+    assert agent.codex_limits(env) == window
+    claims = base64.urlsafe_b64encode(json.dumps({"email": "b@example.com"}).encode()).decode()
+    auth = {"tokens": {"id_token": f"x.{claims.rstrip('=')}.x"}}
+    (Path(env["CODEX_HOME"]) / "auth.json").write_text(json.dumps(auth))
+    assert agent.codex_limits(env) == {**window, "account": "b@example.com"}
     agent.stop.set()
 
 

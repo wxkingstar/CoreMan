@@ -31,6 +31,8 @@ type claudeEvent struct {
 	// UUID is the transcript entry of an assistant message; the last one of a
 	// finished turn is where a fork of the session ends (see fork.go).
 	UUID string `json:"uuid,omitempty"`
+	// IsReplay marks the echo of a message we wrote to stdin.
+	IsReplay bool `json:"isReplay,omitempty"`
 	// MCPServers is set on `system`/`init` lines: every mounted MCP server and
 	// whether the CLI connected to it before the turn started.
 	MCPServers []mcpServerStatus `json:"mcp_servers,omitempty"`

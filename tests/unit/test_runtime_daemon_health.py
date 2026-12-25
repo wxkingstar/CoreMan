@@ -284,8 +284,16 @@ def test_both_drivers_declare_additive_personal_tools():
     assert {"resume_fallback_v1", "system_mcp_v1"} <= set(module.DRIVER_CAPABILITIES["opencode"])
     for provider in module.PROVIDERS:
         assert "session_fork_v1" in module.DRIVER_CAPABILITIES[provider]
-        steers = "turn_steer_v1" in module.DRIVER_CAPABILITIES[provider]
-        assert steers is (provider == "codex")
+        assert "turn_steer_v1" in module.DRIVER_CAPABILITIES[provider]
+        assert "turn_steer_media_v1" in module.DRIVER_CAPABILITIES[provider]
+
+
+def test_the_platform_keeps_every_capability_the_drivers_declare():
+    """心跳里平台不认识的字段会被丢掉：节点声明了、平台没登记，就等于没有这个能力。"""
+    from coreman.api.routers.runtime_protocol import Capability
+
+    declared = {flag for flags in module.DRIVER_CAPABILITIES.values() for flag in flags}
+    assert declared <= set(Capability.model_fields)
 
 
 @pytest.mark.parametrize("advertised", [None, "true", True])

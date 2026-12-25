@@ -554,6 +554,11 @@ STOPPED_PREVIOUS_NOTE = (
     "不会自动撤回，这条要用到时以实际状态为准。"
 )
 
+STOPPED_TO_ADJUST_NOTE = (
+    "- 用户在你做上一条时补了这句，并让你马上停下：上一条做到一半停了，要做的事没有变。"
+    "先看清已经做到哪一步，按这句补充调整，接着把上一条做完；做过的步骤不用重做。"
+)
+
 PROMPT_DEFAULTS_BY_KEY: dict[str, str] = {
     "prompt_org_context": DEFAULT_ORG_CONTEXT,
     "prompt_security_policy": DEFAULT_SECURITY_POLICY,

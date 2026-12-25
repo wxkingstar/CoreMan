@@ -574,6 +574,9 @@ def self_test(
                             ["codex", "exec", "resume", "--help"],
                         ]
                         required = ("--ignore-user-config", "--ignore-rules")
+                        # 一轮跑在 app-server 里（才能中途插话），exec 只在分叉会话时用。
+                        if run(provider, ["codex", "app-server", "--help"], mounts).returncode:
+                            continue
                     try:
                         isolation = run(provider, managed_check, mounts, managed=True)
                         if isolation.returncode or isolation.stdout.strip() != "isolated":

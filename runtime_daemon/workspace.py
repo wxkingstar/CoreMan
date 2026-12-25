@@ -180,6 +180,7 @@ PLATFORM_PREFIXES = (
     ".coreman-stub-",
     ".coreman-probe-",
     ".coreman-case-",
+    ".coreman-file-",
     ".coreman-files-",
 )
 
