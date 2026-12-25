@@ -306,6 +306,10 @@ async def test_system_scope_and_grants(cli, db_session):
     assert (await cli("systems", "set", "crm", "--own-approval", "on", "--as", "ops"))[0] == 0
     _, out, _ = await cli("systems", "show", "crm", "--json", "--as", "ops")
     assert json.loads(out)["own_approval"] is True
+    assert json.loads(out)["test_write_confirm"] is False
+    assert (await cli("systems", "set", "crm", "--test-write-confirm", "on", "--as", "ops"))[0] == 0
+    _, out, _ = await cli("systems", "show", "crm", "--json", "--as", "ops")
+    assert json.loads(out)["test_write_confirm"] is True
     assert (await cli("systems", "disallow", "crm", "销售", "--as", "ops"))[0] == 0
     assert await db_session.scalar(select(BotSystemGrant)) is None
     code, _, err = await cli("systems", "allow-all", "crm", "--as", "ops")

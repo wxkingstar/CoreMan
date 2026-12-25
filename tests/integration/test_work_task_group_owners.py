@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -11,9 +12,11 @@ from sqlalchemy import select
 from coreman.core.bus import streams
 from coreman.core.chat import dispatch
 from coreman.core.db.models import Task, WorkTask
-from coreman.core.work_tasks import agent_tools, execute, flow, service
-from tests.integration.test_work_task_group_create import BASE
+from coreman.core.work_tasks import agent_tools, cards, execute, flow, gate, service
+from coreman.runtime.worker.chat import work
+from tests.integration.test_work_task_group_create import BASE, _person
 from tests.integration.test_work_task_group_manage import _group, _use
+from tests.integration.test_work_task_patrol import _finish_runs
 
 
 async def _fresh(db_session, row: WorkTask) -> WorkTask:
@@ -92,6 +95,7 @@ async def test_lead_hears_who_is_waited_on(db_session, monkeypatch: pytest.Monke
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     note = await dispatch._waiting_notes(db_session, row, [str(alice.id)])
@@ -117,6 +121,7 @@ async def test_lead_resolves_a_person_task_answered_another_way(
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     to_bot = await _use(
@@ -167,13 +172,15 @@ async def test_other_on_an_agent_handed_task_goes_back_to_the_lead(
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     await _use(db_session, row, lead, cipher, turn, "wait_for", {})
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     assert child.ask["kind"] == "accept"
     before = child.status
-    # 她没点「接受」，选「其他」说已经给了：交回调度员判断，问题还留着，之后照样可以接。
+    await _finish_runs(db_session, row)  # 那一轮结束了，之后她才答
+    # 她没点「已完成」，选「其他」说已经给了：交回调度员判断，问题还留着，之后照样可以点。
     await execute.answer(
         db_session,
         child,
@@ -309,6 +316,111 @@ async def test_the_requirement_owner_speaking_goes_straight_to_the_lead(
     assert "没交出去" not in str((row.waiting_on or {}).get("human_text") or "")
 
 
+async def test_several_requirement_owners_are_heard_alike(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """需求负责人登记几位：每位说的话都直接交给调度员，合并之前的事谁答都算数。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol, dave = await _person(db_session, "carol"), await _person(db_session, "dave")
+    row.status, row.waiting_on = "in_progress", None
+    await db_session.commit()
+
+    async def update(ids: list[str] | str) -> dict:
+        args = {"detail": "x", "requirement_owner_ids": ids}
+        result = await _use(db_session, row, lead, cipher, turn, "update_task", args)
+        await _fresh(db_session, row)
+        return result
+
+    ask = {"question": "叫什么？", "options": ["A", "B"], "context": "背景", "must": "only_he"}
+    made = await _use(db_session, row, lead, cipher, turn, "ask_human", ask)
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    assert not service.can_answer(question, carol)
+
+    dave.status = "disabled"
+    await db_session.commit()
+    everyone = [str(uuid.uuid4()) for _ in range(gate.OWNERS_MAX + 1)]
+    for wrong in ([], str(carol.id), [str(carol.id), str(dave.id)], everyone):
+        assert (await update(wrong))["error"] == "invalid_arguments"
+    assert gate.requirement_owners(row) == [str(alice.id)]
+
+    # 同一个人写了两遍的只算一位。
+    assert (await update([str(alice.id), str(carol.id), str(carol.id)]))["ok"]
+    assert gate.requirement_owners(row) == [str(alice.id), str(carol.id)]
+    assert row.owners["tech"]["id"] == str(bob.id) and row.principal_user_id == bob.id
+    assert dispatch.speaks_directly(row, carol.id) and not dispatch.speaks_directly(row, dave.id)
+    # 已经问出去的那张卡，她也点得动。
+    question = await _fresh(db_session, question)
+    assert service.can_answer(question, carol)
+    assert "ou_carol" in await cards.answerers(db_session, question.ask, [], None)
+
+    # 她说的话不走讨论汇总：以她的身份交给调度员，调度员看得到登记了谁。
+    await dispatch.record(
+        db_session,
+        plan=dispatch.Plan(action="append", task_code=row.code, note="carol：列表页也有这个问题"),
+        dispatcher=lead,
+        chat_id=row.chat_id,
+        event_id=turn.inbound_event_id,
+        requester_id=carol.id,
+        requester_name="carol",
+        staff=[],
+        decision_id=None,
+        chat_task_id=turn.id,
+        live=True,
+        requester_pid="ou_carol",
+    )
+    await db_session.commit()
+    queued = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{row.code}",
+            Task.payload["work_trigger"].astext == "dispatch",
+        )
+    )
+    assert "work_mode" not in queued.payload
+    assert queued.payload["work_triggered_by"] == {"act_as": str(carol.id), "act_as_name": "carol"}
+    ctx = SimpleNamespace(
+        task=queued, turn_notes=[], public_base_url=BASE, cipher=cipher, work_board={}
+    )
+    intake = (await work.resolve(db_session, ctx))[0]
+    text = await work.note(db_session, ctx, intake)
+    assert "平台登记的负责人：需求负责人：alice、carol；技术负责人：bob" in text
+    assert "carol：列表页也有这个问题" in text
+
+    # 名单是完整的：只写一位就换成那一位。
+    assert (await update([str(carol.id)]))["ok"]
+    assert gate.MORE_OWNERS not in row.owners
+    assert not dispatch.speaks_directly(row, alice.id)
+
+
+async def test_only_the_lead_names_requirement_owners(db_session, monkeypatch: pytest.MonkeyPatch):
+    """自己说是负责人不算数：讨论汇总那一轮登记不了；没有负责人的事也不用登记。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    args = {"detail": "x", "requirement_owner_ids": [str(carol.id)]}
+    talk = await _discussion(db_session, row, carol, [carol])
+    refused = await _use(db_session, row, lead, cipher, talk, "update_task", args)
+    assert refused["error"] == "refused"
+    row.owners = None
+    await db_session.commit()
+    refused = await _use(db_session, row, lead, cipher, turn, "update_task", args)
+    assert refused["error"] == "invalid_arguments"
+    assert (await _fresh(db_session, row)).owners is None
+
+
+async def test_the_conclusion_goes_to_the_next_requirement_owner_when_the_first_left(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    row.owners = {**row.owners, gate.MORE_OWNERS: [{"id": str(carol.id), "name": "carol"}]}
+    alice.status = "disabled"
+    await db_session.commit()
+    talk = await _discussion(db_session, row, bob, [bob])
+    plan = {"summary": "页面改名", "plan": "派开发员工改"}
+    made = await _use(db_session, row, lead, cipher, talk, "propose_plan", plan)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    assert child.ask["to_user_id"] == str(carol.id)
+
+
 async def test_discussion_turn_only_summarizes_and_asks_the_requirement_owner(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -425,6 +537,7 @@ async def test_an_answer_resumes_as_the_person_who_answered(
             "question": "页面用哪个名字？",
             "options": ["A", "B"],
             "context": "x",
+            "must": "only_he",
             "to_user_id": str(alice.id),
         },
     )
@@ -472,6 +585,7 @@ async def test_discussion_resolves_only_what_its_speakers_owed(
             "brief": "x",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     talk = await _discussion(db_session, row, bob, [bob])
@@ -629,6 +743,27 @@ async def test_discussion_asks_whoever_reported_the_problem(
     assert child.status == "todo" and child.ask["to_user_id"] == str(alice.id)
 
 
+async def test_discussion_conclusions_are_neither_counted_nor_in_the_way(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """讨论结论的确认卡不算问人次数，也不占 AI 员工的名额。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    monkeypatch.setattr(agent_tools, "MAX_ASKS_PER_LEAD_CHAIN", 1)
+    monkeypatch.setattr(agent_tools, "MAX_OPEN_CHILDREN", 1)
+    work = {"title": "改页面", "brief": "x", "assignee": {"type": "bot", "id": str(staff[0].id)}}
+    assert (await _use(db_session, row, lead, cipher, turn, "create_task", work)).get("code")
+    talk = await _discussion(db_session, row, alice, [alice])
+    plan = {"summary": "页面改名", "plan": "派开发员工改"}
+    made = await _use(db_session, row, lead, cipher, talk, "propose_plan", plan)
+    assert made.get("code"), made
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    child.status, child.ask = "done", None
+    await db_session.commit()
+    ask = {"question": "叫什么？", "options": ["A", "B"], "context": "背景", "must": "only_he"}
+    asked = await _use(db_session, row, lead, cipher, turn, "ask_human", ask)
+    assert asked.get("code"), asked
+
+
 async def test_discussion_readonly_check_needs_no_confirmation(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -698,6 +833,9 @@ async def test_discussion_readonly_check_needs_no_confirmation(
     assert not queued.payload.get("work_silent")
     assert queued.payload["work_triggered_by"]["act_as"] == str(alice.id)
     assert "只读" in queued.payload["work_note"] and "banner" in queued.payload["work_note"]
+    # 报告人确认了也不能发布：那一步只认卡。
+    assert "改配置或发布的" not in queued.payload["work_note"]
+    assert "合并、发布只用合并卡、发布卡" in queued.payload["work_note"]
 
     from types import SimpleNamespace
 
@@ -726,9 +864,10 @@ async def test_an_answer_the_lead_was_not_waiting_for_still_goes_back(
         turn,
         "ask_human",
         {
-            "question": "合 master 吗？",
-            "options": ["合"],
+            "question": "按新口径吗？",
+            "options": ["按"],
             "context": "x",
+            "must": "only_he",
             "to_user_id": str(alice.id),
         },
     )

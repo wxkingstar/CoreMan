@@ -4,18 +4,20 @@
 改成结果，再给新问题发一张卡。卡片发到被问的人的私聊；从群里发起的事（调度员交接出来的任务
 和它下面的子任务、问题），被问的人在那个群里说过话时不另发卡：问题和按钮画在这件事在群里的
 那张进展卡上（见 `progress`），卡片挪到群里最新的位置并 @ 他，别人看得到在等谁定什么，只有他
-（和代表人）点了才算。按钮回调走 `personal:<任务 id>`，私聊的卡是事件 `work_task_ask`，
-进展卡上的是 `work_task_progress_ask`（任务 id 是根任务的），都由 worker 的
+（和代表人、能拍板的人，见 `answerers`）点了才算。调度员先定下、只是发给他看的事不用他答，
+不画在进展卡上，单独发一张（见 `notice_card`）。按钮回调走 `personal:<任务 id>`，单独发的卡是事件
+`work_task_ask`，进展卡上的是 `work_task_progress_ask`（任务 id 是根任务的），都由 worker 的
 `work_task_cards.handle` 处理。
 
 用哪个飞书员工发：跟这件事有关的 AI 员工（执行员工、发起的员工、调度员、建它的那个私聊的员工），
 都没有时用系统设置里的「任务通知员工」（`work_task_notifier_bot_id`）。在私聊里建的事，完成、
-取消的通知先由建它的那个私聊的员工发。对方不在这个应用的可用范围内时发不出去，
-出站箱记失败，网页上照样能处理。
+取消的通知先由建它的那个私聊的员工发。对方不在这个应用的可用范围内时发不出去：由调度员补发
+一次，还不行就记进经过、告诉派活的人（见 `reach`）；之后给他发的卡先用发得到他的员工。
 """
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
@@ -25,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox
+from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import (
     Bot,
     InboundEvent,
@@ -35,9 +38,19 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import approval, progress
+from coreman.core.work_tasks import (
+    approval,
+    delivery,
+    gate,
+    merge_review,
+    progress,
+    reach,
+    review_pass,
+)
 from coreman.core.work_tasks.service import (
+    ACCEPT,
     ITEM_NOTE_MAX,
+    ITEMS,
     NEEDS_ASSIGNEE,
     NEEDS_TEXT,
     OTHER,
@@ -48,13 +61,16 @@ from coreman.core.work_tasks.service import (
     options_of,
     other_label,
     owner_of,
+    question_of,
+    takes_words,
+    why_of,
 )
 
 EVENT_KEY = "work_task_ask"
 # 画在群里进展卡上的问题：按钮的任务 id 是根任务的，按问题编号找到被问的那一件。
 PROGRESS_EVENT = "work_task_progress_ask"
 TEXT_FIELD = "text"
-NOTIFIER_SETTING = "work_task_notifier_bot_id"
+NOTIFIER_SETTING = reach.NOTIFIER_SETTING
 TEXT_MAX = 500
 # 问题子任务 brief 的开头，后面是问的员工写的背景全文。
 ASK_BRIEF_PREFIX = "[问题]\n"
@@ -63,6 +79,9 @@ ASK_BRIEF_PREFIX = "[问题]\n"
 CONTEXT_INLINE_MAX = 300
 CONTEXT_EXPANDED_MAX = 1200
 CONTEXT_CARD_MAX = 2000
+# 验收卡上「要你看的」、派给人的事「要你做的」最多画多少字：要照着看、照着做的场景、步骤和链接
+# 都在里面，尽量整段放下。
+WHOLE_CARD_MAX = 3000
 
 
 def text_field(row: WorkTask) -> str:
@@ -107,14 +126,17 @@ def item_values(row: WorkTask, selected: Any) -> tuple[dict[str, str], dict[str,
     return picks, notes
 
 
-def item_elements(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, Any]]:
-    """逐条作答：每条一行问题、一个下拉（默认选推荐的）、一个备注框，放进提交用的表单。"""
+def item_elements(
+    row: WorkTask, ask: dict[str, Any], *, stacked: bool = False
+) -> list[dict[str, Any]]:
+    """逐条作答：每条一行问题、一个下拉（默认选推荐的）、一个备注框，放进提交用的表单。
+
+    `stacked`：下拉和备注上下放、问题只写短的那句（通知卡上，定成什么在上面已经列过）。"""
     elements: list[dict[str, Any]] = []
     for n, item in enumerate(ask.get("items") or [], start=1):
         recommended = item.get("recommended") or ""
-        elements.append(
-            {"tag": "div", "text": {"tag": "plain_text", "content": f"{n}. {item['question']}"}}
-        )
+        line = f"{n}. {item['title'] if stacked else item['question']}"
+        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": line}})
         select: dict[str, Any] = {
             "tag": "select_static",
             "name": _pick_field(row, item["key"]),
@@ -140,7 +162,11 @@ def item_elements(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, Any]]:
             "width": "fill",
             "placeholder": {"tag": "plain_text", "content": "备注（可选）"},
         }
-        elements.append(_side_by_side([select, note], weights=[1, 1], narrow="stretch"))
+        elements += (
+            [select, note]
+            if stacked
+            else [_side_by_side([select, note], weights=[1, 1], narrow="stretch")]
+        )
     return elements
 
 
@@ -152,10 +178,17 @@ def card_task_id(row: WorkTask) -> str:
     return f"personal:{row.id}"
 
 
-async def sender(session: AsyncSession, row: WorkTask, *, origin_first: bool = False) -> Bot | None:
+async def sender(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    origin_first: bool = False,
+    to: uuid.UUID | None = None,
+) -> Bot | None:
     """发卡片的飞书员工：和这件事有关的优先，否则用系统设置里的任务通知员工。
 
     `origin_first`：在 AI 员工私聊里建的事，完成、取消的通知由那位员工发，回到原来的私聊。
+    `to`：私聊发给谁。前面的员工最近因为对他不可见没发到的，换发得到的（见 `reach.pick`）。
     """
     candidates = [row.assignee_bot_id, row.requester_bot_id, row.dispatcher_bot_id]
     candidates.insert(0 if origin_first else len(candidates), row.origin_bot_id)
@@ -165,11 +198,15 @@ async def sender(session: AsyncSession, row: WorkTask, *, origin_first: bool = F
             candidates.append(uuid.UUID(str(setting.value)))
         except ValueError:
             pass
-    for bot_id in candidates:
+    found: list[Bot] = []
+    for bot_id in dict.fromkeys(candidates):
         bot = await session.get(Bot, bot_id) if bot_id else None
         if bot is not None and bot.enabled and bot.platform == "feishu" and not is_assistant(bot):
-            return bot
-    return None
+            found.append(bot)
+    pid = await feishu_user_id(session, to) if to is not None and found else None
+    if pid:
+        return await reach.pick(session, row, found, pid)
+    return found[0] if found else None
 
 
 def _button(
@@ -198,18 +235,22 @@ def _button(
     }
 
 
-def context_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
-    """卡上的「背景」：画全文（保留分行），不用 `ask["context"]` 那份压成一行截到 300 字的。
-
-    全文在问题子任务的 brief 里（`[问题]\\n` 开头），旧数据没有时退回截断那份。
-    不长就直接画；长了放进默认展开的折叠面板，看完能收起；特别长的才收起并只画前
-    CONTEXT_CARD_MAX 字，写明全文在任务页（飞书卡片有大小上限）。
-    """
+def _full_context(row: WorkTask, clipped: str) -> str:
+    """背景全文在问题子任务的 brief 里（`[问题]\\n` 开头），旧数据没有时退回截断那份。"""
     brief = row.brief or ""
     full = (
         brief.removeprefix(ASK_BRIEF_PREFIX).strip() if brief.startswith(ASK_BRIEF_PREFIX) else ""
     )
-    text = full or clipped
+    return full or clipped
+
+
+def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> list[dict[str, Any]]:
+    """卡上的「背景」：画全文（保留分行），不用 `ask["context"]` 那份压成一行截到 300 字的。
+
+    不长就直接画；长了放进默认展开的折叠面板，看完能收起；特别长的才收起并只画前
+    CONTEXT_CARD_MAX 字，写明全文在任务页（飞书卡片有大小上限）。`folded`：长了就收起。
+    """
+    text = _full_context(row, clipped)
     if len(text) <= CONTEXT_INLINE_MAX:
         lines = [line for line in text.splitlines() if line.strip()]
         lines[0] = f"背景：{lines[0]}"
@@ -226,22 +267,77 @@ def context_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
         else f"（共 {len(text)} 字，卡上只显示前一部分，全文见任务页）"
     )
     return [
-        {
-            "tag": "collapsible_panel",
-            "expanded": len(text) <= CONTEXT_EXPANDED_MAX,
-            "header": {"title": {"tag": "markdown", "content": f"**背景**{hint}"}},
-            "border": {"color": "grey", "corner_radius": "8px"},
-            "padding": "8px",
-            "elements": [{"tag": "markdown", "content": shown}],
-        }
+        _panel(
+            f"**背景**{hint}",
+            [{"tag": "markdown", "content": shown}],
+            expanded=not folded and len(text) <= CONTEXT_EXPANDED_MAX,
+        )
     ]
+
+
+# 卡住要人处理时写明的：要他做什么、去哪做（见 agent_tools.report_stuck）。
+STEPS = {"todo": "要你做", "where": "去哪做"}
+
+
+def _panel(title: str, elements: list[dict[str, Any]], *, expanded: bool) -> dict[str, Any]:
+    return {
+        "tag": "collapsible_panel",
+        "expanded": expanded,
+        "header": {"title": {"tag": "markdown", "content": title}},
+        "border": {"color": "grey", "corner_radius": "8px"},
+        "padding": "8px",
+        "elements": elements,
+    }
+
+
+def _whole(label: str, text: str) -> list[dict[str, Any]]:
+    """要人照着看、照着做的整段话：展开着，不用先点开。"""
+    more = "（只显示前一部分，全文见任务页）" if len(text) > WHOLE_CARD_MAX else ""
+    shown = text[:WHOLE_CARD_MAX].rstrip() + "…" if more else text
+    return [_panel(f"**{label}**{more}", [{"tag": "markdown", "content": shown}], expanded=True)]
+
+
+def acceptance_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
+    """验收卡上「要你看的」：改了什么、逐条看哪几处。"""
+    return _whole("要你看的", _full_context(row, clipped))
+
+
+def todo_elements(row: WorkTask) -> list[dict[str, Any]]:
+    """派给人的事「要你做的」：卡在他手上时一直看得到。同事自己在网页上派的，
+    正文是人写的，不当 markdown 画，只放一段纯文本。"""
+    if row.source in ("agent", "chat"):
+        return _whole("要你做的", row.brief) if row.brief else []
+    # 只写了一句说明的也要看得到；说明和正文一样时不重复。
+    parts = [part for part in dict.fromkeys((row.summary, row.brief)) if part]
+    if not parts:
+        return []
+    text = "\n".join(parts)
+    more = "\n（只显示前一部分，全文见任务页）" if len(text) > CONTEXT_CARD_MAX else ""
+    shown = f"要你做的：{text[:CONTEXT_CARD_MAX]}{more}"
+    return [{"tag": "div", "text": {"tag": "plain_text", "content": shown}}]
+
+
+_URL = re.compile(r"https?://[^\s，。；、）)」》<>]+")
+
+
+def _where_button(ask: dict[str, Any]) -> list[dict[str, Any]]:
+    """卡住要人处理的：写了去哪做、里面有链接的，给一个直接打开的按钮。"""
+    found = _URL.search(str((ask.get("steps") or {}).get("where") or ""))
+    return [_open_button("打开要处理的地方", found[0], False)] if found else []
 
 
 def plan_lines(ask: dict[str, Any]) -> list[str]:
     """点同意之前要看清的方案；只能由人做的写明为什么。"""
     if ask.get("proposal"):
         return approval.lines(ask["proposal"])
-    return [f"目前只能由你执行：{ask['human_only']}"] if ask.get("human_only") else []
+    # 他自己做的：方案照着做，不写原来打算交给谁。
+    plan, steps = ask.get("doing") or {}, ask.get("steps") or {}
+    names = {"action": "做什么", **{k: v for k, v in approval.FIELDS.items() if k != "action"}}
+    lines = [f"{name}：{plan[key]}" for key, name in names.items() if plan.get(key)]
+    lines += [f"{name}：{steps[key]}" for key, name in STEPS.items() if steps.get(key)]
+    if ask.get("human_only"):
+        lines.append(f"目前只能由你执行：{ask['human_only']}")
+    return lines
 
 
 def ask_elements(
@@ -264,21 +360,34 @@ def ask_elements(
     elements: list[dict[str, Any]] = []
     if mention:
         elements.append({"tag": "markdown", "content": mention})
-    question = f"{number}. {ask['question']}" if number else ask["question"]
+    question = f"{number}. {question_of(ask)}" if number else question_of(ask)
     elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
-    if ask.get("why"):
-        elements.append({"tag": "markdown", "content": f"<font color='grey'>{ask['why']}</font>"})
+    if why := why_of(ask):
+        if ask.get("kind") == ACCEPT:
+            why = escape_markdown(why)  # 里面有上级的标题、计划，按原样显示
+        elements.append({"tag": "markdown", "content": f"<font color='grey'>{why}</font>"})
     if plan := plan_lines(ask):
         # 员工写的方案：只放进纯文本，不当 markdown 解析。
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(plan)}})
+        elements += _where_button(ask)
     merge = ask.get("merge") or {}
     if merge:
         elements += merge_elements(merge)
     elif ask.get("release"):
         elements += release_elements(ask["release"])
+    elif ask.get("acceptance") is not None:
+        elements += acceptance_elements(row, ask["context"])
     elif ask.get("context"):
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
         elements += context_elements(row, ask["context"])
+    elif ask.get("kind") == ACCEPT and not ask.get("proposal"):
+        elements += todo_elements(row)
+    if ask.get("follow"):
+        from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
+        elements += aftercare.follow_elements(ask)
+    if auto := review_pass.note(ask):
+        elements.append({"tag": "markdown", "content": f"<font color='grey'>{auto}</font>"})
     if ask.get("said"):
         # 对方写的话：只放进纯文本，不当 markdown 解析。
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": ask["said"]}})
@@ -303,7 +412,11 @@ def ask_elements(
         if o["key"] in NEEDS_ASSIGNEE and base_url
     ]
     texted = [o for o in options if o["key"] in NEEDS_TEXT]
-    if not texted and not ask.get("other"):
+    words = takes_words(row, ask)
+    # 派给他做的事：输入框里写什么都行，点哪个按钮就按哪个用。「提问」和它们排在一起，不放在输入框
+    # 旁边：写了结果的人会顺手点旁边那个。
+    doing = ask.get("kind") == ACCEPT and not ask.get("proposal") and not bot_subtask(row)
+    if not texted and not words and not doing:
         buttons = [
             _button(row, ask["id"], option["key"], option["label"], i == 0, allowed, on)
             for i, option in enumerate(options)
@@ -327,20 +440,17 @@ def ask_elements(
     choices = [submit(o["key"], o["label"], o["key"] == first_plain) for o in options]
     reasons = "、".join(o["label"] for o in texted)
     hint = f"{reasons}理由，或其他意见" if texted else "其他意见"
+    if ask.get("kind") == ACCEPT and not ask.get("proposal"):
+        hint = "结果说明（可以不写）" + (f"，或{reasons}的理由" if texted else "")
+        if doing and words:
+            hint = f"结果说明、要问的，或{reasons}的理由"
+            choices.append(submit(OTHER, "提问", False))
+    if ask.get("acceptance") is not None:
+        hint = "哪里不对"
     if ask.get("kind") in OWNER_KINDS:
         hint = f"选「{reasons}」时写给对方的话" if texted else "说明（可选）"
-    entry: dict[str, Any] = {
-        "tag": "input",
-        "name": text_field(row),
-        "max_length": TEXT_MAX,
-        # 撑满所在的那一格：默认宽度在电脑上只占半行，和右边的按钮之间空一大截。
-        "width": "fill",
-        "placeholder": {
-            "tag": "plain_text",
-            # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
-            "content": hint,
-        },
-    }
+    # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
+    entry = _entry(row, hint)
     body = _option_rows(choices) if choices else []
     if ask.get("items"):
         # 逐条作答：每条的下拉和备注在上，补充的话和提交按钮在下。
@@ -350,8 +460,8 @@ def ask_elements(
             body += _option_rows([submit(OTHER, "只回一句话", False)])
         elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
         return elements
-    if ask.get("other"):
-        label = "提交" if other_label(row, ask) == "其他" else "提问"
+    if words and not doing:
+        label = {"其他": "提交", "有话要问": "提问"}.get(other_label(row, ask), "有问题")
         body.append(_side_by_side([entry, submit(OTHER, label, False)], weights=[3, 1]))
     elif ask.get("kind") in OWNER_KINDS:
         body.insert(0, entry)
@@ -361,6 +471,17 @@ def ask_elements(
     if links:
         elements.append(_side_by_side(links))
     return elements
+
+
+def _entry(row: WorkTask, hint: str) -> dict[str, Any]:
+    """写话的输入框。撑满所在的那一格：默认宽度在电脑上只占半行，和右边的按钮之间空一大截。"""
+    return {
+        "tag": "input",
+        "name": text_field(row),
+        "max_length": TEXT_MAX,
+        "width": "fill",
+        "placeholder": {"tag": "plain_text", "content": hint},
+    }
 
 
 # 一行并排几个按钮时，每个按钮最多放几个字，放不下飞书会截成省略号。NARROW 按窄屏手机实测：
@@ -383,8 +504,95 @@ def _open_button(label: str, url: str, primary: bool) -> dict[str, Any]:
     }
 
 
+def _ship_note(line: str) -> dict[str, Any]:
+    """仓库登记了发布步骤的合并卡、发布卡：点同意之后平台接着做什么，写在按钮上面。"""
+    text = f"点同意后平台以你的身份{line}"
+    return {"tag": "markdown", "content": f"<font color='grey'>{text}</font>"}
+
+
+def _grey(text: str) -> str:
+    return f"<font color='grey'>{text}</font>"
+
+
+def _changed(merge: dict[str, Any]) -> list[str]:
+    """他同意过、现在要重新看的：之后变了哪几个文件。"""
+    return [f"**上次同意之后**：{_plain(merge['changed'])}"] if merge.get("changed") else []
+
+
+def _tables(merge: dict[str, Any]) -> list[str]:
+    """合并卡上这个 PR 有没有表结构改动，没能核对的也写明。"""
+    if files := merge.get("migrations"):
+        shown = "、".join(_plain(str(file)) for file in files[:5])
+        more = f" 等 {len(files)} 个文件" if len(files) > 5 else ""
+        return [f"**含表结构改动**：{shown}{more}。这次只合并，发布另外问"]
+    return [_grey("没能核对有没有表结构改动")] if merge.get("migrations_unknown") else []
+
+
+def _money(merge: dict[str, Any]) -> list[str]:
+    """合并卡上这个 PR 涉及的钱、价格或预约报价：员工发卡时写的一句。"""
+    if note := merge.get("money"):
+        only = "。这次只合并，上线另外问" if merge.get("held") else ""
+        return [f"**涉及钱、价格**：{_plain(note)}{only}"]
+    return []
+
+
+def notices(merge: dict[str, Any]) -> list[str]:
+    """合并卡上专门写给放行人看的，一样一行；在 GitHub 上看不到，或要他单独留意。"""
+    return [
+        *_changed(merge),
+        *_tables(merge),
+        *_money(merge),
+        *([_waived(merge["waived"])] if merge.get("waived") else []),
+        *([_disputed(merge["disputed"])] if merge.get("disputed") else []),
+    ]
+
+
+def _held(cards: list[dict[str, Any]]) -> list[str]:
+    """这张卡上先只合并、不发布的（见 `ship.hold_back`）。"""
+    lines = []
+    for card in cards:
+        held = card.get("held") or {}
+        if held.get("why") == "with":
+            after = "、".join(held["after"])
+            lines.append(f"{held['repo']} 先只合并，等 {after} 发正式时一起发")
+    return list(dict.fromkeys(lines))
+
+
+def schema_text(release: dict[str, Any], *, shown: int = 10) -> str:
+    """这次发布会执行哪几个 PR 的表结构改动、影响哪个环境；没有是空的，没能核对的写明。"""
+    schema = release.get("schema") or {}
+    prs, lines = schema.get("prs") or [], []
+    if prs:
+        named = "、".join(
+            f"[#{pr['number']}]({pr['url']}) {_plain(str(pr.get('title') or ''))}".rstrip()
+            for pr in prs[:shown]
+        )
+        more = f" 等 {len(prs)} 个 PR" if len(prs) > shown else ""
+        env = release["env"]
+        lines.append(f"**含表结构改动，影响 `{env}` 环境**：{named}{more}")
+        lines.append(
+            "点同意后，发布时一起执行"
+            if release.get("migrate")
+            else "**平台发布时不会执行表结构改动，要先由人执行**"
+        )
+    if schema.get("unknown"):
+        lines.append(_grey(f"没能核对{'还' if prs else '这次'}有没有别的表结构改动"))
+    return "\n".join(lines)
+
+
+def _heads_up(release: dict[str, Any], among: int = 1) -> list[str]:
+    """发布前要他看到的：主干构建没过、表结构改动。`among`：这张卡上有几个，平分能列的行数。"""
+    broken = (release.get("broken") or {}).get("note")
+    lines = [f"**{broken}**。点同意就带着它发"] if broken else []
+    if release.get("retest"):
+        lines.append(f"**{_plain(release['retest'])}**。点同意就直接上线")
+    return [*lines, *([text] if (text := schema_text(release, shown=max(1, 10 // among))) else [])]
+
+
 def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     """合并卡上要人先看的：PR（平台读到的标题和提交）、这个分支的测试环境和评审报告。"""
+    if merge.get("more"):
+        return _merges_elements(merge_review.each(merge))
     title = merge.get("title") or "PR"
     head = str(merge.get("head") or "")[:7]
     line = f"**合并前请先看**：[{title}]({merge['pr_url']})" + (f"　提交 `{head}`" if head else "")
@@ -405,7 +613,121 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
         elements.append(
             {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
         )
-    return elements
+    elements += [{"tag": "markdown", "content": line} for line in notices(merge)]
+    return elements + _then_release(merge)
+
+
+def _waived(why: str) -> str:
+    """员工自己定的免验收：点同意的人要知道没有人看过，理由是员工写的。"""
+    return f"**这次没有人验收**，理由是：{_plain(why)}"
+
+
+def _disputed(wrong: str) -> str:
+    """有人验收时说有问题、还没复验通过：点同意的人（需求负责人）要知道是替他们定。"""
+    return f"**有人验收时说有问题，还没有复验通过**：{_plain(wrong)}"
+
+
+def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
+    if into := merge.get("into"):
+        return [{"tag": "markdown", "content": _not_main(into)}]
+    release = merge.get("release")
+    if not release:
+        return []
+    then = "上线到" if release.get("last") else "发布到"
+    line = f"合并，构建好就{then} {_env(release)}"
+    if release.get("verify"):
+        line = f"合并，构建好先由 AI 员工在测试环境复测，通过了就{then} {_env(release)}"
+        line += "；没通过、没等到结论的不上线，会告诉你"
+    elements = [_ship_note(line)]
+    if release.get("plan"):
+        elements.append({"tag": "markdown", "content": plan_text(release["plan"], besides=True)})
+    return elements + [{"tag": "markdown", "content": line} for line in _heads_up(release)]
+
+
+def _env(release: dict[str, Any]) -> str:
+    """要发的环境；登记的最后一个写明是正式环境。"""
+    return f"`{release['env']}`" + ("（正式环境）" if release.get("last") else "")
+
+
+def _not_main(into: str) -> str:
+    return f"<font color='grey'>合进 `{into}`，不是主干：合并后不会上线</font>"
+
+
+def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """一张卡上问几个 PR 的合并：按要做的顺序一个一段；预览、报告都一样的只放一个按钮。"""
+    links = {"preview_url": "分支测试环境", "report_url": "评审报告"}
+    shared = {key: url for key in links if (url := _same(cards, key))}
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": f"**合并前请先看**：{len(cards)} 个 PR，按这个顺序"}
+    ]
+    plans = sum(1 for card in cards if (card.get("release") or {}).get("plan"))
+    for n, (card, name) in enumerate(zip(cards, merge_review.names(cards), strict=True), start=1):
+        title, head = _plain(str(card.get("title") or "PR")), str(card.get("head") or "")[:7]
+        lines = [
+            f"**{n}. {name}**　[{title}]({card['pr_url']})" + (f"　提交 `{head}`" if head else "")
+        ]
+        mine = [
+            f"[{links[key]}]({card[key]})" for key in links if card.get(key) and key not in shared
+        ]
+        if mine:
+            lines.append("　".join(mine))
+        if card.get("merged"):
+            lines.append("<font color='grey'>已经合并，只差发布</font>")
+        if card.get("report_note"):
+            lines.append(f"<font color='grey'>{card['report_note']}</font>")
+        if card.get("into"):
+            lines.append(_not_main(card["into"]))
+        lines += notices(card)
+        if plan := (card.get("release") or {}).get("plan"):
+            lines.append(plan_text(plan, besides=True, shown=PLAN_LINES // plans))
+        lines += _heads_up(card.get("release") or {}, len(cards))
+        elements.append({"tag": "markdown", "content": "\n".join(lines)})
+    buttons = [
+        _open_button(f"{word}{links[key]}", shared[key], key == "preview_url")
+        for key, word in (("preview_url", "打开"), ("report_url", "看"))
+        if key in shared
+    ]
+    if buttons:
+        elements.append(_side_by_side(buttons, narrow="stretch"))
+    return [
+        *elements,
+        *({"tag": "markdown", "content": f"**{line}**"} for line in _held(cards)),
+        _ship_note(_in_order(cards)),
+    ]
+
+
+def _same(cards: list[dict[str, Any]], key: str) -> str:
+    """每一项的这个链接都是同一个时返回它。"""
+    urls = {str(card.get(key) or "") for card in cards}
+    return urls.pop() if len(urls) == 1 else ""
+
+
+def _in_order(cards: list[dict[str, Any]]) -> str:
+    """几个 PR 点了同意之后怎么做：同一个仓库的只发布一次。"""
+    targets: dict[str, dict[str, None]] = {}
+    live = tested = False
+    only: list[str] = []
+    for card, name in zip(cards, merge_review.names(cards), strict=True):
+        if release := card.get("release"):
+            live = live or bool(release.get("last"))
+            tested = tested or bool(release.get("verify"))
+            repos = targets.setdefault(_env(release), {})
+            repos[merge_review.repo_name(card)] = None
+        else:
+            only.append(name)
+    line = "按这个顺序合并（等每个都能合并了才开始）"
+    if not targets:
+        return line
+    where = (
+        f"到 {next(iter(targets))}"
+        if len(targets) == 1 and not only
+        else "：" + "，".join(f"{'、'.join(repos)} 到 {env}" for env, repos in targets.items())
+    )
+    word = ("依次" if sum(map(len, targets.values())) > 1 else "一起") + (
+        "上线" if live else "发布"
+    )
+    after = "，都合并、构建好后" + ("先由 AI 员工在测试环境复测，都通过了" if tested else "")
+    return f"{line}{after}{word}{where}" + (f"；{'、'.join(only)} 只合并" if only else "")
 
 
 def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
@@ -413,7 +735,7 @@ def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
     files = len(merge.get("files") or [])
     summary = (
         f"<font color='grey'>轻量通道：改了 {merge.get('lines', 0)} 行、{files} 个文件，"
-        "diff 由平台从 GitHub 读取；同意即算验收并合并</font>"
+        "diff 由平台从 GitHub 读取；同意同时算验收</font>"
     )
     # diff 里的 ``` 会提前结束代码块，换成形近字符。
     patch = str(merge.get("patch") or "").replace("```", "ˋˋˋ")
@@ -425,21 +747,60 @@ def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
         {"tag": "markdown", "content": summary},
         {"tag": "markdown", "content": f"```diff\n{patch}\n```"},
         _side_by_side(buttons),
+        *({"tag": "markdown", "content": line} for line in _money(merge)),
+        *_then_release(merge),
     ]
 
 
 def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
     """发布卡上要人先看的：发哪个仓库、发到哪个环境（哪个版本），和测试报告。"""
-    tag = f"，版本 `{release['tag']}`" if release.get("tag") else ""
-    line = (
-        f"**发布**：[{release['owner']}/{release['repo']}]({release['repo_url']})"
-        f" → `{release['env']}`{tag}"
-    )
-    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": line}]
+    if release.get("more"):
+        return _releases_elements(merge_review.each(release))
+    line = f"**{'上线' if release.get('last') else '发布'}**：{_target(release)}"
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": text} for text in (line, *_heads_up(release))
+    ]
+    if release.get("evidence"):
+        elements.append({"tag": "markdown", "content": _evidence(release["evidence"])})
     if release.get("plan"):
         elements.append({"tag": "markdown", "content": plan_text(release["plan"])})
     if release.get("report_url"):
         elements.append(_side_by_side([_open_button("看测试报告", release["report_url"], False)]))
+    if release.get("workflow"):
+        elements.append(_ship_note("发布，跟到发布完成"))
+    return elements
+
+
+def _evidence(text: str) -> str:
+    """平台看着线上已经包含、调度员查到其实没有：写明依据，点的人自己判断。"""
+    return f"平台的发布记录可能不准，查到线上还没有这次改动：{_plain(text)}"
+
+
+def _target(release: dict[str, Any]) -> str:
+    tag = f"，版本 `{release['tag']}`" if release.get("tag") else ""
+    name = f"{release['owner']}/{release['repo']}"
+    return f"[{name}]({release['repo_url']}) → {_env(release)}{tag}"
+
+
+def _releases_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """一张卡上问几个仓库的发布：按要做的顺序一个仓库一段。"""
+    report = _same(cards, "report_url")
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": f"**发布**：{len(cards)} 个仓库，按这个顺序"}
+    ]
+    for n, card in enumerate(cards, start=1):
+        lines = [f"**{n}.** {_target(card)}", *_heads_up(card, len(cards))]
+        if card.get("report_url") and not report:
+            lines.append(f"[测试报告]({card['report_url']})")
+        if card.get("evidence"):
+            lines.append(_evidence(card["evidence"]))
+        if card.get("plan"):
+            lines.append(plan_text(card["plan"], shown=PLAN_LINES // len(cards)))
+        elements.append({"tag": "markdown", "content": "\n".join(lines)})
+    if report:
+        elements.append(_side_by_side([_open_button("看测试报告", report, False)]))
+    if all(card.get("workflow") for card in cards):
+        elements.append(_ship_note("依次发布，跟到都发布完成"))
     return elements
 
 
@@ -451,6 +812,10 @@ def _plain(text: str) -> str:
     return " ".join(text.split()).translate(_MARKUP)
 
 
+# 一张卡上最多列这么多行一起上线的改动，几个仓库的平分。
+PLAN_LINES = 30
+
+
 def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
     lines = []
     for pr in prs:
@@ -458,14 +823,16 @@ def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
         title = _plain(str(pr.get("title") or ""))
         number = f"[#{pr['number']}]({pr['url']})" if pr.get("url") else f"#{pr['number']}"
         by = f"（{_plain(str(pr['by']))}）" if pr.get("by") else ""
-        lines.append(f"- {number} {title}{by}")
+        untested = "　**还没在测试环境复测通过**" if pr.get("untested") else ""
+        lines.append(f"- {number} {title}{by}{untested}")
     if total > len(prs):
         lines.append(f"- 还有 {total - len(prs)} 个没列出")
     return lines
 
 
-def plan_text(plan: dict[str, Any]) -> str:
-    """发布卡上「这次会一起上线哪些 PR」：平台发卡前查的，人点同意前就看得到带上了什么。"""
+def plan_text(plan: dict[str, Any], *, besides: bool = False, shown: int = PLAN_LINES) -> str:
+    """「这次会一起上线哪些 PR」：平台发卡前查的，人点同意前就看得到带上了什么。`besides`：在合并
+    卡上，除了要合并的还有哪些；`shown`：最多列几个。"""
     if plan.get("error"):
         return f"<font color='grey'>没查到这次会一起上线哪些 PR：{_plain(plan['error'])}</font>"
     if plan.get("unknown"):
@@ -473,15 +840,33 @@ def plan_text(plan: dict[str, Any]) -> str:
     span = ""
     if plan.get("online") and plan.get("target"):
         span = f"（线上 `{plan['online']}` → `{plan['target']}`）"
+    count, others = int(plan.get("count") or 0), int(plan.get("others_count") or 0)
+    back = int(plan.get("rolled_back_count") or 0)
+    gone = plan.get("rolled_back_commits")
     lines: list[str] = []
-    if plan.get("rolled_back_count"):
-        lines.append(f"**注意：这是回滚**{span}，会撤下 {plan['rolled_back_count']} 个 PR：")
-        lines += _pr_lines(plan.get("rolled_back") or [], int(plan["rolled_back_count"]))
-    elif plan.get("same") or not plan.get("count"):
-        lines.append(f"**一起上线的 PR**：没有，要发的版本和线上一样{span}")
-    else:
-        lines.append(f"**这次会一起上线 {plan['count']} 个 PR**{span}：")
-        lines += _pr_lines(plan.get("prs") or [], int(plan["count"]))
+    if gone:
+        lines.append(f"**注意：会撤下线上已有的 {gone} 个提交**{span}，查不到对应的 PR")
+    if back:
+        what = "线上有的、要发的版本里没有" if count or others else "这是回滚"
+        lines.append(f"**注意：{what}**{span}，会撤下 {back} 个 PR：")
+        lines += _pr_lines((plan.get("rolled_back") or [])[:shown], back)
+    if count:
+        what = "除了这次的改动，还会" if besides else "这次会"
+        lines.append(f"**{what}一起上线 {count} 个 PR**{'' if back or gone else span}：")
+        lines += _pr_lines((plan.get("prs") or [])[:shown], count)
+    elif not back and not others and not gone:
+        lines.append(
+            "除了这次的改动，没有别的一起上线"
+            if besides
+            else f"**一起上线的 PR**：没有，要发的版本和线上一样{span}"
+        )
+    if others:
+        commits = "、".join(f"`{sha}`" for sha in (plan.get("others") or [])[:5])
+        lines.append(
+            f"另有 {others} 个提交看不出是哪个 PR 的：{commits}{' 等' if others > 5 else ''}"
+        )
+    if plan.get("incomplete"):
+        lines.append("<font color='grey'>改动太多，没有列全</font>")
     if plan.get("unrecorded"):
         lines.append("<font color='grey'>线上之后还有没留发布记录的运行，实际线上可能更新</font>")
     return "\n".join(lines)
@@ -552,6 +937,58 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
     return progress.fit_card(card, row, base_url, [("", ask)])
 
 
+def notice_card(
+    row: WorkTask,
+    ask: dict[str, Any],
+    base_url: str,
+    *,
+    root: WorkTask,
+    by: str,
+    mention: str = "",
+    allowed: list[str] | None = None,
+) -> dict[str, Any]:
+    """调度员先定下、发给他看的那张卡：定了什么、依据什么，不用回复；要改的展开「改一下」。
+
+    `by` 是发卡的调度员；发在群里时 `mention` 点他的名、`allowed` 见 `answerers`。"""
+    items = ask["items"]
+    decided = [
+        (f"{n}. " if len(items) > 1 else "")
+        + f"{_plain(item['title'])} → **{_plain(item['decision'])}**，依据：{_plain(item['basis'])}"
+        for n, item in enumerate(items, start=1)
+    ]
+    submit = {
+        **_button(row, ask["id"], ITEMS, "提交修改", True, allowed),
+        "name": f"{ITEMS}_{row.id}",
+        "form_action_type": "submit",
+    }
+    fields = [*item_elements(row, ask, stacked=True), _entry(row, "补充（可选）"), submit]
+    link = f"[在任务页查看 {row.code}]({task_url(base_url, row.code)})"
+    hint = f"<font color='grey'>不用回复。要改的点「改一下」，或者跟{_plain(by)}说</font>"
+    card = {
+        "schema": "2.0",
+        "task_id": card_task_id(row),
+        "header": {
+            "template": "wathet",
+            "title": {"tag": "plain_text", "content": f"先这样定了，不用回复：{ask['question']}"},
+            "subtitle": {"tag": "plain_text", "content": clip(f"{root.code} {root.title}", 60)},
+        },
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": f"{mention} 先按推荐定了，正接着往下做：".strip()},
+                {"tag": "markdown", "content": "\n".join(decided)},
+                *context_elements(row, ask["context"], folded=True),
+                {
+                    "tag": "form",
+                    "name": f"work_task_{row.id}",
+                    "elements": [_panel("**改一下**", fields, expanded=False)],
+                },
+                {"tag": "markdown", "content": f"{hint}　{link}"},
+            ]
+        },
+    }
+    return progress.fit_card(card, row, base_url, [(mention, ask)])
+
+
 def result_card(
     row: WorkTask,
     line: str,
@@ -589,6 +1026,27 @@ def result_card(
     }
 
 
+# 告诉负责人子任务有了结果的那张卡上的按钮：和他手上那张卡的「交给 AI 接着做」一样。
+RESUME_AI = "resume_ai"
+
+
+def child_card(parent: WorkTask, child: WorkTask, said: str, base_url: str) -> dict[str, Any]:
+    """整件事由他负责之后，还在继续的子任务有了结果（见 handover.tell_holder）。"""
+    card = result_card(child, said, base_url)
+    ask = parent.ask or {}
+    card["task_id"] = card_task_id(parent)
+    card["header"]["template"] = "blue"
+    line = f"「{clip(parent.title, 40)}」现在由你负责，这件子任务有了结果"
+    card["body"]["elements"].insert(
+        0, {"tag": "div", "text": {"tag": "plain_text", "content": line}}
+    )
+    buttons = [_open_button("看整件事", task_url(base_url, parent.code), True)]
+    if ask.get("kind") == ACCEPT and (ask.get("helper") or {}).get("resume"):
+        buttons.insert(0, _button(parent, ask["id"], RESUME_AI, "交给 AI 接着做", False))
+    card["body"]["elements"] += _option_rows(buttons)
+    return card
+
+
 def _ask_key(row: WorkTask, ask_id: str) -> str:
     return f"work-task:{row.id}:ask:{ask_id}"
 
@@ -624,7 +1082,7 @@ async def group_mention(
         built = await session.scalar(
             select(WorkTaskEvent.id)
             .where(
-                WorkTaskEvent.work_task_id == root.id,
+                WorkTaskEvent.work_task_id.in_(delivery.batches(root)),
                 WorkTaskEvent.kind == "comment",
                 WorkTaskEvent.agent_detail["chat_id"].astext == root.chat_id,
             )
@@ -636,16 +1094,76 @@ async def group_mention(
     return (f"<at id={open_id}></at>" if open_id else f"**{name_of(person)}**"), [pid]
 
 
+async def answerers(
+    session: AsyncSession, ask: dict[str, Any], people: list[str], principal: str | None
+) -> list[str]:
+    """群里的卡上谁点了算数，飞书 user_id：被问的人、能代答的代表人，再是放行名单里的人和合并前
+    能拍板的负责人（和 service.can_answer 一致，管理员代答去任务页）。网关按它当场拦下别人。"""
+    out = [*people, *([principal] if principal else [])]
+    for uid in [*gate.approvers(ask), *(ask.get("deciders") or [])]:
+        if pid := await feishu_user_id(session, uuid.UUID(str(uid))):
+            out.append(pid)
+    return list(dict.fromkeys(out))
+
+
+async def _send_notice(
+    session: AsyncSession, row: WorkTask, ask: dict[str, Any], base_url: str
+) -> None:
+    """先定下的事发给他看：他在这件事的群里就发在群里点他的名，不在群里发私聊。"""
+    to = uuid.UUID(ask["to_user_id"])
+    root = await session.get(WorkTask, row.root_id)
+    assert root is not None
+    sent_by = progress.sender_id(root)
+    found = (
+        await group_mention(session, root, sent_by, to)
+        if sent_by is not None and progress.group_root(root)
+        else None
+    )
+    if found is not None and sent_by is not None:
+        bot = await session.get(Bot, sent_by)
+        mention, people = found
+        principal = (
+            await feishu_user_id(session, root.principal_user_id)
+            if root.principal_user_id
+            else None
+        )
+        allowed = await answerers(session, ask, people, principal)
+        target, marker = {"chat_id": root.chat_id}, {}
+    else:
+        bot, pid = await sender(session, row, to=to), await feishu_user_id(session, to)
+        mention, allowed, target = "", [], {"user_id": pid}
+        marker = reach.mark([row], to, ask_id=ask["id"])
+        if not pid:
+            return
+    if bot is None:
+        return
+    card = notice_card(row, ask, base_url, root=root, by=bot.name, mention=mention, allowed=allowed)
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=_ask_key(row, ask["id"]),
+        target=target,
+        payload={"card": card, "_fallback": progress.link_card(row, base_url), **marker},
+    )
+
+
 async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None:
     ask = row.ask or {}
+    if ask.get("notice"):
+        await _send_notice(session, row, ask, base_url)
+        return
     to = ask.get("to_user_id")
     pid = await feishu_user_id(session, uuid.UUID(to)) if to else None
     if to and await progress.shows_ask(session, row, uuid.UUID(to)):
         # 从群里发起的事：问题画在群里那张进展卡上，卡片挪到最新的位置并 @ 他，不另发一张。
         await progress.refresh(session, row, base_url=base_url)
         return
-    bot = await sender(session, row)
-    if bot is None or not pid:
+    if not to or not pid:
+        return
+    bot = await sender(session, row, to=uuid.UUID(to))
+    if bot is None:
         return
     await outbox.add(
         session,
@@ -657,6 +1175,7 @@ async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None
         payload={
             "card": ask_card(row, ask, base_url),
             "_fallback": progress.link_card(row, base_url),
+            **reach.mark([row], uuid.UUID(to), ask_id=ask["id"]),
         },
     )
 
@@ -675,9 +1194,11 @@ async def close_ask(
 
     `step`：同一张卡改第几回（例如点了同意合并后先写「平台正在合并」，合并完再写结果）。
     """
+    key = _ask_key(row, ask_id)
+    # 原来那张没送到、由调度员补发的，改补发的那张。
     sent = await session.scalar(
         select(OutboxItem).where(
-            OutboxItem.dedupe_key == _ask_key(row, ask_id), OutboxItem.status == "sent"
+            OutboxItem.dedupe_key.in_((key, key + reach.RESENT)), OutboxItem.status == "sent"
         )
     )
     message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
@@ -702,9 +1223,6 @@ async def _notify(
     AI 员工拆出来的子任务和它问的问题，结果交回上级任务，不再逐件私信代表人；从群里发起的事
     在群里有进展卡。这两类只通知自己点了关注的人。
     """
-    bot = await sender(session, row, origin_first=True)
-    if bot is None:
-        return
     watchers = set(
         await session.scalars(
             select(WorkTaskWatcher.user_id).where(WorkTaskWatcher.work_task_id == row.id)
@@ -712,11 +1230,14 @@ async def _notify(
     )
     quiet = row.requester_bot_id is not None or (row.parent_id is None and progress.group_root(row))
     people = watchers if quiet else {row.requester_user_id, row.principal_user_id} | watchers
+    from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
     for user_id in people - {None, actor_id}:
         assert user_id is not None
         user = await session.get(User, user_id)
         pid = await feishu_user_id(session, user_id) if user and user.status == "active" else None
-        if not pid:
+        bot = await sender(session, row, origin_first=True, to=user_id) if pid else None
+        if bot is None or user is None:
             continue
         await outbox.add(
             session,
@@ -725,7 +1246,10 @@ async def _notify(
             kind="send",
             dedupe_key=f"work-task:{row.id}:{row.status}:{row.updated_at.timestamp()}:{user_id}",
             target={"user_id": pid},
-            payload={"card": result_card(row, line, base_url)},
+            payload={
+                "card": await aftercare.result_card(session, row, line, base_url, user),
+                **reach.mark([row], user_id, tell=False),
+            },
         )
 
 
@@ -734,12 +1258,12 @@ async def _tell_owner(
 ) -> None:
     """被派的人转给了别人：告诉提出人换了谁。AI 员工派的子任务由上级员工管，不通知。"""
     owner = None if bot_subtask(row) else await owner_of(session, row)
-    bot = await sender(session, row, origin_first=True)
     ask = row.ask or {}
-    if owner is None or bot is None or str(owner.id) in (str(actor_id), ask["to_user_id"]):
+    if owner is None or str(owner.id) in (str(actor_id), ask["to_user_id"]):
         return
+    bot = await sender(session, row, origin_first=True, to=owner.id)
     pid = await feishu_user_id(session, owner.id)
-    if not pid:
+    if bot is None or not pid:
         return
     await outbox.add(
         session,
@@ -748,7 +1272,10 @@ async def _tell_owner(
         kind="send",
         dedupe_key=f"{_ask_key(row, ask['id'])}:passed",
         target={"user_id": pid},
-        payload={"card": result_card(row, await outcome_line(session, row), base_url)},
+        payload={
+            "card": result_card(row, await outcome_line(session, row), base_url),
+            **reach.mark([row], owner.id, tell=False),
+        },
     )
 
 
@@ -790,7 +1317,8 @@ async def sync(
         return
     after_id = (row.ask or {}).get("id")
     if before_ask and before_ask.get("id") != after_id:
-        await close_ask(session, row, before_ask["id"], await outcome_line(session, row), base_url)
+        line = await outcome_line(session, row)
+        await close_ask(session, row, before_ask["id"], line, base_url)
     if after_id and (before_ask or {}).get("id") != after_id:
         await _send_ask(session, row, base_url)
         if (row.ask or {}).get("passed_by"):
@@ -813,7 +1341,14 @@ async def outcome_line(session: AsyncSession, row: WorkTask) -> str:
         .limit(1)
     )
     if row.status == "done":
-        return f"已完成：{row.summary}" if row.summary else "已完成"
+        line = f"已完成：{row.summary}" if row.summary else "已完成"
+        started = await session.scalar(
+            select(WorkTaskEvent.human_text)
+            .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == "follow_started")
+            .order_by(WorkTaskEvent.id.desc())
+            .limit(1)
+        )
+        return f"{line}。{started}" if started else line
     if row.status == "cancelled":
         return text or "已取消"
     return text or "已处理"

@@ -482,6 +482,58 @@ def test_done_gate_holds_the_marker_even_when_split():
     assert plain.feed(b"0123456789abcdefghij") + plain.release() == b"0123456789abcdefghij"
 
 
+@pytest.mark.parametrize("outcome", ["refreshed", "unchanged", "failed", "stuck"])
+async def test_expiring_claude_login_is_refreshed_before_refusing(tmp_path, monkeypatch, outcome):
+    """令牌快到期：同时来的几轮只在沙箱外探测一次，刷出新令牌就照常用，刷不出才拒绝。"""
+    turns = make(tmp_path, Platform())
+    fresh = turn_credentials.Credential(content=b"{}")
+    state = {"ready": False, "probes": 0}
+    release = threading.Event()
+
+    def read(*_a):
+        if not state["ready"]:
+            raise turn_credentials.Unavailable("credential_expiring")
+        return fresh
+
+    def probe():
+        state["probes"] += 1
+        if outcome == "failed":
+            raise OSError("down")
+        if outcome == "stuck":
+            release.wait(5)
+        state["ready"] = outcome == "refreshed"
+
+    monkeypatch.setattr(turn_credentials, "for_provider", read)
+    turns.daemon.agents = {"claude": SimpleNamespace(health_check=probe)}
+    if outcome == "stuck":
+        monkeypatch.setattr(assistant_turns, "REFRESH_DEADLINE", 0.05)
+    try:
+        if outcome == "refreshed":
+            got = await asyncio.gather(
+                *(turns._credential("claude", {}, tmp_path) for _ in range(3))
+            )
+            assert got == [fresh] * 3
+        else:
+            with pytest.raises(turn_credentials.Unavailable, match="credential_expiring"):
+                await turns._credential("claude", {}, tmp_path)
+    finally:
+        release.set()
+    assert state["probes"] == 1
+
+
+async def test_only_an_expiring_claude_login_triggers_a_probe(tmp_path, monkeypatch):
+    turns = make(tmp_path, Platform())
+    turns.daemon.agents = {}  # 去探测就会 KeyError
+    for provider, code in (("claude", "credential_missing"), ("codex", "credential_expiring")):
+
+        def read(*_a, code=code):
+            raise turn_credentials.Unavailable(code)
+
+        monkeypatch.setattr(turn_credentials, "for_provider", read)
+        with pytest.raises(turn_credentials.Unavailable, match=code):
+            await turns._credential(provider, {}, tmp_path)
+
+
 def test_messages_cover_every_refusal_code():
     codes = {"sandbox_unavailable", "sandbox_busy", "sandbox_start_failed"}
     codes |= {"credential_missing", "credential_unreadable", "credential_expiring"}

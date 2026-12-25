@@ -24,10 +24,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"time"
 
+	"clawrelay-api/pkg/attachments"
 	"clawrelay-api/pkg/openai"
 	"clawrelay-api/pkg/proc"
 	"clawrelay-api/pkg/sessions"
@@ -125,17 +125,12 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Per-session attachment directory. Codex (unlike claude's bypassPermissions)
 	// won't read files outside its working dir, so uploads must be staged INSIDE
-	// it — see resolveCodexUploadDir. We git-ignore the staging root so the bot's
-	// working-dir git status stays clean, and remove this turn's files when the
-	// request finishes (codex resume only resends the latest message, so no
-	// cross-turn dedup is lost).
+	// it — see resolveCodexUploadDir. The files outlive the turn: codex resume
+	// only resends the latest message, so an earlier original is reachable
+	// solely through the path the thread remembers.
 	sessionDir := resolveCodexUploadDir(req.WorkingDir, sessionStore.AbsDir(), req.SessionID)
 	if sessionDir != "" && req.WorkingDir != "" {
-		uploadsRoot := filepath.Join(req.WorkingDir, ".relay_uploads")
-		if err := os.MkdirAll(uploadsRoot, 0755); err == nil {
-			_ = os.WriteFile(filepath.Join(uploadsRoot, ".gitignore"), []byte("*\n"), 0644)
-		}
-		defer os.RemoveAll(sessionDir)
+		attachments.PrepareUploads(req.WorkingDir)
 	}
 
 	// Look up an existing codex thread for this client session — this is the

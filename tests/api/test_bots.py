@@ -13,6 +13,7 @@ from coreman.core.db.models import (
     BotMember,
     InboundEvent,
     ModelCatalog,
+    PlatformApp,
     RelayServer,
     Task,
     Team,
@@ -423,6 +424,41 @@ async def test_list_filters_by_machine_and_provider(
     assert await keys(provider="claude") == ["a1", "b1"]
     assert await keys(runtime_node_id=machine, provider="codex") == ["a2"]
     assert await keys() == ["a1", "a2", "b1", "none"]
+
+
+async def test_used_models_lists_each_visible_model_once(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    team = await _team(db_session)
+    user = await login_as(client, db_session, role="member", team_id=team.id)
+    other = User(login_name="other-owner", display_name="别人", source="sync")
+    apps = {
+        key: PlatformApp(
+            platform="feishu",
+            name=key,
+            capabilities=["assistant"],
+            app_id=f"cli_{key}",
+            secret_enc="x",
+        )
+        for key in ("mine", "hidden")
+    }
+    db_session.add_all([other, *apps.values()])
+    await db_session.commit()
+    for key in ("b1", "b2", "b3", "mine", "hidden"):
+        body = _bot_body(bot_key=key, credentials={"bot_id": f"id-{key}", "secret": "s-value"})
+        assert (await client.post("/api/admin/bots", json=body)).status_code == 201
+    models = {"b1": "m-1", "b2": "m-1", "b3": "m-2", "mine": "m-3", "hidden": "m-4"}
+    owners = {"mine": user.id, "hidden": other.id}
+    for bot in (await db_session.execute(select(Bot))).scalars():
+        bot.model = models[bot.bot_key]
+        if bot.bot_key in owners:
+            # 个人助理只对所有者可见，别人助理用的模型不能出现。
+            bot.kind, bot.platform = "assistant", "feishu"
+            bot.owner_id, bot.platform_app_id = owners[bot.bot_key], apps[bot.bot_key].id
+    await db_session.commit()
+    r = await client.get("/api/admin/bots/models")
+    assert r.status_code == 200, r.text
+    assert r.json()["data"] == ["m-1", "m-2", "m-3"]
 
 
 async def test_list_active_tasks(client: httpx.AsyncClient, db_session: AsyncSession) -> None:

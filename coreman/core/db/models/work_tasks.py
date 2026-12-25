@@ -16,6 +16,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Identity,
     Index,
@@ -42,7 +43,7 @@ WORK_TASK_STATUSES = (
 )
 WORK_TASK_OPEN = ("todo", "in_progress", "waiting", "review")
 WORK_TASK_ACTORS = ("human", "bot", "system")
-WORK_TASK_SOURCES = ("dispatch", "web", "agent", "api", "collaboration", "chat")
+WORK_TASK_SOURCES = ("dispatch", "web", "agent", "api", "collaboration", "chat", "system")
 WORK_TASK_PRIORITIES = ("normal", "high", "urgent")
 # 目标类型：operation 把一件事做完即结束；development 改动上线才算结束。调度员牵头时判定。
 WORK_TASK_GOAL_KINDS = ("operation", "development")
@@ -58,7 +59,8 @@ class WorkTask(Base):
             name="status",
         ),
         CheckConstraint(
-            "source IN ('dispatch','web','agent','api','collaboration','chat')", name="source"
+            "source IN ('dispatch','web','agent','api','collaboration','chat','system')",
+            name="source",
         ),
         CheckConstraint("priority IN ('normal','high','urgent')", name="priority"),
         CheckConstraint("start_mode IN ('auto','manual')", name="start_mode"),
@@ -82,6 +84,13 @@ class WorkTask(Base):
             postgresql_where=text("origin_ref IS NOT NULL"),
         ),
         Index("work_tasks_due_idx", "due_at", postgresql_where=text("due_at IS NOT NULL")),
+        Index(
+            "work_tasks_client_request_idx",
+            "client_key",
+            "client_request_id",
+            unique=True,
+            postgresql_where=text("client_key IS NOT NULL"),
+        ),
     )
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     code: Mapped[str] = mapped_column(
@@ -165,6 +174,9 @@ class WorkTask(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # 镜像的账本记录（`api:<编号>`、`bot_help:<编号>`、`human_help:<编号>`）：只读，在原处处理。
     origin_ref: Mapped[str | None] = mapped_column(Text)
+    # 业务系统用签名接口建的（source=system）：哪个调用方、它给的幂等编号。
+    client_key: Mapped[str | None] = mapped_column(Text)
+    client_request_id: Mapped[str | None] = mapped_column(Text)
     due_reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     overdue_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
@@ -345,6 +357,43 @@ class GithubWebhookEvent(Base):
     outcome: Mapped[str] = mapped_column(Text, server_default=text("''"))
 
 
+class WorkTaskSignal(Base):
+    """任务平台自己记的账，只看不用：谁在什么时候、因为什么被叫起来（wake），巡检问判断模型的每一次
+    （judge），哪件事没人管（stuck）。见 work_tasks.signals、judging、nobody。
+
+    不建外键：写这一行时不去碰任务那一行，免得和它的行锁互相等。保留 30 天。
+    """
+
+    __tablename__ = "work_task_signals"
+    __table_args__ = (
+        CheckConstraint("kind IN ('wake','judge','stuck')", name="kind"),
+        CheckConstraint(
+            "route IN ('direct','platform','model','held','shadow')",
+            name="route",
+        ),
+        Index("work_task_signals_task_idx", "work_task_id", "handled_at"),
+        Index("work_task_signals_time_idx", "handled_at"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    work_task_id: Mapped[int] = mapped_column(BigInteger)
+    kind: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text)
+    # 事情什么时候发生的，和平台什么时候处理的。排出的那一轮什么时候真正开始，看 work_task_runs。
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    handled_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    chat_task_id: Mapped[int | None] = mapped_column(BigInteger)
+    # direct 直接叫 / platform 平台自己接着做 / model 判断模型说叫 / held 判断模型说不叫 /
+    # shadow 新问法，只记录。没人管的不走哪条路。
+    route: Mapped[str | None] = mapped_column(Text)
+    probability: Mapped[float | None] = mapped_column(Float)
+    model: Mapped[str | None] = mapped_column(Text)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    note: Mapped[str] = mapped_column(Text, server_default=text("''"))
+
+
 REPO_GATE_KINDS = ("external", "internal")
 
 
@@ -354,6 +403,11 @@ class RepoGate(Base):
     `kind`：external 面向外部用户（研发放行），internal 内部系统（系统负责人放行）。
     `approvers` 是有序名单，任何一位点同意都算数；顺序只决定默认先问谁、没人答时提醒谁。
     没登记的仓库照旧由调度员填问谁。
+    `releases` 是按先后登记的发布步骤 `[{env, workflow, inputs, migrate_inputs?,
+    verify?}]`：发到哪个环境跑
+    哪个 workflow 文件、带什么输入。登记了的，放行人点同意后平台自己发（见 work_tasks.ship）；最后
+    一个就是正式环境。`migrate_inputs` 是带表结构改动时才加上的输入，没登记的平台不执行表结构改动。
+    只有一个环境的，合并后默认先派 AI 在测试环境复测、通过了才上线；`verify` 写 false 的不复测。
     """
 
     __tablename__ = "repo_gates"
@@ -364,6 +418,9 @@ class RepoGate(Base):
     repo: Mapped[str] = mapped_column(Text, primary_key=True)
     kind: Mapped[str] = mapped_column(Text)
     approvers: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(Uuid()), server_default=text("'{}'"))
+    releases: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
     note: Mapped[str] = mapped_column(Text, server_default=text("''"))
     updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid())
     updated_at: Mapped[datetime] = mapped_column(

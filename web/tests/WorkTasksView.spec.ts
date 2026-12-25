@@ -34,6 +34,7 @@ const asked = vi.hoisted(() => ({
 }))
 vi.mock('@/api/workTasks', () => ({
   workTasks: {
+    writes: vi.fn().mockResolvedValue([]),
     list: vi.fn().mockResolvedValue({ items: [task, asked], counts: { todo: 2 }, needs_me: 2 }),
     get: vi.fn().mockResolvedValue({
       ...task,
@@ -69,6 +70,7 @@ vi.mock('@/api/workTasks', () => ({
     markdown: vi.fn().mockResolvedValue('# T-7 查上周退货率\n\n- 状态：待开始\n'),
     answer: vi.fn().mockResolvedValue({ ...asked, ask: null, status: 'in_progress' }),
     start: vi.fn(),
+    startFollowUps: vi.fn(),
     comment: vi.fn(),
     assign: vi.fn(),
     complete: vi.fn(),
@@ -275,6 +277,26 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('offers to resume a paused task even while an unanswered card is open', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    const paused = { ...full, status: 'waiting', needs_drive: false, can_resume: true, now: '李雷暂停了', overview: { ...full.overview, state: 'need_human', asks: [{ ...asked.ask, code: 'T-8', title: '订团建场地' }] } }
+    vi.mocked(workTasks.get).mockResolvedValueOnce(paused as never)
+    vi.mocked(workTasks.start).mockResolvedValueOnce({ ...paused, can_resume: false } as never)
+    vi.mocked(workTasks.start).mockClear()
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('[data-test="work-task-now"]').text()).toContain('李雷暂停了')
+    const button = wrapper.find('[data-test="resume-paused"]')
+    expect(button.text()).toBe(i18n.global.t('workTasks.resumePaused'))
+    await button.trigger('click')
+    await flushPromises()
+    expect(workTasks.start).toHaveBeenCalledWith('T-7')
+    expect(wrapper.find('[data-test="resume-paused"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('groups steps by phase, folds older finished steps and flags a step that is not moving', async () => {
     const full = await vi.mocked(workTasks.get)('T-7')
     const step = (code: string, title: string, phase: string, extra: Record<string, unknown> = {}) => ({
@@ -313,6 +335,30 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('starts everything handed to agents after delivery with one click', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    const left = (follow: string[]) => ({
+      ...full, status: 'done', needs_drive: false, can_manage: true,
+      overview: {
+        ...full.overview, state: 'done', asks: [], doing: [], plan: [], latest: null, follow,
+        aftercare: [{ kind: 'ai', to_name: '数据助手', text: '补测试', code: 'T-21', status: 'todo' }],
+      },
+    })
+    vi.mocked(workTasks.get).mockResolvedValueOnce(left(['T-21']) as never)
+    vi.mocked(workTasks.startFollowUps).mockResolvedValueOnce(left([]) as never)
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    const button = wrapper.find('[data-test="start-follow-ups"]')
+    expect(button.text()).toBe('全部开工（1 件）')
+    await button.trigger('click')
+    await flushPromises()
+    expect(workTasks.startFollowUps).toHaveBeenCalledWith('T-7')
+    expect(wrapper.find('[data-test="start-follow-ups"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('lists where the after-delivery items went and what was decided', async () => {
     const full = await vi.mocked(workTasks.get)('T-7')
     const done = {
@@ -339,12 +385,37 @@ describe('WorkTasksView', () => {
     expect(rows[0].text()).toContain(i18n.global.t('workTasks.overview.aftercareKinds.todo'))
     expect(rows[0].text()).toContain('韩梅梅：把结论发给财务')
     expect(rows[1].text()).toContain(i18n.global.t('workTasks.overview.aftercareKinds.notice'))
+    // 没有安排给 AI 员工、还没开工的：不出「全部开工」。
+    expect(wrapper.find('[data-test="start-follow-ups"]').exists()).toBe(false)
     // 定过的事集中一栏：问题、谁定的、答了什么。
     const decided = wrapper.find('[data-test="overview-decisions"]')
     expect(decided.text()).toContain('退货率按单数还是按金额算？')
     expect(decided.text()).toContain('按单数')
     expect(decided.text()).toContain('李雷')
     wrapper.unmount()
+  })
+
+  it('tells an acceptance and what was settled for now apart from ordinary questions', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    const [ask] = full.overview.asks
+    const settled = { code: 'T-7-Q2', question: '默认排序', by: '调度员', at: null, answer: '默认排序：按更新时间倒序', notice: true }
+    async function open(asks: unknown[]) {
+      vi.mocked(workTasks.get).mockResolvedValueOnce({ ...full, overview: { ...full.overview, asks, decisions: [settled] } } as never)
+      const router = makeRouter()
+      await router.push('/work-tasks/T-7')
+      const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] } })
+      await flushPromises()
+      return wrapper
+    }
+    // 等别人验收：写等谁验收。定过的事里，调度员先定下的写明还能改。
+    let wrapper = await open([{ ...ask, acceptance: true, can_answer: false, mine: false }])
+    expect(wrapper.find('[data-test="overview-asks"]').text()).toContain(i18n.global.t('workTasks.overview.waitingAccept', { name: '韩梅梅' }))
+    expect(wrapper.find('[data-test="overview-decisions"]').text()).toContain(`${i18n.global.t('workTasks.overview.settledAs')}默认排序：按更新时间倒序`)
+    // 它自己那一页：标题写可以改，不标成要他处理。
+    wrapper = await open([{ ...ask, notice: true }])
+    const label = wrapper.find('[data-test="overview-asks"] h4')
+    expect(label.text()).toBe(i18n.global.t('workTasks.overview.settled'))
+    expect(label.classes()).not.toContain('attention')
   })
 
   it('calls the one-liner the result once the work is delivered and waiting for review', async () => {
@@ -362,6 +433,23 @@ describe('WorkTasksView', () => {
     // 结果是这时最要紧的一句；交付前的那句进展不再摆在上面。
     expect(goal.find('p.lead').text()).toContain('上周退货率 4.2%')
     expect(wrapper.find('[data-test="overview-latest"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="overview-continued"]').exists()).toBe(false)
+  })
+
+  it('links to the batch that carries on once this one is delivered', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({
+      ...full, status: 'done', needs_drive: false, summary: '退货页上线了',
+      continued_in: 'T-12', linked: { 'T-12': { title: '退货页（第 2 批）', status: 'in_progress' } },
+      overview: { ...full.overview, state: 'done', asks: [], doing: [], plan: [] },
+    })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const line = wrapper.find('[data-test="overview-continued"]')
+    expect(line.text()).toContain('T-12')
+    expect(line.find('a').attributes('href')).toBe('/work-tasks/T-12')
   })
 
   // 步数多时一步一格会撑出去压住右边的「做完 x / 共 y 步」：同类相邻的合成一段，按步数占宽。
@@ -678,9 +766,77 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  // AI 牵头的事转交给人：默认只换个人点那张卡；选整件事由他负责的，没结束的要选停掉还是继续。
+  async function openHandover(handover: Record<string, unknown>) {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({ ...base, handover } as never)
+    vi.mocked(workTasks.assign).mockReset()
+    vi.mocked(workTasks.assign).mockResolvedValueOnce(base)
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, {
+      global: { plugins: [ElementPlus, i18n, router], stubs: { AssigneePicker: { template: '<button data-test="pick-human" @click="$emit(\'update:modelValue\', { type: \'human\', id: \'u9\' })" />' } } },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    await wrapper.find('[data-test="assign"]').trigger('click')
+    expect(wrapper.find('[data-test="handover"]').exists()).toBe(false)
+    await wrapper.find('[data-test="pick-human"]').trigger('click')
+    return wrapper
+  }
+  const card = { code: 'T-8', question: '用哪张图？', to: { type: 'human', id: 'u2', name: '韩梅梅' }, only: null }
+  const step = { code: 'T-10', title: '补图', status: 'in_progress', who: '数据助手' }
+  const to = { assignee: { type: 'human', id: 'u9' }, note: '', start: false }
+  const blocked = (w: Awaited<ReturnType<typeof openHandover>>) => w.find('[data-test="assign-submit"]').attributes('disabled') !== undefined
+
+  it('hands a task the AI leads to a person by only changing who answers the card', async () => {
+    const wrapper = await openHandover({ cards: [card], steps: [step], questions: [] })
+    expect(wrapper.find('[data-test="handover-cards"]').text()).toContain('现在问的是韩梅梅')
+    await wrapper.find('[data-test="assign-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.assign).toHaveBeenCalledWith('T-7', { ...to, mode: 'card', card: 'T-8' })
+    wrapper.unmount()
+  })
+
+  it('asks what to do with unfinished steps before handing over the whole task', async () => {
+    const wrapper = await openHandover({ cards: [card], steps: [step], questions: [{ ...step, code: 'T-8', title: '用哪张图？', status: 'waiting' }] })
+    await wrapper.find('[data-test="handover-whole"] input').setValue(true)
+    expect(wrapper.find('[data-test="handover-left"]').text()).toContain('T-10 补图')
+    expect(wrapper.find('[data-test="handover-left"]').text()).toContain('T-8 用哪张图？')
+    expect(blocked(wrapper)).toBe(true)
+    await wrapper.find('[data-test="handover-keep"] input').setValue(true)
+    expect(blocked(wrapper)).toBe(false)
+    await wrapper.find('[data-test="assign-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.assign).toHaveBeenCalledWith('T-7', { ...to, mode: 'whole', children: 'keep' })
+    wrapper.unmount()
+  })
+
+  it('has only the whole task to hand over when no card is waiting', async () => {
+    const wrapper = await openHandover({ cards: [], steps: [], questions: [] })
+    expect(wrapper.find('[data-test="handover-card"] input').attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-test="assign-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.assign).toHaveBeenCalledWith('T-7', { ...to, mode: 'whole' })
+    wrapper.unmount()
+  })
+
+  it('gives merge and release cards only to people on the approval list, and makes the choice explicit when several wait', async () => {
+    const wrapper = await openHandover({ cards: [{ ...card, only: ['u2'] }, { ...card, code: 'T-11' }], steps: [], questions: [] })
+    // 两张都不是我的：要自己选换哪张。
+    expect(blocked(wrapper)).toBe(true)
+    const radios = wrapper.findAll('[data-test="handover-cards"] input')
+    await radios[0].setValue(true)
+    expect(wrapper.find('[data-test="handover-not-allowed"]').exists()).toBe(true)
+    expect(blocked(wrapper)).toBe(true)
+    await radios[1].setValue(true)
+    expect(blocked(wrapper)).toBe(false)
+    wrapper.unmount()
+  })
+
   // 交付、取消、重开都要先写一句话：框在页面里，接口失败时框和写的字都留着，成功了才关、才清空。
   it.each([
-    { action: 'complete', button: 'deliver', required: true, patch: { assignee: { type: 'human', id: 'u1', name: '李雷' }, needs_drive: false } },
+    { action: 'complete', button: 'deliver', required: false, patch: { assignee: { type: 'human', id: 'u1', name: '李雷' }, needs_drive: false } },
     { action: 'cancel', button: 'cancel-task', required: true, patch: {} },
     { action: 'reopen', button: 'reopen', required: false, patch: { status: 'done' } },
   ] as const)('keeps the $action note and its box when the request fails, and closes it once it goes through', async ({ action, button, required, patch }) => {
@@ -699,7 +855,7 @@ describe('WorkTasksView', () => {
     const input = wrapper.find('[data-test="note-box"] textarea')
     // 框一出来光标就在里面，直接写。
     expect(document.activeElement).toBe(input.element)
-    // 交付说明、取消理由必填，没写不能提交；重开的理由可以不写。
+    // 取消理由必填，没写不能提交；结果说明、重开的理由可以不写。
     expect(wrapper.find('[data-test="note-submit"]').attributes('disabled') !== undefined).toBe(required)
     await input.setValue(' 写了很久的一段话 ')
     await wrapper.find('[data-test="note-submit"]').trigger('click')
@@ -718,6 +874,18 @@ describe('WorkTasksView', () => {
     await wrapper.find(`[data-test="${button}"]`).trigger('click')
     await flushPromises()
     expect((wrapper.find('[data-test="note-box"] textarea').element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  // 按批交付、下一批已经接着开了：要接着做的去下一批，这一批不再重开。
+  it.each([[null, true], ['T-12', false]])('offers to reopen a finished task only while no next batch took over (%s)', async (next, offered) => {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({ ...base, status: 'done', continued_in: next })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('[data-test="reopen"]').exists()).toBe(offered)
     wrapper.unmount()
   })
 

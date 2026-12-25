@@ -53,3 +53,48 @@ async def test_repo_gates_set_list_remove(cli, db_session):  # noqa: F811
     db_session.expire_all()
     assert list(await db_session.scalars(select(RepoGate))) == []
     assert (await cli("repo-gates", "remove", "example-org/web-app", "--as", "ops"))[0] == 1
+
+
+async def test_repo_gates_release_steps(cli, db_session):  # noqa: F811
+    await add_user(db_session, "ops", "ai_committee")
+    await add_user(db_session, "alice", display_name="爱丽丝")
+    base = (
+        "repo-gates", "set", "example-org/web-app", "--kind", "external",
+        "--approver", "alice", "--as", "ops",
+    )  # fmt: skip
+    code, out, err = await cli(
+        *base, "--release", "sand=promote.yml,tag={tag},dry-run=false",
+        "--release", "prod=prod.yml,migrate:run-migrations=true",
+    )  # fmt: skip
+    assert code == 0, err
+    assert "sand（promote.yml） → prod（prod.yml，执行表结构改动：run-migrations=true）" in out
+    steps = [
+        {"env": "sand", "workflow": "promote.yml", "inputs": {"tag": "{tag}", "dry-run": "false"}},
+        {
+            "env": "prod",
+            "workflow": "prod.yml",
+            "inputs": {},
+            "migrate_inputs": {"run-migrations": "true"},
+        },
+    ]
+    assert await db_session.scalar(select(RepoGate.releases)) == steps
+    code, out, _ = await cli("repo-gates", "list", "--as", "ops")
+    assert code == 0 and "promote.yml" in out
+
+    code, out, err = await cli(*base, "--release", "prod=prod.yml", "--no-verify")
+    assert code == 0 and "合并后不复测" in out, err
+    off = [{"env": "prod", "workflow": "prod.yml", "inputs": {}, "verify": False}]
+    assert await db_session.scalar(select(RepoGate.releases)) == off
+    assert (await cli(*base, "--no-verify"))[0] == 1
+    again = ["--release", "sand=promote.yml,tag={tag},dry-run=false"]
+    again += ["--release", "prod=prod.yml,migrate:run-migrations=true"]
+    assert (await cli(*base, *again))[0] == 0
+
+    # 只改别的不动发布步骤；写法不对、两个一起给都拦下；--no-releases 清掉。
+    assert (await cli(*base, "--note", "主站"))[0] == 0
+    assert await db_session.scalar(select(RepoGate.releases)) == steps
+    code, _, err = await cli(*base, "--release", "sand")
+    assert code == 1 and "环境=流程文件" in err
+    assert (await cli(*base, "--release", "sand=a.yml", "--no-releases"))[0] == 1
+    assert (await cli(*base, "--no-releases"))[0] == 0
+    assert await db_session.scalar(select(RepoGate.releases)) == []

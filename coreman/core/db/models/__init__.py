@@ -362,6 +362,7 @@ from coreman.core.db.models.work_tasks import (
     WorkTaskFeishuGrant,
     WorkTaskMessage,
     WorkTaskRun,
+    WorkTaskSignal,
     WorkTaskWatcher,
 )
 
@@ -380,6 +381,7 @@ __all__ += [
     "WorkTask",
     "WorkTaskEvent",
     "WorkTaskRun",
+    "WorkTaskSignal",
     "WorkTaskWatcher",
     "WorkTaskAttachment",
     "WorkTaskMessage",

@@ -62,8 +62,11 @@ const switchingBot = ref<BotOut | null>(null)
 const canCreate = computed(() => auth.user?.role !== 'member' || !!auth.user?.team_id)
 const hasTeam = computed(() => !!auth.user?.team_id)
 const visibleScopes = computed(() => SCOPES.filter((s) => s !== 'team' || hasTeam.value))
-// 筛选只列目录里还在用的模型，已停用的不列。
-const modelOptions = computed(() => [...new Set(catalogRows.value.filter((r) => !r.retired).map((r) => r.model))])
+// 筛选只列有 AI 员工在用的模型，名称与列表里显示的一致；并上本页的，刚改过模型不用刷新也能选到。
+const usedModels = ref<string[]>([])
+const modelOptions = computed(() => [...new Set([...usedModels.value, ...paged.items.value.map((b) => b.model)])]
+  .map((model) => ({ model, label: modelLabel(model) }))
+  .sort((a, b) => a.label.localeCompare(b.label)))
 
 // 同一台机器上每种底座各有一个运行时实例，筛选机器时按节点去重。
 const machineOptions = computed(() => [...new Map(relayList.value.filter((r) => r.runtime_node_id).map((r) => [r.runtime_node_id!, r.runtime_name ?? r.name]))].map(([id, name]) => ({ id, name })))
@@ -238,9 +241,10 @@ async function onSaved(): Promise<void> {
 onMounted(async () => {
   await paged.load()
   try {
-    const [relayPage, rows] = await Promise.all([relays.list({ is_active: true, per_page: 200 }), catalog.list()])
+    const [relayPage, rows, models] = await Promise.all([relays.list({ is_active: true, per_page: 200 }), catalog.list(), bots.usedModels()])
     relayList.value = relayPage.items
     catalogRows.value = rows
+    usedModels.value = models
   } catch (e) {
     fail(e)
   }
@@ -423,12 +427,14 @@ onMounted(async () => {
             filterable
             :placeholder="t('bots.model')"
             style="width: 220px"
+            data-test="filter-model"
           >
             <el-option
               v-for="m in modelOptions"
-              :key="m"
-              :label="m"
-              :value="m"
+              :key="m.model"
+              :label="m.label"
+              :value="m.model"
+              :title="m.model"
             />
           </el-select>
         </el-form-item>
@@ -763,11 +769,11 @@ onMounted(async () => {
 .backend-codex { background: rgb(16 163 127 / 12%); color: #0b7a5f; }
 .backend-opencode { background: #27272a; color: #fafafa; }
 .backend-opencode img { filter: invert(1); }
-:global(html.dark) .backend-antigravity { color: #7ea6ff; }
-:global(html.dark) .backend-codex { color: #3fcf9f; }
-:global(html.dark) .backend-codex img { filter: invert(1); }
-:global(html.dark) .backend-opencode { background: #e4e4e7; color: #18181b; }
-:global(html.dark) .backend-opencode img { filter: none; }
+:global(html.dark .backend-antigravity) { color: #7ea6ff; }
+:global(html.dark .backend-codex) { color: #3fcf9f; }
+:global(html.dark .backend-codex img) { filter: invert(1); }
+:global(html.dark .backend-opencode) { background: #e4e4e7; color: #18181b; }
+:global(html.dark .backend-opencode img) { filter: none; }
 /* 手机：名称、任务、开关一行；运行时与模型左右并排；团队、创建者与操作一行。 */
 @media (max-width: 767px) {
   .cm-page-intro { display: none; }

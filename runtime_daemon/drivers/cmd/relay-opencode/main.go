@@ -32,6 +32,7 @@ import (
 	"sync"
 	"time"
 
+	"clawrelay-api/pkg/attachments"
 	"clawrelay-api/pkg/openai"
 	"clawrelay-api/pkg/proc"
 	"clawrelay-api/pkg/sessions"
@@ -114,11 +115,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	uploadDir := resolveUploadDir(req.WorkingDir, sessionStore.AbsDir(), req.SessionID)
 	if uploadDir != "" && req.WorkingDir != "" {
-		uploadsRoot := filepath.Join(req.WorkingDir, ".relay_uploads")
-		if err := os.MkdirAll(uploadsRoot, 0755); err == nil {
-			_ = os.WriteFile(filepath.Join(uploadsRoot, ".gitignore"), []byte("*\n"), 0644)
-		}
-		defer os.RemoveAll(uploadDir)
+		attachments.PrepareUploads(req.WorkingDir)
 	}
 
 	// The rules file lives with the session's binding; a request without a

@@ -4578,6 +4578,35 @@ async def test_presync_can_be_cancelled_without_ever_fencing(db_session, monkeyp
     assert ("workspace-delta", "abort") in _workspace_steps(seen)
 
 
+async def test_a_switch_that_fails_after_presync_keeps_the_old_copy_registered(
+    db_session, monkeypatch, tmp_path
+):
+    """预同步做完、进了隔离才失败：目标上那份旧副本换成了才算又在用，登记还在。"""
+    from coreman.core.bots import stale_copies, switch_relay
+    from coreman.core.db.models import WorkspaceCopy
+    from coreman.core.errors import ApiError
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    directory = str(tmp_path / "destination" / bot.bot_key)
+    await stale_copies.register(
+        db_session, bot_id=bot.id, relay=target, working_dir=directory, now=utcnow()
+    )
+    await db_session.commit()
+
+    async def deploy(*_args, **_kwargs):
+        raise ApiError(502, 502, "记忆部署未完成，仍保留原运行时绑定")
+
+    monkeypatch.setattr(memory_transfer, "deploy", deploy)
+    with pytest.raises(switch_relay.SwitchError, match="记忆部署未完成"):
+        await _background_switch(db_session, bot, target, presync=True)
+    applies = [p for op, p in seen if op == "workspace-delta" and p["action"] == "apply"]
+    assert [p["final"] for p in applies] == [False, True]
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old.id and bot.workspace_state == "ready"
+    kept = await db_session.scalars(select(WorkspaceCopy.working_dir))
+    assert list(kept) == [directory]
+
+
 @pytest.mark.parametrize("change", ["directory", "model", "busy", "deleted"])
 async def test_presync_stops_when_the_employee_was_changed_meanwhile(
     db_engine, db_session, monkeypatch, tmp_path, change

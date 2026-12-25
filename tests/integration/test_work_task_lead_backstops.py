@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select, update
 
-from coreman.core.db.models import Task, WorkTask, WorkTaskRun
+from coreman.core.db.models import Task, UserReached, WorkTask, WorkTaskRun
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import aftercare, patrol
 from coreman.core.work_tasks.merge_review import PullRequest
@@ -238,17 +238,33 @@ async def test_a_pr_that_cannot_reach_the_dispatcher_waits_for_the_principal(
 
     monkeypatch.setattr(work.execute, "start", no)
     await _ends(db_session, refused, staff[0], turn, f"{refused.code} 完成：测过了 {PR}")
-    # 原来的群解散了：找得到来源、但没有群可发卡，一样停下。
-    dissolved = await _planned(db_session, row, lead, staff[0])
-    row.chat_id = None
-    await db_session.commit()
-    await _ends(db_session, dissolved, staff[0], turn, f"{dissolved.code} 完成：测过了 {PR}")
-    for task in (disabled, refused, dissolved):
+    for task in (disabled, refused):
         assert task.status == "waiting" and task.closed_at is None
         assert task.waiting_on["kind"] == "human"
         assert task.waiting_on["user_id"] == str(task.principal_user_id)
         assert task.assignee_bot_id == staff[0].id and task.goal_kind is None
         assert task.chat_id == "oc_private"
+
+
+async def test_a_pr_still_reaches_the_dispatcher_when_the_group_is_gone(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """原来的群解散了，或本来就是在私聊里派的：一样转给调度员推到上线，要人定的私聊发卡片。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    task = await _planned(db_session, row, lead, staff[0])
+    row.chat_id = None
+    # 有私聊可回也不出声：不把过程发到代表人的私聊里。
+    db_session.add(
+        UserReached(bot_id=lead.id, user_id=task.principal_user_id, platform_chat_id="oc_dm")
+    )
+    await db_session.commit()
+    await _ends(db_session, task, staff[0], turn, f"{task.code} 完成：测过了 {PR}")
+    assert task.assignee_bot_id == task.dispatcher_bot_id == lead.id
+    assert task.chat_id is None and task.goal_kind == "development"
+    handed = await db_session.scalar(
+        select(Task).where(Task.session_key == f"work:{task.code}", Task.bot_id == lead.id)
+    )
+    assert handed.payload["work_trigger"] == "handoff" and handed.payload["work_silent"] is True
 
 
 @pytest.mark.parametrize(

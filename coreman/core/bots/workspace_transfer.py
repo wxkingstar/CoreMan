@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +44,9 @@ from coreman.core.relay.agent_client import (
 )
 from coreman.core.runtime_nodes import state_mirror
 from coreman.core.timeutils import utcnow
+
+if TYPE_CHECKING:
+    from coreman.core.bots.workspace_restore import Place
 
 log = get_logger(__name__)
 
@@ -269,7 +272,7 @@ async def target_path(
     requested: str | None = None,
 ) -> str:
     path = await planned_path(session, bot, target, requested)
-    await reserve_workspace(session, target.id, path, bot_id=bot.id)
+    await reserve_workspace(session, target.id, path, bot_id=bot.id, moving=True)
     return path
 
 
@@ -1407,6 +1410,7 @@ async def prepare_switch(
     rebound: set[uuid.UUID] | None = None,
     notes: dict[str, Any] | None = None,
     presync: bool = False,
+    place: Place | None = None,
 ) -> tuple[str, bool, set[uuid.UUID]]:
     """Caller owns bot row lock. Intermediate commits persist fence and recovered memory.
 
@@ -1431,9 +1435,14 @@ async def prepare_switch(
 
     `presync=True`（管理台发起的后台切换）：隔离之前先增量同步一遍，员工照常工作（见
     workspace_delta.presync）。额度引发的切换不传它：那时员工已经干不了活，一开始就隔离。
+
+    `place`：原节点断了、接着用目标上他现成的一份目录时给（见 workspace_restore）。就是共享盘上
+    正在用的那一份的（`place.live`）：当共享存储办，不探测（原节点连不上），也不部署平台存的记忆
+    （目录里的更新）。以前留下的：初始化之前先把工作说明与文档换成备份里的（瘦过身的旧目录里没有
+    工作说明，初始化会给它写一份默认的）；记忆部署时，那里比平台存的还新的文件不动。
     """
-    # workspace_delta、workspace_env 顶层导入了本模块，反过来只能在函数里导入。
-    from coreman.core.bots import workspace_delta, workspace_env
+    # 这几个模块顶层导入了本模块，反过来只能在函数里导入。
+    from coreman.core.bots import workspace_delta, workspace_env, workspace_restore
 
     if bot.workspace_state in {"migrating", "initializing", "busy"}:
         if bot.workspace_deadline is None or bot.workspace_deadline > utcnow():
@@ -1498,16 +1507,20 @@ async def prepare_switch(
                     raise ApiError(409, 409, "目标目录已有内容，请明确复用本员工目录或选择新的目录")
             # 目标目录可能就是共享盘上的同一份（路径可以不同，归属标记也可能被 git clean -x 删掉），
             # 先探测：是就不复制、不重装技能，两种处理方式结果一样。限流卡片的自动切换默认就是复制。
-            shared = False
-            if not same_directory and old and occupied:
+            live = place is not None and place.live
+            shared = live
+            if not same_directory and old and occupied and not live:
                 bot.workspace_phase = "确认是否为共享存储"
                 await session.commit()
+                # 只有默认会用的那个目录说明得了这两台节点的工作区是不是共用的，自选的说明不了。
+                usual = directory == await planned_path(session, bot, target)
                 probed = True
                 try:
                     shared = await shared_directory(bot, old, target, directory, cipher)
                 except AgentError as exc:
-                    # 使用已有目录不复制文件，探测只决定要不要重装技能：原运行时离线
-                    # （配合平台记忆快照换机）时按不共享处理、重装技能即可，也不记节点关系。
+                    # 使用已有目录不复制文件，探测只决定要不要重装技能、部署记忆：原运行时离线
+                    # （配合平台记忆快照换机）时看以前探明过没有，没有的按不共享处理，也不记
+                    # 节点关系。
                     if mode != "existing":
                         raise ApiError(
                             502,
@@ -1516,7 +1529,10 @@ async def prepare_switch(
                             "请确认两端运行时在线后重试",
                         ) from exc
                     probed = False
-                if probed and old.runtime_node_id and target.runtime_node_id:
+                    if usual:
+                        known = await workspace_restore.find(session, bot, target)
+                        live = shared = known is not None and known.live
+                if probed and usual and old.runtime_node_id and target.runtime_node_id:
                     # 记下这两台节点是不是同一份目录：自动切换据此判断换过去要不要搬文件。
                     try:
                         async with session.begin_nested():
@@ -1557,6 +1573,10 @@ async def prepare_switch(
             mirror_visible = mirroring and (same_directory or shared)
             mirrors: set[tuple[str, str]] | None = None
             if same_directory or shared or mode == "existing":
+                if place is not None and not (same_directory or shared):
+                    bot.workspace_phase = "恢复工作说明与文档"
+                    await session.commit()
+                    await workspace_restore.bring_rules(bot, target, cipher, directory, place)
                 await call_agent(
                     target,
                     cipher,
@@ -1637,11 +1657,18 @@ async def prepare_switch(
                         "content": instruction_content(bot),
                     },
                 )
-            bot.workspace_phase = "部署并校验记忆"
-            await session.commit()
-            await memory_transfer.deploy(
-                session, bot, target, cipher, target_directory=directory, overwrite=True
-            )
+            if not live:
+                bot.workspace_phase = "部署并校验记忆"
+                await session.commit()
+                await memory_transfer.deploy(
+                    session,
+                    bot,
+                    target,
+                    cipher,
+                    target_directory=directory,
+                    overwrite=True,
+                    keep_newer=mode == "existing",
+                )
             carried: set[uuid.UUID] = set()
             fetched: dict[uuid.UUID, str] = {}
             if old is not None:

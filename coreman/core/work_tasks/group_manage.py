@@ -34,7 +34,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import group_create
+from coreman.core.work_tasks import delivery, group_create
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of
 
@@ -69,6 +69,7 @@ _MARK = re.compile(
     )
     + ")"
 )
+_CODE = re.compile(r"^T-\d+ ")
 SPEAKING_MODES = ("all_members", "only_owner", "moderator_list")
 TASK_TAB = "任务页"
 # 系统设置：每篇任务群公告末尾由平台补上的一行（空 = 不补），例如给成员的使用说明链接。
@@ -85,7 +86,7 @@ async def own_group(session: AsyncSession, row: WorkTask, bot: Bot) -> bool:
     found = await session.scalar(
         select(WorkTaskEvent.id)
         .where(
-            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.work_task_id.in_(delivery.batches(row)),
             WorkTaskEvent.kind == "comment",
             WorkTaskEvent.agent_detail["chat_id"].astext == row.chat_id,
         )
@@ -584,9 +585,9 @@ async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str:
 def marked(name: str, mark: str, code: str) -> str:
     """群名 = 标记 + 任务编号 + 标题：编号放前面，屏幕窄时也看得到。
 
-    旧群名的编号在末尾全角括号里，改标记时顺手挪到前面。
+    旧群名的编号在末尾全角括号里，改标记时顺手挪到前面。接着开了下一批的，编号换成这一批的。
     """
-    title = _MARK.sub("", name).removeprefix(f"{code} ").removesuffix(f"（{code}）").strip()
+    title = _CODE.sub("", _MARK.sub("", name)).removesuffix(f"（{code}）").strip()
     head = f"{mark}{code} "
     return head + clip(title, NAME_MAX - len(head))
 
@@ -640,9 +641,13 @@ async def _rename(
 
 
 async def mark_finished(session: AsyncSession, row: WorkTask, before_status: str) -> None:
-    """顶层任务刚做完或取消：群名前加标记、撤掉群置顶。失败只记日志，不影响任务。"""
+    """顶层任务刚做完或取消：群名前加标记、撤掉群置顶。失败只记日志，不影响任务。
+
+    接着开了下一批的不动：群名和置顶换成新一批的（见 `batches.start`）。"""
     mark = FINISHED_MARKS.get(row.status)
     if mark is None or before_status == row.status or row.parent_id is not None:
+        return
+    if (row.delivery or {}).get("next"):
         return
     await _rename(session, row, mark)
     if row.status != "done" or row.dispatcher_bot_id is None or not row.chat_id:

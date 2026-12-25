@@ -35,6 +35,7 @@ from coreman.core.bus.tasks import ACTIVE
 from coreman.core.chat import chat_logs, interactions, liveness
 from coreman.core.chat.chat_logs import ChatLogEntry, ChatLogWriter
 from coreman.core.config import get_settings
+from coreman.core.db import outage
 from coreman.core.db.models import (
     CHAT_LOG_RUNNING,
     CHAT_TYPES,
@@ -52,6 +53,7 @@ from coreman.core.db.models import (
     RuntimeAccountReading,
     Task,
     TaskStream,
+    WorkTaskSignal,
 )
 from coreman.core.feishu_docs import consent as doc_consents
 from coreman.core.i18n.messages import msg
@@ -62,6 +64,7 @@ from coreman.core.settings_schema import SETTING_DEFAULTS
 from coreman.core.settings_store import SettingsStore
 from coreman.core.systems_catalog import batch as systems_batch
 from coreman.core.systems_catalog import confirm as systems_confirm
+from coreman.core.work_tasks import recover
 
 # worker 每 10 秒写一次任务心跳，60 秒一次都没写上来就当这个 worker 没了。
 TASK_TIMEOUT_SECONDS = 60
@@ -78,6 +81,8 @@ INBOUND_RETENTION_DAYS = 90
 OUTBOX_FAILED_RETENTION_DAYS = 30
 # 群聊旁听的判断记录带群消息摘录，只为复核留一个月。
 OBSERVE_DECISION_RETENTION_DAYS = 30
+# 任务平台的叫醒、判断、没人管记录：只供看报告。
+WORK_TASK_SIGNAL_RETENTION_DAYS = 30
 AUTO_SWITCH_EVENT_RETENTION_DAYS = 90
 # 运行时账号额度的历史读数：估容量只看最近 7 天，多留几周给回头核对用。
 ACCOUNT_READING_RETENTION_DAYS = 35
@@ -115,10 +120,12 @@ async def reap_lost_tasks(
     *,
     timeout_seconds: int = TASK_TIMEOUT_SECONDS,
     chat_logs_factory: async_sessionmaker[AsyncSession] | None = None,
+    base_url: str = "",
 ) -> int:
     """worker 掉线（进程被杀、机器宕、网络割裂）后替它把手里的任务收尾。
 
-    三件事缺一不可，少一件用户那边就是永远转圈：① 任务落 `failed/worker_lost`；② 流补一个
+    任务会话里的一轮，任务本身也要接着安排（见 `work_tasks.recover`），不然停在「进行中」没人管。
+    另外三件事缺一不可，少一件用户那边就是永远转圈：① 任务落 `failed/worker_lost`；② 流补一个
     终态，网关据此把最后一段推出去；③ 推不动流的（proactive、或 finish 已经推过）改走出站箱，
     `dedupe_key` 保证同一个任务反复收尸也只会发出去一条。
 
@@ -186,8 +193,8 @@ async def reap_lost_tasks(
                 in ("admin", EVACUATE_ORIGIN, DISPATCHER_ORIGIN),
             )
             if bot is not None:
-                # 迁出节点、调度员代切排的作业也记一条结论：一次迁出的记录条数等于排上的作业数；
-                # 调度员的确认卡上那一行也据此更新。
+                # 迁出节点、调度员代切、节点断了排的作业也记一条结论：一次迁出的记录条数等于排上的
+                # 作业数；调度员的确认卡上那一行也据此更新。
                 await evacuate.closed_early(
                     session,
                     bot,
@@ -216,6 +223,21 @@ async def reap_lost_tasks(
         if task.kind == credential_requests.DELIVER_KIND:
             # 直接投递密钥时没了：不再重投，按「结果未知」或「没有提交」更新卡片、告诉用户或续接。
             await credential_requests.lost_delivery(session, task_id, payload)
+        try:
+            async with session.begin_nested():
+                await recover.lost(
+                    session,
+                    task,
+                    error_code=LOST_ERROR_CODE,
+                    reason="平台重启或出错，这一轮中断了",
+                    now=now,
+                    base_url=base_url,
+                )
+        except Exception as exc:
+            if outage.deadlocked(exc) or outage.unavailable(exc):
+                raise
+            # 一件任务收不好不能让整批回滚：总线上照样结掉，任务由巡检兜底。
+            log.exception("lost_turn_not_recovered", task_id=task_id)
         await _tell_user(session, task, stream, bot)
         if entry is None:
             continue
@@ -623,13 +645,15 @@ async def run_tick(
     *,
     chat_logs_factory: async_sessionmaker[AsyncSession] | None = None,
     reap_lost: bool = True,
+    base_url: str = "",
 ) -> dict[str, int]:
     """高频那一档：收尸、放掉死网关的租约、标记死实例——都是「有人在等」的事。
 
     Args:
         reap_lost: 这一轮判不判 worker 失联（看护刚拿到看护权时先不判，见 scheduler 主循环）
+        base_url: 平台的公开地址，写进任务卡片的链接
     """
-    reap: Job = partial(reap_lost_tasks, chat_logs_factory=chat_logs_factory)
+    reap: Job = partial(reap_lost_tasks, chat_logs_factory=chat_logs_factory, base_url=base_url)
     return {
         "lost_tasks": await _run(factory, reap, now) if reap_lost else 0,
         "terminal_streams_recovered": await _run(factory, recover_terminal_streams, now),
@@ -688,6 +712,21 @@ async def cleanup_observe_decisions(
     return await _affected(session, stmt)
 
 
+async def cleanup_work_task_signals(
+    session: AsyncSession, now: datetime, *, limit: int = RETENTION_BATCH
+) -> int:
+    cutoff = now - timedelta(days=WORK_TASK_SIGNAL_RETENTION_DAYS)
+    doomed = (
+        select(WorkTaskSignal.id)
+        .where(WorkTaskSignal.handled_at < cutoff)
+        .order_by(WorkTaskSignal.id)
+        .limit(limit)
+        .correlate(None)
+    )
+    stmt = delete(WorkTaskSignal).where(WorkTaskSignal.id.in_(doomed)).returning(WorkTaskSignal.id)
+    return await _affected(session, stmt)
+
+
 async def cleanup_auto_switch_events(
     session: AsyncSession, now: datetime, *, limit: int = RETENTION_BATCH
 ) -> int:
@@ -741,6 +780,7 @@ async def run_retention(
         "old_outbox": cleanup_outbox,
         "old_feishu_sent": cleanup_feishu_sent,
         "old_observe_decisions": cleanup_observe_decisions,
+        "old_work_task_signals": cleanup_work_task_signals,
         "old_auto_switch_events": cleanup_auto_switch_events,
         "old_account_readings": cleanup_account_readings,
         "old_credential_requests": credential_requests.cleanup,
