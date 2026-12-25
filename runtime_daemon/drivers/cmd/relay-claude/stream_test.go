@@ -304,3 +304,62 @@ func TestNonStreamFlagsFailedResultAsRelayError(t *testing.T) {
 		}
 	}
 }
+
+// interruptMidTurn runs the fake claude, waits for its first text and
+// disconnects the client.
+func interruptMidTurn(t *testing.T, env map[string]string) {
+	t.Helper()
+	sessionStore = sessions.New(t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-6", 1, "m", false, "", env, "")
+	}))
+	t.Cleanup(srv.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	seen := ""
+	buf := make([]byte, 4096)
+	for !strings.Contains(seen, "working") {
+		n, err := resp.Body.Read(buf)
+		seen += string(buf[:n])
+		if err != nil {
+			t.Fatalf("stream ended early: %v\n%s", err, seen)
+		}
+	}
+}
+
+const workingLine = `{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"working"}}}`
+
+// Claude runs each command in a process group of its own and stops it only
+// after emitting the interrupted turn's result, so it must be left alive to do
+// that: killing it at the result orphans the command.
+func TestInterruptLetsClaudeStopItsCommand(t *testing.T) {
+	cmdPid := filepath.Join(t.TempDir(), "cmd-pid")
+	writeFakeClaude(t, `perl -e 'setpgrp(0,0); open(F, ">", $ENV{CMDPID}); print F $$; close(F); exec "sleep", "60"' &
+child=$!
+while [ ! -s "$CMDPID" ]; do sleep 0.05; done
+trap 'echo "$RESULT"; sleep 0.5; kill -9 $child; exit 0' INT
+echo "$WORKING"
+wait`)
+	interruptMidTurn(t, map[string]string{"CMDPID": cmdPid, "WORKING": workingLine, "RESULT": errorResultLine})
+	waitProcessGone(t, cmdPid)
+}
+
+// A claude that does not exit after its result is still killed.
+func TestInterruptKillsClaudeThatDoesNotExit(t *testing.T) {
+	old := abortExitGrace
+	abortExitGrace = 300 * time.Millisecond
+	t.Cleanup(func() { abortExitGrace = old })
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	writeFakeClaude(t, `echo $$ > "$PIDFILE"
+trap 'echo "$RESULT"' INT
+echo "$WORKING"
+while :; do sleep 0.2; done`)
+	interruptMidTurn(t, map[string]string{"PIDFILE": pidFile, "WORKING": workingLine, "RESULT": errorResultLine})
+	waitProcessGone(t, pidFile)
+}

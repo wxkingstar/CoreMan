@@ -18,9 +18,16 @@ import (
 // tests can shorten it.
 var heartbeatInterval = 20 * time.Second
 
+// abortExitGrace bounds how long an interrupted claude may take to stop its
+// running command and exit after the turn's result.
+var abortExitGrace = 5 * time.Second
+
 // abortClaudeAndHarvestUsage 中断 V1 进程并在后台限时收割该轮 usage：
 // SIGINT → 最多 10s 内解析残余行中的 result（modelUsage 有真实值）→
-// stats.RecordTurn 记账（+日志）→ KillGroup 兜底 + 排空。
+// stats.RecordTurn 记账（+日志）→ 等它自己退出，最多 abortExitGrace → KillGroup 兜底 + 排空。
+//
+// result 之后不能立刻杀：命令跑在各自的进程组里，KillGroup 够不着，要靠 claude 自己收
+// （2.1.358 实测：result 在 0.02s 发出，命令约 0.2s 后停掉，claude 随即退出）。
 //
 // 实证依据（claude 2.1.199）：被 SIGINT 后 claude 仍会 emit result 事件
 // （subtype=error_during_execution），bare usage 全 0，但 modelUsage 各条目带
@@ -30,6 +37,18 @@ func abortClaudeAndHarvestUsage(cmd *exec.Cmd, lines <-chan string, model, sessi
 	proc.InterruptGroup(cmd)
 	if harvestResult(lines, model, sessionID, 10*time.Second) {
 		return // producer closed only after Wait; never kill a recycled PID
+	}
+	deadline := time.After(abortExitGrace)
+waitExit:
+	for {
+		select {
+		case _, ok := <-lines:
+			if !ok {
+				return
+			}
+		case <-deadline:
+			break waitExit
+		}
 	}
 	// Backstop kill (idempotent if SIGINT already ended it) and drain the
 	// remaining lines so the producer goroutine reaches cmd.Wait(). Never
