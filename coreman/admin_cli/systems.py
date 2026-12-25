@@ -9,7 +9,16 @@ import argparse
 from typing import Any
 
 from coreman.admin_cli import output
-from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, require_yes
+from coreman.admin_cli.base import (
+    add_yes,
+    changed,
+    group,
+    leaf,
+    on_off,
+    pairs,
+    read_text,
+    require_yes,
+)
 from coreman.admin_cli.client import AdminClient, CliError, one
 from coreman.admin_cli.schedules import read_secret
 
@@ -17,6 +26,7 @@ SYSTEMS = "/api/admin/systems"
 ENVIRONMENT_LABELS = {"production": "线上环境", "sand": "仿真环境", "test": "测试环境"}
 DELIVERY = "/api/admin/system-delivery"
 BATCHES = "/api/admin/system-batches"
+BATCH_ALERT = "/api/admin/batch-alert"
 ACCESS_REQUESTS = "/api/admin/system-access-requests"
 ITEM_STATUSES = ("ok", "failed", "unknown", "skipped", "pending")
 BATCH_PHASES = {
@@ -183,6 +193,21 @@ def register(sub: Any) -> None:
     p = leaf(ops, "batch-stop", "停止一个执行中或已暂停的批量写操作", batch_stop)
     p.add_argument("id", help="批次 id，可以只写开头几位（见 systems batches）")
     add_yes(p)
+    leaf(ops, "batch-alert", "查看大批量提醒的设置（平台管理员）", batch_alert_show)
+    p = leaf(ops, "batch-alert-set", "修改大批量提醒（只改给出的字段）", batch_alert_set)
+    p.add_argument("--enabled", type=on_off, metavar="on|off")
+    p.add_argument("--threshold", type=int, help="一批超过多少项时提醒，1～50000，默认 1000")
+    p.add_argument("--timezone", help="消息里开始时间的时区，例如 Asia/Shanghai")
+    p.add_argument("--template-file", metavar="文件", help="JSON 消息模板；- 表示从标准输入读")
+    p.add_argument("--url-file", metavar="文件", help="Webhook 地址；- 表示从标准输入读")
+    p.add_argument(
+        "--header-file",
+        action="append",
+        metavar="名称=文件",
+        help="请求头，值从文件或标准输入（-）读，可重复；没给的沿用原值",
+    )
+    p.add_argument("--remove-header", action="append", metavar="名称", help="去掉请求头，可重复")
+    leaf(ops, "batch-alert-test", "按已保存的设置发一条测试提醒", batch_alert_test)
     p = leaf(
         ops,
         "access-requests",
@@ -584,6 +609,71 @@ async def batch_stop(c: AdminClient, args: argparse.Namespace) -> int:
     else:
         print(f"已停止批量写操作 {short}：{batch_result(data) or '没有执行任何一项'}")
     return 0
+
+
+ALERT_FIELDS = ("enabled", "threshold", "timezone", "template")
+
+
+async def batch_alert_show(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(BATCH_ALERT)
+    if args.json:
+        output.dump(data)
+        return 0
+    output.fields(
+        data,
+        [
+            ("启用", "enabled"),
+            ("超过多少项时提醒", "threshold"),
+            ("时区", "timezone"),
+            ("Webhook 主机", "url_host"),
+            ("请求头", lambda row: "、".join(row["header_names"]) or None),
+            ("版本", "version"),
+        ],
+    )
+    print(data["template"])
+    return 0
+
+
+def alert_body(current: dict[str, Any]) -> dict[str, Any]:
+    """已保存的设置原样提交：地址和请求头的值不传，服务端沿用。"""
+    headers = [{"name": name} for name in current["header_names"]]
+    return {key: current[key] for key in ALERT_FIELDS} | {"headers": headers}
+
+
+async def batch_alert_set(c: AdminClient, args: argparse.Namespace) -> int:
+    updates = changed(args, {name: name for name in ("enabled", "threshold", "timezone")})
+    if args.template_file is not None:
+        updates["template"] = read_text(args.template_file)
+    if args.url_file is not None:
+        updates["url"] = read_text(args.url_file).strip()
+    current = await c.get(BATCH_ALERT)
+    if args.header_file or args.remove_header:
+        given = {name: read_text(path).strip() for name, path in pairs(args.header_file).items()}
+        dropped = {*given, *(args.remove_header or [])}
+        updates["headers"] = [
+            {"name": name} for name in current["header_names"] if name not in dropped
+        ] + [{"name": name, "value": value} for name, value in given.items()]
+    if not updates:
+        raise CliError("没有要修改的字段，见 --help")
+    body = alert_body(current) | updates
+    data = await c.request("PUT", BATCH_ALERT, body=body, version=current["version"])
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已更新大批量提醒：{'、'.join(updates)}")
+    return 0
+
+
+async def batch_alert_test(c: AdminClient, args: argparse.Namespace) -> int:
+    body = alert_body(await c.get(BATCH_ALERT))
+    data = await c.request("POST", f"{BATCH_ALERT}/test", body=body)
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"{'对方已接收' if data['ok'] else '没有发出'}：{data['reason']}")
+        if data["response"]:
+            print(data["response"])
+    return 0 if data["ok"] else 1
 
 
 async def access_requests(c: AdminClient, args: argparse.Namespace) -> int:

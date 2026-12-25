@@ -24,6 +24,7 @@ from coreman.api.routers import (
     auth_oidc,
     auth_wecom,
     auto_switch,
+    batch_alert,
     bot_alert_sources,
     bot_group_observe,
     bot_memories,
@@ -242,6 +243,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(audit_logs.router)
     app.include_router(auto_switch.router)
     app.include_router(system_batches.router)
+    app.include_router(batch_alert.router)
     app.include_router(chat_logs.router)
     app.include_router(cron_jobs.router)
     app.include_router(self_reminders.router)

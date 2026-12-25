@@ -101,6 +101,21 @@ export interface SystemBatchItem {
   status: 'pending' | 'sending' | 'ok' | 'http_error' | 'unreachable' | 'unknown' | 'skipped'
   status_code: number | null; brief: string | null; started_at: string | null; finished_at: string | null
 }
+/** 不传 url 或请求头的 value 表示沿用已保存的（保存后不再返回）。 */
+export interface BatchAlertIn {
+  enabled: boolean; threshold: number; timezone: string; url?: string
+  headers: { name: string; value?: string }[]; template: string
+}
+export interface BatchAlertOut {
+  version: number; enabled: boolean; threshold: number; timezone: string
+  url_host: string; header_names: string[]; template: string; variables: string[]
+}
+export const batchAlert = {
+  get: () => call<BatchAlertOut>(http.get('/api/admin/batch-alert')),
+  save: (body: BatchAlertIn, version: number) => call<BatchAlertOut>(http.put('/api/admin/batch-alert', body, { headers: { 'If-Match': `"${version}"` } })),
+  test: (body: BatchAlertIn) => call<{ ok: boolean; reason: string; response: string }>(http.post('/api/admin/batch-alert/test', body)),
+}
+
 export const systemBatches = {
   list: (page = 1, perPage = 20) => call<Page<SystemBatch>>(http.get('/api/admin/system-batches', { params: { page, per_page: perPage } })),
   stop: (id: string) => call<SystemBatch>(http.post(`/api/admin/system-batches/${id}/stop`)),
