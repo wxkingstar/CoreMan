@@ -46,6 +46,7 @@ from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
 from coreman.core.config import get_settings
 from coreman.core.db import outage
 from coreman.core.db.models import (
+    AuthNonce,
     Bot,
     CredentialRequest,
     RelayServer,
@@ -64,6 +65,7 @@ from coreman.core.work_tasks import (
     one_by_one,
     progress,
     service,
+    signals,
     turns,
     waits,
 )
@@ -141,6 +143,8 @@ APPROVAL_MAX = timedelta(hours=24)
 # 审批系统回调里认的结果。
 APPROVAL_DECISIONS = ("approved", "rejected", "expired", "cancelled")
 REF_MAX = 64
+# 审批回调去重用的记录（见 api/routers/approval_callback.py）：值是「来源:编号:申请人:结果」。
+DECIDED_KIND = "approval_callback"
 # 有人问进展时立刻复查；刚查过（这么久以内）就不再叫。
 APPROVAL_FRESH = timedelta(minutes=2)
 # 在等审批时有人来问：调度员手里的审批状态是上次查看时的，不是现在的。
@@ -306,6 +310,9 @@ async def wait_approval(
             since = now
         ref = ref or str((approval or {}).get("ref") or "")
     next_at = now + approval_every()
+    # 等着的 CI、约好的时间、没答的卡不丢：审批有了结果只去掉它自己（见 waits）。
+    row.waiting_on = {k: v for k, v in (row.waiting_on or {}).items() if k != waits.APPROVAL}
+    held = waits.card(row)
     state = {
         "what": what,
         "ref": ref,
@@ -313,15 +320,15 @@ async def wait_approval(
         "checked_at": now.isoformat(),
         "next_at": next_at.isoformat(),
     }
-    row.waiting_on = waits.aside(
-        waits.current(row),
+    row.waiting_on = waits.keep(
+        row,
         {
             "kind": service.APPROVAL,
             "human_text": service.clip(f"等审批：{what}", service.STUCK_TEXT_MAX),
             "approval": state,
         },
     )
-    row.status, row.ask, row.closed_at = "waiting", None, None
+    row.status, row.ask, row.closed_at = "waiting", row.ask if held else None, None
     add_event(
         session,
         row,
@@ -332,6 +339,69 @@ async def wait_approval(
         detail={"approval": state},
     )
     return next_at
+
+
+async def decision(session: AsyncSession, row: WorkTask, ref: Any) -> dict[str, Any] | None:
+    """这张申请有没有已经收到、还没告诉过它的结果：回调可能比登记早到，那时没有事在等，叫不到谁。
+
+    只认登记了编号的；没收到过返回 None，照常等。
+    """
+    key = _ref(ref)
+    if not key:
+        return None
+    # 告诉过它的、它复查过的不再拿来挡：那之后又去等，说明当时实际还没批。
+    told = await session.scalar(
+        select(func.max(WorkTaskEvent.created_at)).where(
+            WorkTaskEvent.work_task_id == row.id,
+            (WorkTaskEvent.agent_detail["approval_told"].astext == key)
+            | (
+                (WorkTaskEvent.kind == "claimed")
+                & (WorkTaskEvent.agent_detail["trigger"].astext == service.APPROVAL)
+            ),
+        )
+    )
+    found = await session.scalars(
+        select(AuthNonce)
+        .where(
+            AuthNonce.kind == DECIDED_KIND,
+            func.lower(AuthNonce.value).contains(key, autoescape=True),
+        )
+        .order_by(AuthNonce.created_at.desc())
+    )
+    for nonce in found:
+        number, _, status = nonce.value.partition(":")[2].rpartition(":")
+        if _ref(number.partition(":")[0]) == key and status in APPROVAL_DECISIONS:
+            if told is not None and nonce.created_at <= told:
+                return None
+            return {"ref": str(ref).strip(), "status": status, "matched": True}
+    return None
+
+
+def told(session: AsyncSession, row: WorkTask, notice: dict[str, Any]) -> str:
+    """登记时就把已有的结果告诉它，记一笔，返回给它看的一句。"""
+    said = _notice({"notice": notice})
+    add_event(
+        session,
+        row,
+        kind="waiting",
+        actor_type="system",
+        actor_id=None,
+        human_text=service.clip(said, 200),
+        detail={"approval_told": _ref(notice["ref"])},
+    )
+    return said
+
+
+async def resume_waiting(
+    session: AsyncSession, row: WorkTask, left: dict[str, Any], now: datetime
+) -> dict[str, Any]:
+    """这一轮没有另作安排：接着等 `left` 和之前登记的审批（见 `waits.back`）。这一轮跑着时审批
+    已经有了结果的，马上叫它复查。"""
+    asked = waits.approval(row)
+    waiting = waits.back(row, left)
+    if asked and (notice := await decision(session, row, asked.get("ref"))):
+        waiting["approval"] = {**asked, "next_at": now.isoformat(), "notice": notice}
+    return waiting
 
 
 async def check_now(session: AsyncSession, root_id: int, now: datetime) -> list[WorkTask]:
@@ -905,22 +975,25 @@ async def open_form(session: AsyncSession, chat_task_id: int) -> CredentialReque
     return found
 
 
-async def wait_for_form(session: AsyncSession, row: WorkTask, form: CredentialRequest) -> str:
-    """这一轮发了凭证表单就结束了：停下等他填，填了（或在「我的凭证」里存了）自动接着做。"""
+async def form_wait(session: AsyncSession, form: CredentialRequest) -> dict[str, Any]:
+    """停在等他填这张凭证表单，写成 `waiting_on`。"""
     user = await session.get(User, form.user_id)
     keys = sorted(str(f.get("key")) for f in form.fields)
     text = f"等{name_of(user)}填写凭证（{'、'.join(keys)}）"
-    row.waiting_on = waits.aside(
-        waits.current(row),
-        {
-            "kind": "human",
-            "user_id": str(form.user_id),
-            "human_text": text[: service.STUCK_TEXT_MAX],
-            "credential": {"user_id": str(form.user_id), "bot_id": str(form.bot_id), "keys": keys},
-        },
-    )
+    return {
+        "kind": "human",
+        "user_id": str(form.user_id),
+        "human_text": text[: service.STUCK_TEXT_MAX],
+        "credential": {"user_id": str(form.user_id), "bot_id": str(form.bot_id), "keys": keys},
+    }
+
+
+async def wait_for_form(session: AsyncSession, row: WorkTask, form: CredentialRequest) -> str:
+    """这一轮发了凭证表单就结束了：停下等他填，填了（或在「我的凭证」里存了）自动接着做。"""
+    waiting = await form_wait(session, form)
+    waits.stop_for(row, waiting)
     row.status, row.ask, row.closed_at = "waiting", None, None
-    return text
+    return str(waiting["human_text"])
 
 
 def _wants(row: WorkTask, user_id: uuid.UUID, keys: set[str]) -> bool:
@@ -1013,8 +1086,11 @@ async def _restart(
     user: User | None = None,
     detail: dict[str, Any] | None = None,
     quiet: bool = False,
+    said: list[dict[str, Any]] | None = None,
+    happened_at: datetime | None = None,
 ) -> bool:
-    """叫执行员工接着做。`quiet`：复查审批这样多半没进展的一轮，不出声（见 execute.start）。"""
+    """叫执行员工接着做。`quiet`：复查审批这样多半没进展的一轮，不出声；`said`：说明里带着的别人的
+    话、动静（见 execute.start）。`happened_at`：不给就是平台说好接着做的时刻。"""
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None or not bot.enabled:
         return False
@@ -1046,6 +1122,8 @@ async def _restart(
                 silent=unheard,
                 quiet=quiet and not unheard,
                 as_user=as_user,
+                said=said,
+                happened_at=happened_at or signals.promised(waiting),
             )
     except WorkTaskError as exc:
         # 保存点回滚让行过期：先重新读，再改回原样。
@@ -1078,11 +1156,13 @@ async def _redo_lost(
         return False
     groups = await turns.regroup(session, await turns.parked_turns(session, row))
     original, replay = "", bool(groups) and await turns.replays(session, groups[-1][0])
+    said: list[dict[str, Any]] = []
     if groups and not replay:
-        last, before = groups.pop()
+        last, before, told = groups.pop()
         original = turns.join(before, await turns.original_note(session, last))
-    for turn, before in groups:
-        await turns.again(session, row, turn, head=head, before=before)
+        said = [*told, *turns.said_in(last)]
+    for turn, before, told in groups:
+        await turns.again(session, row, turn, head=head, before=before, said=told)
     if replay:
         waits.queue(row, bot.name)
         return True
@@ -1094,6 +1174,7 @@ async def _redo_lost(
         original=original,
         detail=detail,
         quiet=await _interrupted_quietly(session, row),
+        said=said,
     )
 
 

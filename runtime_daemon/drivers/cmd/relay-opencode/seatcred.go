@@ -19,7 +19,7 @@ import (
 // (verified on 2.4.0). Instead the seat's key, still kept in the seat's
 // auth.json where the node agent writes it, is imported into the database
 // under a label derived from the key, and that credential is switched to:
-// `opencode auth import` takes [{"id","integrationID","label","value":
+// `opencode auth import` takes [{"id","integrationID","label","active","value":
 // {"type":"key","key"}}] and skips an ID it already has; `opencode auth switch
 // opencode-go <id>` makes it the active one for every later run. A new key gets
 // a new label, so a key changed on the same seat is imported afresh.
@@ -140,6 +140,7 @@ func importCredential(id, key string) bool {
 		"id":            id,
 		"integrationID": goIntegration,
 		"label":         "CoreMan " + id[len("cred_coreman"):],
+		"active":        true, // required; 2.x rejects the import without it
 		"value":         map[string]string{"type": "key", "key": key},
 	}})
 	path := filepath.Join(dir, "credential.json")

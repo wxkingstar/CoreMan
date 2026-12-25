@@ -776,6 +776,11 @@ async def test_approval_not_given_on_the_card_is_confirmed_at_the_gateway(
     db_session, monkeypatch: pytest.MonkeyPatch, channel: str
 ):
     """令牌可能在 Agent 手里、GitHub 上批准的没看过卡片：不带同意，照旧由他到发布服务那边确认。"""
+
+    async def none(*_: Any, **__: Any) -> list[str]:
+        return []
+
+    monkeypatch.setattr(merge_review, "migrations", none)  # 核对过没有表结构改动，不用非得点卡
     case = await _gateway_case(db_session, monkeypatch)
     question = await case.ask(MERGE_CARD)
     await _click(db_session, question, case.bob, "ship_ok", channel)

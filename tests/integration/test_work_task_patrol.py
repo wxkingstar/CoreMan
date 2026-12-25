@@ -178,7 +178,8 @@ class Decider:
         self.calls = 0
 
     async def should_interject(self, state, *, instruction=""):
-        self.calls += 1
+        # 影子运行的新问法也会来问一次，不算在内（见 judging）。
+        self.calls += instruction == patrol.JUDGE_INSTRUCTION
         return SimpleNamespace(probability=self.probability, error=None, refused=False)
 
 
@@ -251,7 +252,9 @@ async def test_restart_and_cancel_a_stalled_child(db_session, monkeypatch: pytes
     )
     assert again["ok"], again
     turns = list(
-        await db_session.scalars(select(Task).where(Task.session_key == f"work:{child.code}"))
+        await db_session.scalars(
+            select(Task).where(Task.session_key == f"work:{child.code}").order_by(Task.id)
+        )
     )
     assert turns[-1].payload.get("work_trigger") == "patrol"
 

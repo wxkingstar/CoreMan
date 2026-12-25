@@ -134,6 +134,17 @@ def same_pr(a: str, b: str) -> bool:
 # ---- 一张卡上的几项 --------------------------------------------------------------------------
 
 
+def must_click(merge: dict[str, Any]) -> str:
+    """这个 PR 为什么只能在卡上点同意（GitHub 上的批准、评论不算）；可以不点的返回空。
+
+    涉及钱、有没有表结构改动只写在卡上：没点卡的，不知道他看过没有。"""
+    if merge.get("money"):
+        return "这个 PR 涉及钱、价格"
+    if merge.get("migrations"):
+        return "这个 PR 含表结构改动"
+    return "没能核对这个 PR 有没有表结构改动" if merge.get("migrations_unknown") else ""
+
+
 def each(card: dict[str, Any]) -> list[dict[str, Any]]:
     """合并卡上的每个 PR、发布卡上的每个仓库，按要做的顺序：第一个写在卡上，其余在 `more` 里。"""
     first = {key: value for key, value in card.items() if key != "more"}
@@ -682,11 +693,14 @@ async def approval(
     session: AsyncSession, root: WorkTask, user_id: str, pr_url: str
 ) -> dict[str, Any] | None:
     """这个 PR 最近一次在合并卡上的答复，是这位同事点的「同意合并」：返回那张卡的合并信息。
-    之后又有人在新的卡上答了别的、那张卡取消了，都不算。"""
+    之后又有人在新的卡上答了别的、那张卡取消了，都不算。他没在卡上点、平台按 GitHub 上的批准办的
+    （`exact`）也不算：只供平台自己合并，没合成的重新问，由平台核对那次批准还算不算。"""
     from coreman.core.work_tasks import carry  # carry 引用本模块
 
     given = await carry.approved_merge(session, root, pr_url)
-    return given.card if given is not None and str(given.user.id) == user_id else None
+    if given is None or str(given.user.id) != user_id or given.card.get("exact"):
+        return None
+    return given.card
 
 
 async def check_head(
@@ -711,6 +725,9 @@ async def check_head(
         return None
     if seen and pr.head.startswith(seen):
         return None
+    if merge.get("exact"):
+        # 发卡之前他在 GitHub 上批准的（见 early_approval）：没看过卡，只认那一个提交。
+        return f"PR 在他批准之后有新提交（{seen[:7]} → {pr.head[:7]}）：重新问，发卡请他看着点"
     if light:
         # 轻量通道确认的是 diff 本身：之后只同步了主干 diff 不变，照样算数。
         change = (

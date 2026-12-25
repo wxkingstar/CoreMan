@@ -562,7 +562,7 @@ const ja = {
     confirmAssign: '確定', principal: '代理元', reviewer: '検収者', noReview: '検収なし', parent: '親タスク', children: 'サブタスク',
     commentPlaceholder: 'コメント：全員が見られ、担当の AI 社員にも渡されます', comment: 'コメント',
     runs: 'AI 社員の実行記録（{n} 回）', fullEvents: 'すべてのイベントと詳細',
-    triggers: { retest: 'リリース前の再テスト', subtask: '上位からのサブタスク', resume: 'サブタスクの結果で再開', comment: 'コメント後に再開', child_comment: 'サブタスクへのコメント', handoff: '他の社員から引き継ぎ', dispatch: 'ディスパッチャーから引き継ぎ', chat: '会話で開始指示', cron: '定期タスクで受け取り', rerun: '差し戻して再実行', remark: '検収コメント後に再開', web: 'Web から開始', followup: '続きの依頼', aftercare: '納品後の手配', try_ai: '「AI に任せる」が選ばれた', batch: '前のバッチの続き', api: 'API' },
+    triggers: { retest: 'リリース前の再テスト', subtask: '上位からのサブタスク', resume: 'サブタスクの結果で再開', comment: 'コメント後に再開', child_comment: 'サブタスクへのコメント', handoff: '他の社員から引き継ぎ', dispatch: 'ディスパッチャーから引き継ぎ', chat: '会話で開始指示', cron: '定期タスクで受け取り', rerun: '差し戻して再実行', remark: '検収コメント後に再開', web: 'Web から開始', followup: '続きの依頼', aftercare: '納品後の手配', try_ai: '「AI に任せる」が選ばれた', batch: '前のバッチの続き', edited: '要件の変更・ファイル追加', expired: 'カードの期限切れ後に再開', api: 'API' },
     runStatuses: { running: '実行中', done: '納品済み', confirm: '確認待ち', failed: '行き詰まり', cancelled: 'キャンセル', waiting: 'サブタスク待ち' },
     overview: {
       states: { need_human: '人の対応待ち', running: '進行中', todo: '未着手', done: '完了', cancelled: 'キャンセル済み', shadow: '傍聴' },

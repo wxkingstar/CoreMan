@@ -13,6 +13,7 @@ from coreman.core.work_tasks import (
     service,
     ship,
     sources,
+    turns,
     waits,
 )
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
@@ -88,7 +89,8 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, bot: Bot, *, 
         kept = github_hooks.take_wakes(row)
         await sources.hand_back(session, row, row.origin_event_id, note, kept=kept)
         return
-    note += "看一下各件事的状态，接着往下推。" + left + github_hooks.take_wakes(row)
+    kept = github_hooks.take_wakes(row)
+    note += "看一下各件事的状态，接着往下推。" + left + kept
     try:
         async with session.begin_nested():
             await execute.start(
@@ -99,6 +101,7 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, bot: Bot, *, 
                 triggered_by={"resumed_by": str(user.id)},
                 note=note,
                 silent=row.requester_bot_id is not None or progress.group_root(row),
+                said=turns.news(kept),
             )
     except WorkTaskError:
         row.waiting_on, row.delivery = paused, before

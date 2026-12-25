@@ -458,7 +458,8 @@ class SchedulerService(Service):
             self._log.info("work_task_step_slow", step=name, seconds=round(seconds, 1))
 
     async def _work_tasks_loop(self) -> None:
-        """任务平台不赶时间的几步：账本镜像、截止提醒、巡检、等你处理、PR 轮询、附件清理。
+        """任务平台不赶时间的几步：账本镜像、截止提醒、巡检、等你处理、PR 轮询、附件清理、
+        看有没有没人管的事。
 
         一步一步来，各有各的会话：一步出错不跳过后面的。GitHub 事件、到点接着做、读群消息另有
         循环（见下面三条），不排在这些后面。
@@ -469,6 +470,7 @@ class SchedulerService(Service):
             due,
             github_hooks,
             ledger,
+            nobody,
             nudges,
             patrol,
             pr_watch,
@@ -478,10 +480,13 @@ class SchedulerService(Service):
         )
 
         base_url = get_settings().public_base_url
+        unattended = nobody.Watch()
+        judged: dict[int, datetime] = {}  # 各件上次问判断模型的时间，重启从头数
 
         async def patrolled(session: AsyncSession, now: datetime) -> int:
             # 调度员牵头的事停了就叫醒它；复盘前先问判断模型。
-            return await patrol.tick(session, now, decider_mod.from_settings(get_settings()))
+            decider = decider_mod.from_settings(get_settings())
+            return await patrol.tick(session, now, decider, judged)
 
         async def watched(session: AsyncSession, now: datetime) -> int:
             # 收 GitHub webhook 时合并当场就记，轮询只作兜底、隔得更久。
@@ -509,6 +514,8 @@ class SchedulerService(Service):
             ("digest", lambda session, now: waiting_digest.tick(session, now, base_url)),
             ("pr_watch", watched),
             ("attachments", swept),
+            # 没人管的事：只记下来、写告警日志，不补叫。
+            ("nobody", lambda session, now: nobody.tick(session, now, unattended)),
         )
         while not self._stop.is_set():
             if self.is_leader:
@@ -534,31 +541,47 @@ class SchedulerService(Service):
 
         没收 webhook 时也跑：轮询（pr_watch）看到的合并、关掉由它叫醒。
         """
+        from coreman.core.systems_catalog.service import Issuance
         from coreman.core.work_tasks import github_hooks
 
-        base_url = get_settings().public_base_url
+        async def step(session: AsyncSession, now: datetime) -> int:
+            settings = get_settings()
+            # 自动发合并卡时，向发布服务查会一起上线的改动要用（见 merge_ready）。
+            issuance = Issuance(
+                cipher=self._cipher,
+                issuer=str(await self._store.get("jwt_issuer", default="coreman")),
+                external_key=settings.external_jwt_key,
+                providers=settings.business_token_providers,
+            )
+            return await github_hooks.tick(
+                session,
+                now,
+                github_hooks.config(),
+                issuance=issuance,
+                base_url=settings.public_base_url,
+            )
+
         while not self._stop.is_set():
             if self.is_leader:
-                await self._work_task_step(
-                    "github_hooks",
-                    lambda session, now: github_hooks.tick(
-                        session, now, github_hooks.config(), base_url=base_url
-                    ),
-                )
+                await self._work_task_step("github_hooks", step)
             await self._sleep(WORK_TASK_WAKE_SECONDS)
 
     async def _work_task_wakeups_loop(self) -> None:
         """外部条件解开了（额度恢复、中断后重试、审批有结果、运行节点恢复或升级）：接着做。
+        发出去的卡片、表单过期了没人处理的，也在这里交回员工。
 
         别处（审批回调、换了账号）只把时间提前，靠这里接着做，所以隔得短。
         """
-        from coreman.core.work_tasks import wakeups
+        from coreman.core.work_tasks import expiry, wakeups
 
         base_url = get_settings().public_base_url
         while not self._stop.is_set():
             if self.is_leader:
                 await self._work_task_step(
                     "wakeups", lambda session, now: wakeups.tick(session, now, base_url)
+                )
+                await self._work_task_step(
+                    "expiry", lambda session, now: expiry.tick(session, now, base_url)
                 )
             await self._sleep(WORK_TASK_WAKE_SECONDS)
 

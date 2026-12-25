@@ -49,6 +49,12 @@ def _webhook_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(github_hooks, "enabled", lambda: True)
     monkeypatch.setattr(github_hooks, "config", lambda: github_hooks.Config())
 
+    async def none(*_: Any, **__: Any) -> list[str]:
+        return []
+
+    # PR 没有表结构改动：有的、没能核对的只能在卡上点同意（见 `merge_review.must_click`）。
+    monkeypatch.setattr(merge_review, "migrations", none)
+
 
 async def _event(db_session, event: str, payload: dict[str, Any]) -> GithubWebhookEvent:
     trimmed = github_hooks.trim(event, {"repository": {"full_name": "Acme/Shop"}, **payload})
@@ -985,17 +991,16 @@ async def test_github_news_while_a_person_holds_it_goes_to_the_ai_later(
         assert "冲突了" in woke.payload["work_note"]
         await _no_more_turns(db_session, row)
         return
-    # 任务页上转给它、还没叫它开工：先留着，开工之后再告诉它。
+    # 任务页上转给它、还没叫它开工：先留着，和开工的那一轮一起交。
     await handover.hand_over(
         db_session, row, bob, service.Assignee("bot", staff[0].id), base_url=BASE
     )
     await db_session.commit()
     assert await _tick(db_session) == 0 and row.delivery["github_wake"]
     await execute.start_now(db_session, row, bob)
-    await _finish_runs(db_session, row)
-    assert await _tick(db_session) == 1
     (woke,) = await _turns(db_session, row)
     assert "冲突了" in woke.payload["work_note"]
+    await _no_more_turns(db_session, row)
 
 
 async def _message(db_session, row: WorkTask, bot, ago: timedelta) -> InboundEvent:

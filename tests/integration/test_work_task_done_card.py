@@ -19,6 +19,7 @@ from tests.integration.test_work_task_approval import (
     _queued,
     _use,
 )
+from tests.integration.test_work_task_patrol import _finish_runs
 from tests.integration.test_work_task_stuck import _person, _started
 from tests.integration.test_work_task_subtasks import BASE, _fresh, _setup
 
@@ -38,6 +39,7 @@ async def _handed(db_session, **extra: Any):
     made = await _use(db_session, parent, lead, turn, "create_task", task)
     assert "code" in made, made
     await _use(db_session, parent, lead, turn, "wait_for", {})
+    await _finish_runs(db_session, parent)
     return lead, helper, alice, bob, parent, turn, await _child(db_session, made)
 
 
@@ -144,16 +146,17 @@ async def test_try_ai_goes_back_to_the_dispatcher_who_split_the_work(db_session)
     refused = await _use(db_session, parent, lead, turn, "create_task", again)
     assert refused["error"]  # 他还没点，不能用他的身份
     await _use(db_session, parent, lead, turn, "wait_for", {})
-    before = len(await _queued(db_session, parent))
+    await _finish_runs(db_session, parent)
     # 先写过一句话（已经交回过一次），再点也算新的结果。
     await _answer(db_session, child, bob, service.OTHER, "我这周出差")
     parent = await _fresh(db_session, parent)
     parent.status, parent.waiting_on = "waiting", {"kind": "task", "codes": [child.code]}
     await db_session.commit()
     await _answer(db_session, child, bob, service.TRY_AI)
-    turns = await _queued(db_session, parent)
-    assert len(turns) == before + 2
-    note = turns[-1].payload["work_note"]
+    # 叫醒它的那一轮还没开始：后点的并进去，不另叫一轮。
+    (woken,) = await _queued(db_session, parent)
+    note = woken.payload["work_note"]
+    assert "我这周出差" in note
     assert "交给 AI 试试" in note and str(bob.id) in note and "cancel_task" in note
     assert child.assignee_bot_id is None and child.ask is None
     started = await _child(
@@ -581,12 +584,11 @@ async def test_everything_he_writes_reaches_the_lead(db_session):
     lead, _, _, bob, parent, turn, child = await _handed(db_session)
     parent.dispatcher_bot_id = lead.id
     await db_session.commit()
-    before = len(await _queued(db_session, parent))
     await _answer(db_session, child, bob, service.OTHER, "少一件样品")
     parent = await _fresh(db_session, parent)
     parent.status, parent.waiting_on = "waiting", {"kind": "task", "codes": [child.code]}
     await db_session.commit()
     await _answer(db_session, child, bob, service.OTHER, "找到了，明天寄")
-    turns = await _queued(db_session, parent)
-    assert len(turns) == before + 2 and "明天寄" in turns[-1].payload["work_note"]
+    (woken,) = await _queued(db_session, parent)
+    assert "少一件样品" in woken.payload["work_note"] and "明天寄" in woken.payload["work_note"]
     assert "已完成" in _labels(child)

@@ -11,8 +11,10 @@ import pytest
 from coreman.core.work_tasks import (
     attachments,
     due,
+    expiry,
     github_hooks,
     ledger,
+    nobody,
     nudges,
     patrol,
     pr_watch,
@@ -38,9 +40,11 @@ STEPS = [
     (waiting_digest, "tick"),
     (pr_watch, "tick"),
     (attachments, "sweep"),
+    (nobody, "tick"),
     (sources, "tick"),
     (github_hooks, "tick"),
     (wakeups, "tick"),
+    (expiry, "tick"),
 ]
 
 

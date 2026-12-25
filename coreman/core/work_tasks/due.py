@@ -372,9 +372,14 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
         root = await session.get(WorkTask, row.root_id) if row.root_id else None
         if root is not None and (root.status not in WORK_TASK_OPEN or progress.is_paused(root)):
             continue  # 整件事暂停或已结束：问题不用再答，不催
+        key = f"work-task:{row.id}:ask:{ask.get('id')}"
+        # 提醒过的不再往下走：下面要调飞书拉人进群，每一轮都重来一遍会拖住排在后面的几步。
+        if await session.scalar(
+            select(OutboxItem.id).where(OutboxItem.dedupe_key == f"{key}:remind").limit(1)
+        ):
+            continue
         if await _being_answered(session, row, root, now):
             continue
-        key = f"work-task:{row.id}:ask:{ask.get('id')}"
         card = await session.scalar(
             select(OutboxItem).where(OutboxItem.dedupe_key == key, OutboxItem.status == "sent")
         )

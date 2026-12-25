@@ -244,6 +244,12 @@ def _full_context(row: WorkTask, clipped: str) -> str:
     return full or clipped
 
 
+def words_id(row: WorkTask) -> str:
+    """员工写在这个问题上的那段话（背景、要看的、要做的）在卡上的编号：一个问题最多一段，整张卡
+    放不下时按它找到是哪个问题的（见 `progress.fit_card`）。"""
+    return f"words_{row.id}"
+
+
 def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> list[dict[str, Any]]:
     """卡上的「背景」：画全文（保留分行），不用 `ask["context"]` 那份压成一行截到 300 字的。
 
@@ -257,6 +263,7 @@ def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> li
         return [
             {
                 "tag": "markdown",
+                "element_id": words_id(row),
                 "content": "\n".join(f"<font color='grey'>{line}</font>" for line in lines),
             }
         ]
@@ -266,13 +273,12 @@ def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> li
         if shown is text
         else f"（共 {len(text)} 字，卡上只显示前一部分，全文见任务页）"
     )
-    return [
-        _panel(
-            f"**背景**{hint}",
-            [{"tag": "markdown", "content": shown}],
-            expanded=not folded and len(text) <= CONTEXT_EXPANDED_MAX,
-        )
-    ]
+    panel = _panel(
+        f"**背景**{hint}",
+        [{"tag": "markdown", "content": shown}],
+        expanded=not folded and len(text) <= CONTEXT_EXPANDED_MAX,
+    )
+    return [{**panel, "element_id": words_id(row)}]
 
 
 # 卡住要人处理时写明的：要他做什么、去哪做（见 agent_tools.report_stuck）。
@@ -290,23 +296,24 @@ def _panel(title: str, elements: list[dict[str, Any]], *, expanded: bool) -> dic
     }
 
 
-def _whole(label: str, text: str) -> list[dict[str, Any]]:
+def _whole(row: WorkTask, label: str, text: str) -> list[dict[str, Any]]:
     """要人照着看、照着做的整段话：展开着，不用先点开。"""
     more = "（只显示前一部分，全文见任务页）" if len(text) > WHOLE_CARD_MAX else ""
     shown = text[:WHOLE_CARD_MAX].rstrip() + "…" if more else text
-    return [_panel(f"**{label}**{more}", [{"tag": "markdown", "content": shown}], expanded=True)]
+    panel = _panel(f"**{label}**{more}", [{"tag": "markdown", "content": shown}], expanded=True)
+    return [{**panel, "element_id": words_id(row)}]
 
 
 def acceptance_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
     """验收卡上「要你看的」：改了什么、逐条看哪几处。"""
-    return _whole("要你看的", _full_context(row, clipped))
+    return _whole(row, "要你看的", _full_context(row, clipped))
 
 
 def todo_elements(row: WorkTask) -> list[dict[str, Any]]:
     """派给人的事「要你做的」：卡在他手上时一直看得到。同事自己在网页上派的，
     正文是人写的，不当 markdown 画，只放一段纯文本。"""
     if row.source in ("agent", "chat"):
-        return _whole("要你做的", row.brief) if row.brief else []
+        return _whole(row, "要你做的", row.brief) if row.brief else []
     # 只写了一句说明的也要看得到；说明和正文一样时不重复。
     parts = [part for part in dict.fromkeys((row.summary, row.brief)) if part]
     if not parts:
@@ -370,18 +377,18 @@ def ask_elements(
         # 员工写的方案：只放进纯文本，不当 markdown 解析。
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(plan)}})
         elements += _where_button(ask)
-    merge = ask.get("merge") or {}
-    if merge:
-        elements += merge_elements(merge)
-    elif ask.get("release"):
-        elements += release_elements(ask["release"])
-    elif ask.get("acceptance") is not None:
+    if ask.get("acceptance") is not None:
         elements += acceptance_elements(row, ask["context"])
     elif ask.get("context"):
-        # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
+        # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。合并卡、发布卡上写的是改了什么、
+        # 有什么影响、哪些没测到，画在 PR、环境和按钮上面。
         elements += context_elements(row, ask["context"])
     elif ask.get("kind") == ACCEPT and not ask.get("proposal"):
         elements += todo_elements(row)
+    if ask.get("merge"):
+        elements += merge_elements(ask["merge"])
+    elif ask.get("release"):
+        elements += release_elements(ask["release"])
     if ask.get("follow"):
         from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
 
@@ -536,6 +543,17 @@ def _money(merge: dict[str, Any]) -> list[str]:
     return []
 
 
+def notices(merge: dict[str, Any]) -> list[str]:
+    """合并卡上专门写给放行人看的，一样一行；在 GitHub 上看不到，或要他单独留意。"""
+    return [
+        *_changed(merge),
+        *_tables(merge),
+        *_money(merge),
+        *([_waived(merge["waived"])] if merge.get("waived") else []),
+        *([_disputed(merge["disputed"])] if merge.get("disputed") else []),
+    ]
+
+
 def _held(cards: list[dict[str, Any]]) -> list[str]:
     """这张卡上先只合并、不发布的（见 `ship.hold_back`）。"""
     lines = []
@@ -602,14 +620,7 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
         elements.append(
             {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
         )
-    elements += [
-        {"tag": "markdown", "content": line}
-        for line in (*_changed(merge), *_tables(merge), *_money(merge))
-    ]
-    if merge.get("waived"):
-        elements.append({"tag": "markdown", "content": _waived(merge["waived"])})
-    if merge.get("disputed"):
-        elements.append({"tag": "markdown", "content": _disputed(merge["disputed"])})
+    elements += [{"tag": "markdown", "content": line} for line in notices(merge)]
     return elements + _then_release(merge)
 
 
@@ -671,13 +682,9 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
             lines.append("<font color='grey'>已经合并，只差发布</font>")
         if card.get("report_note"):
             lines.append(f"<font color='grey'>{card['report_note']}</font>")
-        if card.get("waived"):
-            lines.append(_waived(card["waived"]))
-        if card.get("disputed"):
-            lines.append(_disputed(card["disputed"]))
         if card.get("into"):
             lines.append(_not_main(card["into"]))
-        lines += [*_changed(card), *_tables(card), *_money(card)]
+        lines += notices(card)
         if plan := (card.get("release") or {}).get("plan"):
             lines.append(plan_text(plan, besides=True, shown=PLAN_LINES // plans))
         lines += _heads_up(card.get("release") or {}, len(cards))
@@ -934,7 +941,7 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
         },
         "body": {"elements": elements},
     }
-    return progress.fit_card(card, row, base_url, [("", ask)])
+    return progress.fit_card(card, row, base_url, [("", row, ask)])
 
 
 def notice_card(
@@ -986,7 +993,7 @@ def notice_card(
             ]
         },
     }
-    return progress.fit_card(card, row, base_url, [(mention, ask)])
+    return progress.fit_card(card, row, base_url, [(mention, row, ask)])
 
 
 def result_card(

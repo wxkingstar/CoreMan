@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Iterable
 from datetime import datetime
@@ -66,6 +67,20 @@ WRITTEN_HEAD = "平台已经替他执行过这些，不要重做：\n"
 PATROL_HEAD = "这一轮是平台巡检："
 # 之前没能叫起它、跟着这一轮一起交的 GitHub 动静，开头是这句（见 `github_hooks.with_missed`）。
 MISSED_LEAD = "之前 GitHub 上有这些动静，没能及时交给你"
+# 之前存着的子任务结果、子任务上的话（见 `flow.with_stored`）；排着时又并进来的（见 `folding`）。
+CHILD_LEAD = "你忙着或停着的时候，子任务那边有这些，还没交给你"
+MORE_LEAD = "这一轮开始前又来了这些："
+# 子任务的结果在说明里从「### 编号」到这一句为止（见 `flow._child_result`）：说明太长时只省这一段里
+# 的，人说的话、别的事不动；那一轮被停掉时也从这里认出它带着哪几件。问人的、合并卡发布卡的编号是
+# T-12-Q1 这样，一样要认得。
+RESULT_END = "（以上是 {} 的结果）"
+_RESULT = re.compile(r"^### (T-\d+(?:-Q\d+)*) .*?^（以上是 \1 的结果）$", re.S | re.M)
+_RESULT_MIN = 300
+# 跟着这一轮一起交的、别人在子任务上说的话（见 `results.say`），和平台告诉它的动静（见 `news`），
+# 那一轮被停掉时还回去。
+SAID_KEY = "work_said"
+# 说明已经交出去了：暂停、取消、换人时先收走，这一轮过一会儿才真的停下；停下时不再收一遍。
+TAKEN_KEY = "work_note_taken"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
 _CARRIED = (
@@ -78,6 +93,7 @@ _CARRIED = (
     "work_speakers",
     "work_readonly",
     OTHERS_KEY,
+    SAID_KEY,
     "bot_key",
     "platform_user_id",
 )
@@ -112,6 +128,44 @@ def join(*texts: str) -> str:
     return "\n\n".join(text for text in texts if text)
 
 
+def results_in(text: str) -> list[str]:
+    """说明里带着哪几件子任务的结果。"""
+    return list(dict.fromkeys(found[1] for found in _RESULT.finditer(text)))
+
+
+def without_results(text: str) -> str:
+    """去掉说明里子任务的结果，只留一句：结果另外交一次。"""
+    return _RESULT.sub(lambda found: f"（{found[1]} 的结果另附）", text)
+
+
+def taken(turn: Task) -> bool:
+    return bool((turn.payload or {}).get(TAKEN_KEY))
+
+
+def take(turn: Task) -> None:
+    turn.payload = {**(turn.payload or {}), TAKEN_KEY: True}
+
+
+def fit(text: str, limit: int) -> str:
+    """说明太长：从最旧的子任务结果省起，留开头几行，全文用工具看得到。人说的话、别的事一句不省，
+    所以这些本身就超过上限时，返回的会比 `limit` 长。"""
+    over = len(text) - limit
+
+    def shorten(found: re.Match[str]) -> str:
+        nonlocal over
+        code, tail = found[1], "\n" + RESULT_END.format(found[1])
+        cut = f"\n……（太长，后面省略了，全文用 get_task 查 {code}）"
+        body = found[0].removesuffix(tail).removesuffix(cut)
+        kept = body[: max(_RESULT_MIN, len(body) - over - len(cut))]
+        if over <= 0 or len(kept) + len(cut) >= len(body):
+            return found[0]
+        short = kept + cut + tail
+        over -= len(found[0]) - len(short)
+        return short
+
+    return _RESULT.sub(shorten, text) if over > 0 else text
+
+
 async def _message(session: AsyncSession, turn: Task) -> InboundEvent | None:
     """带起这一轮的那条消息；平台自己写的开工消息不算。"""
     if turn.inbound_event_id is None:
@@ -136,6 +190,13 @@ def _attached(event: InboundEvent) -> bool:
 
 async def _own(session: AsyncSession, turn: Task) -> str:
     """这一轮自己要办的事，不含它那条消息的原文和点卡执行的结果（这两样它自己带着）。"""
+    if turn.kind == "chat":
+        return await _asked(session, turn)
+    # 续接的一轮：它停着时先记下、开始时一起交的话写在 `work_note`（见 worker 的 `_with_kept`）。
+    return join(await _asked(session, turn), str((turn.payload or {}).get("work_note") or ""))
+
+
+async def _asked(session: AsyncSession, turn: Task) -> str:
     payload = turn.payload or {}
     if turn.kind == CREDENTIAL_KIND:
         return await _credentials(session, payload)
@@ -199,14 +260,14 @@ async def original_note(session: AsyncSession, turn: Task, *, message: bool = Tr
 
 def with_original(head: str, original: str) -> str:
     """重来那一轮的说明：开头写为什么又来一轮，后面接原来要办的事。"""
-    return (head + (f"\n\n上一轮要办的事（原来的说明）：\n{original}" if original else ""))[
-        :NOTE_LIMIT
-    ]
+    return fit(
+        head + (f"\n\n上一轮要办的事（原来的说明）：\n{original}" if original else ""), NOTE_LIMIT
+    )
 
 
 def _beside(*texts: str) -> dict[str, Any]:
     others = join(*texts)
-    return {OTHERS_KEY: others[:NOTE_LIMIT]} if others else {}
+    return {OTHERS_KEY: fit(others, NOTE_LIMIT)} if others else {}
 
 
 def with_left_over(
@@ -222,16 +283,47 @@ def with_left_over(
         original = join(left, note if original is None else original)
         note = join(note, with_original(INTERRUPTED, left))
     if original is not None:
-        extra[ORIGINAL_KEY] = original[:NOTE_LIMIT]
+        extra[ORIGINAL_KEY] = fit(original, NOTE_LIMIT)
     return note, extra
 
 
 def _passed_on(row: WorkTask, original: str) -> str:
-    """要转达给别的一轮的：巡检的话不转达，跟着它一起交的 GitHub 动静只说这一次，留下。"""
+    """要转达给别的一轮的：巡检的话不转达，跟着它一起交的 GitHub 动静、子任务结果留下。"""
     if not original.startswith(f"{PATROL_HEAD}{row.code}"):
         return original
-    _, lead, news = original.partition(MISSED_LEAD)
-    return lead + news
+    found = [original.find(lead) for lead in (MISSED_LEAD, CHILD_LEAD, MORE_LEAD)]
+    return original[min((at for at in found if at >= 0), default=len(original)) :]
+
+
+def folded(row: WorkTask, later: Task, note: str, original: str | None) -> dict[str, Any]:
+    """`note` 并进排着的 `later`（见 `folding`）：返回要改的载荷键。那一轮又断了、带起它的消息
+    撤回了，并进来的都还在。`original`：`note` 里真正要办的事，不传就是它本身。"""
+    payload = later.payload or {}
+    out = _beside(str(payload.get(OTHERS_KEY) or ""), note)
+    if ORIGINAL_KEY in payload or original is not None or payload.get("work_trigger") in RESUMED:
+        own = payload.get(ORIGINAL_KEY)
+        if own is None and payload.get("work_trigger") not in RESUMED:
+            own = payload.get("work_note")
+        both = join(_passed_on(row, str(own or "")), note if original is None else original)
+        out[ORIGINAL_KEY] = fit(both, NOTE_LIMIT)
+    return out
+
+
+def news(text: str) -> list[dict[str, Any]]:
+    """说明里平台告诉它的动静（PR 上的评论、检查、发布、等到了的事）：只说一次，另记一份。"""
+    return [{"news": text.strip()}] if text.strip() else []
+
+
+def said_in(*lost: Task) -> list[dict[str, Any]]:
+    """这几轮带着的、别人在子任务上说的话和平台告诉它的动静：说明并进新的一轮时一起记过去，新的
+    一轮再停下时才放得回来。"""
+    return [item for turn in lost for item in (turn.payload or {}).get(SAID_KEY) or []]
+
+
+def said_with(*payloads: dict[str, Any]) -> dict[str, Any]:
+    """几轮并成一轮：各自带着的、别人在子任务上说的话合在一起。"""
+    said = [item for payload in payloads for item in payload.get(SAID_KEY) or []]
+    return {SAID_KEY: said} if said else {}
 
 
 # ---- 并进别的一轮，或照原样再排 ---------------------
@@ -305,8 +397,9 @@ async def merge(
             later.payload = {
                 **later.payload,
                 "work_note": with_original(INTERRUPTED, both),
-                ORIGINAL_KEY: both[:NOTE_LIMIT],
+                ORIGINAL_KEY: fit(both, NOTE_LIMIT),
                 **_beside(str(later.payload.get(OTHERS_KEY) or ""), original),
+                **said_with(later.payload, turn.payload or {}),
             }
         return True
     return False
@@ -319,11 +412,12 @@ async def again(
     *,
     head: str,
     before: str = "",
+    said: list[dict[str, Any]] | None = None,
     run_after: datetime | None = None,
     extra: dict[str, Any] | None = None,
 ) -> bool:
     """照原样再排一次：同一条消息、同一个身份，说明换成 `head` 接上原来要办的事（`before` 是并给
-    它的、更早断掉的）。一轮最多再排一次，返回这次排了没有。"""
+    它的、更早断掉的，`said` 见 `said_in`）。一轮最多再排一次，返回这次排了没有。"""
     payload = {k: v for k, v in (turn.payload or {}).items() if k in _CARRIED}
     if not _handed(turn):
         # 直接找它说的、点完卡续接的：再排的是平台交给它的一轮，仍以原来那个人的身份做。
@@ -354,8 +448,9 @@ async def again(
                 **payload,
                 "work_task_id": row.id,
                 "work_note": with_original(head, original),
-                ORIGINAL_KEY: original[:NOTE_LIMIT],
+                ORIGINAL_KEY: fit(original, NOTE_LIMIT),
                 **_beside(before, str(payload.get(OTHERS_KEY) or "")),
+                **said_with({SAID_KEY: said}, payload),
                 "serialize_session": True,
                 **(extra or {}),
             },
@@ -364,15 +459,19 @@ async def again(
     return made is not None
 
 
-async def regroup(session: AsyncSession, lost: Iterable[Task]) -> list[tuple[Task, str]]:
-    """断掉的几轮重来时，前面一轮能并进后面一轮的就并：返回要重来的每一轮，和并给它的话。"""
-    groups: list[tuple[Task, str]] = []
+async def regroup(
+    session: AsyncSession, lost: Iterable[Task]
+) -> list[tuple[Task, str, list[dict[str, Any]]]]:
+    """断掉的几轮重来时，前面一轮能并进后面一轮的就并：返回要重来的每一轮，和并给它的话（后一样
+    见 `said_in`）。"""
+    groups: list[tuple[Task, str, list[dict[str, Any]]]] = []
     for turn in lost:
-        before = ""
+        before, said = "", []
         if groups and await _folds_into(session, groups[-1][0], turn):
-            earlier, more = groups.pop()
+            earlier, more, told = groups.pop()
             before = join(more, await original_note(session, earlier))
-        groups.append((turn, before))
+            said = [*told, *said_in(earlier)]
+        groups.append((turn, before, said))
     return groups
 
 
@@ -395,18 +494,25 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
     data = dict(row.delivery or {})
     kept = list(data.get("github_wake") or [])
     if not from_platform(turn):
+        # 有人直接找它说的：他那句不留，它带走的动静、结果放回任务上。
+        from coreman.core.work_tasks import results  # 它引用本模块
+
+        results.put_back(row, turn, own=True)
         return
     withdrawn = await _withdrawn(session, row, turn)
     if any(item.get("turn") == turn.id for item in kept):
         if not withdrawn:
             return
         kept = [item for item in kept if item.get("turn") != turn.id]
+    elif taken(turn):
+        return  # 留过，已经交给继续推进的那一轮；这一轮到这时才停下
+    take(turn)
     if withdrawn:
         note = str((turn.payload or {}).get(OTHERS_KEY) or "")
     else:
         note = await original_note(session, turn)
     if note:
-        item = {"at": now().isoformat(), "turn": turn.id, "note": KEPT_HEAD + note[:KEPT_LIMIT]}
+        item = {"at": now().isoformat(), "turn": turn.id, "note": KEPT_HEAD + fit(note, KEPT_LIMIT)}
         kept.append(item)
     row.delivery = {**data, "github_wake": kept}
 
@@ -518,19 +624,22 @@ async def left_over(
     silent: bool,
     plain: bool = True,
     spoken: bool = False,
-) -> str:
+) -> tuple[str, list[dict[str, Any]]]:
     """要新排一轮：任务上记着的、断了还没重来的几轮，说明并进新的这一轮，返回并进来的
-    （没有返回空串）。并不进去的（见 `_folds`）照原样另排一轮，排在新的这一轮前面。
+    （没有返回空串）和它们的 `said_in`。并不进去的（见 `_folds`）照原样另排一轮，排在新的这一轮
+    前面。
 
     `spoken`：这一轮是人说了话才排的：插进来断了、排在以后重来的那些也一起（见 `wakeups.redo`），
     不能让他后说的话先办、之前说的反而放到以后。平台自己叫的不管它们，到时间照样重来。
     """
-    told = []
+    told: list[str] = []
+    said: list[dict[str, Any]] = []
     for turn in await parked_turns(session, row):
         if await _folds(
             session, turn, platform_user_id=platform_user_id, plain=plain, silent=silent
         ):
             told.append(await original_note(session, turn))
+            said += said_in(turn)
         else:
             await again(session, row, turn, head=INTERRUPTED)
     for turn in await _postponed(session, row) if spoken else []:
@@ -538,10 +647,11 @@ async def left_over(
             session, turn, platform_user_id=platform_user_id, plain=plain, silent=silent
         ):
             told.append(await original_note(session, turn))
+            said += said_in(turn)
             await tasks.finish(session, turn.id, status="cancelled", error_code="merged")
         elif (turn.payload or {}).get("platform_user_id") == platform_user_id:
             turn.run_after = now()
-    return join(*told)
+    return join(*told), said
 
 
 async def _postponed(session: AsyncSession, row: WorkTask) -> list[Task]:

@@ -485,9 +485,9 @@ async def _testers(
 
 
 async def _tell_lead(session: AsyncSession, row: WorkTask, why: str, *, again: bool) -> bool:
-    """派不出去、或派的那位停下了（`again`）：叫牵头的员工安排。它正忙着叫不了时返回 False，过
-    一会儿再来。"""
-    from coreman.core.work_tasks import execute
+    """派不出去、或派的那位停下了（`again`）：叫牵头的员工安排。它正忙着、停着等人点卡或等额度，叫
+    不了时返回 False，过一会儿再来。"""
+    from coreman.core.work_tasks import execute, results
 
     lead = await session.get(WorkTask, row.parent_id, with_for_update=True)
     if lead is None or lead.assignee_bot_id is None or lead.status not in WORK_TASK_OPEN:
@@ -501,8 +501,9 @@ async def _tell_lead(session: AsyncSession, row: WorkTask, why: str, *, again: b
         f"{int(LIMIT.total_seconds() // 60)} 分钟内没有结论，平台不会上线、把结果交回你。"
     )
     if not (waits.closed_to_others(lead) or progress.is_paused(lead)):
-        if not execute.busy_lead(lead) and (
-            lead.status == "in_progress" or (lead.waiting_on or {}).get("kind") == "queue"
+        if results.on_hold(lead) or (
+            not execute.busy_lead(lead)
+            and (lead.status == "in_progress" or (lead.waiting_on or {}).get("kind") == "queue")
         ):
             return False
         bot = await session.get(Bot, lead.assignee_bot_id)

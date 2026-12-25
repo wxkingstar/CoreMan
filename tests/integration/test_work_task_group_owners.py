@@ -16,6 +16,7 @@ from coreman.core.work_tasks import agent_tools, cards, execute, flow, gate, ser
 from coreman.runtime.worker.chat import work
 from tests.integration.test_work_task_group_create import BASE, _person
 from tests.integration.test_work_task_group_manage import _group, _use
+from tests.integration.test_work_task_patrol import _finish_runs
 
 
 async def _fresh(db_session, row: WorkTask) -> WorkTask:
@@ -178,6 +179,7 @@ async def test_other_on_an_agent_handed_task_goes_back_to_the_lead(
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     assert child.ask["kind"] == "accept"
     before = child.status
+    await _finish_runs(db_session, row)  # 那一轮结束了，之后她才答
     # 她没点「已完成」，选「其他」说已经给了：交回调度员判断，问题还留着，之后照样可以点。
     await execute.answer(
         db_session,

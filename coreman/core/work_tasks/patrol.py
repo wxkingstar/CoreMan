@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any, Protocol
 
 from sqlalchemy import DateTime, cast, func, or_, select
@@ -34,7 +35,17 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import execute, one_by_one, progress, service, view, waits, wakeups
+from coreman.core.work_tasks import (
+    execute,
+    judging,
+    one_by_one,
+    progress,
+    service,
+    signals,
+    view,
+    waits,
+    wakeups,
+)
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
@@ -43,6 +54,7 @@ KIND = "patrol"
 STEP = timedelta(minutes=10)
 MAX_INTERVAL = timedelta(minutes=70)
 IDLE_AFTER = timedelta(minutes=10)
+QUEUE_LONG = timedelta(minutes=5)
 # 牵头的事停下等人、子任务却还开着：子任务有了它没看过的动静，安静满这么久就叫醒它。
 ORPHAN_AFTER = timedelta(minutes=30)
 # 一轮最多叫醒几件，别一下子把调度员的队排满。
@@ -86,6 +98,8 @@ class Verdict:
     asks: tuple[str, ...] = ()
     # 到了它定的叫醒时间：叫成了，这个时间就不再等。
     on_time: bool = False
+    # 它那一轮没安排下一步，马上补叫的一次：不算巡检过一次，之后仍从最短的间隔起。
+    nudge: bool = False
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:
@@ -106,13 +120,32 @@ async def _running(session: AsyncSession, row: WorkTask) -> bool:
     return found is not None
 
 
+async def _queued_long(session: AsyncSession, row: WorkTask, now: datetime) -> bool:
+    """会话里只有排着没开始的，最新一轮也排了超过 `QUEUE_LONG`：截止、约好的时间照常说。"""
+    found = await session.execute(
+        select(Task.status, Task.run_after).where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.status.in_(tasks.OPEN),
+            tasks.not_postponed(),
+        )
+    )
+    return all(status == "queued" and now - since >= QUEUE_LONG for status, since in found)
+
+
 # 别的模块（github_hooks）叫醒前也要看这一轮是不是还在跑。
 running = _running
 
 
+# 外人在 PR 上留言只记一句（见 pr_talk），不算有人动过：不然谁都能让巡检一直往后推。
+_OURS = func.coalesce(WorkTaskEvent.agent_detail["outsider"].astext, "") != "true"
+
+
 async def _last_activity(session: AsyncSession, row: WorkTask) -> datetime:
     last = await session.scalar(
-        select(func.max(WorkTaskEvent.created_at)).where(WorkTaskEvent.work_task_id == row.id)
+        select(func.max(WorkTaskEvent.created_at)).where(
+            WorkTaskEvent.work_task_id == row.id, _OURS
+        )
     )
     return last or row.created_at
 
@@ -122,7 +155,7 @@ async def _progress_at(session: AsyncSession, row: WorkTask) -> datetime:
     ids = select(WorkTask.id).where(or_(WorkTask.root_id == row.id, WorkTask.id == row.id))
     last = await session.scalar(
         select(func.max(WorkTaskEvent.created_at)).where(
-            WorkTaskEvent.work_task_id.in_(ids), WorkTaskEvent.kind.not_in(_ROUTINE)
+            WorkTaskEvent.work_task_id.in_(ids), WorkTaskEvent.kind.not_in(_ROUTINE), _OURS
         )
     )
     return last or row.created_at
@@ -136,6 +169,7 @@ async def interval(session: AsyncSession, row: WorkTask, since: datetime) -> tim
         .where(
             WorkTaskEvent.work_task_id == row.id,
             WorkTaskEvent.kind == KIND,
+            func.coalesce(WorkTaskEvent.agent_detail["nudge"].astext, "") != "true",
             WorkTaskEvent.created_at > since,
         )
     )
@@ -210,7 +244,8 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
     if progress.is_paused(row):
         # 人暂停的事等他点「继续推进」：过了截止也不叫（一叫就把暂停清掉了），由 due 提醒人。
         return None
-    if await _running(session, row):
+    queued = await _running(session, row)
+    if queued and not await _queued_long(session, row, now):
         return None
     if row.due_at is not None and now >= row.due_at and not await _overdue_told(session, row):
         # 过了截止只叫一次，不管球在谁手里。
@@ -220,7 +255,10 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             " 改 due_at 并在群里讲清楚原因。"
         )
     waiting = row.waiting_on or {}
-    wake_at = _wake_at(waiting) if row.status == "waiting" else None
+    # 排着的一轮、等审批时，约好的时间收在里面（见 waits）；暂停时不看。
+    kept = waiting.get("kind") in ("queue", service.APPROVAL)
+    held = waits.current(row) if kept else waiting
+    wake_at = _wake_at(held) if row.status == "waiting" else None
     if wake_at is not None and now >= wake_at:
         # 它自己定的到点叫醒：不管球在谁手里、也不问判断模型。
         return Verdict(
@@ -229,6 +267,8 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             stalled=True,
             on_time=True,
         )
+    if queued:
+        return None
     if row.status == "waiting" and waiting.get("kind") in ("task", "human"):
         unclicked = await _unclicked(session, row, now)
         if unclicked is not None:
@@ -268,8 +308,8 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
 
     pending = [c for c in children if not settled(c)]
     if not pending:
-        if wake_at is not None and not codes:
-            # 只定了到点叫醒、没在等子任务：到点再叫。
+        if (wake_at is not None or waiting.get("events")) and not codes:
+            # 只定了到点叫醒、在等别的事发生，没在等子任务：到点、发生了再叫。
             return None
         if now - last < IDLE_AFTER:
             return None
@@ -420,7 +460,7 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
     一律不出声：没有群的事这一轮的回复会落到代表人的私聊里，他没在问；要他定的、做完了的
     照常由卡片送到。
     """
-    code = row.code
+    code, due = row.code, signals.on_clock(row, verdict.note)
     try:
         async with session.begin_nested():
             if verdict.on_time:
@@ -433,8 +473,9 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
                 triggered_by={"patrol": True},
                 note=verdict.note[:NOTE_LIMIT],
                 silent=True,
+                happened_at=due,
             )
-            _record(session, row, verdict.note, woke=True, asks=verdict.asks)
+            _record(session, row, verdict.note, woke=True, asks=verdict.asks, nudge=verdict.nudge)
     except WorkTaskError as exc:
         # 保存点回滚让行过期，调用方还要接着用。
         await session.refresh(row)
@@ -455,12 +496,13 @@ async def nudge(session: AsyncSession, row: WorkTask) -> bool:
         Verdict(
             f"这一轮是平台叫的：{row.code} 还没做完，你上一轮结束时却没有在等任何子任务或人，"
             "也没有交付，没有人会再叫你。现在就把下一步安排好：该派的派出去、该问的问、"
-            "该交付的交付，然后 wait_for 等结果。"
+            "该交付的交付，然后 wait_for 等结果。",
+            nudge=True,
         ),
     )
 
 
-async def _needs_lead(decider: Judge | None, row: WorkTask, verdict: Verdict) -> bool:
+async def _needs_lead(row: WorkTask, verdict: Verdict, decider: Judge | None) -> bool:
     """复盘前先问判断模型：没配、出错、拒答都按要叫处理，宁可多叫一次。"""
     if decider is None or not verdict.review or verdict.stalled:
         return True
@@ -476,8 +518,13 @@ async def _needs_lead(decider: Judge | None, row: WorkTask, verdict: Verdict) ->
     return bool(decision.probability > JUDGE_THRESHOLD)
 
 
-async def tick(session: AsyncSession, now: datetime, decider: Judge | None = None) -> int:
-    """扫一遍调度员牵头的事，该叫醒的叫醒。返回叫醒了几件。每件各自提交。"""
+async def tick(
+    session: AsyncSession,
+    now: datetime,
+    decider: Judge | None = None,
+    judged: dict[int, datetime] | None = None,
+) -> int:
+    """扫一遍调度员牵头的事，该叫醒的叫醒。返回叫醒了几件。每件各自提交。`judged` 见 `judging`。"""
     led = (
         WorkTask.parent_id.is_(None),
         WorkTask.dispatcher_bot_id.is_not(None),
@@ -488,6 +535,7 @@ async def tick(session: AsyncSession, now: datetime, decider: Judge | None = Non
     ids = list(await session.scalars(select(WorkTask.id).where(*led).order_by(WorkTask.id)))
     await session.commit()
     woke = 0
+    asked = judging.Round(decider, now, judged)
 
     async def one(row_id: int) -> int:
         nonlocal woke
@@ -500,7 +548,7 @@ async def tick(session: AsyncSession, now: datetime, decider: Judge | None = Non
         bot = await session.get(Bot, row.assignee_bot_id)
         if bot is None or not bot.enabled:
             return 0
-        needed = await _needs_lead(decider, row, verdict)
+        needed = await asked.ask(session, row, verdict, partial(_needs_lead, row, verdict))
         # 判断期间 GitHub 的动静可能先把它叫起来了、人可能点了暂停：锁住重读，再判断一遍。
         row = await one_by_one.lock(session, row_id, *led, WorkTask.assignee_bot_id == bot.id)
         verdict = await judge(session, row, now) if row is not None else None
@@ -515,7 +563,9 @@ async def tick(session: AsyncSession, now: datetime, decider: Judge | None = Non
         woke += 1
         return 1
 
-    return await one_by_one.each(session, ids, "patrol", one)
+    count = await one_by_one.each(session, ids, "patrol", one)
+    await asked.settle(session)
+    return count
 
 
 async def _overdue_told(session: AsyncSession, row: WorkTask) -> bool:
@@ -533,13 +583,20 @@ async def _overdue_told(session: AsyncSession, row: WorkTask) -> bool:
 
 
 def _record(
-    session: AsyncSession, row: WorkTask, note: str, *, woke: bool, asks: tuple[str, ...] = ()
+    session: AsyncSession,
+    row: WorkTask,
+    note: str,
+    *,
+    woke: bool,
+    asks: tuple[str, ...] = (),
+    nudge: bool = False,
 ) -> None:
     detail: dict[str, Any] = {
         "note": note[:NOTE_LIMIT],
         "overdue": note.startswith(OVERDUE_HEAD),
         "woke": woke,
         **({"asks": list(asks)} if asks else {}),
+        **({"nudge": True} if nudge else {}),
     }
     add_event(
         session,

@@ -14,15 +14,16 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.bus import tasks
-from coreman.core.chat.dispatch import work_session_key
-from coreman.core.db.models import Bot, InboundEvent, Task, User, WorkTask, WorkTaskMessage
+from coreman.core.db.models import Bot, InboundEvent, User, WorkTask, WorkTaskMessage
 from coreman.core.work_tasks import (
     control,
+    flow,
     github_hooks,
+    handover,
     progress,
     service,
     sources,
+    stop,
     turns,
     waits,
 )
@@ -46,14 +47,29 @@ async def _after_recall(
         .order_by(WorkTaskMessage.id.desc())
         .limit(1)
     )
+    if verb == sources.CHOICE_DROP:
+        before_ask, before_status = row.ask, row.status
+        reason = "依据的消息已撤回，发起人选了不做了"
+        try:
+            await service.cancel(session, row, user, reason, ctx.public_base_url)
+        except WorkTaskError as exc:
+            # 没取消成：问他的那张卡照旧能点，进展卡上写明原因。
+            row.waiting_on = {**waiting, "human_text": service.clip(f"没能取消：{exc.message}", 60)}
+            return "work_task_drop_failed"
+        # 和在任务页点取消一样收尾：在等复测、等 GitHub 合上的合并、发布一起放下。
+        await flow.settle(
+            session,
+            row,
+            before_ask=before_ask,
+            before_status=before_status,
+            actor_id=user.id,
+            base_url=ctx.public_base_url,
+        )
+        if mark is not None:
+            mark.state = "settled"
+        return "work_task_dropped_after_recall"
     if mark is not None:
         mark.state = "settled"
-    if verb == sources.CHOICE_DROP:
-        try:
-            await service.cancel(session, row, user, "依据的消息已撤回，发起人选了不做了")
-        except WorkTaskError:
-            return "expired"
-        return "work_task_dropped_after_recall"
     event_id = row.origin_event_id or (mark.event_id if mark is not None else None)
     if event_id is None:
         return "expired"
@@ -75,23 +91,6 @@ async def _after_recall(
     return "work_task_resumed"
 
 
-async def _lock_turns(session: AsyncSession, work_task_id: int) -> None:
-    """先锁它没做完的几轮、再锁任务：和一轮收尾同一个顺序，同时发生时不会互相等。"""
-    row = await session.get(WorkTask, work_task_id)
-    if row is None or row.assignee_bot_id is None:
-        return
-    await session.execute(
-        select(Task.id)
-        .where(
-            Task.bot_id == row.assignee_bot_id,
-            Task.session_key == work_session_key(row.code),
-            Task.status.in_(tasks.OPEN),
-        )
-        .order_by(Task.id)
-        .with_for_update(key_share=True)
-    )
-
-
 async def pause(session: AsyncSession, row: WorkTask, user: User, *, reason: str) -> None:
     """停掉执行员工正在跑的那一轮，任务停在「已暂停」；没做完的说明留到继续那一轮。
 
@@ -99,21 +98,7 @@ async def pause(session: AsyncSession, row: WorkTask, user: User, *, reason: str
     """
     assert row.assignee_bot_id is not None
     await turns.keep_open(session, row, turns.parked(row))
-    live = await session.scalars(
-        select(Task.id).where(
-            Task.bot_id == row.assignee_bot_id,
-            Task.session_key == work_session_key(row.code),
-            Task.status.in_(tasks.OPEN),
-        )
-    )
-    for turn_id in live:
-        await tasks.request_cancel(session, turn_id, reason)
-    from coreman.core.chat import background_runs
-
-    # 说完一句、后台任务还在跑的那一轮：后台阶段一并关掉。
-    await background_runs.close_for_session(
-        session, row.assignee_bot_id, work_session_key(row.code), "user"
-    )
+    await stop.stop_turns(session, row, reason)
     row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": f"{name_of(user)}暂停了"})
     row.status = "waiting"
     add_event(
@@ -140,8 +125,10 @@ async def handle(
         return "ignored"
     if ctx.task.kind != "card_action" or inbound.kind != "card_action" or inbound.bot_id != bot.id:
         return "ignored"
-    if verb == "pause":
-        await _lock_turns(session, int(raw))
+    if verb in ("pause", sources.CHOICE_DROP):
+        code = await session.scalar(select(WorkTask.code).where(WorkTask.id == int(raw)))
+        await stop.lock_turns(session, code or "")
+        await handover.lock_below(session, code or "")
     row = await session.get(WorkTask, int(raw), with_for_update=True, populate_existing=True)
     user = await clicker(session, inbound)
     if row is None or user is None or row.chat_id != inbound.chat_id:

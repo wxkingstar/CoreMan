@@ -40,7 +40,7 @@ from functools import partial
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.api_tasks.service import feishu_user_id
@@ -84,6 +84,7 @@ from coreman.core.work_tasks.service import (
     now,
 )
 from coreman.core.work_tasks.ship_steps import Done, Failed, Later, parse_time
+from coreman.core.work_tasks.waits import AFTER_MERGE
 
 log = get_logger(__name__)
 
@@ -704,9 +705,18 @@ def permitted(root: WorkTask, ask: dict[str, Any], user_id: uuid.UUID) -> bool:
     return str(user_id) in (str(ask.get("to_user_id") or ""), str(tech or ""))
 
 
-async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) -> str | None:
+async def hold(
+    session: AsyncSession,
+    row: WorkTask,
+    user: User,
+    option: str,
+    *,
+    how: str = "",
+    channel: str = "web",
+) -> str | None:
     """在合并卡、发布卡上点了同意：核对是谁点的（不能点的抛 403），返回要平台做的事
-    （平台做不了时 None）。平台做时，由平台记批准这一步。"""
+    （平台做不了时 None）。平台做时，由平台记批准这一步。`how`：不是在卡上点的，怎么同意的；
+    `channel`：从哪里答的，涉及钱、有表结构改动的合并只认在卡上点的。"""
     ask = row.ask or {}
     action = approved_action(ask, option)
     if action is None:
@@ -715,6 +725,12 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
     if not permitted(root, ask, user.id):
         who = "这个仓库放行名单里的人" if gate.approvers(ask) else "被问的人或技术负责人"
         raise WorkTaskError(403, f"{WORDS[action]}要{who}自己看过点同意，别人不能代点")
+    if action == "merge" and channel not in ON_CARD:
+        from coreman.core.work_tasks import early_approval  # 它引用本模块
+
+        for card in merge_review.each(ask["merge"]):
+            if why := await early_approval.must_click(session, root, card):
+                raise WorkTaskError(403, f"{why}：要他本人在飞书的卡片或任务页上点同意")
     if not await able(session, ask, action, user):
         return None
     # GitHub 通知、平台合并发布时也在改这一行；两张卡前后脚点同意时，后一张要看得到前一张。
@@ -728,7 +744,7 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
             env=str(card.get("env") or ""),
         ):
             raise WorkTaskError(409, f"{doing} 已经点过同意，平台正在做，不用再点")
-    await approve(session, root, user, ask, action)
+    await approve(session, root, user, ask, action, how=how)
     return action
 
 
@@ -770,11 +786,13 @@ async def approve(
     action: str,
     *,
     carried: str = "",
+    how: str = "",
 ) -> None:
-    """开发类任务由平台记批准这一步，拍板人就是点的人。`carried`：沿用上次的同意时，沿用自哪里。"""
+    """开发类任务由平台记批准这一步，拍板人就是点的人。`carried`：沿用上次的同意时，沿用自哪里；
+    `how`：不是在卡上点的（在 GitHub 上批准的），照实写。"""
     if root.goal_kind != "development":
         return
-    how = carried or "在卡上点了同意"
+    how = carried or how or "在卡上点了同意"
     merge = ask.get("merge") or {}
     light = bool(merge.get("light"))
     # 已经合并了的（几个 PR 一起问，它只差发布）不用再验收。
@@ -853,6 +871,19 @@ async def withdrawn(
 ) -> bool:
     """他点了同意（`given`）之后，又为同一件（`same`）发过卡，那张没人点就收掉了：多半是他打字说
     先不合、先不发，调度员按提示记成完成或取消的。原来那次同意不能再用。还没答的不算改口。"""
+    later = (WorkTaskEvent.id > given.id, WorkTaskEvent.work_task_id != given.work_task_id)
+    return await unclicked(session, root, action, same, *later)
+
+
+async def unclicked(
+    session: AsyncSession,
+    root: WorkTask,
+    action: str,
+    same: Callable[[dict[str, Any]], bool],
+    *after: ColumnElement[bool],
+) -> bool:
+    """为同一件（`same`）发过的卡，有没有没人点就收掉了的；`after`：只看这样收掉的（按收掉的那条
+    经过说）。"""
     ended = (
         select(WorkTaskEvent.work_task_id)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
@@ -860,8 +891,7 @@ async def withdrawn(
             delivery.under(root),
             WorkTask.status.in_(("done", "cancelled")),
             WorkTaskEvent.kind.in_(("done", "cancelled")),
-            WorkTaskEvent.id > given.id,
-            WorkTaskEvent.work_task_id != given.work_task_id,
+            *after,
         )
     )
     replied = select(WorkTaskEvent.work_task_id).where(
@@ -882,7 +912,9 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
     不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算
     （在发布服务那边拒绝了也是），点过同意的那件后来取消了的不算；平台自己正在做的也不列，免得员工再
     做一遍。他同意的是复测通过后再上线的，还没通过的也不列：重新问时平台会先复测。前面各批的已经交付：
-    只留还开着的 PR 的合并。整件事暂停着的一件都不列：点过同意的现在也不做。"""
+    只留还开着的 PR 的合并。没在卡上点、平台按 GitHub 上的批准办的（`exact`）不列：没合成的重新问，
+    由平台再核对。同意之后有人在 PR 上说过话、要求修改的也不列：重新问，平台看要不要他再点。
+    整件事暂停着的一件都不列：点过同意的现在也不做。"""
     if progress.is_paused(root):
         return []
     opened = delivery.open_prs(root)
@@ -914,12 +946,14 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
             seen.add(key)
             if (
                 not agreed
+                or card.get("exact")
                 or status == "cancelled"
                 or _did(root, action, card, event.created_at)
                 or await void(session, event)
                 or await withdrawn(session, root, event, action, partial(_same_card, card))
                 or (card.get("verify") and not await retest.cleared(session, event))
                 or (root.goal_kind != "development" and await _took(session, event))
+                or await _second_thoughts(session, root, user, event, action, card)
             ):
                 continue
             if await busy(
@@ -939,6 +973,27 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
             name = "合并卡" if (event.agent_detail or {}).get("merge") else "发布卡"
             lines.append(f"{name_of(user)}已在{name}上同意{what}")
     return lines
+
+
+async def _second_thoughts(
+    session: AsyncSession,
+    root: WorkTask,
+    user: User,
+    given: WorkTaskEvent,
+    action: str,
+    card: dict[str, Any],
+) -> bool:
+    """他同意之后有没有人在这几个 PR 上说过话、要求修改；一轮开始时用，只看 GitHub 通知过的。"""
+    from coreman.core.work_tasks import carry, early_approval  # 它们引用本模块
+
+    prs = [card]
+    if action == "release":
+        repo = gate.normalize(str(card.get("repo_url") or ""))
+        prs = carry.shipped(root, repo, carry.merged_by(given.agent_detail, card), card.get("plan"))
+    for pr in prs:
+        if await early_approval.doubted(session, root, pr, user, given.created_at, read=False):
+            return True
+    return False
 
 
 async def _took(session: AsyncSession, given: WorkTaskEvent) -> bool:
@@ -1382,6 +1437,8 @@ async def _load(
         job.memo.setdefault(
             "commits", {repo_of(card): _sha(root, waiting, card) for card in step["cards"]}
         )
+    if root.status == "cancelled":
+        return job, Failed("这件事已经取消了")
     if progress.is_paused(root):
         if "mcp" in fresh:
             # 刚记下要触发、还没去调就暂停了：没有触发过，继续后不能当成断在半路。
@@ -1562,6 +1619,10 @@ async def _say(session: AsyncSession, row: WorkTask, *, base_url: str) -> None:
 async def _ready(job: _Job) -> Outcome:
     """几个 PR 一起合并之前，等到每个都能合并。看不了的交给 MCP 系统去合并时自己核对。"""
     merges = [step for step in job.rest if step["do"] == "merge"]
+    asked = [step["card"] for step in merges]
+    for card, name in zip(asked, merge_review.names(asked), strict=True):
+        if (back := await _taken_back(job, card)) and not await _merged_already(job, card, {}):
+            return Failed(f"都没有合并：{name} {back}", {"confirm": "declined"})
     agreed_at = parse_time(job.waiting.get("queued_at")) or job.at
 
     async def own(card: dict[str, Any], memo: dict[str, Any]) -> ship_steps.Result:
@@ -1586,7 +1647,30 @@ async def _ready(job: _Job) -> Outcome:
     return Done() if tool else _no_token(job)
 
 
+async def _taken_back(job: _Job, card: dict[str, Any]) -> str:
+    """他同意之后有人要求修改、他收回了批准：写给人看的一句，没有返回空。"""
+    from coreman.core.work_tasks import early_approval  # 它引用本模块
+
+    at = parse_time((job.waiting.get("agreed") or {}).get("at")) or job.at
+    async with job.factory() as session:
+        return await early_approval.taken_back(session, card, job.user_id, at)
+
+
+async def _merged_already(job: _Job, card: dict[str, Any], memo: dict[str, Any]) -> Done | None:
+    """要停下时先看一眼：有人已经在 GitHub 上合并了的，照合并了接着走。"""
+    try:
+        found = await ship_steps.look(job.gh, card, dict(memo), job.at)
+    except Refused:
+        return None
+    return found if isinstance(found, Done) and found.line else None
+
+
 async def _merge(job: _Job) -> Outcome:
+    if not job.memo.get("submitted") and (back := await _taken_back(job, job.card)):
+        if done := await _merged_already(job, job.card, job.memo):
+            return done
+        # 和在发布服务那边拒绝了一样：这次同意不再用，改好后发卡请他重新点。
+        return Failed(f"没有合并：{back}", {"confirm": "declined"})
     if job.gh.armed:
         try:
             return await ship_steps.merge(
@@ -2569,17 +2653,25 @@ async def left(session: AsyncSession, root: WorkTask, live: set[str]) -> list[st
     return unfinished
 
 
+def triggered(raw: dict[str, Any]) -> bool:
+    """这件现在这一步是发布，而且已经触发了：平台不跟它也会自己跑完。"""
+    waiting = _state(raw)
+    memo = waiting["memo"]
+    return waiting["steps"][0]["do"] == "release" and bool(memo.get("run") or memo.get("tried"))
+
+
 def unstoppable(raw: dict[str, Any], at: datetime) -> str:
-    """暂停时这件合并、发布里停不下来的那一步，没有返回空。`raw` 是那件的 waiting_on。"""
+    """这件合并、发布里已经停不下来的那一步，没有返回空。`raw` 是那件的 waiting_on。"""
     waiting = _state(raw)
     step, memo = waiting["steps"][0], waiting["memo"]
-    if step["do"] == "release" and (memo.get("run") or memo.get("tried")):
+    if triggered(raw):
         url = memo.get("run_url")
         return f"{_of(step)}发到 {step['card'].get('env')} 的发布已经触发，停不下来，会自己跑完" + (
             f"（{url}）" if url else ""
         )
     claimed = parse_time(waiting.get("claimed_at"))
-    if step["do"] in ("merge", "release") and claimed is not None and at - claimed < STALE:
+    doing = (claimed is not None and at - claimed < STALE) or bool(memo.get("submitted"))
+    if step["do"] in ("merge", "release") and doing:
         return f"{_of(step)}平台正在{WORDS[_action(step['do'])]}，这一步可能停不下来"
     return ""
 
@@ -2681,6 +2773,11 @@ def dropped(row: WorkTask, *, brief: bool = False) -> str:
             + (f"（{url}）" if url and not brief else "")
             + "，平台不再跟"
         )
+        steps = steps[1:]
+    if steps and steps[0]["do"] == "merge" and memo.get("submitted"):
+        # 请求已经交给 GitHub（例如在排队合并）。
+        name = f"{steps[0]['name']} " if steps[0].get("name") else ""
+        lines.append(f"{name}合并请求已经提交，取消不了，可能还会合上，平台不再跟")
         steps = steps[1:]
     rest = [
         (f"{step['name']} " if step.get("name") else "")
@@ -2873,6 +2970,7 @@ async def _finish(
     short = _brief(waiting) if ok and many else (lines[-1] if lines else line)
     if not ok and waiting.get("landed"):
         short = f"{'、'.join(waiting['landed']) + ' ' if many else ''}已合并，{short}"
+    waiting = {"next": AFTER_MERGE, **waiting}
     following = waiting.get("next") if ok else _after_failure(waiting, step, result.detail)
     row.status, row.closed_at, row.waiting_on = "done", now(), None
     row.summary = clip(f"{row.summary}；{short}" if row.summary else short, SUMMARY_MAX)

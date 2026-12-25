@@ -20,6 +20,7 @@ from coreman.core.work_tasks import (
     feishu_access,
     flow,
     recover,
+    results,
     retest,
     service,
     turns,
@@ -28,7 +29,7 @@ from coreman.core.work_tasks import (
 )
 from tests.integration.test_work_task_approval import _answer
 from tests.integration.test_work_task_direct_ship import DELIVERED, _asks, _direct, _done
-from tests.integration.test_work_task_github_hooks import _latest_turn
+from tests.integration.test_work_task_github_hooks import _latest_turn, _turns
 from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_handover import _hand_over
 from tests.integration.test_work_task_patrol import _finish_runs, _use
@@ -332,9 +333,9 @@ async def test_a_child_sent_back_to_work_is_not_a_result_any_more(db_session, mo
     first, second = await _led_child(s, "第一件"), await _led_child(s, "第二件")
     codes = [first.code, second.code]
     s.row.waiting_on = {waits.KEPT: waits.shape({"codes": codes})}
-    s.row.delivery = {**(s.row.delivery or {}), flow.UNSEEN: [first.code]}
+    s.row.delivery = {**(s.row.delivery or {}), results.UNSEEN: [first.code]}
     await s.db.commit()
-    out = await _use(s.db, s.row, s.lead, s.turn, "wait_for", {})
+    out = await _use(s.db, s.row, s.lead, s.turn, "wait_for", {"wake_on": "all"})
     assert "已经有结果" not in out["next"]
     left = waits.current(s.row)
     assert left["codes"] == codes and left.get("wake_on") != "any"
@@ -440,22 +441,22 @@ async def test_an_answer_that_comes_while_a_lead_waits_to_retry_is_not_lost(
         base_url=BASE,
     )
     await s.db.commit()
-    assert s.row.waiting_on["kind"] == wakeups.RETRY and flow.unseen(s.row) == [question.code]
+    assert s.row.waiting_on["kind"] == wakeups.RETRY and results.stored(s.row) == [question.code]
     # 重来的那一轮结束，答案交回；没答的卡还在。
     s.row.waiting_on, s.row.status = waits.keep(s.row, {}), "in_progress"
     await s.db.commit()
     await _finish_runs(s.db, s.row)
     if ending == "wait_for":
-        # 还派着别的没做完，默认等齐：有了的答案不跟着压着。
+        # 还派着别的没做完，要等齐：有了的答案不跟着压着。
         slow = await _led_child(s, "慢的那件")
-        out = await _use(s.db, s.row, s.lead, s.turn, "wait_for", {})
+        out = await _use(s.db, s.row, s.lead, s.turn, "wait_for", {"wake_on": "all"})
         assert question.code in out["next"]
     await _ends(s, s.turn, "接上了。")
     if ending == "wait_for":
         # 其余的仍按它说的等齐，不变成有一件就叫。
         left = waits.current(s.row)
         assert left["codes"] == [slow.code] and left.get("wake_on") != "any"
-        assert flow.HAND_NOW not in (s.row.delivery or {})
+        assert results.HAND_NOW not in (s.row.delivery or {})
     assert "用新口径" in "".join(await _notes(s.db, s.row))
     assert s.row.ask["id"] == ask_id and waits.card(s.row)
 
@@ -747,3 +748,92 @@ async def test_a_paused_task_only_answers_the_person_on_its_card(db_session, mon
     told = await _opens(s, turn, speaker=s.bob)
     assert "还暂停着" in told and "卡已经收回" not in told and "卡还有效" not in told
     assert s.row.ask["id"] == ask_id
+
+
+async def _both_waited(case) -> tuple[SimpleNamespace, WorkTask, WorkTask]:
+    """直接派的员工停着，在等自己派出去的一件和一张合并卡。"""
+    s = _view(case)
+    s.cipher = CIPHER
+    question = await _asks(case)
+    child = await _child(case)
+    # 编号按真实的样子写：停掉一轮时，靠说明里的编号认出它带着哪几件的结果。
+    child.code = "T-901"
+    await _finish_runs(case.db, case.row)
+    case.row.status = "waiting"
+    case.row.waiting_on = waits.shape({"codes": [child.code, question.code], "wake_on": "any"})
+    await case.db.commit()
+    return s, child, question
+
+
+@pytest.mark.parametrize("submits", [False, True])
+async def test_a_stuck_child_is_handed_back_once_while_the_ship_card_is_open(
+    db_session, monkeypatch, submits: bool
+):
+    """派出去的一件停下等人、交回过了，合并卡还没人点：它交付不了也不反复叫；那件之后真的做完了
+    才再交一次。"""
+    case = await _employee(db_session, monkeypatch)
+    s, child, question = await _both_waited(case)
+    row = case.row
+    service.stuck(child, "缺权限", handler=None, candidates=[])
+    await _settles(case, child, "in_progress")
+    (turn,) = await _turns(db_session, row)
+    assert "缺权限" in await _opens(s, turn, speaker=case.bob)
+    if submits:
+        await _use(db_session, row, case.lead, turn, "submit_result", DELIVERED)
+    await _ends(s, turn, f"{row.code} 完成：改好了，等合并")
+    assert await _turns(db_session, row) == [] and row.status == "waiting"
+    assert set(row.waiting_on["codes"]) == {child.code, question.code}
+    child.status, child.ask, child.waiting_on = "done", None, None
+    child.summary = "有权限了，做好了"
+    service.add_event(
+        db_session, child, kind="done", actor_type="bot", actor_id=None, human_text="做完了"
+    )
+    await _settles(case, child, "waiting")
+    (again,) = await _turns(db_session, row)
+    assert "有权限了，做好了" in again.payload["work_note"]
+
+
+async def _stopped_with_another_queued(case) -> tuple[SimpleNamespace, Task]:
+    """带着子任务结果的一轮跑着时，合并有了结果、另排了一轮；带着结果的那一轮随后被停掉。"""
+    s, child, question = await _both_waited(case)
+    await _click(case.db, question, case.bob, "ship_ok")
+    child.status, child.summary = "done", "页面改好了"
+    await _settles(case, child, "in_progress")
+    (first,) = await _turns(case.db, case.row)
+    assert "页面改好了" in await _opens(s, first, speaker=case.bob)
+    before, question.status, question.summary = question.status, "done", "合并没成功：有冲突"
+    await _settles(case, question, before)
+    first.cancel_requested_at = utcnow()
+    await case.db.commit()
+    await _ends(s, first, "", log_status="stopped")
+    first.status = "cancelled"
+    await case.db.commit()
+    (queued,) = await _turns(case.db, case.row)
+    assert "页面改好了" not in await _opens(s, queued, speaker=case.bob)
+    return s, queued
+
+
+async def test_a_result_put_back_is_shown_before_delivery(db_session, monkeypatch):
+    """被停掉的那一轮带着的子任务结果，后面已经排好的那一轮没看到：交付之前先给它看；看完没有
+    再交付的，照旧交回它。"""
+    case = await _employee(db_session, monkeypatch)
+    s, queued = await _stopped_with_another_queued(case)
+    row = case.row
+    queued.status = "running"
+    await db_session.commit()
+    out = await _use(db_session, row, case.lead, queued, "submit_result", DELIVERED)
+    assert out["error"] == "unseen_results" and "页面改好了" in out["message"]
+    await _ends(s, queued, "看过了。")
+    assert row.status == "waiting"
+    (again,) = await _turns(db_session, row)
+    assert "页面改好了" in again.payload["work_note"]
+
+
+async def test_a_result_put_back_is_handed_over_before_a_spoken_delivery(db_session, monkeypatch):
+    """同上，它没用工具、只写了「完成」：先不算，带着结果再叫它一轮。"""
+    case = await _employee(db_session, monkeypatch)
+    s, queued = await _stopped_with_another_queued(case)
+    await _ends(s, queued, f"{case.row.code} 完成：改好了")
+    assert case.row.status == "waiting"
+    (again,) = await _turns(db_session, case.row)
+    assert "页面改好了" in again.payload["work_note"]

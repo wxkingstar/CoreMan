@@ -37,6 +37,7 @@ from coreman.core.work_tasks import (
     patrol,
     recover,
     service,
+    stop,
     turns,
     wakeups,
 )
@@ -458,7 +459,7 @@ async def test_a_group_message_comes_back_with_its_words_and_files(db_session, m
 
 @pytest.mark.parametrize("attached", [False, True])
 async def test_someone_speaks_after_a_group_message_was_lost(db_session, attached):
-    """没带附件的，原话并进新的一轮；带附件的照原样另排一轮，排在前面。"""
+    """没带附件的，原话并进新的一轮；带附件的照原样再排，挂着那条消息，后补的话并进它。"""
     bot, row, first, alice, _, _ = await _started(db_session)
     first.status = "succeeded"
     parts = [{"type": "image", "ref": {"file_key": "img_1"}}] if attached else []
@@ -468,7 +469,8 @@ async def test_someone_speaks_after_a_group_message_was_lost(db_session, attache
     *before, new = await _queued(db_session, row)
     assert "顺便改标题" in new.payload["work_note"]
     assert (SAID in new.payload["work_note"]) is not attached
-    assert [turn.inbound_event_id for turn in before] == ([event.id] if attached else [])
+    assert before == []
+    assert (new.inbound_event_id == event.id) is attached
 
 
 async def test_what_someone_said_to_the_employee_directly_is_repeated_as_him(db_session):
@@ -1172,7 +1174,7 @@ async def test_pausing_and_settling_a_turn_do_not_deadlock(
     async def pause() -> str:
         await locked.wait()
         async with factory() as session:
-            await work_task_control_cards._lock_turns(session, ids[0])
+            await stop.lock_turns(session, code)
             paused = await session.get(
                 WorkTask, ids[0], with_for_update=True, populate_existing=True
             )

@@ -2,7 +2,8 @@
 
 默认只换点卡的人（`CARD`）：改的是当前待答的那张卡问谁，AI 员工继续牵头。选整件事由他负责
 （`WHOLE`）的，还没结束的子任务和没答的问题要选停掉还是继续；继续的有了结果私聊告诉他（见
-`tell_holder`），他随时可以点「交给 AI 接着做」。
+`tell_holder`），GitHub 上的动静、在等的事有了结果也告诉他（见 `tell_news`），他随时可以点
+「交给 AI 接着做」。
 
 合并卡、发布卡只能换给放行名单里的人；问人的问题不能交给 AI 员工，也不能当成一件事派给别人。
 """
@@ -19,10 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
-from coreman.core.bus import tasks as bus
-from coreman.core.chat import background_runs
-from coreman.core.chat.dispatch import work_session_key
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask
+from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask
 from coreman.core.work_tasks import (
     cards,
     cascade,
@@ -33,8 +31,10 @@ from coreman.core.work_tasks import (
     reach,
     service,
     ship,
+    stop,
     turns,
     view,
+    waits,
 )
 from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, human_event, name_of
 
@@ -279,23 +279,25 @@ async def _take_over(
         if found.questions:
             parts.append(f"没答的问题 {_listed(found.questions)}")
         raise WorkTaskError(422, f"{'；'.join(parts)}：先选停掉还是继续")
+    if children == STOP:
+        await stop.refuse_shipping_below(session, row, triggered=False)
     lead = await session.get(Bot, row.assignee_bot_id)
     assert lead is not None
-    # 停下的几轮没做完，说明留着：他之后交给 AI 接着做时一起交出去。
+    # 停下的几轮没做完，说明留着：他之后交给 AI 接着做时一起交出去。停在 `assign` 里，只停一次。
     await turns.keep_open(session, row, turns.parked(row))
-    live = await session.scalars(
-        select(Task.id).where(
-            Task.bot_id == lead.id,
-            Task.session_key == work_session_key(row.code),
-            Task.status.in_(bus.OPEN),
-        )
-    )
-    for turn_id in live:
-        await bus.request_cancel(session, turn_id, f"整件事转交给{name_of(person)}负责")
-    await background_runs.close_for_session(session, lead.id, work_session_key(row.code), "user")
+    # 登记过在等的事接着看，有了结果告诉他（见 awaits）。
+    awaited = waits.events(row.waiting_on)
     await service.assign(
-        session, row, user, target, note=note, review_required=review_required, resume_by=lead
+        session,
+        row,
+        user,
+        target,
+        note=note,
+        review_required=review_required,
+        resume_by=lead,
+        stopping=children == STOP,
     )
+    waits.hold_events(row, awaited)
     if children == STOP:
         await cascade.close_descendants(
             session,

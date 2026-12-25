@@ -28,7 +28,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import gate
+from coreman.core.work_tasks import gate, unsettled
 
 TITLE_MAX = 30
 SUMMARY_MAX = 60
@@ -1050,21 +1050,28 @@ async def assign(
     via: str = "",
     resume_by: Bot | None = None,
     managed: bool = False,
+    stopping: bool = False,
 ) -> WorkTask:
     """指派或转交（AI 员工牵头的转给人见 `handover`）。交给 AI 员工时等人叫它开工
     （叫开工的人成为代表人，见 `start_refusal`）；先记转交人为代表人。要验收时默认由创建人验收：
     创建人是提需求的人。`via` 见 `create`。
     `resume_by`：整件事刚从这位 AI 员工手上交给人，卡上留着「交给 AI 接着做」。
-    `managed`：调用方核对过他能管整件事，下面这件不用再看。"""
+    `managed`：调用方核对过他能管整件事，下面这件不用再看。
+    `stopping`：下面没结束的调用方接着就停掉，点过同意、还没做完的合并和发布不会自己接着做。"""
     by = f"{via}（{name_of(user)}）" if via else name_of(user)
     if not managed:
         _manage(row, user)
     _open(row)
+    from coreman.core.work_tasks import stop  # 它引用本模块
+
+    stop.refuse_shipping(row)
     if asks_him(row):
         # 当成一件事派出去，问题（可能是合并卡、发布卡）就没了。
         raise WorkTaskError(409, "这是在问人的问题：只能换个人来答，不能当任务派")
+    unsettled.drop(row)
     note = _require(note, "交接说明", BRIEF_MAX, required=False)
-    if (row.waiting_on or {}).get("kind") == "paused" and await _shipping_below(session, row):
+    paused = (row.waiting_on or {}).get("kind") == "paused"
+    if paused and not stopping and await _shipping_below(session, row):
         # 改派会清掉暂停，点过同意、停在半路的合并和发布就自己接着做了。
         raise WorkTaskError(
             409,
@@ -1076,6 +1083,7 @@ async def assign(
         bot = await usable_bot(session, target.id, user.id)
         if row.assignee_bot_id == bot.id:
             raise WorkTaskError(409, f"任务已经在「{bot.name}」手上")
+        await stop.stop_turns(session, row, f"{row.code} 改派给了{bot.name}")
         row.assignee_bot_id, row.assignee_user_id = bot.id, None
         row.principal_user_id = user.id
         row.start_mode, row.claimed_at = "manual", None
@@ -1091,6 +1099,7 @@ async def assign(
         person = await active_user(session, target.id)
         if row.assignee_user_id == person.id:
             raise WorkTaskError(409, f"任务已经在{name_of(person)}手上")
+        await stop.stop_turns(session, row, f"{row.code} 转交给了{name_of(person)}")
         row.assignee_user_id, row.assignee_bot_id = person.id, None
         row.claimed_at, row.waiting_on, row.closed_at = None, None, None
         if review_required is not None:
@@ -1247,7 +1256,8 @@ async def answer(
             from coreman.core.chat.dispatch import is_lead
             from coreman.core.work_tasks import delivery, ship
 
-            action = await ship.hold(session, row, user, option)
+            how = text if channel == "github" else ""
+            action = await ship.hold(session, row, user, option, how=how, channel=channel)
             if action is None:
                 led = is_lead(await delivery.root_of(session, row))
                 manual = ship.manual_note(ask, option, led=led)
@@ -1569,14 +1579,25 @@ async def complete(session: AsyncSession, row: WorkTask, user: User, result: str
     await _deliver(session, row, user, name_of(user), result, {})
 
 
-async def cancel(session: AsyncSession, row: WorkTask, user: User, reason: str) -> None:
+async def cancel(
+    session: AsyncSession, row: WorkTask, user: User, reason: str, base_url: str = ""
+) -> None:
     _manage(row, user)
     _open(row)
     reason = _require(reason, "取消原因", REASON_MAX)
+    from coreman.core.work_tasks import progress, ship, stop  # 它们引用本模块
+
+    stop.refuse_shipping(row)
+    await stop.refuse_shipping_below(session, row)
+    await stop.stop_turns(session, row, f"{row.code} 已取消")
+    was, line = row.waiting_on or {}, f"{name_of(user)}取消：{reason}"
+    # 取消的就是点过同意、平台还没做完的那件：写明做到哪，告诉点过同意的人。
+    halfway = ship.dropped(row) if progress.shipping(row) else ""
     row.status, row.ask, row.waiting_on, row.closed_at = "cancelled", None, None, now()
-    human_event(
-        session, row, user, "cancelled", f"{name_of(user)}取消：{reason}", {"reason": reason}
-    )
+    detail = {"reason": reason, **({"platform": halfway} if halfway else {})}
+    human_event(session, row, user, "cancelled", line, detail)
+    if halfway:
+        await ship.tell_dropped(session, row, was, f"{line}；{halfway}", str(user.id), base_url)
 
 
 async def reopen(session: AsyncSession, row: WorkTask, user: User, reason: str = "") -> None:
@@ -1590,6 +1611,9 @@ async def reopen(session: AsyncSession, row: WorkTask, user: User, reason: str =
         raise WorkTaskError(409, f"{row.code} 没做完的接着在 {following} 里做：要改什么写到那件里")
     reason = _require(reason, "重开原因", REASON_MAX, required=False)
     row.closed_at, row.ask, row.waiting_on = None, None, None
+    # 上次催过的不算：重开后快到期、过期了照样提醒。
+    row.due_reminded_at, row.overdue_notified_at = None, None
+    unsettled.drop(row)
     if row.assignee_bot_id:
         row.status, row.claimed_at = "todo", None
     elif row.assignee_user_id:
@@ -1804,6 +1828,12 @@ def restartable(row: WorkTask) -> bool:
         # feishu_grant：在等人点「以你的身份操作飞书文档」的卡（见 feishu_access）。
         and (row.waiting_on or {}).get("kind") in ("human", "retry", APPROVAL, "feishu_grant")
     )
+
+
+def readable(row: WorkTask, bot: Bot, actor_id: uuid.UUID | None) -> bool:
+    """AI 员工能不能读这件任务：自己接的、自己发起的随时能读；这一轮有人叫它（`actor_id`）时都能读，
+    成员在任务页上本来就看得到所有任务。"""
+    return bot.id in (row.assignee_bot_id, row.requester_bot_id) or actor_id is not None
 
 
 # 在等别人在审批系统里审批：平台定时叫执行员工复查（见 wakeups）。
