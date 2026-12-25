@@ -1,4 +1,5 @@
-"""把提问人中途补的话送进正在跑的这一轮（见 `core/chat/steering.py`）。"""
+"""把中途补的话送进正在跑的这一轮：提问人自己补的（见 `core/chat/steering.py`），或任务里牵头的
+调度员转来的（见 `core/work_tasks/lead_note.py`）。"""
 
 from __future__ import annotations
 
@@ -9,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import sealed
 from coreman.core.bus import outbox, tasks
@@ -19,6 +21,7 @@ from coreman.core.i18n.messages import msg
 from coreman.core.logging import failure_fields
 from coreman.core.prompting import sanitize_user_input
 from coreman.core.relay.client import RelayClient, RelayError
+from coreman.core.work_tasks import lead_note, turns
 from coreman.runtime.worker.chat import queued_batch
 from coreman.runtime.worker.chat.models import Prepared
 from coreman.runtime.worker.context import TaskContext
@@ -28,6 +31,8 @@ POLL_SECONDS = 1.0
 RETRY_SECONDS = 3.0
 # 送进去这么久模型还没读到，多半是有条命令在跑：告诉他一声。
 NOTICE_SECONDS = 30.0
+# 任务里转来的补充没有原消息可回复，也不在群里说等着：进展卡上看得到（见 lead_note）。
+WORK = "work"
 
 
 class Steering:
@@ -41,13 +46,23 @@ class Steering:
         self._job: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
-        """只有真人直接发来的一轮、节点又支持时才看队列。"""
-        if not queued_batch.is_plain(self.ctx.task):
+        """真人直接发来的一轮，或任务里照常动手的一轮，节点又支持时才看队列。"""
+        task = self.ctx.task
+        if not queued_batch.is_plain(task) and not self._works(task):
             return
         async with self.ctx.session_factory() as session:
             if not await steering.supported(session, self.pre.intake.bot, self.pre.relay):
                 return
         self._job = asyncio.create_task(self._run())
+
+    @staticmethod
+    def _works(task: Task) -> bool:
+        """任务会话里照常动手的一轮；讨论汇总、只读排查不以谁的身份做事，不收。"""
+        return (
+            task.kind == "chat"
+            and bool(task.payload.get("work_task_id"))
+            and not turns.limited(task)
+        )
 
     async def close(self) -> None:
         if self._job is not None:
@@ -72,7 +87,7 @@ class Steering:
         for task_id, text, message_id in await self._waiting():
             sent_at = self._sent.get(task_id)
             if sent_at is not None:
-                if now - sent_at >= NOTICE_SECONDS and not self._noticed:
+                if now - sent_at >= NOTICE_SECONDS and not self._noticed and message_id != WORK:
                     self._noticed = True
                     await self._notice(task_id, message_id)
                 continue
@@ -115,13 +130,19 @@ class Steering:
             text = self._text(row)
             if text is None:
                 break
+            if row.payload.get("work_task_id"):
+                out.append((row.id, text, WORK))
+                continue
             context = (row.payload.get("message") or {}).get("reply_context") or {}
             out.append((row.id, text, context.get("message_id")))
         return out
 
     def _text(self, row: Task) -> str | None:
-        if not steering.joinable(row):
+        mine = self.ctx.task.payload.get("work_task_id")
+        if not steering.joinable(row) or row.payload.get("work_task_id") != mine:
             return None
+        if mine:
+            return str(row.payload.get("work_note") or "") or None
         return queued_batch.mergeable_text(row, self.pre.intake.bot.name)
 
     async def read(self, steer_id: str) -> str | None:
@@ -129,7 +150,6 @@ class Steering:
         if not steer_id.isdigit():
             return None
         text = await outage.retry(functools.partial(self._merge, int(steer_id)), what="steer_merge")
-        self._sent.pop(int(steer_id), None)
         self.ctx.log.info("steer_read", steered_task_id=int(steer_id), merged=text is not None)
         return text
 
@@ -148,22 +168,31 @@ class Steering:
             text = self._text(row)
             if text is None:
                 return None
+            if head.payload.get("work_task_id"):
+                note = str(row.payload[steering.STEER_KEY])
+                await lead_note.read(session, head, row, base_url=self.ctx.public_base_url)
+                await self._joined(session, head, row)
+                return note
             received = await session.scalar(
                 select(InboundEvent.received_at).where(InboundEvent.id == row.inbound_event_id)
             )
             merged = list(head.payload.get(queued_batch.MERGED) or [])
             merged.append({"text": text, "at": (received or datetime.now(UTC)).isoformat()})
             head.payload = {**head.payload, queued_batch.MERGED: merged}
-            await tasks.finish(
-                session,
-                row.id,
-                status="cancelled",
-                error_code=queued_batch.MERGED,
-                result={"merged_into": head.id},
-                bot_id=row.bot_id,
-            )
-            await session.commit()
+            await self._joined(session, head, row)
         return text
+
+    @staticmethod
+    async def _joined(session: AsyncSession, head: Task, row: Task) -> None:
+        await tasks.finish(
+            session,
+            row.id,
+            status="cancelled",
+            error_code=queued_batch.MERGED,
+            result={"merged_into": head.id},
+            bot_id=row.bot_id,
+        )
+        await session.commit()
 
     async def _notice(self, task_id: int, message_id: str | None) -> None:
         bot: Bot = self.pre.intake.bot

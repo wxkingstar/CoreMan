@@ -572,7 +572,8 @@ DESCRIPTIONS = {
     ),
     "restart_task": (
         "牵头时用：叫自己派出的一件 AI 子任务接着做（code），note ≤200 字写补充或排障提示。"
-        "只用于这一轮已经结束、却没交付的子任务；正在跑的不能重启。"
+        "这一轮已经结束、却没交付的，叫它接着做；正在做的，note 必填，写补充或改了的要求，"
+        "它做完手上这一步就看到、照着改，也写进它的要求里（不会停掉重来）。"
         "停在等人批准的，写了 note 就撤回那张卡、照 note 接着做（撤回不算批准）。"
     ),
     "cancel_task": (
@@ -2769,7 +2770,7 @@ async def restart_task(
     held = child.ask if task_service.holds(child) else None
     if held is not None and not note:
         raise Invalid(_held(child))
-    from coreman.core.work_tasks import patrol, wakeups
+    from coreman.core.work_tasks import lead_note, patrol, wakeups
 
     if wakeups.waiting_node(child):
         raise Invalid(
@@ -2778,7 +2779,11 @@ async def restart_task(
         )
 
     if await patrol._running(session, child):
-        raise Invalid(f"{child.code} 正在跑，不用重启")
+        if held is not None or not note:
+            raise Invalid(
+                f"{child.code} 正在跑，不用重启；要补充、改要求就带 note 写明，平台转给它"
+            )
+        return await lead_note.pass_on(session, child, me, note)
     bot = await session.get(Bot, child.assignee_bot_id)
     if bot is None:
         raise WorkTaskError(409, f"{child.code} 的 AI 员工不存在了，取消后换人")

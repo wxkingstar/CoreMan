@@ -169,6 +169,8 @@ ENTITY_SELECTS = {
     "coreman/core/work_tasks/turns.py": 4,
     # 新来的说明并进任务会话里排着的一轮：读并改载荷里的说明（个人助理不接任务，载荷不封存）
     "coreman/core/work_tasks/folding.py": 1,
+    # 牵头的转来补充时看那件任务的一轮在不在跑：只读明文的触发方式（个人助理不接任务，载荷不封存）
+    "coreman/core/work_tasks/lead_note.py": 1,
     # 一轮收尾时排在它后面的那一轮：把先前定下来的写进说明（个人助理不接任务，载荷不封存）
     "coreman/core/work_tasks/people.py": 1,
     # 自动切换记录页的排队中切换：取还没结束的 relay_switch 作业读载荷里的 auto；只列普通
