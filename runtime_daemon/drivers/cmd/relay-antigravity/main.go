@@ -99,6 +99,8 @@ type streamSink struct {
 	images    *turnImages
 	pending   string // text held back while an image link may still be completing
 	wrote     bool
+	steered   func(id string)
+	gap       bool // the next text answers an added message: keep it apart
 }
 
 // holdLimit bounds how much text waits for an image link to complete.
@@ -108,7 +110,10 @@ func (s *streamSink) text(text string) {
 	if text == "" {
 		return
 	}
-	s.wrote = true
+	if s.gap && s.wrote && !strings.HasPrefix(text, "\n") {
+		text = "\n\n" + text
+	}
+	s.wrote, s.gap = true, false
 	s.chunk(openai.NewChatMessage("assistant", text))
 }
 
@@ -146,6 +151,13 @@ func (s *streamSink) Conversation(id string) {
 	if dir := artifactDir(id); dir != "" {
 		s.images.roots = append(s.images.roots, dir)
 	}
+}
+
+// Steered reports that the model has read a message added to the turn.
+func (s *streamSink) Steered(id string) {
+	s.finish()
+	s.gap = true
+	s.steered(id)
 }
 
 func (s *streamSink) finish() {
@@ -342,14 +354,17 @@ func handleStream(w http.ResponseWriter, r *http.Request, req *openai.ChatComple
 
 	// The turn runs in its own goroutine and hands chunks over a channel, so
 	// this loop can keep the stream alive while the CLI is silent.
-	chunks := make(chan openai.ChatCompletionResponse, 64)
+	chunks := make(chan any, 64)
 	result := make(chan turnResult, 1)
 	emit := func(c openai.ChatCompletionResponse) { chunks <- c }
 	chunk := func(m *openai.ChatMessage) {
 		emit(openai.ChatCompletionResponse{ID: chatID, Object: "chat.completion.chunk", Created: created, Model: model,
 			Choices: []openai.ChatCompletionChoice{{Index: 0, Delta: m}}})
 	}
-	sink := &streamSink{emit: emit, chunk: chunk, sessionID: req.SessionID, images: newTurnImages(req.WorkingDir)}
+	steered := func(id string) {
+		chunks <- map[string]any{"x_runtime": map[string]string{"steered": id}, "choices": []any{}}
+	}
+	sink := &streamSink{steered: steered, emit: emit, chunk: chunk, sessionID: req.SessionID, images: newTurnImages(req.WorkingDir)}
 	go func() {
 		defer close(chunks)
 		var res turnResult
@@ -364,7 +379,7 @@ func handleStream(w http.ResponseWriter, r *http.Request, req *openai.ChatComple
 
 	heartbeat := time.NewTicker(30 * time.Second)
 	defer heartbeat.Stop()
-	write := func(c openai.ChatCompletionResponse) {
+	write := func(c any) {
 		data, _ := json.Marshal(c)
 		fmt.Fprintf(w, "data: %s\n\n", data)
 		flusher.Flush()
@@ -566,6 +581,7 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"system_mcp_v1":           true,
 			"resume_fallback_v1":      true,
 			"session_fork_v1":         true,
+			"turn_steer_v1":           true,
 		},
 	})
 }
@@ -620,6 +636,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", chatCompletionsHandler)
+	mux.HandleFunc("/steer", steerHandler)
 	mux.HandleFunc("/v1/models", modelsHandler)
 	mux.HandleFunc("/v1/stats", statsHandler)
 	mux.HandleFunc("/health", healthHandler)

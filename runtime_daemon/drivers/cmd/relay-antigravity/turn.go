@@ -76,11 +76,9 @@ type acpUsage struct {
 
 // sessionUpdate is the payload of a session/update notification.
 type sessionUpdate struct {
-	Kind    string `json:"sessionUpdate"`
-	Content *struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	} `json:"content"`
+	Kind string `json:"sessionUpdate"`
+	// One block for a message or thought chunk, a list for a finished tool call.
+	Content       json.RawMessage `json:"content"`
 	ToolCallID    string          `json:"toolCallId"`
 	Name          string          `json:"name"`
 	Title         string          `json:"title"`
@@ -91,6 +89,12 @@ type sessionUpdate struct {
 		ID           string `json:"id"`
 		CurrentValue string `json:"currentValue"`
 	} `json:"configOptions"`
+	// Set on a usage_update that ends a model call.
+	Meta struct {
+		Antigravity struct {
+			TurnUsage json.RawMessage `json:"turnUsage"`
+		} `json:"antigravity"`
+	} `json:"_meta"`
 }
 
 const (
@@ -120,9 +124,10 @@ func friendlyError(err error) string {
 	return msg
 }
 
-// runTurn drives one `agy acp` process through a single prompt. ctx ending
-// cancels the prompt (session/cancel), waits briefly for the turn's usage and
-// then stops the process.
+// runTurn drives one `agy acp` process through a prompt and the messages added
+// to it meanwhile (see steer.go). ctx ending cancels the prompt
+// (session/cancel), waits briefly for the turn's usage and then stops the
+// process.
 func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 	res := turnResult{Conversation: spec.Resume}
 	args := []string{}
@@ -236,6 +241,16 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 		return res
 	}
 
+	open := map[string]bool{promptID: true} // prompts not answered yet
+	added := &steered{known: map[string]bool{}}
+	var steers <-chan steerRequest
+	if s, ok := sink.(interface{ Steered(string) }); ok && spec.SessionID != "" {
+		added.report = s.Steered
+		target, unregister := registerSteer(spec.SessionID)
+		defer unregister()
+		steers = target.requests
+	}
+
 	tools := map[string]string{} // tool call id → name, for calls already announced
 	var deadline <-chan time.Time
 	done := ctx.Done()
@@ -246,6 +261,23 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 			res.Canceled = true
 			_ = client.notify("session/cancel", map[string]any{"sessionId": conversation})
 			deadline = time.After(cancelGrace)
+		case req := <-steers:
+			if res.Canceled {
+				req.result <- errNoTurn
+				continue
+			}
+			if added.known[req.id] {
+				req.result <- nil
+				continue
+			}
+			id, err := client.send("session/prompt", map[string]any{"sessionId": conversation, "prompt": []promptBlock{{Type: "text", Text: req.text}}})
+			if err != nil { // the process is gone; the loop hears of it next
+				req.result <- errNoTurn
+				continue
+			}
+			open[id] = true
+			added.add(req.id, tools)
+			req.result <- nil
 		case <-deadline:
 			res.ActualModel = actualModel
 			return res
@@ -258,33 +290,18 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 				return res
 			}
 			if msg.Method == "" {
-				if idString(msg.ID) != promptID {
+				if !open[idString(msg.ID)] {
 					continue
 				}
+				delete(open, idString(msg.ID))
+				res.answered(msg)
+				if len(open) > 0 {
+					continue
+				}
+				if !res.Canceled && res.Err == "" {
+					added.finished()
+				}
 				res.ActualModel = actualModel
-				if msg.Error != nil {
-					if !res.Canceled {
-						res.Err = friendlyError(msg.Error)
-					}
-					return res
-				}
-				var out struct {
-					StopReason string    `json:"stopReason"`
-					Usage      *acpUsage `json:"usage"`
-				}
-				_ = json.Unmarshal(msg.Result, &out)
-				if out.Usage != nil {
-					res.Usage = &turnUsage{Input: out.Usage.InputTokens, Output: out.Usage.OutputTokens, CacheRead: out.Usage.CachedReadTokens, CacheWrite: out.Usage.CachedWriteTokens}
-				}
-				switch out.StopReason {
-				case "end_turn", "":
-				case "cancelled":
-					res.Canceled = true
-				default:
-					if !res.Canceled {
-						res.Err = "the turn stopped early: " + out.StopReason
-					}
-				}
 				return res
 			}
 			if msg.Method == "session/request_permission" && len(msg.ID) > 0 {
@@ -299,14 +316,20 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 			if u == nil {
 				continue
 			}
+			if !res.Canceled {
+				callEnded := u.Kind == "usage_update" && len(u.Meta.Antigravity.TurnUsage) > 0
+				if callEnded || u.Kind == "agent_message_chunk" || u.Kind == "agent_thought_chunk" {
+					added.output(tools, callEnded)
+				}
+			}
 			switch u.Kind {
 			case "agent_message_chunk":
-				if u.Content != nil && u.Content.Text != "" && !res.Canceled {
-					sink.Text(u.Content.Text)
+				if text := u.chunkText(); text != "" && !res.Canceled {
+					sink.Text(text)
 				}
 			case "agent_thought_chunk":
-				if u.Content != nil && u.Content.Text != "" && !res.Canceled {
-					sink.Thinking(u.Content.Text)
+				if text := u.chunkText(); text != "" && !res.Canceled {
+					sink.Thinking(text)
 				}
 			case "tool_call", "tool_call_update":
 				if u.ToolCallID == "" || res.Canceled {
@@ -325,6 +348,49 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 			case "config_option_update":
 				observe(msg)
 			}
+		}
+	}
+}
+
+func (u *sessionUpdate) chunkText() string {
+	var block struct {
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal(u.Content, &block)
+	return block.Text
+}
+
+// answered takes in the answer to one prompt. The last answer decides how the
+// turn ended; the usage adds up.
+func (res *turnResult) answered(msg rpcMessage) {
+	res.Err = ""
+	if msg.Error != nil {
+		if !res.Canceled {
+			res.Err = friendlyError(msg.Error)
+		}
+		return
+	}
+	var out struct {
+		StopReason string    `json:"stopReason"`
+		Usage      *acpUsage `json:"usage"`
+	}
+	_ = json.Unmarshal(msg.Result, &out)
+	if out.Usage != nil {
+		if res.Usage == nil {
+			res.Usage = &turnUsage{}
+		}
+		res.Usage.Input += out.Usage.InputTokens
+		res.Usage.Output += out.Usage.OutputTokens
+		res.Usage.CacheRead += out.Usage.CachedReadTokens
+		res.Usage.CacheWrite += out.Usage.CachedWriteTokens
+	}
+	switch out.StopReason {
+	case "end_turn", "":
+	case "cancelled":
+		res.Canceled = true
+	default:
+		if !res.Canceled {
+			res.Err = "the turn stopped early: " + out.StopReason
 		}
 	}
 }
