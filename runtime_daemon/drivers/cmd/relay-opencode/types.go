@@ -106,5 +106,7 @@ func (t *turnTokens) add(part *opencodePart) {
 	t.cacheRead += part.Tokens.Cache.Read
 	t.cacheWrite += part.Tokens.Cache.Write
 	t.cost += part.Cost
-	t.lastContext = part.Tokens.Input + part.Tokens.Cache.Read + part.Tokens.Cache.Write
+	if ctx := part.Tokens.Input + part.Tokens.Cache.Read + part.Tokens.Cache.Write; ctx > 0 {
+		t.lastContext = ctx
+	}
 }
