@@ -96,6 +96,9 @@ class Outcome:
     # 这一轮读写过的文件的绝对路径（Read / Write / Edit 的对象）：回复里的相对链接按它找。
     file_paths: list[str] = field(default_factory=list)
     usage: UsageEvent | None = None
+    # 驱动上报的本轮最后一次模型调用的实际单次上下文占用（usage.x_context_tokens）；
+    # 旧驱动不上报时为 None，不能用多步累加的 input_tokens 顶替。
+    context_tokens: int | None = None
     # 运行时随响应带回的订阅额度原样保存，收尾时校验后写入实例。
     rate_limits: dict[str, Any] | None = None
     runtime_seat_id: str | None = None

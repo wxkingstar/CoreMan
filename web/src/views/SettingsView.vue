@@ -32,6 +32,7 @@ const KEYS = [
   'default_verbosity_level',
   'default_effort_level',
   'session_ttl_hours',
+  'max_context_tokens',
   'jwt_issuer',
   'max_concurrent_tasks',
   'fast_lane_slots',
@@ -64,6 +65,7 @@ function empty(): SettingsOut {
     default_verbosity_level: 4,
     default_effort_level: null,
     session_ttl_hours: 72,
+    max_context_tokens: null,
     jwt_issuer: 'coreman',
     max_concurrent_tasks: 30,
     fast_lane_slots: 2,
@@ -126,6 +128,11 @@ type NumberKey = 'session_ttl_hours' | 'max_concurrent_tasks' | 'fast_lane_slots
 /** el-input-number 清空时发 undefined；这些键后端不接受 null，保持原值不动。 */
 function setNumber(key: NumberKey, v: number | null | undefined): void {
   if (v !== null && v !== undefined) form[key] = v
+}
+
+/** 单会话上下文上限可清空为「不限制」（null），所以单独处理而不走 setNumber。 */
+function setContextLimit(v: number | null | undefined): void {
+  form.max_context_tokens = v ?? null
 }
 
 function changes(): SettingsPatch {
@@ -312,6 +319,24 @@ defineExpose({ form })
           :max="720"
           @update:model-value="setNumber('session_ttl_hours', $event)"
         />
+      </el-form-item>
+
+      <el-form-item
+        :label="t('settings.maxContextTokens')"
+        data-test="max-context-tokens"
+      >
+        <el-input-number
+          :model-value="form.max_context_tokens ?? undefined"
+          :min="16000"
+          :max="2000000"
+          :step="1000"
+          :value-on-clear="null"
+          :placeholder="t('settings.maxContextTokensPlaceholder')"
+          @update:model-value="setContextLimit($event)"
+        />
+        <div class="hint">
+          {{ t('settings.maxContextTokensHint') }}
+        </div>
       </el-form-item>
 
       <el-form-item

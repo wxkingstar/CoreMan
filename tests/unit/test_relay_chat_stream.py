@@ -39,6 +39,26 @@ def test_to_body_claude_and_codex() -> None:
     assert "effort" not in codex and "env_vars" not in codex
 
 
+def test_to_body_sends_max_context_tokens_for_subscription_and_external_models() -> None:
+    assert "max_context_tokens" not in req().to_body()
+    assert "max_context_tokens" not in req(max_context_tokens=0).to_body()
+    assert req(max_context_tokens=400000).to_body()["max_context_tokens"] == 400000
+    external = req(
+        model="claude/ext/acme/claude-chat",
+        provider_config={
+            "slug": "acme",
+            "protocol": "anthropic",
+            "base_url": "https://api.example.com",
+            "api_key": "sk-test",
+            "model_id": "claude-chat",
+            "extra_headers": {},
+        },
+        max_context_tokens=128000,
+    ).to_body()
+    assert external["max_context_tokens"] == 128000
+    assert external["provider_config"]["slug"] == "acme"
+
+
 async def collect(relay: FakeRelay, **kw: object) -> list[object]:
     client = relay.client()
     try:

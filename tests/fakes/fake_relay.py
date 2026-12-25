@@ -131,6 +131,33 @@ SCENARIOS: dict[str, Callable[[], list[str]]] = {
     "empty": lambda: [": ping\n\n", FINISH, DONE],
     "no_finish": lambda: [_text("半截"), DONE],
     "no_usage": lambda: [_text("hi"), FINISH, DONE],
+    # 驱动上报最后一次模型调用的单次上下文占用（x_context_tokens）。
+    "context_limit": lambda: [
+        _text("一段回答"),
+        FINISH,
+        _chunk(None, usage={**USAGE, "x_context_tokens": 42000}),
+        DONE,
+    ],
+    # 多步工具调用累加的 prompt_tokens 很大，但实际单次上下文占用没到上限。
+    "context_under_limit": lambda: [
+        _text("一段回答"),
+        FINISH,
+        _chunk(None, usage={**USAGE, "prompt_tokens": 200000, "x_context_tokens": 20000}),
+        DONE,
+    ],
+    # 旧驱动不上报 x_context_tokens：不能拿累加的 prompt_tokens 触发滚动。
+    "context_unreported": lambda: [
+        _text("一段回答"),
+        FINISH,
+        _chunk(None, usage={**USAGE, "prompt_tokens": 200000}),
+        DONE,
+    ],
+    "context_limit_error": lambda: [
+        _text("半截"),
+        _chunk(None, finish="error"),
+        _chunk(None, usage={**USAGE, "x_context_tokens": 42000}),
+        DONE,
+    ],
     "relay_error": lambda: [
         ": ping\n\n",
         _chunk(
