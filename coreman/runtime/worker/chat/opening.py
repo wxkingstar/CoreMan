@@ -706,9 +706,10 @@ class OpenStage(ChatStageBase):
         # 身份运行，又不挂操作目录，停掉令牌就完全查不了业务系统。
         origin = ctx.task.payload.get("origin")
         unprompted = origin in ("observe", "dispatch") and not bot.unprompted_system_tokens
+        # 讨论汇总照样给：withhold 之下什么都不签发，只让「业务系统访问」段和平时的轮次一样。
         catalog_mount = (
             None
-            if alert_turn or cold_start or joined or discussion
+            if alert_turn or cold_start or joined
             else await catalog_policy.mount_for(
                 session,
                 relay=relay,
@@ -842,11 +843,16 @@ class OpenStage(ChatStageBase):
                 ctx.turn_notes.append(await self._dispatch_note(session, ctx, intake, texts))
         from coreman.runtime.worker.chat import work
 
-        lead_rules = ""
-        if work.code_of(intake.session_key):
+        # 牵头的任务会话（`leading`）里几种轮次交替着来：平台叫它接着排、群里有人说话、讨论汇总。
+        # system prompt 变一次，整段对话历史就要重新算一遍缓存：各种轮次用同一份。任务会话里只在
+        # 某些轮次才有的规则写进本轮块。
+        in_work = work.code_of(intake.session_key) is not None
+        lead_rules, leading = "", False
+        if in_work:
             # 调度员派的任务：每轮都带上任务和回复规则，再记一笔「开始处理」。
             await work.drive_follow_up(session, ctx, intake)
             lead_rules = await work.lead_rules(session, intake)
+            leading = bool(lead_rules)
             if lead_rules and (joined or backend not in work.RESENDS_SYSTEM_PROMPT):
                 # 这一轮的 system prompt 到不了模型：牵头规则写进本轮块，每轮带全文。
                 ctx.turn_notes.append(lead_rules)
@@ -1052,39 +1058,50 @@ class OpenStage(ChatStageBase):
         ):
             # 主动插话只答不做：求助同事、个人工具、定时任务、索要凭证这些有后果的能力都不挂，
             # 真要做就由它认领、等对方 @ 它，走正常回合。
-            if not discussion:
-                from coreman.runtime.worker.chat.collaboration import configure
+            from coreman.runtime.worker.chat import feishu_docs
+            from coreman.runtime.worker.chat.collaboration import configure
 
-                extra, env = await configure(session, ctx, intake, info, extra, env)
+            # 讨论汇总只写规则、不给能力（本轮块写明了用不了）。
+            extra, granted = await configure(session, ctx, intake, info, extra, env)
+            if not discussion:
+                env = granted
+                # 任务会话里下面这几样只在某些轮次才挂：规则随那一轮带，不进 system prompt。
+                rules = "" if in_work else extra
                 from coreman.runtime.worker.chat.personal import configure as configure_personal
 
-                extra, env = await configure_personal(
-                    session, ctx, intake, info.relay_session_id, extra, env
+                rules, env = await configure_personal(
+                    session, ctx, intake, info.relay_session_id, rules, env
                 )
-                extra, env = await wecom_personal.configure(
-                    session, ctx, intake, info.relay_session_id, extra, env
+                rules, env = await wecom_personal.configure(
+                    session, ctx, intake, info.relay_session_id, rules, env
                 )
                 from coreman.runtime.worker.chat import schedules
 
-                extra, env = await schedules.configure(
-                    session, ctx, intake, info.relay_session_id, extra, env
+                rules, env = await schedules.configure(
+                    session, ctx, intake, info.relay_session_id, rules, env
                 )
-                from coreman.runtime.worker.chat import feishu_docs
-
-                extra, env = await feishu_docs.configure(
-                    session, ctx, intake, info.relay_session_id, extra, env
+                docs_rules, env = await feishu_docs.configure(
+                    session, ctx, intake, info.relay_session_id, "", env
                 )
+                if not leading:
+                    rules += docs_rules
                 from coreman.runtime.worker.chat import work_feishu
 
                 # 任务回合：本人在这件事里同意过，就以他的身份操作飞书文档（同一个 MCP 位置）。
-                extra, env = await work_feishu.configure(
-                    session, ctx, intake, info.relay_session_id, extra, env
+                rules, env = await work_feishu.configure(
+                    session, ctx, intake, info.relay_session_id, rules, env
                 )
+                if in_work:
+                    ctx.turn_notes.append(rules)
+                else:
+                    extra = rules
+            if leading:
+                # 牵头的会话里常有人在群里说话：群文档的规则常驻，不必每次写进对话历史。
+                extra += feishu_docs.RULES + feishu_docs.LEAD_NOTE
             from coreman.runtime.worker.chat import work_tools
 
             # 私聊（含单人群）里能提议建任务；任务会话里的是做任务用的同名工具。
             # 个人助理只在所有者本人和它私聊时能建（它不接任务，别的任务工具都不挂）。
-            in_work = intake.session_key.startswith("work:")
             private_tasks = (
                 intake.private
                 and not in_work
@@ -1206,7 +1223,8 @@ class OpenStage(ChatStageBase):
 
         # 交给平台解析的回答（helper、个人助理调度来的一轮）不会发到聊天里，图片说明用不上。
         # 静默执行的业务系统任务只回文字给业务系统，图片和附件发不到任何人。
-        if not self._structured_reply(ctx) and not api_silent:
+        # 牵头的会话里不出声的一轮也写上输出格式：和出声的轮次用同一份，本轮块写明只写纯文字。
+        if (leading or not self._structured_reply(ctx)) and not api_silent:
             extra = with_reply_images(extra, intake.bot.platform, backend)
             if ReplyFiles.applies(intake.bot) and origin not in ("observe", "dispatch"):
                 extra = with_reply_files(extra)
@@ -1222,6 +1240,7 @@ class OpenStage(ChatStageBase):
             dev_preview=await dev_preview.rule(session, relay, backend) if develops(intake) else "",
             background_tasks=await self._background_prompt(session, intake, relay, backend),
             file_storage=await workspace_files.offered(session, bot, relay, backend),
+            leading=leading,
         )
         turn_context = build_turn_context(
             tag=tag,
@@ -1628,6 +1647,7 @@ class OpenStage(ChatStageBase):
         dev_preview: str = "",
         background_tasks: bool = False,
         file_storage: bool = False,
+        leading: bool = False,
     ) -> str:
         """本轮的 system prompt（稳定段）。续跑时也使用当前配置与系统授权；身份在本轮块里。"""
         from coreman.core.prompting.rich_cards import rich_cards_prompt
@@ -1641,7 +1661,7 @@ class OpenStage(ChatStageBase):
             systems_prompt=systems_prompt,
             extra=extra,
             output_format=rich_cards_prompt(intake.bot.platform, intake.bot.rich_cards),
-            structured_reply=self._structured_reply(ctx),
+            structured_reply=self._structured_reply(ctx) and not leading,
             dev_mode=develops(intake),
             read_only_checkout=intake.bot.dev_mode and not develops(intake),
             memory_dir=memory_dir,

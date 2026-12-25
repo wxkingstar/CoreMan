@@ -94,6 +94,10 @@ func buildClaudeArgs(req *openai.ChatCompletionRequest, model string, prompt []p
 	if req.SystemPromptFile != "" {
 		args = append(args, "--append-system-prompt-file", req.SystemPromptFile)
 	}
+	if (systemPrompt != "" || req.SystemPromptFile != "") && takesPromptSnapshot() {
+		// A resumed session gets this prompt, not its first turn's (see cli.go).
+		args = append(args, "--system-prompt-snapshot", "off")
+	}
 	// CoreMan's MCP servers are mounted on top of the bot's own tools, each
 	// only when this turn carries its credentials. The token stays in the
 	// environment; the CLI expands ${..._TOKEN} in the header itself.
