@@ -100,6 +100,17 @@ describe('WorkTaskAsk', () => {
     expect(mountIt({ ask: ask({ human_only: '要到现场盘点' }) }).get('[data-test="ask-human-only"]').text()).toContain('要到现场盘点')
   })
 
+  it('合并卡、发布卡也写着改了什么，排在 PR、环境上面；列表里的紧凑卡是截断的那一行', () => {
+    const merge = { pr_url: 'https://github.com/o/web/pull/7', head: 'a'.repeat(40) }
+    const release = { repo_url: 'https://github.com/o/web', owner: 'o', repo: 'web', env: 'prod' }
+    for (const extra of [{ merge }, { release }]) {
+      const text = mountIt({ ask: ask(extra) }).text()
+      expect(text.indexOf('只需复看：')).toBeGreaterThan(-1)
+      expect(text.indexOf('只需复看：')).toBeLessThan(text.search(/合并前请先看|发布：/))
+      expect(mountIt({ compact: true, ask: ask(extra) }).text()).toContain('｜拒收…')
+    }
+  })
+
   it('合并卡写明没有人验收过和理由，发布卡写明依据；没有这两项的旧卡不写', () => {
     const merge = { pr_url: 'https://github.com/o/web/pull/7', head: 'a'.repeat(40) }
     const release = { repo_url: 'https://github.com/o/web', owner: 'o', repo: 'web', env: 'prod' }

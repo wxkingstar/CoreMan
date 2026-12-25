@@ -142,3 +142,27 @@ func TestTryAcquireSessionReportsBusy(t *testing.T) {
 		t.Errorf("gate entries leaked: %d", left)
 	}
 }
+
+// A CLI registered with its own way to stop gets that instead of a SIGINT.
+func TestShutdownUsesTheRegisteredInterrupt(t *testing.T) {
+	defer func() {
+		children.Lock()
+		children.stopping = false
+		children.Unlock()
+	}()
+	cmd := exec.Command("/bin/cat")
+	SetNewProcessGroup(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := StartWith(cmd, func() { _ = stdin.Close() }); err != nil {
+		t.Fatal(err)
+	}
+	exit := make(chan error, 1)
+	go func() { exit <- Wait(cmd) }()
+	Shutdown(5 * time.Second)
+	if err := <-exit; err != nil {
+		t.Fatalf("cat should have ended by itself, got %v", err)
+	}
+}

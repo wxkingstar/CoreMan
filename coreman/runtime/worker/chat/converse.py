@@ -28,6 +28,7 @@ from coreman.core.relay.sse import (
     RelayErrorEvent,
     RuntimeObservationEvent,
     SseEvent,
+    SteeredEvent,
     TextDelta,
     ThinkingDelta,
     ToolUseStart,
@@ -37,6 +38,7 @@ from coreman.runtime.worker.chat import reply_files
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared
 from coreman.runtime.worker.chat.reply_images import ReplyImages
+from coreman.runtime.worker.chat.steering import Steering
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.mcp_status import log_mcp_status
 
@@ -67,6 +69,11 @@ async def next_event(gen: AsyncIterator[SseEvent]) -> SseEvent | None:
         return None
 
 
+def _clip(text: str, limit: int = 60) -> str:
+    line = " ".join(text.split())
+    return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
 class ConverseStage(ChatStageBase):
     """消费 SSE。"""
 
@@ -79,6 +86,7 @@ class ConverseStage(ChatStageBase):
         )
         supervisor = pre.supervisor
         images = ReplyImages(pre.intake.bot, ctx.cipher)
+        steering = Steering(ctx, pre, client)
         stopping = asyncio.ensure_future(ctx.cancel_event.wait())
         pending: asyncio.Task[SseEvent | None] | None = None
         silent_since = ctx.clock()
@@ -96,6 +104,7 @@ class ConverseStage(ChatStageBase):
         observe = ctx.task.payload.get("origin") == "observe"
         dispatching = ctx.task.payload.get("origin") == dispatch.ORIGIN
         try:
+            await steering.start()
             while True:
                 if ctx.cancel_event.is_set():
                     out.cancelled, out.reason = True, ctx.cancel_reason
@@ -143,6 +152,13 @@ class ConverseStage(ChatStageBase):
                         return out
                     silent_since = now
                     self._apply(ctx, pre, out, event)
+                    if isinstance(event, SteeredEvent) and (
+                        said := await steering.read(event.steer_id)
+                    ):
+                        out.steered.append(said)
+                        pre.writer.set_thinking_line(
+                            msg("steered_line", ctx.locale, text=_clip(said))
+                        )
                     if isinstance(event, ImageDelta):
                         out.text_events += 1
                         writer = pre.writer
@@ -187,6 +203,7 @@ class ConverseStage(ChatStageBase):
             return out
         finally:
             stopping.cancel()
+            await steering.close()
             if pending is not None:
                 # 先把还在等下一帧的那个 Task 停掉，生成器才关得动；关掉 = 断开 = 让 relay 停任务。
                 pending.cancel()
@@ -286,6 +303,8 @@ class ConverseStage(ChatStageBase):
         if isinstance(event, McpStatusEvent):
             log_mcp_status(ctx.log, event)
             return
+        if isinstance(event, SteeredEvent):
+            return  # 要写库，由消费循环处理
         if isinstance(event, ActualModelEvent):
             out.actual_model = event.model
             return

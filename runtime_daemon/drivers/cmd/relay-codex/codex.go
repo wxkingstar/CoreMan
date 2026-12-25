@@ -49,10 +49,19 @@ func cleanEnv(extra map[string]string) []string {
 		}
 		env = append(env, e)
 	}
-	// Each personal tools credential reaches only a turn that mounts its server.
+	for k, v := range turnEnv(extra) {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+// turnEnv is what a turn's commands and tools may see of its variables: each
+// personal tools credential reaches only a turn that mounts its server.
+func turnEnv(extra map[string]string) map[string]string {
 	feishu := openai.FeishuPersonalEnabled(extra)
 	wecom := openai.WecomPersonalEnabled(extra)
 	docs := openai.FeishuDocsEnabled(extra)
+	env := make(map[string]string, len(extra))
 	for k, v := range extra {
 		if k == "COREMAN_EXT_API_KEY" || k == "COREMAN_CA_FILE" {
 			continue // only the per-turn provider proxy / driver env owns these
@@ -60,7 +69,7 @@ func cleanEnv(extra map[string]string) []string {
 		if (strings.HasPrefix(k, "COREMAN_FEISHU_PERSONAL_") && !feishu) || (strings.HasPrefix(k, "COREMAN_WECOM_PERSONAL_") && !wecom) || (strings.HasPrefix(k, "COREMAN_FEISHU_DOCS_") && !docs) {
 			continue
 		}
-		env = append(env, k+"="+v)
+		env[k] = v
 	}
 	return env
 }
@@ -74,6 +83,7 @@ type codexInput struct {
 	IsResume  bool              // true = `codex exec resume <thread_id>` pattern
 	ImagePath []string          // images to attach via -i (collected from latest user message)
 	Env       map[string]string // literal env values of project MCP servers
+	App       *appTurn          // set when the turn runs through `codex app-server`
 	// SystemPrompt is the turn's system messages, also in Args as
 	// developer_instructions. A compaction of the thread needs them again.
 	SystemPrompt string
@@ -173,66 +183,9 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 	out.SystemPrompt = joinSystemMessages(req.Messages)
 	rules, _ := json.Marshal(out.SystemPrompt)
 	out.Args = append(out.Args, "-c", "developer_instructions="+string(rules))
-	url := strings.TrimSpace(req.EnvVars["COREMAN_COLLABORATION_URL"])
-	token := strings.TrimSpace(req.EnvVars["COREMAN_COLLABORATION_TOKEN"])
-	if url != "" && token != "" {
-		encodedURL, _ := json.Marshal(url)
-		out.Args = append(out.Args, "-c", "mcp_servers.coreman_collaboration.url="+string(encodedURL),
-			"-c", `mcp_servers.coreman_collaboration.bearer_token_env_var="COREMAN_COLLABORATION_TOKEN"`,
-			"-c", "mcp_servers.coreman_collaboration.enabled=true")
-	} else {
-		// Explicitly override saved/local configuration on resumed tasks.
-		out.Args = append(out.Args, "-c", `mcp_servers.coreman_collaboration.url="http://127.0.0.1:1/disabled"`,
-			"-c", "mcp_servers.coreman_collaboration.enabled=false")
-	}
-
-	// Feishu personal tools mount on top of everything above, like the
-	// collaboration server; the thread, memories and sandbox stay as usual.
-	if openai.FeishuPersonalEnabled(req.EnvVars) {
-		encodedURL, _ := json.Marshal(strings.TrimSpace(req.EnvVars["COREMAN_FEISHU_PERSONAL_URL"]))
-		out.Args = append(out.Args, "-c", "mcp_servers.coreman_feishu_personal.url="+string(encodedURL), "-c", `mcp_servers.coreman_feishu_personal.bearer_token_env_var="COREMAN_FEISHU_PERSONAL_TOKEN"`, "-c", "mcp_servers.coreman_feishu_personal.enabled=true")
-	} else {
-		out.Args = append(out.Args, "-c", `mcp_servers.coreman_feishu_personal.url="http://127.0.0.1:1/disabled"`, "-c", "mcp_servers.coreman_feishu_personal.enabled=false")
-	}
-
-	// WeCom personal tools are an independent server under the same rules.
-	if openai.WecomPersonalEnabled(req.EnvVars) {
-		encodedURL, _ := json.Marshal(strings.TrimSpace(req.EnvVars["COREMAN_WECOM_PERSONAL_URL"]))
-		out.Args = append(out.Args, "-c", "mcp_servers.coreman_wecom_personal.url="+string(encodedURL), "-c", `mcp_servers.coreman_wecom_personal.bearer_token_env_var="COREMAN_WECOM_PERSONAL_TOKEN"`, "-c", "mcp_servers.coreman_wecom_personal.enabled=true")
-	} else {
-		out.Args = append(out.Args, "-c", `mcp_servers.coreman_wecom_personal.url="http://127.0.0.1:1/disabled"`, "-c", "mcp_servers.coreman_wecom_personal.enabled=false")
-	}
-
-	// Feishu group docs mount only in Feishu group chats.
-	if openai.FeishuDocsEnabled(req.EnvVars) {
-		encodedURL, _ := json.Marshal(strings.TrimSpace(req.EnvVars["COREMAN_FEISHU_DOCS_URL"]))
-		out.Args = append(out.Args, "-c", "mcp_servers.coreman_feishu_docs.url="+string(encodedURL), "-c", `mcp_servers.coreman_feishu_docs.bearer_token_env_var="COREMAN_FEISHU_DOCS_TOKEN"`, "-c", "mcp_servers.coreman_feishu_docs.enabled=true")
-	} else {
-		out.Args = append(out.Args, "-c", `mcp_servers.coreman_feishu_docs.url="http://127.0.0.1:1/disabled"`, "-c", "mcp_servers.coreman_feishu_docs.enabled=false")
-	}
-
-	// The business system catalog mounts whenever the turn carries its
-	// credentials, in any chat type: it only describes systems the speaker
-	// already has this turn.
-	if openai.SystemsCatalogEnabled(req.EnvVars) {
-		encodedURL, _ := json.Marshal(strings.TrimSpace(req.EnvVars["COREMAN_SYSTEMS_MCP_URL"]))
-		// Proxied reads may wait 60 s for the business system; Codex's own
-		// default tool timeout is 60 s, so give the call room to finish.
-		out.Args = append(out.Args, "-c", "mcp_servers.coreman_systems.url="+string(encodedURL), "-c", `mcp_servers.coreman_systems.bearer_token_env_var="COREMAN_SYSTEMS_MCP_TOKEN"`, "-c", "mcp_servers.coreman_systems.tool_timeout_sec=90", "-c", "mcp_servers.coreman_systems.enabled=true")
-	} else {
-		out.Args = append(out.Args, "-c", `mcp_servers.coreman_systems.url="http://127.0.0.1:1/disabled"`, "-c", "mcp_servers.coreman_systems.enabled=false")
-	}
-
-	// Business systems served as MCP servers, each with the speaker's own
-	// token for this turn; a system whose token was not issued is disabled.
-	for _, m := range openai.SystemMCPs(req.EnvVars) {
-		prefix := "mcp_servers." + openai.SystemMCPName(m.Key)
-		if m.URL != "" {
-			encodedURL, _ := json.Marshal(m.URL)
-			out.Args = append(out.Args, "-c", prefix+".url="+string(encodedURL), "-c", prefix+`.bearer_token_env_var="`+openai.SystemMCPTokenEnv(m.Key)+`"`, "-c", prefix+".enabled=true")
-		} else {
-			out.Args = append(out.Args, "-c", prefix+`.url="http://127.0.0.1:1/disabled"`, "-c", prefix+".enabled=false")
-		}
+	mounts := platformMCPs(req.EnvVars)
+	for _, m := range mounts {
+		out.Args = append(out.Args, m.execArgs()...)
 	}
 
 	// MCP skills installed into the working directory's .mcp.json.
@@ -241,9 +194,12 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 			"-c", `web_search="disabled"`, "-c", "features.hooks=false",
 			"-c", "features.plugins=false", "-c", "features.apps=false")
 	} else {
-		mcpArgs, mcpEnv := projectMCP(req.WorkingDir, req.EnvVars)
-		out.Args = append(out.Args, mcpArgs...)
-		out.Env = mcpEnv
+		// A managed assistant stays on exec: app-server has no
+		// --ignore-user-config / --ignore-rules.
+		skills, literals := projectMCP(req.WorkingDir, req.EnvVars)
+		out.Args = append(out.Args, projectMCPArgs(skills)...)
+		out.Env = literals
+		out.App = newAppTurn(req, model, threadID, mounts, skills, literals)
 	}
 	if env := codexProviderEnv(req.ProviderConfig); len(env) > 0 {
 		if out.Env == nil {
@@ -266,6 +222,61 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 	out.Args = append(out.Args, "-")
 
 	return out
+}
+
+// platformMCP is one MCP server the platform mounts for a turn. Without a url
+// it is disabled explicitly, overriding saved or local configuration.
+type platformMCP struct {
+	name, url, tokenEnv string
+	timeoutSec          int // 0 keeps codex's default
+}
+
+const disabledMCPURL = "http://127.0.0.1:1/disabled"
+
+func platformMCPs(env map[string]string) []platformMCP {
+	mount := func(name, prefix string, enabled bool, timeoutSec int) platformMCP {
+		if !enabled {
+			return platformMCP{name: name}
+		}
+		return platformMCP{name, strings.TrimSpace(env[prefix+"_URL"]), prefix + "_TOKEN", timeoutSec}
+	}
+	collaboration := strings.TrimSpace(env["COREMAN_COLLABORATION_URL"]) != "" && strings.TrimSpace(env["COREMAN_COLLABORATION_TOKEN"]) != ""
+	mounts := []platformMCP{
+		mount("coreman_collaboration", "COREMAN_COLLABORATION", collaboration, 0),
+		// Feishu personal tools mount on top of everything else, like the
+		// collaboration server; the thread, memories and sandbox stay as usual.
+		mount("coreman_feishu_personal", "COREMAN_FEISHU_PERSONAL", openai.FeishuPersonalEnabled(env), 0),
+		// WeCom personal tools are an independent server under the same rules.
+		mount("coreman_wecom_personal", "COREMAN_WECOM_PERSONAL", openai.WecomPersonalEnabled(env), 0),
+		// Feishu group docs mount only in Feishu group chats.
+		mount("coreman_feishu_docs", "COREMAN_FEISHU_DOCS", openai.FeishuDocsEnabled(env), 0),
+		// The business system catalog mounts whenever the turn carries its
+		// credentials, in any chat type: it only describes systems the speaker
+		// already has this turn. Proxied reads may wait 60 s for the business
+		// system; Codex's own default tool timeout is 60 s, so give the call
+		// room to finish.
+		mount("coreman_systems", "COREMAN_SYSTEMS_MCP", openai.SystemsCatalogEnabled(env), 90),
+	}
+	// Business systems served as MCP servers, each with the speaker's own
+	// token for this turn; a system whose token was not issued is disabled.
+	for _, m := range openai.SystemMCPs(env) {
+		mounts = append(mounts, platformMCP{name: openai.SystemMCPName(m.Key), url: m.URL, tokenEnv: openai.SystemMCPTokenEnv(m.Key)})
+	}
+	return mounts
+}
+
+// execArgs is the mount as `codex exec` overrides; the token stays in the
+// environment, because other local users can read a command line.
+func (m platformMCP) execArgs() []string {
+	prefix := "mcp_servers." + m.name
+	if m.url == "" {
+		return []string{"-c", prefix + ".url=" + tomlString(disabledMCPURL), "-c", prefix + ".enabled=false"}
+	}
+	args := []string{"-c", prefix + ".url=" + tomlString(m.url), "-c", prefix + ".bearer_token_env_var=" + tomlString(m.tokenEnv)}
+	if m.timeoutSec > 0 {
+		args = append(args, "-c", fmt.Sprintf("%s.tool_timeout_sec=%d", prefix, m.timeoutSec))
+	}
+	return append(args, "-c", prefix+".enabled=true")
 }
 
 func (c codexInput) isResume() bool { return c.IsResume }
@@ -428,10 +439,47 @@ func (t *tailBuffer) add(line string) {
 	}
 }
 
+func (t *tailBuffer) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = nil
+}
+
 func (t *tailBuffer) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return string(t.buf)
+}
+
+// tailStderr logs a child's stderr and keeps its tail; done ends with the pipe.
+// turnVars gives the variables of the turn the child is on.
+func tailStderr(pipe io.Reader, turnVars func() map[string]string) (*tailBuffer, *sync.WaitGroup) {
+	stderr := &tailBuffer{limit: stderrTailBytes}
+	done := &sync.WaitGroup{}
+	done.Add(1)
+	go func() {
+		defer done.Done()
+		s := bufio.NewScanner(pipe)
+		// An oversized line must not end the scan early: the pipe would stop
+		// draining and a child blocked writing stderr never exits.
+		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for s.Scan() {
+			envExtra := turnVars()
+			line := openai.RedactCollaborationToken(s.Text(), envExtra)
+			// The in-memory tail keeps the real text so a personal turn can
+			// still spot a missing rollout; only the log gets the preview.
+			stderr.add(line)
+			if openai.PersonalPrivate(envExtra) {
+				line = openai.PrivateContentPreview(line, 0, true)
+			}
+			log.Printf("codex stderr: %s", line)
+		}
+		if err := s.Err(); err != nil {
+			log.Printf("codex stderr scanner error: %v", err)
+			io.Copy(io.Discard, pipe) //nolint:errcheck // backstop drain
+		}
+	}()
+	return stderr, done
 }
 
 // launchCodex starts a `codex` subprocess and returns line channels. lines
@@ -442,6 +490,9 @@ func (t *tailBuffer) String() string {
 // and returns the last stderrTailBytes of stderr. envExtra is merged into the
 // inherited environment minus codex bookkeeping vars.
 func launchCodex(input codexInput, workingDir string, envExtra map[string]string) (*exec.Cmd, <-chan string, func() error, func() string, error) {
+	if input.App != nil {
+		return launchAppTurn(input, workingDir, envExtra)
+	}
 	cmd := exec.Command("codex", input.Args...)
 	// Own process group so KillGroup can reap the whole tree (node wrapper +
 	// native codex binary) instead of orphaning the native child.
@@ -467,31 +518,7 @@ func launchCodex(input codexInput, workingDir string, envExtra map[string]string
 		return nil, nil, nil, nil, fmt.Errorf("failed to start codex: %v", err)
 	}
 
-	stderr := &tailBuffer{limit: stderrTailBytes}
-	var stderrDone sync.WaitGroup
-	stderrDone.Add(1)
-	go func() {
-		defer stderrDone.Done()
-		s := bufio.NewScanner(stderrPipe)
-		// An oversized line must not end the scan early: the pipe would stop
-		// draining and a child blocked writing stderr never exits.
-		s.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		private := openai.PersonalPrivate(envExtra)
-		for s.Scan() {
-			line := openai.RedactCollaborationToken(s.Text(), envExtra)
-			// The in-memory tail keeps the real text so a personal turn can
-			// still spot a missing rollout; only the log gets the preview.
-			stderr.add(line)
-			if private {
-				line = openai.PrivateContentPreview(line, 0, true)
-			}
-			log.Printf("codex stderr: %s", line)
-		}
-		if err := s.Err(); err != nil {
-			log.Printf("codex stderr scanner error: %v", err)
-			io.Copy(io.Discard, stderrPipe) //nolint:errcheck // backstop drain
-		}
-	}()
+	stderr, stderrDone := tailStderr(stderrPipe, func() map[string]string { return envExtra })
 
 	lines := make(chan string, 128)
 	waitDone := make(chan struct{})

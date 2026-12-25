@@ -75,6 +75,8 @@ class Hub:
         self.comments: dict[int, list[dict[str, Any]]] = {number: [] for number in self.prs}
         self.events: list[dict[str, Any]] = []
         self.down = False
+        # 令牌没有权限看的：接口路径的结尾。
+        self.denied: tuple[str, ...] = ()
         self.asked: list[str] = []
         self.cfg = github_hooks.Config(
             token="t0ken", deploy={"*": {"prod": "ship", "test": "deploy test"}}
@@ -87,6 +89,8 @@ class Hub:
         self.asked.append(path)
         if self.down:
             return httpx.Response(503)
+        if self.denied and path.endswith(self.denied):
+            return httpx.Response(403)
         parts = path.strip("/").split("/")
         body: Any = None
         if path.endswith("/check-runs"):

@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants import sealed
 from coreman.core.bus import outbox
 from coreman.core.bus.tasks import NewTask, enqueue
-from coreman.core.chat import topics
+from coreman.core.chat import steering, topics
 from coreman.core.chat.commands import GATEWAY_COMMANDS, classify_command, is_cancel_word
 from coreman.core.db.models import InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
@@ -376,11 +376,26 @@ async def _enqueue_task(
         and not helper_reply
         and await _hold_for_background(session, bot, message, new)
     )
+    steer = (
+        migration is None
+        and not topic_offer
+        and not new.payload.get("serialize_session")
+        and not helper_reply
+        and _steerable_text(new, message)
+        and await steering.can_join(
+            session, bot.id, str(key), message.sender.platform_user_id or ""
+        )
+    )
+    if steer:
+        # 正在做的就是这个人交代的事：这句补进那一轮，不发选择卡。没赶上就排在它后面照常处理。
+        new.payload["serialize_session"] = True
+        new.payload[steering.STEER_KEY] = True
     if (
         message.chat_type == "group"
         and new.kind == "chat"
         and not helper_reply
         and not background_offer
+        and not steer
     ):
         await _queue_behind_others(
             session, bot, message, new, event_id, quiet=migration is not None
@@ -404,6 +419,7 @@ async def _enqueue_task(
     elif (
         task is not None
         and migration is None
+        and not steer
         and message.platform == "feishu"
         and new.kind == "chat"
         and new.payload.get("serialize_session")
@@ -423,6 +439,17 @@ async def _enqueue_task(
             payload={"card": topics.offer_card(task.id), "_reply": True},
         )
     return task
+
+
+def _steerable_text(new: NewTask, message: InboundMessage) -> bool:
+    """只有纯文字能中途插话；图片、引用、斜杠命令要走各自的入口。"""
+    return (
+        new.kind == "chat"
+        and bool(text_of(message).strip())
+        and not text_of(message).lstrip().startswith("/")
+        and all(part.type == "text" for part in message.parts)
+        and not message.reply_context.get("parent_id")
+    )
 
 
 async def _hold_for_background(

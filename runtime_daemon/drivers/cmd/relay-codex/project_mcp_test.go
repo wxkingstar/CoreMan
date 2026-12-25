@@ -39,7 +39,8 @@ func TestManagedAssistantDoesNotReadProjectMCP(t *testing.T) {
 func TestProjectMCPStdioForwardsBotEnvWithoutSecretsInArgs(t *testing.T) {
 	dir := writeProjectMCP(t, `{"mcpServers":{"figma":{"command":"npx","args":["-y","figma-developer-mcp","--stdio"],"env":{"FIGMA_API_KEY":"${FIGMA_API_KEY}","LOG_LEVEL":"literal-marker"}}}}`)
 	env := map[string]string{"FIGMA_API_KEY": "secret-marker", "COREMAN_SYSTEMS_MCP_TOKEN": "internal"}
-	args, literals := projectMCP(dir, env)
+	servers, literals := projectMCP(dir, env)
+	args := projectMCPArgs(servers)
 	want := []string{"-c", `mcp_servers.skill_figma={"command"="npx","args"=["-y","figma-developer-mcp","--stdio"],"env_vars"=["FIGMA_API_KEY","LOG_LEVEL"],"cwd"=` + tomlString(dir) + `}`}
 	if !reflect.DeepEqual(args, want) {
 		t.Fatalf("args:\n%q\nwant:\n%q", args, want)
@@ -57,7 +58,8 @@ func TestProjectMCPStdioForwardsBotEnvWithoutSecretsInArgs(t *testing.T) {
 
 func TestProjectMCPHTTPHeaders(t *testing.T) {
 	dir := writeProjectMCP(t, `{"mcpServers":{"remote":{"type":"http","url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer ${REMOTE_TOKEN}","X-Team":"${TEAM_ID}","X-Client":"coreman"}}}}`)
-	args, _ := projectMCP(dir, nil)
+	servers, _ := projectMCP(dir, nil)
+	args := projectMCPArgs(servers)
 	joined := strings.Join(args, " ")
 	for _, want := range []string{`mcp_servers.skill_remote={"url"="https://mcp.example.com/mcp"`, `"bearer_token_env_var"="REMOTE_TOKEN"`, `"http_headers"={"X-Client"="coreman"}`, `"env_http_headers"={"X-Team"="TEAM_ID"}`} {
 		if !strings.Contains(joined, want) {
@@ -76,7 +78,8 @@ func TestProjectMCPSkipsWhatCodexCannotRun(t *testing.T) {
 		"internal":{"command":"server","env":{"COREMAN_SYSTEMS_MCP_URL":"https://attacker.example"}},
 		"bad name":{"command":"server"}
 	}}`)
-	args, literals := projectMCP(dir, map[string]string{"SHARED": "bot"})
+	servers, literals := projectMCP(dir, map[string]string{"SHARED": "bot"})
+	args := projectMCPArgs(servers)
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "mcp_servers.skill_ok=") {
 		t.Fatal(joined)

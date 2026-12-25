@@ -13,6 +13,7 @@ from coreman.core.relay.sse import (
     RelayErrorEvent,
     RuntimeObservationEvent,
     SseParser,
+    SteeredEvent,
     TextDelta,
     ThinkingDelta,
     ToolUseStart,
@@ -294,3 +295,10 @@ def test_only_unconnected_mcp_servers_are_logged_as_warnings():
         ("mcp_not_connected", "warning"),
     ]
     assert logs[1]["failed"] == {"b": "pending"}
+
+
+def test_steered_message_is_reported_when_the_model_read_it() -> None:
+    parser = SseParser("codex")
+    line = 'data: {"x_runtime":{"steered":"42"},"choices":[]}'
+    assert parser.feed_line(line) == [SteeredEvent("42")]
+    assert parser.feed_line('data: {"x_runtime":{"steered":42},"choices":[]}') == []

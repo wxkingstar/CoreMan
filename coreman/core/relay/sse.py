@@ -221,6 +221,13 @@ class BackgroundEndEvent:
     tasks: tuple[dict[str, Any], ...]
 
 
+@dataclass(frozen=True)
+class SteeredEvent:
+    """中途插进来的一句话已经被模型读到（`x_runtime.steered`），`steer_id` 是插话时给的标识。"""
+
+    steer_id: str
+
+
 def background_tasks(value: Any) -> tuple[dict[str, Any], ...]:
     """驱动的后台任务快照整理成固定形状；认不出的项丢掉，字段截断。"""
     if not isinstance(value, list):
@@ -278,6 +285,9 @@ def _runtime_events(runtime: dict[str, Any]) -> list[Any]:
     out: list[Any] = []
     if servers := _mcp_servers(runtime.get("mcp_servers")):
         out.append(McpStatusEvent(servers))
+    steered = runtime.get("steered")
+    if isinstance(steered, str) and steered:
+        out.append(SteeredEvent(steered))
     background = runtime.get("background")
     if isinstance(background, dict):
         out.append(
@@ -324,6 +334,7 @@ SseEvent = (
     | LiveJoinedEvent
     | TurnEndEvent
     | BackgroundEndEvent
+    | SteeredEvent
 )
 
 

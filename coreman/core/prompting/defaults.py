@@ -390,6 +390,22 @@ quickly as possible.
    and `coreman-dev logs <service>` to find the cause, then `coreman-dev up`; tell the
    user what actually happened, do not guess."""
 
+# 开发模式的员工做业务系统派来的独立 API 任务时，代替 DEV_MODE_RULE：在共用的主检出里跑。
+READ_ONLY_CHECKOUT_RULE = """# Read-only Code
+
+A business system sent this task. It is not development work: read what you need, do the task
+and give the result in your reply. The working directory holds code checkouts shared with your
+other conversations, so treat every repository in it as read-only:
+
+- Read and run the code as it is, but do not edit, create or delete files in a repository,
+  switch branches, commit, push, open pull requests or create worktrees. A file the task needs
+  you to write goes where the scratch file rules below say.
+- If the task cannot be done without changing code, do not change it. Say in your reply what
+  needs to change and why.
+
+This limits repository files only. Operations in business systems follow the task and their own
+rules."""
+
 # 固定段，只给非开发模式的员工：规则文档按 AGENTS.md 索引 + docs/ 分篇存放，用到时再读。
 # 根目录自己就是带远端的 Git 仓库时由那个仓库的约定说了算，所以留给 agent 自己判断。
 RULES_LAYOUT_RULE = """# Rule Documents
