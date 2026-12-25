@@ -60,12 +60,12 @@ async def heard(session: AsyncSession, ev: GithubWebhookEvent) -> str:
     login, number = str(p.get("user") or ev.sender), (ev.pr_numbers or [0])[0]
     if robot(login, p.get("user_type")):
         return "ignored: a bot"
-    ours = p.get("association") in MEMBERS or await github_hooks._user_for(session, login)
+    known = await member(session, login, p.get("association"))
     noted = 0
     for root in await github_hooks._roots(session, ev.repo, number):
         if not await github_hooks._lock_open(session, root):
             continue
-        if not ours:
+        if not known:
             url = github_hooks.pr_link(ev.repo, number)
             add_event(
                 session,
@@ -79,7 +79,7 @@ async def heard(session: AsyncSession, ev: GithubWebhookEvent) -> str:
             continue
         _note(root, f"{ev.repo}#{number}", ev)
         noted += 1
-    if not ours:
+    if not known:
         return "ignored: not a member"
     return f"said: {noted} task(s)" if noted else NO_TASK
 
@@ -109,6 +109,11 @@ async def earlier(session: AsyncSession, root: WorkTask, url: str) -> None:
     for ev in found:
         _note(root, f"{repo}#{number}", ev)
         ev.outcome = "said: 1 task(s)"  # 又登记一遍时不再补
+
+
+async def member(session: AsyncSession, login: str, association: Any) -> bool:
+    """是不是仓库成员，或对应得到平台成员。"""
+    return association in MEMBERS or await github_hooks._user_for(session, login) is not None
 
 
 def robot(login: str, kind: Any) -> bool:
@@ -285,7 +290,8 @@ async def acting(session: AsyncSession, root: WorkTask, user_id: Any, at: dateti
 async def said_in_task(
     session: AsyncSession, root: WorkTask, at: datetime, user: User | None = None
 ) -> bool:
-    """`at` 之后有没有人在这件事里说过话：任务页、卡片上写的，任务群里说的，直接找员工说的。
+    """`at` 之后有没有人在这件事里说过话：任务页、卡片上写的，任务群里说的，直接找员工说的
+    （正好 `at` 开始的那一轮不算：看的是它之后的）。
     `user`：只看他说的。平台按 GitHub 上的批准替他记的答复不算。"""
     detail, note = WorkTaskEvent.agent_detail, WorkTaskEvent.agent_detail["note"].astext
     wrote = and_(
@@ -312,7 +318,7 @@ async def said_in_task(
         select(WorkTaskRun.id)
         .join(WorkTask, WorkTask.id == WorkTaskRun.work_task_id)
         .join(Task, Task.id == WorkTaskRun.chat_task_id)
-        .where(inside, WorkTaskRun.started_at >= at, WorkTaskRun.trigger == "followup", asked),
+        .where(inside, WorkTaskRun.started_at > at, WorkTaskRun.trigger == "followup", asked),
     ):
         if await session.scalar(found.limit(1)) is not None:
             return True

@@ -4,7 +4,8 @@
   登记下来。都没有的照常发卡；读不到 GitHub 的也照常发，在返回里说明没核对到。
 - 登记写在顶层任务的 `delivery["pending_cards"]`：谁请的、当时的全部参数。`tick` 看着这几个 PR，按
   最新的提交核对，都过了就替它再调一次 `ask_human`：同一个入口，验收、沿用上次的同意、一起问发布
-  这些都照原来的走。登记之后有人在这件事里说过话的，不沿用之前的同意，发卡请他点。
+  这些都照原来的走。提它的那一轮开始之后，有人在这件事里、在这几个 PR 上说过话，或还有人在 GitHub 上
+  要求修改的，不沿用之前的同意，发卡请他点。
 - 登记着的时候，原来在等的子任务照旧等：做 PR 的员工没修好就交回、别的子任务做完，都交给提它的员工。
   一直没修好的，过一阵也叫它一次（见 `_stuck`）。
 - 牵头的员工又问了其中一个 PR、整件事暂停、结束、PR 都合并或关掉了，登记作废；平台正在合并其中一个
@@ -25,7 +26,13 @@ from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.chat.dispatch import is_lead
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, GithubWebhookEvent, WorkTask
+from coreman.core.db.models import (
+    WORK_TASK_OPEN,
+    Bot,
+    GithubWebhookEvent,
+    WorkTask,
+    WorkTaskRun,
+)
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.systems_catalog.service import Issuance
 from coreman.core.work_tasks import (
@@ -137,7 +144,8 @@ async def hold(
         lines.append(f"{_name(state)} {pr_news.wrong(state)}：{then}")
     lines += [f"{_name(state)} 的检查还在跑" for state in running]
     waiting = [*broken, *running]
-    pending = _register(top, row, args, states, waiting, now, seen)
+    since = await _since(session, row, now)
+    pending = _register(top, row, args, states, waiting, now, seen, since)
     _wait(row, pending, waiting, now, await _children(session, row))
     add_event(
         session,
@@ -226,6 +234,7 @@ def _register(
     waiting: list[pr_state.State],
     now: datetime,
     seen: dict[str, str],
+    since: datetime,
 ) -> dict[str, Any]:
     pending: dict[str, Any] = {
         "id": uuid.uuid4().hex,
@@ -234,12 +243,23 @@ def _register(
         "args": args,
         "prs": {state.key: state.url for state in states},
         "at": now.isoformat(),
+        "since": since.isoformat(),
         "next": (now + _again(waiting)).isoformat(),
         "heads": _heads(states, seen, now),
         "broken": _heads([state for state in states if state.broken], {}, now),
     }
     _store(top, [*_pending(top), pending])
     return pending
+
+
+async def _since(session: AsyncSession, row: WorkTask, now: datetime) -> datetime:
+    """从什么时候起的话它可能还没看到：正在跑的这一轮开始之后说的，排在下一轮才交给它。"""
+    started = await session.scalar(
+        select(func.max(WorkTaskRun.started_at)).where(
+            WorkTaskRun.work_task_id == row.id, WorkTaskRun.ended_at.is_(None)
+        )
+    )
+    return min(started, now) if started is not None else now
 
 
 def _heads(states: list[pr_state.State], before: dict[str, str], now: datetime) -> dict[str, str]:
@@ -558,6 +578,21 @@ def _update(root: WorkTask, pending: dict[str, Any]) -> None:
     _store(root, [pending if one["id"] == pending["id"] else one for one in _pending(root)])
 
 
+async def _spoken(session: AsyncSession, root: WorkTask, pending: dict[str, Any]) -> bool:
+    """提它的那一轮开始之后，有没有人在这件事里、在这几个 PR 上说过话，或在 GitHub 上要求修改。"""
+    from coreman.core.work_tasks import early_approval  # 它引用本模块
+
+    since = datetime.fromisoformat(str(pending.get("since") or pending["at"]))
+    if await pr_talk.said_in_task(session, root, since) or pr_talk.unheard(root) & set(
+        pending["prs"]
+    ):
+        return True
+    for key in pending["prs"]:
+        if await early_approval.said_on_pr(session, key, since):
+            return True
+    return False
+
+
 async def _send(
     session: AsyncSession,
     root: WorkTask,
@@ -573,12 +608,12 @@ async def _send(
     me = await session.get(Bot, asker.assignee_bot_id)
     assert me is not None
     args = pending["args"]
-    if await pr_talk.said_in_task(session, root, datetime.fromisoformat(pending["at"])):
-        # 登记之后有人说过话：平台不判断是不是「先别合」，不沿用之前的同意，请他看着卡点。
-        args = {**args, "recheck": True}
     using = _client.set(client)
     got: dict[str, Any] = {}
     try:
+        if await _spoken(session, root, pending):
+            # 平台不判断是不是「先别合」：不沿用之前的同意，请他看着卡点。
+            args = {**args, "recheck": True}
         async with session.begin_nested():
             got = await agent_tools.ask_human(session, asker, me, args, cfg.base_url, issuance)
     except (WorkTaskError, agent_tools.Invalid, agent_tools.AskLimit) as exc:

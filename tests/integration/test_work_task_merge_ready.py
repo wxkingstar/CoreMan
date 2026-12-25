@@ -70,6 +70,9 @@ from tests.integration.test_work_task_waits import (
     _opens,
     _webhook_on,  # noqa: F401 整个文件都当作开了 webhook
 )
+from tests.integration.test_work_task_waits_handed_back import CIPHER
+
+MERGE_URL = "https://github.com/o/r/pull/7"
 
 
 @pytest.fixture(autouse=True)
@@ -1185,29 +1188,136 @@ async def test_his_later_words_in_the_task_outweigh_the_approval(
     assert (out.get("skipped") == "approved") is (who == "alice"), out
 
 
-async def test_words_said_while_waiting_for_the_checks_ask_for_a_new_click(db_session, monkeypatch):
-    """可以沿用他之前的同意、在等检查的那张：等的时候有人在这件事里说「先别合」，变绿后发卡请他点，
-    不自己接着合。"""
+async def _waits_with_an_earlier_yes(db_session, monkeypatch, option: str = "merge_ok"):
+    """可以沿用他之前的同意、在等检查的那张：还没问，检查在跑。"""
     case = await _case(db_session, monkeypatch, [SAND])
-    await _conflicted(case, monkeypatch, "merge_ok")
+    case.bob.github_login = "bob-gh"
+    await db_session.commit()
+    await _conflicted(case, monkeypatch, option)
     await _fake_github(monkeypatch, SYNCED)
     hub = _hub(monkeypatch, repo="o/r")
     hub.prs[7]["head"] = {"sha": NEXT}
     hub.checks[NEXT] = [check("unit", None, 5)]
+    hub.comments[7] = []
+    s = SimpleNamespace(db=case.db, row=case.row, bob=case.bob, lead=case.lead, cipher=CIPHER)
+    return case, s, hub
+
+
+async def _held_there(case) -> None:
     out, _ = await _again(case, MERGE_CARD)
     assert out["skipped"] == "checks", out
     await _finish_runs(case.db, case.row)
-    await service.comment(case.db, case.row, case.bob, "先别合这个 PR，等财务确认")
-    await case.db.commit()
+
+
+async def _turns_green(case, s, hub: Hub) -> WorkTask:
     hub.checks[NEXT] = [check("unit", "success", 6)]
     done = _run(6, "tests", "completed", "success", NEXT)
     done["repository"] = {"full_name": "o/r"}
     await _event(case.db, "workflow_run", done)
-    s = SimpleNamespace(db=case.db, row=case.row)
-    assert await tick(s, hub, 3 * MINUTE) == 1
-    last = (await _questions(s))[-1]
-    assert last.status == "todo" and last.ask["merge"]
+    await tick(s, hub, 5 * MINUTE)
     await case.tick()
+    return (await _questions(s))[-1]
+
+
+@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize("option", ["merge_ok", "ship_ok"])
+async def test_words_said_while_waiting_for_the_checks_ask_for_a_new_click(
+    db_session, monkeypatch, option, before
+):
+    """等检查的时候有人在这件事里说「先别合」（或在提它的那一轮跑着时说的，它还没看到）：变绿后发卡
+    请他点，不自己接着合。"""
+    case, s, hub = await _waits_with_an_earlier_yes(db_session, monkeypatch, option)
+    if before:
+        await _a_turn(s, case.bob, "dispatch", "running")
+        await case.db.commit()
+    else:
+        await _held_there(case)
+    await service.comment(case.db, case.row, case.bob, "先别合这个 PR，等财务确认")
+    await case.db.commit()
+    if before:
+        await _held_there(case)
+    last = await _turns_green(case, s, hub)
+    assert last.status == "todo" and last.ask["merge"]
+    assert not case.github.pr.get("merged")
+
+
+SPOKEN = {
+    # 怎么说的、谁说的、说了什么
+    "comment": ("comment", {}, "先别合，等财务确认"),
+    "colleague": ("comment", {"login": "someone", "association": "MEMBER"}, "先别合"),
+    "opinion": ("commented", {}, "先别合"),
+    "changes": ("changes_requested", {}, "先别合"),
+    "outsider": ("comment", {"login": "passer-by", "association": "NONE"}, "先别合"),
+    "robot": ("comment", {"login": "ci[bot]", "type": "Bot"}, "覆盖率 90%"),
+    "command": ("comment", {}, "/merge"),
+}
+
+
+@pytest.mark.parametrize("option", ["merge_ok", "ship_ok"])
+@pytest.mark.parametrize(
+    "what,seen",
+    [
+        ("comment", "both"),
+        ("comment", "event"),
+        ("comment", "read"),
+        ("comment", "handed"),
+        ("colleague", "both"),
+        ("opinion", "event"),
+        ("opinion", "read"),
+        ("changes", "both"),
+        ("changes", "handed"),
+        ("outsider", "both"),
+        ("robot", "both"),
+        ("command", "both"),
+        ("nobody", ""),
+        ("unreadable", ""),
+    ],
+)
+async def test_words_on_the_pr_while_waiting_for_the_checks(
+    db_session, monkeypatch, option, what, seen
+):
+    """等检查的时候有人在 PR 上说话、要求修改：交没交给员工，变绿后都发卡请他点。机器人、外人说的
+    和合并口令不算，照样沿用。"""
+    case, s, hub = await _waits_with_an_earlier_yes(db_session, monkeypatch, option)
+    await _held_there(case)
+    if what == "unreadable":
+        hub.comments = {}
+    elif what != "nobody":
+        kind, who, body = SPOKEN[what]
+        user = {"login": who.get("login", "bob-gh"), "type": who.get("type", "User")}
+        said = {"id": 31, "body": body, "user": user, "html_url": MERGE_URL}
+        said["author_association"] = who.get("association", "MEMBER")
+        at, pr = utcnow().isoformat(), {"number": 7, "html_url": MERGE_URL}
+        repo = {"repository": {"full_name": "o/r"}}
+        if kind == "comment":
+            said |= {"created_at": at}
+            more = {"action": "created", "comment": said}
+            more["issue"] = {**pr, "pull_request": {"html_url": MERGE_URL}}
+            event = "issue_comment"
+            hub.comments[7] = [] if seen == "event" else [said]
+        else:
+            said |= {"submitted_at": at, "state": kind, "commit_id": NEXT}
+            more = {"action": "submitted", "review": said, "pull_request": pr}
+            event = "pull_request_review"
+            hub.reviews = [] if seen == "event" else [{**said, "state": kind.upper()}]
+        if seen != "read":
+            await _event(case.db, event, {**more, **repo})
+    if seen == "handed":
+        await tick(s, hub, 2 * MINUTE)
+        (turn,) = await _turns(case.db, case.row)
+        assert "先别合" in turn.payload["work_note"]
+        await _opens(s, turn, speaker=case.bob)
+        turn.status = "running"
+        await case.db.commit()
+        await _ends(s, turn, "好的，先不合。")
+        turn.status = "succeeded"
+        await case.db.commit()
+        await _finish_runs(case.db, case.row)
+    last = await _turns_green(case, s, hub)
+    if what in ("outsider", "robot", "command", "nobody"):
+        assert case.github.pr.get("merged"), last.ask
+        return
+    assert last.status == "todo" and last.ask["merge"]
     assert not case.github.pr.get("merged")
 
 

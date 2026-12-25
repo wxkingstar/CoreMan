@@ -73,6 +73,7 @@ class Review:
     commit: str
     at: datetime | None
     robot: bool = False
+    association: Any = None
 
 
 async def _head(session: AsyncSession, repo: str, number: int) -> str:
@@ -85,15 +86,15 @@ async def _head(session: AsyncSession, repo: str, number: int) -> str:
             return ""
 
 
-async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review]:
-    """PR 上的评审，按先后。读不到返回空。"""
+async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review] | None:
+    """PR 上的评审，按先后。读不到返回 None。"""
     cfg = github_hooks.config()
     if cfg.token:
         async with merge_ready.connect() as client:
             path = f"/repos/{repo}/pulls/{number}/reviews?per_page={PAGE}"
             rows = await github_hooks._peek(client, cfg.token, path)
         if not isinstance(rows, list) or len(rows) >= PAGE:
-            return []
+            return None
         return [
             Review(
                 login := github_hooks._login(row.get("user")),
@@ -101,6 +102,7 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review
                 str(row.get("commit_id") or ""),
                 parse_time(row.get("submitted_at")),
                 pr_talk.robot(login, (row.get("user") or {}).get("type")),
+                row.get("author_association"),
             )
             for row in rows
         ]
@@ -120,6 +122,7 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review
             str(p.get("commit_id") or ""),
             parse_time(p.get("at")) or event.received_at,
             pr_talk.robot(login, p.get("user_type")),
+            p.get("association"),
         )
         for event in events
     ]
@@ -146,7 +149,7 @@ async def taken_back(session: AsyncSession, card: dict[str, Any], user_id: uuid.
     user = await session.get(User, user_id)
     if parsed is None or user is None or not user.github_login:
         return ""
-    latest = _latest(await _reviews(session, *parsed))
+    latest = _latest(await _reviews(session, *parsed) or [])
     mine = latest.get(user.github_login.lower())
     if mine is not None and mine.state != "approved":
         return f"{name_of(user)}在 GitHub 上收回了批准"
@@ -201,17 +204,23 @@ async def _spoke_since(
     repo: str,
     number: int,
     reviews: list[Review],
-    login: str,
+    login: str | None,
     at: datetime,
 ) -> bool:
-    """批准（`at`）之后他又在 PR 上说过话：写了评审意见，或留了言。读不到的当说过；只评论了
-    合并口令的是又同意了一次，不算。"""
-    who = login.lower()
-    if any(
-        r.login.lower() == who and r.state == "commented" and (r.at is None or r.at > at)
-        for r in reviews
-    ):
-        return True
+    """`at` 之后他又在 PR 上说过话：写了评审意见，或留了言。读不到的当说过；只评论了合并口令的是
+    又同意了一次，不算。`login` 不填：看所有人的，机器人账号、不是成员的不算。"""
+
+    async def counts(name: str, kind: Any, association: Any) -> bool:
+        if login is not None:
+            return name.lower() == login.lower()
+        if pr_talk.robot(name, kind):
+            return False
+        return await pr_talk.member(session, name, association)
+
+    for r in reviews:
+        if r.state == "commented" and (r.at is None or r.at > at):
+            if await counts(r.login, "Bot" if r.robot else None, r.association):
+                return True
     events = await session.scalars(
         select(GithubWebhookEvent).where(
             GithubWebhookEvent.event == "issue_comment",
@@ -220,12 +229,11 @@ async def _spoke_since(
             GithubWebhookEvent.received_at >= at,
         )
     )
-    said = [event.payload or {} for event in events]
-    if any(
-        str(p.get("user") or "").lower() == who and not github_hooks.merge_command(p.get("body"))
-        for p in said
-    ):
-        return True
+    for p in [event.payload or {} for event in events]:
+        if not github_hooks.merge_command(p.get("body")) and await counts(
+            str(p.get("user") or ""), p.get("user_type"), p.get("association")
+        ):
+            return True
     cfg = github_hooks.config()
     if cfg.token:
         # 事件可能没送到，再读一次。
@@ -235,12 +243,23 @@ async def _spoke_since(
             rows = await github_hooks._peek(client, cfg.token, path)
         if not isinstance(rows, list) or len(rows) >= PAGE:
             return True
-        return any(
-            github_hooks._login(row.get("user")).lower() == who
-            and not github_hooks.merge_command(row.get("body"))
-            for row in rows
-        )
+        for row in rows:
+            user = row.get("user") or {}
+            if not github_hooks.merge_command(row.get("body")) and await counts(
+                github_hooks._login(user), user.get("type"), row.get("author_association")
+            ):
+                return True
     return False
+
+
+async def said_on_pr(session: AsyncSession, key: str, at: datetime) -> bool:
+    """`at` 之后有没有人在这个 PR（`owner/repo#7`）上说过话，或现在还有人在要求修改：平台不判断
+    说的是不是「先别合」。员工用真人的账号留的言分不清是谁说的，也算；读不到的当说过。"""
+    repo, _, number = key.rpartition("#")
+    reviews = await _reviews(session, repo, int(number))
+    if reviews is None or _objects(_latest(reviews)):
+        return True
+    return await _spoke_since(session, repo, int(number), reviews, None, at)
 
 
 async def _behind(session: AsyncSession, top: WorkTask, at: datetime) -> bool:
@@ -305,6 +324,8 @@ async def _approver(
     ):
         return None
     reviews = await _reviews(session, *parsed)
+    if reviews is None:
+        return None
     latest = _latest(reviews)
     if _objects(latest):
         return None
