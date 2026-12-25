@@ -122,6 +122,12 @@ async def session_link(
     return url
 
 
+def develops(intake: Intake) -> bool:
+    """这一轮按不按开发模式跑。业务系统派来、跑在自己独立会话里的 API 任务不是开发：不建会话
+    worktree，在主检出里只读地跑。按会话键认，同一任务后续几轮（确认写入、额度恢复）保持一致。"""
+    return intake.bot.dev_mode and parse_client_session_key(intake.session_key) is None
+
+
 async def previous_speaker(session: AsyncSession, info: sessions.SessionInfo) -> Speaker | None:
     """同一会话里换了人时，上一轮的发言者：本轮块的换人提醒要点名前后两个人。"""
     if info.previous_speaker_user_id is None:
@@ -1209,7 +1215,7 @@ class OpenStage(ChatStageBase):
             access.prompt,
             extra,
             memory_dir=await memory.prompt_dir(session, relay, backend, bot.working_dir),
-            dev_preview=await dev_preview.rule(session, relay, backend) if bot.dev_mode else "",
+            dev_preview=await dev_preview.rule(session, relay, backend) if develops(intake) else "",
             background_tasks=await self._background_prompt(session, intake, relay, backend),
             file_storage=await workspace_files.offered(session, bot, relay, backend),
         )
@@ -1270,7 +1276,7 @@ class OpenStage(ChatStageBase):
             effort=effective_effort,
             env_vars=env,
             turn_context=turn_context,
-            worktree=bot.dev_mode,
+            worktree=develops(intake),
             resume_fallback=resume_fallback,
             fork_session_id=fork_session_id,
             sandbox=transcript is not None,
@@ -1632,7 +1638,8 @@ class OpenStage(ChatStageBase):
             extra=extra,
             output_format=rich_cards_prompt(intake.bot.platform, intake.bot.rich_cards),
             structured_reply=self._structured_reply(ctx),
-            dev_mode=intake.bot.dev_mode,
+            dev_mode=develops(intake),
+            read_only_checkout=intake.bot.dev_mode and not develops(intake),
             memory_dir=memory_dir,
             dev_preview=dev_preview,
             background_tasks=background_tasks,
