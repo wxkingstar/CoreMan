@@ -65,6 +65,7 @@ from coreman.core.work_tasks import (
     one_by_one,
     progress,
     service,
+    signals,
     turns,
     waits,
 )
@@ -1086,9 +1087,10 @@ async def _restart(
     detail: dict[str, Any] | None = None,
     quiet: bool = False,
     said: list[dict[str, Any]] | None = None,
+    happened_at: datetime | None = None,
 ) -> bool:
     """叫执行员工接着做。`quiet`：复查审批这样多半没进展的一轮，不出声；`said`：说明里带着的别人的
-    话、动静（见 execute.start）。"""
+    话、动静（见 execute.start）。`happened_at`：不给就是平台说好接着做的时刻。"""
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None or not bot.enabled:
         return False
@@ -1121,6 +1123,7 @@ async def _restart(
                 quiet=quiet and not unheard,
                 as_user=as_user,
                 said=said,
+                happened_at=happened_at or signals.promised(waiting),
             )
     except WorkTaskError as exc:
         # 保存点回滚让行过期：先重新读，再改回原样。

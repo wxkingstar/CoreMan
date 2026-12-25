@@ -63,11 +63,13 @@ _KINDS = ("pr_merged", "task_done", "deployed")
 
 @dataclass(frozen=True)
 class Seen:
-    """看到的一句：`note` 给它看，`line` 写进经过；`over` 为假的是还没发生、只来说一声。"""
+    """看到的一句：`note` 给它看，`line` 写进经过；`over` 为假的是还没发生、只来说一声。
+    `at`：什么时候发生的，不知道的（发布、只收到事件的 PR）按看到的时候算。"""
 
     note: str
     line: str
     over: bool = True
+    at: datetime | None = None
 
 
 @dataclass
@@ -399,10 +401,16 @@ def pr_outcome(event: dict[str, Any], pr: dict[str, Any] | None) -> Seen | None:
     if over == "merged":
         sha = str((pr or {}).get("merge_commit_sha") or "")[:7]
         return Seen(
-            f"PR {url} 合并了" + (f"（提交 {sha}）。" if sha else "。"), f"PR {name} 合并了"
+            f"PR {url} 合并了" + (f"（提交 {sha}）。" if sha else "。"),
+            f"PR {name} 合并了",
+            at=parse_time((pr or {}).get("merged_at")),
         )
     if over == "closed":
-        return Seen(f"PR {url} 被关掉了，没有合并。", f"PR {name} 被关掉了，没有合并")
+        return Seen(
+            f"PR {url} 被关掉了，没有合并。",
+            f"PR {name} 被关掉了，没有合并",
+            at=parse_time((pr or {}).get("closed_at")),
+        )
     return None
 
 
@@ -440,7 +448,11 @@ def task_outcome(row: WorkTask) -> Seen | None:
     note = f"{row.code}「{row.title}」{state}。"
     if row.status in ("done", "review"):
         note += f"结果：{row.summary or '—'}" + (f"\n记要：{row.digest}" if row.digest else "")
-    return Seen(clip(note, 800) + "\n（细节用 get_task 看）", clip(f"{row.code} {state}", 120))
+    return Seen(
+        clip(note, 800) + "\n（细节用 get_task 看）",
+        clip(f"{row.code} {state}", 120),
+        at=row.closed_at or row.updated_at,
+    )
 
 
 # ---- 登记 ----------------------------------------------------------------------------------
@@ -815,7 +827,8 @@ async def _hand_back(
     # 它自己的 PR 合并了这类，平台还攒着一句要告诉它的：一起交，不叫两轮。
     note += github_hooks._take(row, "GitHub 上还有这些动静")
     trigger = "resume" if over else patrol.KIND
-    reason = await github_hooks._wake(session, row, note, trigger)
+    since = min(seen.at or now for _, _, seen in told)
+    reason = await github_hooks._wake(session, row, note, trigger, since)
     if reason == "running":
         row.waiting_on, row.delivery = before
         return 0

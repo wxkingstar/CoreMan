@@ -15,7 +15,9 @@ from coreman.core.db.models import (
     UserReached,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskSignal,
 )
+from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import aftercare, service
 from tests.api.conftest import _attach_session, login_as
 from tests.api.my_assistant_helpers import as_bot_token, as_cli
@@ -638,6 +640,26 @@ async def test_stats_show_backlog_and_first_pass_rate(
         "collaboration": (1, True),
     }
     assert stats["agent_first_pass_rate"] is None
+
+
+async def test_signals_report(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
+    await login_as(client, db_session, display_name="alice")
+    task = await _seed(db_session)
+    db_session.add(
+        WorkTaskSignal(
+            work_task_id=task.id,
+            kind="stuck",
+            source="check",
+            occurred_at=utcnow(),
+            note="nobody",
+        )
+    )
+    await db_session.commit()
+    url = "/api/admin/work-tasks/signals"
+    out = (await client.get(url)).json()["data"]
+    assert out["days"] == 1 and out["wakes"] == []
+    assert [(r["reason"], r["count"]) for r in out["nobody"]["by_reason"]] == [("nobody", 1)]
+    assert (await client.get(url, params={"days": 31})).status_code == 422
 
 
 async def test_detail_lists_status_of_every_task_code_on_the_page(

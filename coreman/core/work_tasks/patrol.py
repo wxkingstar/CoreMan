@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any, Protocol
 
 from sqlalchemy import DateTime, cast, func, or_, select
@@ -34,7 +35,17 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import execute, one_by_one, progress, service, view, waits, wakeups
+from coreman.core.work_tasks import (
+    execute,
+    judging,
+    one_by_one,
+    progress,
+    service,
+    signals,
+    view,
+    waits,
+    wakeups,
+)
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
@@ -449,7 +460,7 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
     一律不出声：没有群的事这一轮的回复会落到代表人的私聊里，他没在问；要他定的、做完了的
     照常由卡片送到。
     """
-    code = row.code
+    code, due = row.code, signals.on_clock(row, verdict.note)
     try:
         async with session.begin_nested():
             if verdict.on_time:
@@ -462,6 +473,7 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
                 triggered_by={"patrol": True},
                 note=verdict.note[:NOTE_LIMIT],
                 silent=True,
+                happened_at=due,
             )
             _record(session, row, verdict.note, woke=True, asks=verdict.asks, nudge=verdict.nudge)
     except WorkTaskError as exc:
@@ -490,7 +502,7 @@ async def nudge(session: AsyncSession, row: WorkTask) -> bool:
     )
 
 
-async def _needs_lead(decider: Judge | None, row: WorkTask, verdict: Verdict) -> bool:
+async def _needs_lead(row: WorkTask, verdict: Verdict, decider: Judge | None) -> bool:
     """复盘前先问判断模型：没配、出错、拒答都按要叫处理，宁可多叫一次。"""
     if decider is None or not verdict.review or verdict.stalled:
         return True
@@ -518,6 +530,7 @@ async def tick(session: AsyncSession, now: datetime, decider: Judge | None = Non
     ids = list(await session.scalars(select(WorkTask.id).where(*led).order_by(WorkTask.id)))
     await session.commit()
     woke = 0
+    asked = judging.Round(decider, now)
 
     async def one(row_id: int) -> int:
         nonlocal woke
@@ -530,7 +543,7 @@ async def tick(session: AsyncSession, now: datetime, decider: Judge | None = Non
         bot = await session.get(Bot, row.assignee_bot_id)
         if bot is None or not bot.enabled:
             return 0
-        needed = await _needs_lead(decider, row, verdict)
+        needed = await asked.ask(session, row, verdict, partial(_needs_lead, row, verdict))
         # 判断期间 GitHub 的动静可能先把它叫起来了、人可能点了暂停：锁住重读，再判断一遍。
         row = await one_by_one.lock(session, row_id, *led, WorkTask.assignee_bot_id == bot.id)
         verdict = await judge(session, row, now) if row is not None else None
@@ -545,7 +558,9 @@ async def tick(session: AsyncSession, now: datetime, decider: Judge | None = Non
         woke += 1
         return 1
 
-    return await one_by_one.each(session, ids, "patrol", one)
+    count = await one_by_one.each(session, ids, "patrol", one)
+    await asked.settle(session)
+    return count
 
 
 async def _overdue_told(session: AsyncSession, row: WorkTask) -> bool:

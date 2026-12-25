@@ -46,6 +46,7 @@ from coreman.core.work_tasks import (
     people,
     progress,
     service,
+    signal_report,
     stop,
 )
 from coreman.core.work_tasks import view as task_view
@@ -240,6 +241,17 @@ async def _load(session: AsyncSession, code: str, *, lock: bool = False) -> Work
     if row is None:
         raise not_found("任务不存在")
     return row
+
+
+@router.get("/signals")
+async def work_task_signals(
+    days: int = Query(default=1, ge=1, le=30),
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """平台叫醒得快不快、有没有没人管的事、判断模型的新旧问法差多少（见 signal_report）。"""
+    _active(user)
+    return {"code": 0, "data": await signal_report.report(session, datetime.now(UTC), days)}
 
 
 @router.get("/stats")

@@ -1456,6 +1456,9 @@ def register_tasks(sub: Any) -> None:
     p = leaf(ops, "stats", "运营统计：积压、各来源处理时长、交接次数、一次验收通过率", tasks_stats)
     p.add_argument("--days", type=int, default=30, help="统计最近几天（1-365）")
 
+    p = leaf(ops, "signals", "叫醒快慢、没人管的事、判断模型新旧问法的差别", tasks_signals)
+    p.add_argument("--days", type=int, default=1, help="看最近几天（1-30）")
+
 
 ASSIGNEE_HELP = (
     "AI 员工（标识、名称或 id）或成员（登录名、邮箱或姓名）；两边都匹配时写 bot:标识 或 user:登录名"
@@ -1944,6 +1947,81 @@ async def tasks_stats(c: AdminClient, args: argparse.Namespace) -> int:
             ("完成", "done"),
             ("平均处理小时", "avg_hours"),
         ],
+    )
+    return 0
+
+
+def _lasted(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    if seconds < 60:
+        return f"{seconds:.0f} 秒"
+    minutes = seconds / 60
+    return f"{minutes:.1f} 分钟" if minutes < 60 else f"{minutes / 60:.1f} 小时"
+
+
+def _percent(rate: float | None) -> str:
+    return "-" if rate is None else f"{rate:.1%}"
+
+
+async def tasks_signals(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{TASKS}/signals", days=args.days)
+    if args.json:
+        output.dump(data)
+        return 0
+    print(f"最近 {data['days']} 天，从事情发生到那一轮开始：")
+    output.table(
+        data["wakes"],
+        [
+            ("来源", "source"),
+            ("次数", "count"),
+            ("中位", lambda r: _lasted(r["median"])),
+            ("p90", lambda r: _lasted(r["p90"])),
+            ("最长", lambda r: _lasted(r["longest"])),
+            ("还没开始", "not_started"),
+            ("没开始就撤了", "never_started"),
+        ],
+    )
+    print("\n最慢的：")
+    output.table(
+        data["slowest"],
+        [
+            ("编号", "code"),
+            ("来源", "source"),
+            ("时长", lambda r: _lasted(r["seconds"]) + ("" if r["started"] else "，还没开始")),
+        ],
+    )
+    print("\n没人管的，按原因：")
+    output.table(data["nobody"]["by_reason"], [("原因", "text"), ("次数", "count")])
+    print("\n此刻没人管的：")
+    output.table(
+        data["nobody"]["current"],
+        [("编号", "code"), ("状态", "status"), ("原因", "text"), ("上次有变化", "since")],
+    )
+    judge, idle = data["judge"], data["idle"]
+    print("\n判断模型：")
+    output.table(
+        [{"way": "原来的问法", **judge["live"]}, {"way": "新问法（只记录）", **judge["shadow"]}],
+        [
+            ("", "way"),
+            ("问了", "asked"),
+            ("说叫", "yes"),
+            ("失败", "failed"),
+            ("失败率", lambda r: _percent(r["failure_rate"])),
+        ],
+    )
+    print(
+        f"没问就叫的：没配模型 {judge['live']['unset']} 次，"
+        f"看着卡住了 {judge['live']['stalled']} 次"
+    )
+    print(
+        f"两边都有答案的 {judge['compared']} 次里不一致 "
+        f"{judge['only_live_yes'] + judge['only_shadow_yes']} 次："
+        f"只有原来的说叫 {judge['only_live_yes']}，只有新的说叫 {judge['only_shadow_yes']}"
+    )
+    print(
+        f"\n叫起来之后什么都没做的：{idle['turns']} 轮里 {idle['idle']} 轮"
+        f"（{_percent(idle['rate'])}）"
     )
     return 0
 

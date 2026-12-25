@@ -37,6 +37,7 @@ from coreman.core.work_tasks import (
     progress,
     results,
     ship,
+    signals,
     turns,
     waits,
 )
@@ -580,7 +581,8 @@ async def _hand(session: AsyncSession, root: WorkTask, code: str, now: datetime)
     # 之前留给它、不为单独叫一轮的（见 later），一起交。
     before = child.delivery, child.waiting_on
     note = github_hooks._told(left) + github_hooks._take(child, turns.MISSED_LEAD)
-    reason = await github_hooks._wake(session, child, note, "github")
+    since = signals.told_since(left)
+    reason = await github_hooks._wake(session, child, note, "github", since)
     if reason is not None:
         child.delivery, child.waiting_on = before
     if reason == "running":

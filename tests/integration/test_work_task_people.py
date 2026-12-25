@@ -24,6 +24,7 @@ from coreman.core.db.models import (
     UserReached,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskSignal,
 )
 from coreman.core.feishu_docs import consent
 from coreman.core.personal_credentials import service as credentials
@@ -819,6 +820,10 @@ async def test_a_card_nobody_touched_goes_back_to_the_employee(db_session, monke
     note, what = turn.payload["work_note"], "凭证表单" if how == "form" else "写操作确认卡"
     assert turn.payload["work_trigger"] == "expired"
     assert f"alice没有在时限内处理{what}" in note and "换别的办法" in note
+    if how == "form":
+        # 账上记的是过期的那一刻。
+        woke = await s.db.scalar(select(WorkTaskSignal).where(WorkTaskSignal.note == "expired"))
+        assert (woke.source, woke.occurred_at) == ("deadline", card.expires_at)
     assert await _expiry(s) == 0 and len(await _turns(s.db, s.row)) == 1
     if how == "write_card":
         await s.db.refresh(card)

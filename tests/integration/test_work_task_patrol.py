@@ -178,7 +178,8 @@ class Decider:
         self.calls = 0
 
     async def should_interject(self, state, *, instruction=""):
-        self.calls += 1
+        # 影子运行的新问法也会来问一次，不算在内（见 judging）。
+        self.calls += instruction == patrol.JUDGE_INSTRUCTION
         return SimpleNamespace(probability=self.probability, error=None, refused=False)
 
 

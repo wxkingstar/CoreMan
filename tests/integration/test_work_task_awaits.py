@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import Bot, RepoGate, WorkTask, WorkTaskEvent
+from coreman.core.db.models import Bot, RepoGate, WorkTask, WorkTaskEvent, WorkTaskSignal
 from coreman.core.db.session import make_session_factory
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
@@ -329,9 +329,14 @@ async def test_the_waiter_is_woken_when_the_task_is_over(db_session, monkeypatch
     assert await _tick(s) == 0
     for key, value in {"waiting_on": None, **ending}.items():
         setattr(other, key, value)
+    other.updated_at = utcnow() - timedelta(minutes=8)
     await s.db.commit()
     assert await _tick(s) == 1
     assert "T-900「改结算接口」" in await _note(s) and told in await _note(s)
+    # 账上记的是它有结果的那一刻，不是平台看到的时候。
+    woke = await s.db.scalar(select(WorkTaskSignal).order_by(WorkTaskSignal.id.desc()).limit(1))
+    assert (woke.work_task_id, woke.source) == (s.row.id, "event")
+    assert woke.occurred_at == (other.closed_at or other.updated_at)
 
 
 async def test_only_tasks_it_can_read_may_be_waited_for(db_session, monkeypatch):

@@ -53,6 +53,7 @@ from coreman.core.db.models import (
     RuntimeAccountReading,
     Task,
     TaskStream,
+    WorkTaskSignal,
 )
 from coreman.core.feishu_docs import consent as doc_consents
 from coreman.core.i18n.messages import msg
@@ -80,6 +81,8 @@ INBOUND_RETENTION_DAYS = 90
 OUTBOX_FAILED_RETENTION_DAYS = 30
 # 群聊旁听的判断记录带群消息摘录，只为复核留一个月。
 OBSERVE_DECISION_RETENTION_DAYS = 30
+# 任务平台的叫醒、判断、没人管记录：只供看报告。
+WORK_TASK_SIGNAL_RETENTION_DAYS = 30
 AUTO_SWITCH_EVENT_RETENTION_DAYS = 90
 # 运行时账号额度的历史读数：估容量只看最近 7 天，多留几周给回头核对用。
 ACCOUNT_READING_RETENTION_DAYS = 35
@@ -709,6 +712,21 @@ async def cleanup_observe_decisions(
     return await _affected(session, stmt)
 
 
+async def cleanup_work_task_signals(
+    session: AsyncSession, now: datetime, *, limit: int = RETENTION_BATCH
+) -> int:
+    cutoff = now - timedelta(days=WORK_TASK_SIGNAL_RETENTION_DAYS)
+    doomed = (
+        select(WorkTaskSignal.id)
+        .where(WorkTaskSignal.handled_at < cutoff)
+        .order_by(WorkTaskSignal.id)
+        .limit(limit)
+        .correlate(None)
+    )
+    stmt = delete(WorkTaskSignal).where(WorkTaskSignal.id.in_(doomed)).returning(WorkTaskSignal.id)
+    return await _affected(session, stmt)
+
+
 async def cleanup_auto_switch_events(
     session: AsyncSession, now: datetime, *, limit: int = RETENTION_BATCH
 ) -> int:
@@ -762,6 +780,7 @@ async def run_retention(
         "old_outbox": cleanup_outbox,
         "old_feishu_sent": cleanup_feishu_sent,
         "old_observe_decisions": cleanup_observe_decisions,
+        "old_work_task_signals": cleanup_work_task_signals,
         "old_auto_switch_events": cleanup_auto_switch_events,
         "old_account_readings": cleanup_account_readings,
         "old_credential_requests": credential_requests.cleanup,

@@ -63,6 +63,8 @@ class Lapsed:
     state_id: uuid.UUID | None = None
     # 卡没发到他那里（平台拒收）：不是他没处理。
     unsent: bool = False
+    # 什么时候过期（作废）的，只用来记账。
+    at: datetime | None = None
 
 
 async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
@@ -116,6 +118,7 @@ async def _found(session: AsyncSession, now: datetime) -> list[Lapsed]:
             InteractionState.scope_key,
             InteractionState.status,
             InteractionState.state["user_id"].astext,
+            InteractionState.updated_at,
         ).where(
             InteractionState.kind.in_((*SYSTEM_KINDS, GROUP_WRITE_KIND)),
             InteractionState.updated_at > since,
@@ -128,13 +131,13 @@ async def _found(session: AsyncSession, now: datetime) -> list[Lapsed]:
             ),
         )
     )
-    for state_id, kind, scope, status, user_id in states:
+    for state_id, kind, scope, status, user_id, at in states:
         turn = str(scope).split(":")[0]
         if turn.isdigit():
             what = "以他的身份写飞书的确认卡" if kind == GROUP_WRITE_KIND else "写操作确认卡"
             unsent = status == "cancelled"
             found.append(
-                Lapsed(f"{kind}:{state_id}", int(turn), what, user_id or "", state_id, unsent)
+                Lapsed(f"{kind}:{state_id}", int(turn), what, user_id or "", state_id, unsent, at)
             )
     forms: tuple[tuple[Any, str, tuple[Any, ...]], ...] = (
         (CredentialRequest, "凭证表单", ()),
@@ -144,7 +147,7 @@ async def _found(session: AsyncSession, now: datetime) -> list[Lapsed]:
     )
     for model, what, still in forms:
         rows = await session.execute(
-            select(model.id, model.origin_task_id, model.user_id).where(
+            select(model.id, model.origin_task_id, model.user_id, model.expires_at).where(
                 model.status == "expired",
                 model.origin_task_id.is_not(None),
                 model.expires_at > since,
@@ -152,8 +155,8 @@ async def _found(session: AsyncSession, now: datetime) -> list[Lapsed]:
             )
         )
         found += [
-            Lapsed(f"{model.__tablename__}:{row_id}", turn_id, what, str(user_id))
-            for row_id, turn_id, user_id in rows
+            Lapsed(f"{model.__tablename__}:{row_id}", turn_id, what, str(user_id), at=at)
+            for row_id, turn_id, user_id, at in rows
         ]
     return found
 
@@ -233,7 +236,12 @@ async def _tell(
         later.keep(row, f"{TRIGGER}:{items[0].key}", note)
         return 0
     if before + 1 < ROUNDS_MAX and await wakeups._restart(
-        session, row, trigger=TRIGGER, note=note, detail={"keys": [item.key for item in items]}
+        session,
+        row,
+        trigger=TRIGGER,
+        note=note,
+        detail={"keys": [item.key for item in items]},
+        happened_at=min((item.at for item in items if item.at is not None), default=None),
     ):
         return 1
     # 叫了几次还是没人处理，或者叫不起来：停下来请人处理，说明留着，下一轮一起交。

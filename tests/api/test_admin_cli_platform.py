@@ -28,6 +28,7 @@ from coreman.core.db.models import (
     UserIdentity,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskSignal,
 )
 from coreman.core.knowledge.git_auth import SOURCE_TOKEN_AAD
 from tests.api.conftest import MASTER_KEY
@@ -664,6 +665,21 @@ async def test_tasks_person_to_person_flow(cli, db_session, tmp_path):
     assert "推荐 A 供应商" in out and "卡罗尔" in out
     code, out, err = await cli("tasks", "stats", "--days", "7", "--as", "alice")
     assert code == 0 and "按来源" in out and "web" in out, err
+    db_session.add(
+        WorkTaskSignal(
+            work_task_id=row.id,
+            kind="stuck",
+            source="check",
+            occurred_at=datetime.now(UTC),
+            note="no_card",
+        )
+    )
+    await db_session.commit()
+    code, out, err = await cli("tasks", "signals", "--as", "alice")
+    assert code == 0 and "最近 1 天" in out and "他手里却没有卡" in out, err
+    assert "判断模型" in out and "叫起来之后什么都没做的" in out
+    code, out, err = await cli("tasks", "signals", "--days", "7", "--json", "--as", "alice")
+    assert code == 0 and json.loads(out)["nobody"]["by_reason"][0]["count"] == 1, err
 
 
 async def test_tasks_hand_to_an_agent_and_resolve_assignee(cli, db_session):
