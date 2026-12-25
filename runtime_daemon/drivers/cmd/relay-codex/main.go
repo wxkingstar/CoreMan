@@ -25,7 +25,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"clawrelay-api/pkg/attachments"
@@ -260,6 +262,7 @@ func main() {
 	model := flag.String("model", "", "default model name (e.g. gpt-6.2-sol, gpt-5.4, gpt-5.3-codex)")
 	sessionsDir := flag.String("sessions-dir", "sessions", "directory for session log files + attachments + thread bindings")
 	logFilePath := flag.String("log-file", "relay-codex.log", "log file path (use - for stdout only)")
+	keepIdle := flag.Duration("keep-idle", 30*time.Minute, "how long a session's codex app-server is kept after its turn (0 closes it at once)")
 	showVersion := flag.Bool("version", false, "show version and exit")
 	flag.Parse()
 
@@ -298,6 +301,14 @@ func main() {
 	sessionStore.StartCleanup(72*time.Hour, 1*time.Hour)
 	threads = newThreadMap(sessionStore.AbsDir())
 	meter = newUsageMeter(sessionStore.AbsDir())
+	startKeeping(*keepIdle)
+	// The daemon has moved on to a newer driver; this one only finishes its turns.
+	retired := make(chan os.Signal, 1)
+	signal.Notify(retired, syscall.SIGUSR1)
+	go func() {
+		<-retired
+		stopKeeping()
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", chatCompletionsHandler)

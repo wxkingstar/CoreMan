@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"os/exec"
 	"strings"
@@ -17,11 +15,10 @@ import (
 	"clawrelay-api/pkg/proc"
 )
 
-// A turn runs on its own `codex app-server` child, because `codex exec` cannot
-// take another message while it works. The child lives for that one turn: it
-// starts with the turn's credentials in its environment, and is closed once
-// the turn ends. Its notifications are rewritten as `codex exec --json` events
-// (see execItem), so everything downstream reads one protocol.
+// A turn runs through `codex app-server`, because `codex exec` cannot take
+// another message while it works. Its notifications are rewritten as `codex
+// exec --json` events (see execItem), so everything downstream reads one
+// protocol.
 //
 // Verified on codex-cli 0.180.0:
 //   - turn/steer adds a message to the running turn; the model reads it after
@@ -32,19 +29,20 @@ import (
 //   - turn/interrupt can leave the running command alive, and so does killing
 //     app-server right away; closing its stdin and waiting ends both.
 
-// appTurn is set on inputs that run through app-server. The exec form of the
-// turn stays in codexInput.Args; its `-c` overrides are shared.
+// appTurn is set on inputs that run through app-server.
 type appTurn struct {
 	SessionID string
 	ThreadID  string // resumed thread; "" starts a new one
 	Model     string
 	Sandbox   string
 	Effort    string
-	AddDirs   []string
+	Config    map[string]any // threadConfig
+	TempDir   string
+	Scope     string // who and what a kept process may serve, see turnScope; "" for nobody
 }
 
-func newAppTurn(req *openai.ChatCompletionRequest, model, threadID string) *appTurn {
-	turn := &appTurn{SessionID: req.SessionID, ThreadID: threadID, Effort: req.Effort, AddDirs: req.AddDirs}
+func newAppTurn(req *openai.ChatCompletionRequest, model, threadID string, mounts []platformMCP, skills []codexMCP, literals map[string]string) *appTurn {
+	turn := &appTurn{SessionID: req.SessionID, ThreadID: threadID, Effort: req.Effort, TempDir: req.EnvVars["TMPDIR"]}
 	if model != "" {
 		turn.Model = stripPrefix(model)
 	}
@@ -58,82 +56,53 @@ func newAppTurn(req *openai.ChatCompletionRequest, model, threadID string) *appT
 	default:
 		turn.Sandbox = req.PermissionMode
 	}
+	turn.Config = threadConfig(req, mounts, skills, literals)
+	turn.Scope = turnScope(req, turn)
 	return turn
 }
 
-// appServerArgs keeps the exec turn's `-c` overrides. The system prompt goes
-// with the thread instead: other local users can read a command line.
-func appServerArgs(input codexInput) []string {
-	args := []string{"app-server"}
-	for i := 0; i+1 < len(input.Args); i++ {
-		if input.Args[i] != "-c" {
-			continue
-		}
-		i++
-		if !strings.HasPrefix(input.Args[i], "developer_instructions=") {
-			args = append(args, "-c", input.Args[i])
-		}
-	}
-	var dirs []string
-	for _, dir := range input.App.AddDirs {
-		if dir != "" {
-			dirs = append(dirs, dir)
-		}
-	}
-	if len(dirs) > 0 {
-		args = append(args, "-c", "sandbox_workspace_write.writable_roots="+tomlArray(dirs))
-	}
-	return args
-}
-
 const (
-	// appCloseGrace is how long app-server may take to exit after its stdin
-	// closed; it stops the turn's commands on the way out.
-	appCloseGrace = 5 * time.Second
-	steerTimeout  = 10 * time.Second
+	steerTimeout = 10 * time.Second
 	// steeredEvent reports, in the exec event stream, that the model has read
 	// a steered message; item.id is the caller's steer id.
 	steeredEvent = "coreman.steered"
 )
 
 var (
-	errNoTurn    = errors.New("no running turn for this session")
-	errAppClosed = errors.New("codex app-server exited")
+	errNoTurn = errors.New("no running turn for this session")
+	// errNotSwitched: a kept process may still hold the previous turn's
+	// credentials for the thread.
+	errNotSwitched = errors.New("codex app-server kept the thread's previous configuration")
 )
 
-type appMessage struct {
-	ID     json.RawMessage `json:"id,omitempty"`
-	Method string          `json:"method,omitempty"`
-	Params json.RawMessage `json:"params,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  json.RawMessage `json:"error,omitempty"`
-}
-
+// appRun is one turn on an appProc.
 type appRun struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
-	lines chan string
-
-	writeMu sync.Mutex
+	emitMu sync.Mutex
+	closed bool // lines is closed
+	lines  chan string
 
 	mu       sync.Mutex
-	nextID   int
-	pending  map[string]chan appMessage
+	proc     *appProc // nil once the turn has let go of it
+	killed   bool
 	thread   string
 	turn     string // id of the running turn; "" before it starts and after it ends
 	aborting bool
+	finished bool            // the turn completed normally
 	steered  map[string]bool // steer id → read by the model
 	usage    *codexUsage
+	commands map[string]bool // commands still running
+	agents   bool            // the turn dealt with subagents
 
 	turnDone chan struct{} // closed when the main turn has completed
-	exited   chan struct{} // closed when stdout ended
-	reaped   chan struct{} // closed when the child was waited for
+	done     chan struct{} // closed when the turn is over and its process closed or kept
+	err      error         // written once, before close(done)
+	stderr   string        // likewise
 }
 
 var (
 	appRunsMu sync.Mutex
-	// appRuns finds the run of a child process; appTurns the one whose turn is
-	// running in a session.
+	// appRuns finds the run behind a launchCodex handle; appTurns the one whose
+	// turn is running in a session.
 	appRuns  = map[*exec.Cmd]*appRun{}
 	appTurns = map[string]*appRun{}
 )
@@ -145,119 +114,126 @@ func appRunOf(cmd *exec.Cmd) *appRun {
 }
 
 // launchAppTurn has launchCodex's contract: exec-style JSONL lines, closed once
-// the child was reaped.
+// the child was reaped or put aside for the session's next turn. The returned
+// Cmd is only a handle for this turn; no process is behind it.
 func launchAppTurn(input codexInput, workingDir string, envExtra map[string]string) (*exec.Cmd, <-chan string, func() error, func() string, error) {
-	cmd := exec.Command("codex", appServerArgs(input)...)
-	proc.SetNewProcessGroup(cmd)
-	cmd.Env = cleanEnv(envExtra)
-	for key, value := range input.Env {
-		cmd.Env = append(cmd.Env, key+"="+value)
-	}
-	if workingDir != "" {
-		cmd.Dir = workingDir
-	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to create stdin pipe: %v", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to create stdout pipe: %v", err)
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to create stderr pipe: %v", err)
-	}
 	run := &appRun{
-		cmd: cmd, stdin: stdin, lines: make(chan string, 128),
-		pending: map[string]chan appMessage{}, steered: map[string]bool{},
-		turnDone: make(chan struct{}), exited: make(chan struct{}), reaped: make(chan struct{}),
+		lines: make(chan string, 128), steered: map[string]bool{}, commands: map[string]bool{},
+		turnDone: make(chan struct{}), done: make(chan struct{}),
 	}
-	// SIGINT would end app-server at once and leave its command running.
-	if err := proc.StartWith(cmd, run.interrupt); err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to start codex: %v", err)
+	p := takeWarm(input.App, workingDir)
+	kept := p != nil
+	if kept {
+		p.serve(run, envExtra)
+	} else {
+		var err error
+		if p, err = startAppProc(run, workingDir, input.App.TempDir, envExtra); err != nil {
+			return nil, nil, nil, nil, err
+		}
 	}
-	stderr, stderrDone := tailStderr(stderrPipe, envExtra)
+	run.mu.Lock()
+	run.proc = p
+	run.mu.Unlock()
+	handle := &exec.Cmd{}
 	appRunsMu.Lock()
-	appRuns[cmd] = run
+	appRuns[handle] = run
 	appRunsMu.Unlock()
 
-	go run.read(stdout)
-	var waitErrVal error // written once, before close(run.reaped)
 	go func() {
-		defer close(run.lines) // last: lines closes only after the child was reaped
-		err := run.drive(input, workingDir)
-		if err != nil && !errors.Is(err, errAppClosed) {
-			// Zero-output failures are classified by stderr, as with exec.
-			stderr.add(openai.RedactCollaborationToken(err.Error(), envExtra))
+		defer run.closeLines() // last
+		err := run.drive(p, kept, input, workingDir)
+		if err != nil && kept {
+			// The turn has not started, so a new process can still take it.
+			log.Printf("kept codex app-server could not take the turn, starting a new one session_id=%s: %v", input.App.SessionID, err)
+			p.close()
+			if p, err = run.restart(input, workingDir, envExtra); p != nil {
+				err = run.drive(p, false, input, workingDir)
+			}
 		}
-		run.closeStdin()
-		select {
-		case <-run.exited:
-		case <-time.After(appCloseGrace):
-			log.Printf("codex app-server still running %s after its turn, killing it", appCloseGrace)
-			proc.KillGroup(cmd)
-			<-run.exited
-		}
-		stderrDone.Wait()
-		werr := proc.Wait(cmd)
-		if werr != nil {
-			log.Printf("codex command error: %v", werr)
-		}
-		if err == nil || errors.Is(err, errAppClosed) {
-			err = werr
+		if p != nil {
+			if err != nil && !errors.Is(err, errAppClosed) {
+				// Zero-output failures are classified by stderr, as with exec.
+				p.stderr.add(openai.RedactCollaborationToken(err.Error(), envExtra))
+			}
+			if err != nil || !keepWarm(p, run, input.App) {
+				p.close()
+				if err == nil || errors.Is(err, errAppClosed) {
+					err = p.waitErr
+				}
+				run.stderr = p.stderr.String()
+			}
 		}
 		appRunsMu.Lock()
-		delete(appRuns, cmd)
+		delete(appRuns, handle)
 		appRunsMu.Unlock()
-		waitErrVal = err
-		close(run.reaped)
+		run.err = err
+		close(run.done)
 	}()
 
 	waitErr := func() error {
-		<-run.reaped
-		return waitErrVal
+		<-run.done
+		return run.err
 	}
 	stderrTail := func() string {
-		<-run.reaped
-		return stderr.String()
+		<-run.done
+		return run.stderr
 	}
-	return cmd, run.lines, waitErr, stderrTail, nil
+	return handle, run.lines, waitErr, stderrTail, nil
 }
 
-// drive runs the turn and returns once it has ended. An error means it never
-// started.
-func (r *appRun) drive(input codexInput, workingDir string) error {
+// restart moves a turn that has not started to a new process; nil when that
+// failed or the turn was killed meanwhile.
+func (r *appRun) restart(input codexInput, workingDir string, envExtra map[string]string) (*appProc, error) {
+	p, err := startAppProc(r, workingDir, input.App.TempDir, envExtra)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	killed := r.killed
+	r.proc = p
+	r.mu.Unlock()
+	if killed {
+		p.close()
+		return nil, errAppClosed
+	}
+	return p, nil
+}
+
+// drive runs the turn on p and returns once it has ended. An error means it
+// never started.
+func (r *appRun) drive(p *appProc, kept bool, input codexInput, workingDir string) error {
 	ctx := context.Background()
-	if _, err := r.call(ctx, "initialize", map[string]any{
-		"clientInfo":   map[string]string{"name": "coreman-relay-codex", "version": version},
-		"capabilities": map[string]bool{"experimentalApi": true},
-	}); err != nil {
-		return err
+	if !kept {
+		if err := p.initialize(); err != nil {
+			return err
+		}
 	}
-	if err := r.write(appMessage{Method: "initialized"}); err != nil {
-		return err
-	}
-	thread := map[string]any{
+	params := map[string]any{
 		"approvalPolicy":        "never",
 		"sandbox":               input.App.Sandbox,
 		"developerInstructions": input.SystemPrompt,
+		"config":                input.App.Config,
 	}
 	if workingDir != "" {
-		thread["cwd"] = workingDir
+		params["cwd"] = workingDir
 	}
 	if input.App.Model != "" {
-		thread["model"] = input.App.Model
+		params["model"] = input.App.Model
 	}
 	method := "thread/start"
 	if input.App.ThreadID != "" {
 		method = "thread/resume"
-		thread["threadId"] = input.App.ThreadID
-		thread["excludeTurns"] = true
+		params["threadId"] = input.App.ThreadID
+		params["excludeTurns"] = true
 	}
-	raw, err := r.call(ctx, method, thread)
+	raw, err := p.call(ctx, method, params)
 	if err != nil {
 		return err
+	}
+	// Resuming a thread that is still loaded answers just the same but keeps
+	// its old credentials. app-server announces the unloading before it answers.
+	if kept && !p.wasUnloaded() {
+		return errNotSwitched
 	}
 	var started struct {
 		Thread struct {
@@ -280,7 +256,7 @@ func (r *appRun) drive(input codexInput, workingDir string) error {
 	if input.App.Effort != "" {
 		turn["effort"] = input.App.Effort
 	}
-	raw, err = r.call(ctx, "turn/start", turn)
+	raw, err = p.call(ctx, "turn/start", turn)
 	if err != nil {
 		if !errors.Is(err, errAppClosed) {
 			r.emit(map[string]any{"type": "turn.failed", "message": err.Error()})
@@ -296,10 +272,16 @@ func (r *appRun) drive(input codexInput, workingDir string) error {
 	r.begin(input.App.SessionID, begun.Turn.ID)
 	select {
 	case <-r.turnDone:
-	case <-r.exited:
+	case <-p.exited:
 	}
 	r.end(input.App.SessionID)
 	return nil
+}
+
+func (p *appProc) wasUnloaded() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.unloaded
 }
 
 // begin opens the turn to steering, and stops it when the client left while it
@@ -331,28 +313,59 @@ func (r *appRun) end(sessionID string) {
 }
 
 // interrupt stops the turn. The interrupted turn still completes, with the
-// usage it spent, and the child then closes as after any turn.
+// usage it spent, and the child then closes.
 func (r *appRun) interrupt() {
 	r.mu.Lock()
 	r.aborting = true
-	thread, turn := r.thread, r.turn
+	p, thread, turn := r.proc, r.thread, r.turn
 	r.mu.Unlock()
-	if turn == "" {
+	if p == nil || turn == "" {
 		return // begin interrupts it, or it has already ended
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), steerTimeout)
 		defer cancel()
-		if _, err := r.call(ctx, "turn/interrupt", map[string]string{"threadId": thread, "turnId": turn}); err != nil {
+		if _, err := p.call(ctx, "turn/interrupt", map[string]string{"threadId": thread, "turnId": turn}); err != nil {
 			log.Printf("codex turn/interrupt failed: %v", err)
 		}
 	}()
 }
 
-func (r *appRun) closeStdin() {
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-	_ = r.stdin.Close()
+// kill ends the turn's process now. A turn that has let go of its process is
+// left alone: another turn may be on it.
+func (r *appRun) kill() {
+	r.mu.Lock()
+	r.killed = true
+	p := r.proc
+	r.mu.Unlock()
+	if p == nil {
+		return
+	}
+	go p.close()
+	// The caller drains the lines only after this returns.
+	select {
+	case <-r.done:
+	case <-time.After(appCloseGrace):
+	}
+}
+
+// release lets go of the process when the turn left nothing behind that could
+// carry its credentials into the next one: it completed by itself, nobody is
+// stopping it, every message was read, no command is still running and no
+// subagent took part.
+func (r *appRun) release() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.finished || r.aborting || r.killed || r.agents || len(r.commands) > 0 {
+		return false
+	}
+	for _, read := range r.steered {
+		if !read {
+			return false // it comes again as a turn of its own
+		}
+	}
+	r.proc = nil
+	return true
 }
 
 // interruptCodex asks a turn to stop so its usage can still be collected.
@@ -364,16 +377,11 @@ func interruptCodex(cmd *exec.Cmd) {
 	proc.InterruptGroup(cmd)
 }
 
-// killCodex ends a child now. app-server first gets its stdin closed: killed
-// outright it leaves the command it was running behind.
+// killCodex ends a turn's child now.
 func killCodex(cmd *exec.Cmd) {
 	if run := appRunOf(cmd); run != nil {
-		run.closeStdin()
-		select {
-		case <-run.reaped:
-			return
-		case <-time.After(appCloseGrace):
-		}
+		run.kill()
+		return
 	}
 	proc.KillGroup(cmd)
 }
@@ -388,7 +396,7 @@ func steer(sessionID, steerID, text string) error {
 		return errNoTurn
 	}
 	run.mu.Lock()
-	thread, turn := run.thread, run.turn
+	p, thread, turn := run.proc, run.thread, run.turn
 	_, known := run.steered[steerID]
 	if turn != "" && !known {
 		run.steered[steerID] = false
@@ -402,7 +410,7 @@ func steer(sessionID, steerID, text string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), steerTimeout)
 	defer cancel()
-	_, err := run.call(ctx, "turn/steer", map[string]any{
+	_, err := p.call(ctx, "turn/steer", map[string]any{
 		"threadId": thread, "expectedTurnId": turn, "clientUserMessageId": steerID,
 		"input": []map[string]string{{"type": "text", "text": text}},
 	})
@@ -416,155 +424,28 @@ func steer(sessionID, steerID, text string) error {
 	return err
 }
 
-func (r *appRun) write(msg appMessage) error {
-	line, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	r.writeMu.Lock()
-	defer r.writeMu.Unlock()
-	if _, err := r.stdin.Write(append(line, '\n')); err != nil {
-		return errAppClosed
-	}
-	return nil
-}
-
-func (r *appRun) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	raw, err := json.Marshal(params)
-	if err != nil {
-		return nil, err
-	}
-	reply := make(chan appMessage, 1)
-	r.mu.Lock()
-	r.nextID++
-	id := fmt.Sprint(r.nextID)
-	r.pending[id] = reply
-	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		delete(r.pending, id)
-		r.mu.Unlock()
-	}()
-	if err := r.write(appMessage{ID: json.RawMessage(id), Method: method, Params: raw}); err != nil {
-		return nil, err
-	}
-	select {
-	case msg := <-reply:
-		if len(msg.Error) > 0 {
-			var failure struct {
-				Message string `json:"message"`
-			}
-			if json.Unmarshal(msg.Error, &failure) != nil || failure.Message == "" {
-				failure.Message = string(msg.Error)
-			}
-			return nil, fmt.Errorf("%s: %s", method, failure.Message)
-		}
-		return msg.Result, nil
-	case <-r.exited:
-		return nil, errAppClosed
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-// read dispatches everything app-server says until its stdout ends.
-func (r *appRun) read(stdout io.Reader) {
-	defer close(r.exited)
-	s := bufio.NewScanner(stdout)
-	// Generated images travel inline as base64.
-	s.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
-	for s.Scan() {
-		var msg appMessage
-		if json.Unmarshal(s.Bytes(), &msg) != nil {
-			continue
-		}
-		switch {
-		case msg.Method == "":
-			r.mu.Lock()
-			reply := r.pending[string(msg.ID)]
-			delete(r.pending, string(msg.ID))
-			r.mu.Unlock()
-			if reply != nil {
-				reply <- msg
-			}
-		case len(msg.ID) > 0:
-			r.refuse(msg)
-		default:
-			r.notify(msg)
-		}
-	}
-	if err := s.Err(); err != nil {
-		log.Printf("WARNING: codex app-server stdout scan aborted: %v (remaining output lost)", err)
-		io.Copy(io.Discard, stdout) //nolint:errcheck // keep the child from blocking on a full pipe
-	}
-}
-
-// refuse answers a request app-server makes of its client. Nobody is there to
-// approve or fill in anything, and an unanswered request would hold the turn.
-func (r *appRun) refuse(msg appMessage) {
-	reply := appMessage{ID: msg.ID}
-	if msg.Method == "mcpServer/elicitation/request" {
-		reply.Result = json.RawMessage(`{"action":"cancel"}`)
-	} else {
-		reply.Error = json.RawMessage(`{"code":-32601,"message":"not supported by this client"}`)
-	}
-	if err := r.write(reply); err != nil {
-		log.Printf("codex request %s could not be answered: %v", msg.Method, err)
-	}
-}
-
-type appNotice struct {
-	ThreadID string  `json:"threadId"`
-	Item     appItem `json:"item"`
-	Turn     struct {
-		Status string        `json:"status"`
-		Error  *appTurnError `json:"error"`
-	} `json:"turn"`
-	Error     *appTurnError `json:"error"`
-	WillRetry bool          `json:"willRetry"`
-	Plan      []struct {
-		Step   string `json:"step"`
-		Status string `json:"status"`
-	} `json:"plan"`
-	TokenUsage struct {
-		Total struct {
-			Input  int `json:"inputTokens"`
-			Cached int `json:"cachedInputTokens"`
-			Output int `json:"outputTokens"`
-		} `json:"total"`
-	} `json:"tokenUsage"`
-}
-
 type appTurnError struct {
 	Message string  `json:"message"`
 	Details *string `json:"additionalDetails"`
 }
 
-func (r *appRun) notify(msg appMessage) {
-	switch msg.Method {
-	case "item/started", "item/completed", "turn/plan/updated", "thread/tokenUsage/updated", "error", "turn/completed":
-	default:
-		return // deltas, status changes, account updates
-	}
-	var n appNotice
-	if err := json.Unmarshal(msg.Params, &n); err != nil {
-		log.Printf("[CODEX PARSE ERR] %s: %v", msg.Method, err)
-		return
-	}
+// owns tells the turn's own thread from its subagents'.
+func (r *appRun) owns(threadID string) bool {
 	r.mu.Lock()
-	main := n.ThreadID == r.thread
-	r.mu.Unlock()
-	if !main {
-		return // a subagent's own thread
-	}
-	switch msg.Method {
+	defer r.mu.Unlock()
+	return threadID == r.thread
+}
+
+func (r *appRun) notify(method string, n appNotice) {
+	switch method {
 	case "item/started", "item/completed":
 		if n.Item.Type == "userMessage" {
 			r.markRead(n.Item.ClientID)
 			return
 		}
+		r.track(method, &n.Item)
 		if item := n.Item.execItem(); item != nil {
-			r.emit(map[string]any{"type": strings.Replace(msg.Method, "/", ".", 1), "item": item})
+			r.emit(map[string]any{"type": strings.Replace(method, "/", ".", 1), "item": item})
 		}
 	case "turn/plan/updated":
 		items := make([]map[string]any, 0, len(n.Plan))
@@ -584,6 +465,22 @@ func (r *appRun) notify(msg appMessage) {
 		}
 	case "turn/completed":
 		r.completed(n)
+	}
+}
+
+// track follows what would outlive the turn, see release.
+func (r *appRun) track(method string, item *appItem) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch item.Type {
+	case "commandExecution":
+		if method == "item/started" {
+			r.commands[item.ID] = true
+		} else {
+			delete(r.commands, item.ID)
+		}
+	case "collabAgentToolCall":
+		r.agents = true
 	}
 }
 
@@ -611,6 +508,7 @@ func (r *appRun) completed(n appNotice) {
 	r.mu.Lock()
 	usage, aborting := r.usage, r.aborting
 	r.turn = ""
+	r.finished = n.Turn.Status == "completed"
 	r.mu.Unlock()
 	event := map[string]any{"type": "turn.completed"}
 	if usage != nil {
@@ -637,7 +535,18 @@ func (r *appRun) emit(event any) {
 		log.Printf("codex event not encodable: %v", err)
 		return
 	}
-	r.lines <- string(line)
+	r.emitMu.Lock()
+	defer r.emitMu.Unlock()
+	if !r.closed { // a kept process can still have a word after the turn
+		r.lines <- string(line)
+	}
+}
+
+func (r *appRun) closeLines() {
+	r.emitMu.Lock()
+	defer r.emitMu.Unlock()
+	r.closed = true
+	close(r.lines)
 }
 
 // appItem is an app-server thread item, with the fields execItem carries over.

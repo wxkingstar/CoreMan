@@ -31,9 +31,9 @@ type projectMCPServer struct {
 
 // projectMCP mounts the MCP servers that installed skills wrote to the working
 // directory's .mcp.json. Claude Code reads that file itself; Codex does not, so
-// each server becomes one `-c mcp_servers.skill_<name>={...}` inline table.
-// `-c` deep-merges into the node's own config, and a same-named global server
-// of another transport would make Codex refuse to start, hence the prefix.
+// each server is mounted as mcp_servers.skill_<name>. That deep-merges into the
+// node's own config, and a same-named global server of another transport would
+// make Codex refuse to start, hence the prefix.
 //
 // Codex hands stdio servers only a minimal environment, so the table lists the
 // bot's variables in env_vars, matching Claude where the server inherits them.
@@ -42,7 +42,7 @@ type projectMCPServer struct {
 // them from .mcp.json in its own working directory. A server Codex cannot run
 // as written (SSE, ${VAR} outside the forms below, conflicting literals) is
 // skipped with a log line and the turn goes on without it.
-func projectMCP(workingDir string, envVars map[string]string) (args []string, env map[string]string) {
+func projectMCP(workingDir string, envVars map[string]string) (servers []codexMCP, env map[string]string) {
 	if workingDir == "" {
 		return nil, nil
 	}
@@ -89,7 +89,7 @@ func projectMCP(workingDir string, envVars map[string]string) (args []string, en
 			log.Printf("project MCP server %q skipped for codex: %v", name, err)
 			continue
 		}
-		table, literals, err := codexMCPTable(server, workingDir, inherited)
+		mounted, literals, err := newCodexMCP(server, workingDir, inherited)
 		if err == nil {
 			for key, value := range literals {
 				if current, ok := envVars[key]; ok && current != value {
@@ -106,30 +106,49 @@ func projectMCP(workingDir string, envVars map[string]string) (args []string, en
 		for key, value := range literals {
 			env[key] = value
 		}
-		args = append(args, "-c", "mcp_servers.skill_"+name+"="+table)
+		mounted.name = "skill_" + name
+		servers = append(servers, mounted)
 	}
-	return args, env
+	return servers, env
 }
 
-// codexMCPTable renders one Claude-style server as a Codex TOML inline table
-// and returns the literal env values it needs in the process environment.
-func codexMCPTable(server projectMCPServer, workingDir string, inherited []string) (string, map[string]string, error) {
-	var fields []string
-	add := func(key, value string) { fields = append(fields, tomlString(key)+"="+value) }
+// projectMCPArgs mounts the servers on a `codex exec`, each as one inline table.
+func projectMCPArgs(servers []codexMCP) []string {
+	var args []string
+	for _, server := range servers {
+		args = append(args, "-c", "mcp_servers."+server.name+"="+server.toml())
+	}
+	return args
+}
+
+// codexMCP is one project MCP server in Codex's terms. Variables are kept by
+// name: toml hands the names on, config resolves them.
+type codexMCP struct {
+	name       string
+	command    string
+	args       []string
+	envVars    []string
+	cwd        string
+	url        string
+	bearerVar  string
+	headers    map[string]string
+	envHeaders map[string]string
+}
+
+// newCodexMCP translates one Claude-style server, and returns the literal env
+// values it needs apart.
+func newCodexMCP(server projectMCPServer, workingDir string, inherited []string) (codexMCP, map[string]string, error) {
+	var out codexMCP
 	literals := map[string]string{}
 	switch server.Type {
 	case "", "stdio":
 		if server.Command == "" {
-			return "", nil, fmt.Errorf("stdio server without command")
+			return out, nil, fmt.Errorf("stdio server without command")
 		}
 		for _, value := range append([]string{server.Command}, server.Args...) {
 			if strings.Contains(value, "${") {
-				return "", nil, fmt.Errorf("${VAR} in command or args is not supported")
+				return out, nil, fmt.Errorf("${VAR} in command or args is not supported")
 			}
-		}
-		add("command", tomlString(server.Command))
-		if len(server.Args) > 0 {
-			add("args", tomlArray(server.Args))
 		}
 		forwarded := map[string]bool{}
 		for _, key := range inherited {
@@ -140,47 +159,64 @@ func codexMCPTable(server projectMCPServer, workingDir string, inherited []strin
 			case match != nil && match[1] == key:
 				forwarded[key] = true
 			case strings.Contains(value, "${"):
-				return "", nil, fmt.Errorf("env %s: only ${%s} references are supported", key, key)
+				return out, nil, fmt.Errorf("env %s: only ${%s} references are supported", key, key)
 			case !envRef.MatchString("${"+key+"}") || strings.HasPrefix(key, "COREMAN_") || strings.HasPrefix(key, "CODEX_"):
-				return "", nil, fmt.Errorf("env %q cannot be set by a project MCP server", key)
+				return out, nil, fmt.Errorf("env %q cannot be set by a project MCP server", key)
 			default:
 				literals[key] = value
 				forwarded[key] = true
 			}
 		}
-		if len(forwarded) > 0 {
-			add("env_vars", tomlArray(sortedKeys(forwarded)))
-		}
-		if workingDir != "" {
-			add("cwd", tomlString(workingDir))
-		}
+		out.command, out.args, out.envVars, out.cwd = server.Command, server.Args, sortedKeys(forwarded), workingDir
 	case "http":
 		if server.URL == "" || strings.Contains(server.URL, "${") {
-			return "", nil, fmt.Errorf("http server needs a literal url")
+			return out, nil, fmt.Errorf("http server needs a literal url")
 		}
-		add("url", tomlString(server.URL))
-		plain, fromEnv := map[string]string{}, map[string]string{}
+		out.url, out.headers, out.envHeaders = server.URL, map[string]string{}, map[string]string{}
 		for header, value := range server.Headers {
 			if match := bearerRef.FindStringSubmatch(value); match != nil && strings.EqualFold(header, "Authorization") {
-				add("bearer_token_env_var", tomlString(match[1]))
+				out.bearerVar = match[1]
 			} else if match := envRef.FindStringSubmatch(value); match != nil {
-				fromEnv[header] = match[1]
+				out.envHeaders[header] = match[1]
 			} else if strings.Contains(value, "${") {
-				return "", nil, fmt.Errorf("header %s: only ${VAR} or Bearer ${VAR} references are supported", header)
+				return out, nil, fmt.Errorf("header %s: only ${VAR} or Bearer ${VAR} references are supported", header)
 			} else {
-				plain[header] = value
+				out.headers[header] = value
 			}
 		}
-		if len(plain) > 0 {
-			add("http_headers", tomlTable(plain))
-		}
-		if len(fromEnv) > 0 {
-			add("env_http_headers", tomlTable(fromEnv))
-		}
 	default:
-		return "", nil, fmt.Errorf("transport %q is not supported by codex", server.Type)
+		return out, nil, fmt.Errorf("transport %q is not supported by codex", server.Type)
 	}
-	return "{" + strings.Join(fields, ",") + "}", literals, nil
+	return out, literals, nil
+}
+
+func (m codexMCP) toml() string {
+	var fields []string
+	add := func(key, value string) { fields = append(fields, tomlString(key)+"="+value) }
+	if m.command != "" {
+		add("command", tomlString(m.command))
+		if len(m.args) > 0 {
+			add("args", tomlArray(m.args))
+		}
+		if len(m.envVars) > 0 {
+			add("env_vars", tomlArray(m.envVars))
+		}
+		if m.cwd != "" {
+			add("cwd", tomlString(m.cwd))
+		}
+	} else {
+		add("url", tomlString(m.url))
+		if m.bearerVar != "" {
+			add("bearer_token_env_var", tomlString(m.bearerVar))
+		}
+		if len(m.headers) > 0 {
+			add("http_headers", tomlTable(m.headers))
+		}
+		if len(m.envHeaders) > 0 {
+			add("env_http_headers", tomlTable(m.envHeaders))
+		}
+	}
+	return "{" + strings.Join(fields, ",") + "}"
 }
 
 // tomlString quotes s as a TOML basic string; JSON string escapes are a subset.
