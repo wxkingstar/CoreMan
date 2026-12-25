@@ -211,6 +211,8 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
             "merged_at": pr.get("merged_at"),
             "draft": bool(pr.get("draft")),
         }
+        if was := ((payload.get("changes") or {}).get("base") or {}).get("ref"):
+            out["payload"]["base_from"] = was.get("from")  # 改了目标分支，原来是哪个
     elif event == "pull_request_review":
         pr = payload.get("pull_request") or {}
         review = payload.get("review") or {}

@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.db.models import Bot, InboundEvent, User, WorkTask, WorkTaskMessage
 from coreman.core.work_tasks import (
     control,
+    flow,
     github_hooks,
     handover,
     progress,
@@ -47,6 +48,7 @@ async def _after_recall(
         .limit(1)
     )
     if verb == sources.CHOICE_DROP:
+        before_ask, before_status = row.ask, row.status
         reason = "依据的消息已撤回，发起人选了不做了"
         try:
             await service.cancel(session, row, user, reason, ctx.public_base_url)
@@ -54,6 +56,15 @@ async def _after_recall(
             # 没取消成：问他的那张卡照旧能点，进展卡上写明原因。
             row.waiting_on = {**waiting, "human_text": service.clip(f"没能取消：{exc.message}", 60)}
             return "work_task_drop_failed"
+        # 和在任务页点取消一样收尾：在等复测、等 GitHub 合上的合并、发布一起放下。
+        await flow.settle(
+            session,
+            row,
+            before_ask=before_ask,
+            before_status=before_status,
+            actor_id=user.id,
+            base_url=ctx.public_base_url,
+        )
         if mark is not None:
             mark.state = "settled"
         return "work_task_dropped_after_recall"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -525,8 +526,18 @@ async def test_a_stalled_child_skips_the_old_question(due: World) -> None:
     assert (new.route, new.note) == ("shadow", "yes")
 
 
-async def test_a_wake_that_keeps_failing_is_not_asked_about_again(due: World) -> None:
-    """叫不起来的（代表人停用了）巡检每 30 秒又来一遍：10 分钟里只另问一次、只记一次。"""
+@pytest.mark.parametrize("broken", [False, True])
+async def test_a_wake_that_keeps_failing_is_not_asked_about_again(
+    due: World, monkeypatch: pytest.MonkeyPatch, broken: bool
+) -> None:
+    """叫不起来的（代表人停用了）巡检每 30 秒又来一遍：10 分钟里只另问一次、只记一次；账写不进去
+    （`broken`）也一样。"""
+    if broken:
+
+        async def lost(*_: Any, **__: Any) -> None:
+            return None
+
+        monkeypatch.setattr(signals, "save", lost)
     db = due.db
     child = await db.scalar(select(WorkTask).where(WorkTask.parent_id == due.row.id))
     await _age(db, due.row, 40)
@@ -546,14 +557,67 @@ async def test_a_wake_that_keeps_failing_is_not_asked_about_again(due: World) ->
             asked.append(instruction)
             return await super().should_interject(state, instruction=instruction)
 
-    now = utcnow()
+    now, judged = utcnow(), {}
     for i in range(10):
-        assert await patrol.tick(db, now + timedelta(seconds=30 * i), Counting(0.9)) == 0
+        later = now + timedelta(seconds=30 * i)
+        assert await patrol.tick(db, later, Counting(0.9), judged) == 0
     assert asked.count(judging.SHADOW_INSTRUCTION) == 1
-    assert len(await due.signals("judge")) == 2
-    await patrol.tick(db, now + patrol.STEP, Counting(0.9))
+    assert len(await due.signals("judge")) == (0 if broken else 2)
+    await patrol.tick(db, now + patrol.STEP, Counting(0.9), judged)
     assert asked.count(judging.SHADOW_INSTRUCTION) == 2
-    assert len(await due.signals("judge")) == 4
+    assert len(await due.signals("judge")) == (0 if broken else 4)
+
+
+async def test_the_new_question_waits_for_all_the_old_ones(world: World) -> None:
+    """判断模型同时只接得下几个：原来的都问完了才问新的，也不一起挤上去。"""
+    db = world.db
+    for number in range(5):
+        root = WorkTask(
+            title=f"事 {number}",
+            status="waiting",
+            assignee_bot_id=world.lead.id,
+            dispatcher_bot_id=world.lead.id,
+            requester_user_id=world.alice.id,
+            principal_user_id=world.alice.id,
+            claimed_at=utcnow(),
+            tracked=True,
+        )
+        db.add(root)
+        await db.flush()
+        child = WorkTask(
+            title="子任务",
+            status="in_progress",
+            assignee_bot_id=world.worker.id,
+            requester_bot_id=world.lead.id,
+            parent_id=root.id,
+            root_id=root.id,
+        )
+        db.add(child)
+        await db.flush()
+        root.root_id, root.waiting_on = root.id, {"kind": "task", "codes": [child.code]}
+    before = utcnow() - timedelta(minutes=12)
+    await db.execute(update(WorkTask).values(created_at=before, updated_at=before))
+    await db.commit()
+    db.expire_all()
+    await world.forget()
+
+    class Busy:
+        def __init__(self) -> None:
+            self.order: list[str] = []
+            self.flying = self.peak = 0
+
+        async def should_interject(self, state: Any, *, instruction: str = "") -> Decision:
+            self.order.append("live" if instruction == patrol.JUDGE_INSTRUCTION else "shadow")
+            self.flying += 1
+            self.peak = max(self.peak, self.flying)
+            await asyncio.sleep(0.01)
+            self.flying -= 1
+            return Decision(probability=0.1, model="m-1", latency_ms=12)
+
+    model = Busy()
+    assert await patrol.tick(db, utcnow(), model) == 0
+    assert model.order == ["live"] * 5 + ["shadow"] * 5
+    assert model.peak <= judging.AT_ONCE
 
 
 async def test_what_people_wrote_is_neither_sent_nor_kept(due: World) -> None:

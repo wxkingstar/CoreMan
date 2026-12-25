@@ -481,10 +481,12 @@ class SchedulerService(Service):
 
         base_url = get_settings().public_base_url
         unattended = nobody.Watch()
+        judged: dict[int, datetime] = {}  # 各件上次问判断模型的时间，重启从头数
 
         async def patrolled(session: AsyncSession, now: datetime) -> int:
             # 调度员牵头的事停了就叫醒它；复盘前先问判断模型。
-            return await patrol.tick(session, now, decider_mod.from_settings(get_settings()))
+            decider = decider_mod.from_settings(get_settings())
+            return await patrol.tick(session, now, decider, judged)
 
         async def watched(session: AsyncSession, now: datetime) -> int:
             # 收 GitHub webhook 时合并当场就记，轮询只作兜底、隔得更久。

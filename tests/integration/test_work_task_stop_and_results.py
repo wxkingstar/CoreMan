@@ -517,6 +517,27 @@ async def test_dropping_after_a_recall(db_session, monkeypatch, merging):
     else:
         assert out == "work_task_dropped_after_recall" and mark.state == "settled"
         assert row.status == "cancelled"
+        # 等着的那次上线、替它复测的那件一起取消，之后平台也不再接着做。
+        (check,) = await _retests(case, question)
+        await db_session.refresh(question)
+        assert (question.status, check.status) == ("cancelled", "cancelled")
+        await case.tick(20)
+        assert not case.github.sent("/dispatches")
+
+
+async def test_a_ship_left_open_under_a_cancelled_task_stops(db_session, monkeypatch):
+    """整件事已经取消，下面点过同意的那次却没一起放下：平台不合并、不发布，停下。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.pr.update(mergeable=None, mergeable_state="unknown")
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    case.row.status, case.row.waiting_on = "cancelled", None
+    await db_session.commit()
+    case.github.pr.update(mergeable=True, mergeable_state="clean")
+    await case.tick(20)
+    await db_session.refresh(question)
+    assert not case.github.pr["merged"] and not case.github.sent("/dispatches")
+    assert not progress.shipping(question)
 
 
 async def test_words_kept_for_later_are_not_mistaken_for_a_turn(db_session, monkeypatch):

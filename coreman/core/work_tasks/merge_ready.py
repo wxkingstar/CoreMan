@@ -4,7 +4,7 @@
   登记下来。都没有的照常发卡；读不到 GitHub 的也照常发，在返回里说明没核对到。
 - 登记写在顶层任务的 `delivery["pending_cards"]`：谁请的、当时的全部参数。`tick` 看着这几个 PR，按
   最新的提交核对，都过了就替它再调一次 `ask_human`：同一个入口，验收、沿用上次的同意、一起问发布
-  这些都照原来的走。
+  这些都照原来的走。登记之后有人在这件事里说过话的，不沿用之前的同意，发卡请他点。
 - 登记着的时候，原来在等的子任务照旧等：做 PR 的员工没修好就交回、别的子任务做完，都交给提它的员工。
   一直没修好的，过一阵也叫它一次（见 `_stuck`）。
 - 牵头的员工又问了其中一个 PR、整件事暂停、结束、PR 都合并或关掉了，登记作废；平台正在合并其中一个
@@ -572,13 +572,15 @@ async def _send(
 
     me = await session.get(Bot, asker.assignee_bot_id)
     assert me is not None
+    args = pending["args"]
+    if await pr_talk.said_in_task(session, root, datetime.fromisoformat(pending["at"])):
+        # 登记之后有人说过话：平台不判断是不是「先别合」，不沿用之前的同意，请他看着卡点。
+        args = {**args, "recheck": True}
     using = _client.set(client)
     got: dict[str, Any] = {}
     try:
         async with session.begin_nested():
-            got = await agent_tools.ask_human(
-                session, asker, me, pending["args"], cfg.base_url, issuance
-            )
+            got = await agent_tools.ask_human(session, asker, me, args, cfg.base_url, issuance)
     except (WorkTaskError, agent_tools.Invalid, agent_tools.AskLimit) as exc:
         refused = exc.message if isinstance(exc, WorkTaskError) else str(exc)
     except Exception as exc:  # noqa: BLE001 平台自己出的错：过一会儿再发

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import event, func, select, update
+from sqlalchemy import delete, event, func, select, update
 from structlog.testing import capture_logs
 
 from coreman.core.bus import tasks
@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     OutboxItem,
     Task,
     User,
+    UserIdentity,
     WorkTask,
     WorkTaskEvent,
     WorkTaskFeishuGrant,
@@ -660,7 +661,9 @@ async def test_each_kind_of_nobody(world: World) -> None:
     own = w.ask("accept", to_user_id=str(gone.id), own=True)
     await left("asked_inactive", status="in_progress", ask=own, **held)
     held = {"assignee_bot_id": None, "assignee_user_id": w.bob.id}
-    await left("no_card", status="todo", ask=w.ask("accept"), **held)
+    await left("no_card", status="todo", ask=w.ask("accept"), dispatcher_bot_id=w.lead.id, **held)
+    # 任务页上直接派给同事的，没有能给他发卡的飞书员工。
+    await left("no_channel", status="todo", ask=w.ask("accept"), **held)
     unsent = w.ask()
     row = await left("no_card", ask=unsent, waiting_on=HUMAN)
     for tail in ("", ":resent"):
@@ -930,3 +933,19 @@ async def test_a_new_reason_starts_over(world: World) -> None:
     assert await nobody.tick(w.db, w.now + timedelta(minutes=10), watch) == 1
     [signal] = await _signals(w)
     assert signal.note == "no_turn"
+
+
+async def test_someone_we_cannot_send_a_card_to_is_no_alarm(world: World) -> None:
+    """他没有飞书身份，本来就只能在任务页上处理：只记一条，不告警；等着他的上级也不算没人管。"""
+    w, watch = world, nobody.Watch()
+    await w.db.execute(delete(UserIdentity).where(UserIdentity.user_id == w.bob.id))
+    parent = await w.task()
+    child = await w.task(ask=w.ask(), waiting_on=HUMAN, parent_id=parent.id, root_id=parent.id)
+    parent.waiting_on = {"kind": "task", "codes": [child.code]}
+    assert await w.reasons() == {child.code: "no_channel"}
+    with capture_logs() as logs:
+        await nobody.tick(w.db, w.now, watch)
+        assert await nobody.tick(w.db, w.now + timedelta(minutes=5), watch) == 1
+    assert not [log for log in logs if log["event"] == "work_task_nobody"]
+    [signal] = await _signals(w)
+    assert (signal.kind, signal.note, signal.work_task_id) == ("stuck", "no_channel", child.id)

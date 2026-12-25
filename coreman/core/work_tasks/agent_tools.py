@@ -2464,10 +2464,12 @@ async def _wait_for(
         waits.drop(row, prs=[str(ci.get("pr_url")) for ci in waits.cis(waits.current(row))])
         await merge_ready.forget(session, row)
     ready = await _not_handed_back(session, row, pending)
+    # 停下等人、已经交过它的那件留在等的里面，但不再交一次（见 flow._ready）。
+    fresh = [str(c.code) for c in await flow.unshown(session, row) if c.code in ready]
     # 已经有结果的马上就交，不跟着其余的一起等齐；其余的照它说的等。
-    results.hand_now(row, bool(ready and pending))
+    results.hand_now(row, bool(fresh and pending))
     left = waits.current(row)
-    if not pending and not ready and wake_at is None:
+    if not pending and not fresh and wake_at is None:
         done = left.get("codes") or []
         waits.drop(row, codes=done)
         left = waits.current(row)
@@ -2512,8 +2514,8 @@ async def _wait_for(
         },
     )
     said = "结束这一轮；有结果或到点时平台交回你"
-    if ready:
-        said = f"{'、'.join(ready)} 已经有结果了：结束这一轮，平台马上把结果交回你"
+    if fresh:
+        said = f"{'、'.join(fresh)} 已经有结果了：结束这一轮，平台马上把结果交回你"
         said += "，其余的接着等" if pending else ""
     if waits.card(row):
         said += (

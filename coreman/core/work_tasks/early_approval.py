@@ -5,18 +5,21 @@
 核对几样：
 
 - 他是仓库登记的放行人；没登记的仓库一律发卡（问谁由员工填，不能凭一次批准当成放行）；
-- 是他本人点的：AI 员工常用真人的 GitHub 令牌评审，批准那一刻正有以他的身份在跑的一轮的不算；
-- 批准之后，他没有再在 PR 上说过话，也没有别人的话还没人看过：平台不判断说的是不是「先别合」，请他
-  看着卡再点一次；
+- 是他本人点的：AI 员工常用真人的 GitHub 令牌评审，批准那一刻正有以他的身份在跑的一轮，或这件事里
+  有哪一轮、哪一轮的后台任务在跑（令牌可能是固定配给员工的）的不算；
+- 批准之后，他没有再在 PR 上、这件事里说过话，也没有别人的话还没人看过：平台不判断说的是不是
+  「先别合」，请他看着卡再点一次；
+- 批准之后，这个 PR 没有改过合到哪个分支；
 - 批准之后，这个 PR 没有在卡上答过，也没有为它发过卡、没人点就收掉的：他后来说先不合的不能拿更早
   的批准顶，同意过的由 carry 看能不能沿用；
-- 他点得了这张卡：验收、有人说的问题都了结了（见 `ship.unready`）；
+- 他点得了这张卡：验收、有人说的问题都了结了（见 `ship.unready`）；这个提交还没验收过的也不算，
+  他就是需求负责人也一样：在 GitHub 上批准的是代码，不是验收；
 - 卡上没有专门写给他看的（见 `cards.notices`；没能核对的也写在卡上）：在 GitHub 上批准的人没
   看过这些，请他看着卡点。
 
 他批准的只是那一个提交，记在卡上（`exact`）：之后又推了新提交的，没合成的这次停下，重新问照常发卡。
-还是那个提交、上次没合成的，重新问时上面几样从头核对一遍，动手合并之前也再看一眼（见
-`taken_back`）：他只在 GitHub 上同意过，撤回了、要求修改了，别处看不出来。
+还是那个提交、上次没合成的，重新问时上面几样从头核对一遍，动手合并之前也再看一眼有没有人要求
+修改、他撤回了没有（见 `taken_back`）：他只在 GitHub 上同意过，别处看不出来。
 """
 
 from __future__ import annotations
@@ -26,10 +29,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import GithubWebhookEvent, User, WorkTask, WorkTaskEvent
+from coreman.core.db.models import (
+    BackgroundRun,
+    GithubWebhookEvent,
+    User,
+    WorkTask,
+    WorkTaskEvent,
+    WorkTaskRun,
+)
 from coreman.core.logging import get_logger
 from coreman.core.work_tasks import (
     cards,
@@ -52,6 +62,8 @@ log = get_logger(__name__)
 PAGE = 100
 # 算表态的几种；只写意见的（commented）不算。
 DECIDED = ("approved", "changes_requested", "dismissed")
+# 改了目标分支：有人改的，和原来的目标分支删掉后 GitHub 自己换的。
+MOVED = ("base_ref_changed", "automatic_base_change_succeeded")
 
 
 @dataclass(frozen=True)
@@ -113,19 +125,33 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review
     ]
 
 
-async def taken_back(session: AsyncSession, card: dict[str, Any], user_id: uuid.UUID) -> bool:
-    """平台动手合并之前：他在 GitHub 上最后的表态已经不是批准了。读不到的不算。"""
+def _latest(reviews: list[Review]) -> dict[str, Review]:
+    """每个人最后的表态，按先后；只写了意见的不改变之前的。"""
+    latest: dict[str, Review] = {}
+    for review in reviews:
+        if review.state in DECIDED:
+            latest.pop(review.login.lower(), None)
+            latest[review.login.lower()] = review
+    return latest
+
+
+def _objects(latest: dict[str, Review]) -> str:
+    """现在还在要求修改的人，没有返回空：不管是谁，有一个就不能合。"""
+    return "、".join(r.login for r in latest.values() if r.state == "changes_requested")
+
+
+async def taken_back(session: AsyncSession, card: dict[str, Any], user_id: uuid.UUID) -> str:
+    """平台动手合并之前：有人还在要求修改，或他收回了批准，返回写给人看的一句。读不到的不算。"""
     parsed = github_hooks.parse_pr(str(card.get("pr_url") or ""))
     user = await session.get(User, user_id)
     if parsed is None or user is None or not user.github_login:
-        return False
-    who = user.github_login.lower()
-    said = [
-        review.state
-        for review in await _reviews(session, *parsed)
-        if review.login.lower() == who and review.state in DECIDED
-    ]
-    return bool(said) and said[-1] != "approved"
+        return ""
+    latest = _latest(await _reviews(session, *parsed))
+    mine = latest.get(user.github_login.lower())
+    if mine is not None and mine.state != "approved":
+        return f"{name_of(user)}在 GitHub 上收回了批准"
+    who = _objects(latest)
+    return f"{who} 在 GitHub 上要求修改" if who else ""
 
 
 async def _answered_since(
@@ -156,12 +182,13 @@ async def _answered_since(
         for did, old, _ in ship.answered(event.agent_detail):
             if did != "merge" or not same(old):
                 continue
+            if status == "cancelled":
+                return True
             if not old.get("exact"):
                 return event.created_at >= at or await ship.void(session, event)
             tried += 1
             if (
-                status == "cancelled"
-                or old.get("into") != card.get("into")
+                old.get("into") != card.get("into")
                 or tried > carry.CARRY_MAX
                 or await ship.void(session, event)
             ):
@@ -216,6 +243,48 @@ async def _spoke_since(
     return False
 
 
+async def _behind(session: AsyncSession, top: WorkTask, at: datetime) -> bool:
+    """那一刻这件事里有没有哪一轮的后台任务在跑：一轮说完了，它叫起的还在做。"""
+    found = (
+        select(BackgroundRun.id)
+        .join(WorkTaskRun, WorkTaskRun.chat_task_id == BackgroundRun.origin_task_id)
+        .join(WorkTask, WorkTask.id == WorkTaskRun.work_task_id)
+        .where(
+            or_(WorkTask.id == top.id, delivery.under(top)),
+            BackgroundRun.created_at <= at + pr_talk.SLACK,
+            or_(BackgroundRun.ended_at.is_(None), BackgroundRun.ended_at >= at - pr_talk.SLACK),
+        )
+    )
+    return await session.scalar(found.limit(1)) is not None
+
+
+async def _moved_since(session: AsyncSession, repo: str, number: int, at: datetime) -> bool:
+    """批准（`at`）之后这个 PR 改过合到哪个分支：他批准的是合进原来那个。读不到的当改过。"""
+    edited = select(GithubWebhookEvent.id).where(
+        GithubWebhookEvent.event == "pull_request",
+        GithubWebhookEvent.repo == repo,
+        GithubWebhookEvent.pr_numbers.contains([number]),
+        GithubWebhookEvent.payload["base_from"].astext.is_not(None),
+        GithubWebhookEvent.received_at >= at,
+    )
+    if await session.scalar(edited.limit(1)) is not None:
+        return True
+    cfg = github_hooks.config()
+    if not cfg.token:
+        return False
+    # 事件可能没送到，再读一次。
+    async with merge_ready.connect() as client:
+        path = f"/repos/{repo}/issues/{number}/events?per_page={PAGE}"
+        rows = await github_hooks._peek(client, cfg.token, path)
+    if not isinstance(rows, list) or len(rows) >= PAGE:
+        return True
+    return any(
+        row.get("event") in MOVED
+        and ((when := parse_time(row.get("created_at"))) is None or when >= at)
+        for row in rows
+    )
+
+
 async def _approver(
     session: AsyncSession, top: WorkTask, ask: dict[str, Any], card: dict[str, Any]
 ) -> tuple[User, str] | None:
@@ -229,14 +298,15 @@ async def _approver(
         return None
     if merge_review.pr_key(url) in pr_talk.unheard(top):
         return None
+    if (
+        top.goal_kind == "development"
+        and not card.get("light")
+        and delivery.needs_acceptance(top, url, head)
+    ):
+        return None
     reviews = await _reviews(session, *parsed)
-    # 每个人最后的表态，按先后；只写了意见的不改变之前的。
-    latest: dict[str, Review] = {}
-    for review in reviews:
-        if review.state in DECIDED:
-            latest.pop(review.login.lower(), None)
-            latest[review.login.lower()] = review
-    if any(review.state == "changes_requested" for review in latest.values()):
+    latest = _latest(reviews)
+    if _objects(latest):
         return None
     found: User | None = None
     for review in reversed(latest.values()):
@@ -252,8 +322,12 @@ async def _approver(
             or await ship.unready(session, top, user.id, {"merge": {**card, "head": head}})
             or not await ship.able(session, ask, "merge", user)
             or await pr_talk.acting(session, top, user.id, review.at)
+            or await pr_talk.acting(session, top, None, review.at)
+            or await _behind(session, top, review.at)
+            or await pr_talk.said_in_task(session, top, review.at, user)
             or await _answered_since(session, top, card, review.at)
             or await _spoke_since(session, *parsed, reviews, review.login, review.at)
+            or await _moved_since(session, *parsed, review.at)
         ):
             continue
         found = found or user

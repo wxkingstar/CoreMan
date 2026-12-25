@@ -5,7 +5,8 @@
 子任务）；已暂停；等人叫开工；人接下在做，或整件事由人负责。都不是就是没人管，写明缺在哪。
 
 隔 5 分钟看一次，连着两次都是同一个原因才记一条（刚换状态的那一下不算），写一条告警日志
-`work_task_nobody`；同一件事同一个原因 24 小时内只记一次。
+`work_task_nobody`；同一件事同一个原因 24 小时内只记一次。本来就没法给他发卡的（他没有飞书身份、
+没有能发卡的飞书员工）只记、不告警：他在任务页上处理，不是平台漏了。
 
 看得出来的才说没人管：私聊、群里的卡发出去满 7 天出站记录就清掉了，查不到不等于没发，这样的不算。
 平台自己做的（合并、发布、等节点恢复）也有个很宽的上限，超过了算没人管。
@@ -21,6 +22,7 @@ from typing import Any
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.chat.liveness import parse_time
@@ -80,6 +82,7 @@ REASONS = {
     "queued_long": "排了很久还没开始",
     "asked_inactive": "被问的人已停用",
     "no_card": "在等人，他手里却没有卡",
+    "no_channel": "在等人，没法给他发卡，只能他自己去任务页处理",
     "write_card_gone": "写操作确认卡已经不能点了",
     "writes_gone": "在等平台写完测试系统，却没有正在写的一批",
     "credential_gone": "凭证表单已经不能填了",
@@ -93,6 +96,10 @@ REASONS = {
     "children_done": "等的子任务都有结果或停下了，没人接着安排",
     "children_stuck": "等的子任务都没人管",
 }
+
+
+# 只记、不告警，也不算上级等的都没人管。
+QUIET = "no_channel"
 
 
 @dataclass(frozen=True)
@@ -142,13 +149,14 @@ async def tick(session: AsyncSession, now: datetime, watch: Watch) -> int:
     }
     fresh = [left for left in twice if (left.row_id, left.reason) not in told]
     for left in fresh:
-        log.warning(
-            "work_task_nobody",
-            code=left.code,
-            reason=left.reason,
-            status=left.status,
-            waiting=left.waiting,
-        )
+        if left.reason != QUIET:
+            log.warning(
+                "work_task_nobody",
+                code=left.code,
+                reason=left.reason,
+                status=left.status,
+                waiting=left.waiting,
+            )
         await signals.save(
             session,
             work_task_id=left.row_id,
@@ -392,7 +400,7 @@ class _Look:
             elif not pending:
                 found.append("children_done")
             else:
-                stuck = [bool(await self.at(child)) for child in pending]
+                stuck = [await self.at(child) not in ("", QUIET) for child in pending]
                 found.append("children_stuck" if all(stuck) else "")
         return found
 
@@ -422,7 +430,10 @@ class _Look:
         )
         if sent is not None or f"ask:{ask.get('id')}" in (await self._drawn(root) or []):
             return ""
-        return "no_card"
+        reachable = await feishu_user_id(self.session, user.id) is not None
+        if reachable and await cards.sender(self.session, row, to=user.id) is not None:
+            return "no_card"
+        return QUIET
 
     async def _drawn(self, root: WorkTask) -> list[str] | None:
         """群里那张进展卡上现在画着哪些要人处理的（见 progress.render）；查不到卡返回空值。"""

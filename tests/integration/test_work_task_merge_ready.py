@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -11,7 +12,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import RepoGate, Task, WorkTask
+from coreman.core.db.models import BackgroundRun, RepoGate, Task, User, WorkTask, WorkTaskRun
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     agent_tools,
@@ -742,9 +743,17 @@ async def test_an_early_approval_is_not_passed_on_to_the_employees(db_session, m
     assert await merge_review.approval(s.db, s.row, str(s.bob.id), PR) is None
 
 
-@pytest.mark.parametrize("state", ["APPROVED", "DISMISSED", "CHANGES_REQUESTED"])
-async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch, state):
-    """平台等着合并（例如整件事暂停过）时他在 GitHub 上收回了：不合并。"""
+@pytest.mark.parametrize(
+    ("login", "state"),
+    [
+        ("bob-gh", "APPROVED"),
+        ("bob-gh", "DISMISSED"),
+        ("bob-gh", "CHANGES_REQUESTED"),
+        ("carol-gh", "CHANGES_REQUESTED"),
+    ],
+)
+async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch, login, state):
+    """平台等着合并（例如整件事暂停过）时他在 GitHub 上收回了，或别的评审人要求修改：不合并。"""
     s = await _lead(db_session, monkeypatch)
     hub = _hub(monkeypatch)
     await _bob_on_github(s)
@@ -752,7 +761,7 @@ async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch
     _head_is(monkeypatch, hub, HEAD)
     assert (await _ask(s))["skipped"] == "approved"
     (question,) = await _questions(s)
-    hub.reviews.append(_review(state=state, at=utcnow()))
+    hub.reviews.append(_review(login, state, at=utcnow()))
 
     @asynccontextmanager
     async def factory():
@@ -775,7 +784,8 @@ async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch
     out = await ship._merge(job)
     assert isinstance(out, ship_steps.Done) is (state == "APPROVED")
     if state != "APPROVED":
-        assert "收回了批准" in out.line
+        said = "bob在 GitHub 上收回了批准" if login == "bob-gh" else "carol-gh 在 GitHub 上要求修改"
+        assert said in out.line
         assert "发卡请他重新点" in ship._after_failure(waiting, waiting["steps"][0], out.detail)
 
 
@@ -1107,3 +1117,197 @@ async def test_one_of_two_prs_being_merged_does_not_drop_the_other(db_session, m
     await tick(s, hub, 6 * MINUTE)
     assert "pending_cards" not in s.row.delivery
     assert len(await _questions(s)) == 2, await notes(s, s.row)
+
+
+# ---- 批准之后又变了的 ---------------------------------------------------------------------------
+
+
+async def _a_turn(s, user: User, trigger: str, status: str) -> Task:
+    """这件事里的一轮，以 `user` 的身份做。"""
+    turn = Task(kind="chat", bot_id=s.lead.id, user_id=user.id, status=status, payload={})
+    turn.session_key, turn.started_at = f"work:{s.row.code}", utcnow() - MINUTE
+    s.db.add(turn)
+    await s.db.flush()
+    run = WorkTaskRun(work_task_id=s.row.id, bot_id=s.lead.id, chat_task_id=turn.id)
+    run.session_key, run.trigger = turn.session_key, trigger
+    s.db.add(run)
+    return turn
+
+
+async def _he_speaks(s, where: str, user: User) -> None:
+    """他在这件事里说「先别合」：任务页上写的，任务群里说、由平台转进来的，直接找员工说的。"""
+    said = "先别合这个 PR，等财务确认"
+    if where == "page":
+        await service.comment(s.db, s.row, user, said)
+    elif where == "group":
+        name = service.name_of(user)
+        service.add_event(
+            s.db,
+            s.row,
+            kind="comment",
+            actor_type="bot",
+            actor_id=str(s.lead.id),
+            human_text="补充",
+            detail={"note": f"{name}：{said}"},
+        )
+    else:
+        await _a_turn(s, user, "followup", "succeeded")
+    await s.db.commit()
+
+
+@pytest.mark.parametrize("where", ["page", "group", "chat"])
+@pytest.mark.parametrize("who", ["bob", "alice"])
+async def test_his_later_words_in_the_task_outweigh_the_approval(
+    db_session, monkeypatch, where, who
+):
+    """他在 GitHub 上批准之后，又在这件事里说了话：不照批准合并，发卡请他点。别人说的不影响。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review()]
+    await _he_speaks(s, where, getattr(s, who))
+    out = await _ask(s)
+    assert (out.get("skipped") == "approved") is (who == "alice"), out
+
+
+async def test_words_said_while_waiting_for_the_checks_ask_for_a_new_click(db_session, monkeypatch):
+    """可以沿用他之前的同意、在等检查的那张：等的时候有人在这件事里说「先别合」，变绿后发卡请他点，
+    不自己接着合。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    await _conflicted(case, monkeypatch, "merge_ok")
+    await _fake_github(monkeypatch, SYNCED)
+    hub = _hub(monkeypatch, repo="o/r")
+    hub.prs[7]["head"] = {"sha": NEXT}
+    hub.checks[NEXT] = [check("unit", None, 5)]
+    out, _ = await _again(case, MERGE_CARD)
+    assert out["skipped"] == "checks", out
+    await _finish_runs(case.db, case.row)
+    await service.comment(case.db, case.row, case.bob, "先别合这个 PR，等财务确认")
+    await case.db.commit()
+    hub.checks[NEXT] = [check("unit", "success", 6)]
+    done = _run(6, "tests", "completed", "success", NEXT)
+    done["repository"] = {"full_name": "o/r"}
+    await _event(case.db, "workflow_run", done)
+    s = SimpleNamespace(db=case.db, row=case.row)
+    assert await tick(s, hub, 3 * MINUTE) == 1
+    last = (await _questions(s))[-1]
+    assert last.status == "todo" and last.ask["merge"]
+    await case.tick()
+    assert not case.github.pr.get("merged")
+
+
+async def test_a_turn_is_told_a_card_goes_out_by_itself(db_session, monkeypatch):
+    """登记着变绿后自动发卡时叫它起来的一轮：说明里写着这件事，和怎么撤回。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = await _registered(s, monkeypatch)
+    assert await execute.resume(s.db, s.row, s.bob, "先别合")
+    await s.db.commit()
+    (turn,) = await _turns(s.db, s.row)
+    told = await _opens(s, turn, speaker=s.bob)
+    assert "自动发合并卡" in told and "drop_ci=true" in told
+    assert hub.http is not None
+
+
+async def test_an_approval_does_not_bring_back_a_cancelled_merge(db_session, monkeypatch):
+    """他在卡上点了同意，又在 GitHub 上批准，随后那件合并被取消：再问要发卡，取消前的批准不顶用。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    _head_is(monkeypatch, hub, HEAD)
+    assert "skipped" not in await _ask(s)
+    (card,) = await _questions(s)
+    await service.answer(s.db, card, s.bob, ask_id=card.ask["id"], option="merge_ok", text="")
+    await s.db.commit()
+    hub.reviews = [_review(at=utcnow() + timedelta(seconds=5))]
+    await service.cancel(s.db, card, s.bob, "先不合了")
+    await _finish_runs(s.db, s.row)
+    s.row.status, s.row.waiting_on = "in_progress", None
+    await s.db.commit()
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out
+
+
+async def test_approving_the_code_is_not_accepting_the_work(db_session, monkeypatch):
+    """放行人就是需求负责人、还没有人验收过：他在 GitHub 上批准的只是代码，发卡请他看过效果再点。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review()]
+    s.row.owners = {**s.row.owners, "requirement": {"id": str(s.bob.id), "name": "bob"}}
+    history = [h for h in s.row.delivery["history"] if h["stage"] != "accepted"]
+    s.row.delivery = {**s.row.delivery, "history": history}
+    await s.db.commit()
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out
+
+
+async def test_the_record_says_he_approved_on_github(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review()]
+    assert (await _ask(s))["skipped"] == "approved"
+    events = agent_tools.WorkTaskEvent
+    lines = await s.db.scalars(select(events.human_text).where(events.kind == "stage"))
+    said = "\n".join(lines)
+    assert f"在 GitHub 上批准了 PR（提交 {HEAD[:7]}）" in said and "在卡上点了同意" not in said
+
+
+@pytest.mark.parametrize("token", [True, False])
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_an_approval_is_for_the_branch_it_was_given_for(db_session, monkeypatch, token, when):
+    """他批准之后、第一次问之前，这个 PR 改了目标分支：批准的是合进原来那个，发卡。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    pr = {"number": 7, "html_url": PR, "head": {"sha": HEAD}, "base": {"ref": "main"}}
+    moved = {"action": "edited", "changes": {"base": {"ref": {"from": "feature"}}}}
+    if token:
+        at = utcnow() - (60 * MINUTE if when == "before" else MINUTE)
+        hub.reviews = [_review()]
+        hub.events = [
+            {"event": "labeled", "created_at": utcnow().isoformat()},
+            {"event": "base_ref_changed", "created_at": at.isoformat()},
+        ]
+    else:
+        hub.cfg = github_hooks.Config()
+        if when == "before":
+            await _event(s.db, "pull_request", {**moved, "pull_request": pr})
+        await _approved_in_events(s)
+        if when == "after":
+            await _event(s.db, "pull_request", {**moved, "pull_request": pr})
+    out = await _ask(s)
+    assert (out.get("skipped") == "approved") is (when == "before"), out
+
+
+@pytest.mark.parametrize("behind", [False, True])
+async def test_an_approval_made_while_an_employee_is_at_work_gets_a_card(
+    db_session, monkeypatch, behind
+):
+    """员工可能配着他的令牌、以别人的身份在跑：那一刻这件事里有一轮在跑，就分不清是不是他本人点的。
+    `behind`：那一轮说完了，后台任务还在跑，也一样。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review(at=utcnow())]
+    turn = await _a_turn(s, s.alice, "subtask", "succeeded" if behind else "running")
+    if behind:
+        turn.finished_at = utcnow() - MINUTE / 2
+        s.db.add(
+            BackgroundRun(
+                bot_id=s.lead.id,
+                session_key=turn.session_key,
+                relay_session_id=uuid.uuid4(),
+                origin_task_id=turn.id,
+                owner_platform_user_id="ou_alice",
+                owner_user_id=s.alice.id,
+                platform="feishu",
+                chat_id="",
+                chat_type="single",
+                deadline=utcnow() + timedelta(hours=1),
+                created_at=utcnow() - MINUTE / 2,
+            )
+        )
+    await s.db.commit()
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out

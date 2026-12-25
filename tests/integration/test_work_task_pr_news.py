@@ -73,6 +73,7 @@ class Hub:
         self.reviews: list[dict[str, Any]] = []
         self.inline: dict[int, list[dict[str, Any]]] = {}
         self.comments: dict[int, list[dict[str, Any]]] = {number: [] for number in self.prs}
+        self.events: list[dict[str, Any]] = []
         self.down = False
         self.asked: list[str] = []
         self.cfg = github_hooks.Config(
@@ -106,6 +107,8 @@ class Hub:
             body = self.inline.get(int(parts[3]), [])
         elif parts[0] == "issues" and parts[-1] == "comments":
             body = self.comments.get(int(parts[1]))
+        elif parts[0] == "issues" and parts[-1] == "events":
+            body = self.events
         elif parts[0] == "pulls" and len(parts) == 2:
             body = self.prs.get(int(parts[1]))
         return httpx.Response(200, json=body) if body is not None else httpx.Response(404)

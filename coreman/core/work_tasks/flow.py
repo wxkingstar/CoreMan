@@ -237,15 +237,22 @@ async def unfinished(session: AsyncSession, row: WorkTask) -> list[str]:
 
 
 async def unshown(session: AsyncSession, row: WorkTask) -> list[WorkTask]:
-    """有了结果、它这一轮还没看到的子任务：看过之前不算交付。"""
-    codes = None if results.leads(row) else list(waits.current(row).get("codes") or [])
-    unread = await results.unread(session, row, codes)
+    """有了结果、它这一轮还没看到的子任务：看过之前不算交付。
+
+    牵头的只看存着的；不牵头的平时不另外存，在等的里面有结果、没交过的也是。"""
+    stored = results.stored(row)
+    awaited = [] if results.leads(row) else list(waits.current(row).get("codes") or [])
+    unread = await results.unread(session, row, list(dict.fromkeys([*stored, *awaited])))
     if not unread:
         return []
     rows = await session.scalars(
         select(WorkTask).where(WorkTask.code.in_(unread)).order_by(WorkTask.id)
     )
-    return [c for c in rows if has_result(c)]
+    return [
+        c
+        for c in rows
+        if has_result(c) and (c.code in stored or not await results.handed(session, row, c))
+    ]
 
 
 async def doable(
@@ -457,6 +464,7 @@ async def _ready(
 
     有一件有结果就交。写明 wake_on=all 的，做完了的要等齐；有失败、卡住、取消、要人确认的，或有
     没在等、存下来的，马上交；它说要等时已经有结果的也先交这一次（见 `results.hand_now`）。
+    交过、之后没有新经过的不再交：停下等人的那件还留在等的里面，等的是它之后真的有了结果。
     """
     waiting = waits.current(parent)
     codes, lead = list(waiting.get("codes") or []), is_lead(parent)
@@ -483,7 +491,7 @@ async def _ready(
         if has_result(c)
         and (
             c.code in unread
-            or (c.code not in held and not (lead and await results.handed(session, parent, c)))
+            or (c.code not in held and not await results.handed(session, parent, c))
         )
     ]
     pending = [c for c in rows if c.code in codes and not settled(c)]

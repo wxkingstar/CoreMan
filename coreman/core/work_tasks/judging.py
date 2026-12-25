@@ -3,8 +3,8 @@
 原来的问法看的是给员工读的那段说明，问「有没有卡住」；新问法看平台自己整理的事实，问「上次看过之后
 有没有新的事」。两边的回答记在同一件任务、同一个发生时刻下，攒够了再比（见 signal_report）。
 
-新问法的调用在原来的判断有了结论之后另起一个，不等它；巡检看完这一遍再收，出错、超时都不影响巡检。
-没配判断模型时不问，只记一条「没配」。同一件事 10 分钟内只问一次、记一次。
+新问法等巡检看完这一遍、原来的判断都有了结论再问，一次只问几件：判断模型限流时不能把原来的挤掉，
+出错、超时都不影响巡检。没配判断模型时不问，只记一条「没配」。同一件事 10 分钟内只问一次、记一次。
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
     WorkTaskRun,
-    WorkTaskSignal,
 )
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.work_tasks import progress, service, signals, view
@@ -49,6 +48,8 @@ SHADOW_INSTRUCTION = (
 SHADOW_THRESHOLD = 0.2
 CHILDREN_MAX = 20
 FACTS_MAX = 15
+# 新问法同时最多问几件。
+AT_ONCE = 3
 # 没问模型就叫的两种原因，记在 `note` 上；问过的记回答（yes / no / refused / error:…）。
 UNSET, STALLED = "unset", "stalled"
 
@@ -87,13 +88,17 @@ def _answered(decision: Any, threshold: float) -> dict[str, Any]:
 
 
 class Round:
-    """巡检一遍里问过的几次。"""
+    """巡检一遍里问过的几次。`asked`：各件上次是什么时候问的，几遍之间接着用。"""
 
-    def __init__(self, decider: Judge | None, now: datetime) -> None:
+    def __init__(
+        self, decider: Judge | None, now: datetime, asked: dict[int, datetime] | None = None
+    ) -> None:
         self._decider = decider
         self._now = now
+        self._asked = asked if asked is not None else {}
         self._rows: list[dict[str, Any]] = []
-        self._shadows: list[tuple[dict[str, Any], asyncio.Task[Any]]] = []
+        # 要记的那条，和给新问法看的事实。
+        self._shadows: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
     async def ask(
         self,
@@ -124,15 +129,11 @@ class Round:
     ) -> None:
         from coreman.core.work_tasks.patrol import JUDGE_THRESHOLD, STEP  # 它引用本模块
 
-        last = await session.scalar(
-            select(func.max(WorkTaskSignal.occurred_at)).where(
-                WorkTaskSignal.work_task_id == row.id, WorkTaskSignal.kind == "judge"
-            )
-        )
-        if last is not None and self._now - last < STEP:
+        if row.id in self._asked and self._now - self._asked[row.id] < STEP:
             # 正常最少隔这么久才复盘一次：刚问过又来，是没叫起来（代表人停用这些），巡检每一遍
-            # 都会重来。不跟着反复问、反复记。
+            # 都会重来。不跟着反复问、反复记；记在内存里，账没写进去也一样。
             return
+        self._asked[row.id] = self._now
         base = {
             "work_task_id": row.id,
             "kind": "judge",
@@ -157,17 +158,20 @@ class Round:
         state = await shadow_state(session, row, self._now)
         kept = {**state, "task": {k: v for k, v in state["task"].items() if k != "goal"}}
         self._shadows.append(
-            (
-                {**base, "route": "shadow", "snapshot": signals.snapshot(kept)},
-                asyncio.create_task(
-                    self._decider.should_interject(state, instruction=SHADOW_INSTRUCTION)
-                ),
-            )
+            ({**base, "route": "shadow", "snapshot": signals.snapshot(kept)}, state)
         )
 
+    async def _shadow(self, state: dict[str, Any], room: asyncio.Semaphore) -> Any:
+        assert self._decider is not None
+        async with room:
+            return await self._decider.should_interject(state, instruction=SHADOW_INSTRUCTION)
+
     async def settle(self, session: AsyncSession) -> None:
-        """这一遍看完了：等新问法的回答都回来，一起写进库并提交。"""
-        answers = await asyncio.gather(*(task for _, task in self._shadows), return_exceptions=True)
+        """这一遍看完了：这时才问新问法，回答都回来了一起写进库并提交。"""
+        room = asyncio.Semaphore(AT_ONCE)
+        answers = await asyncio.gather(
+            *(self._shadow(state, room) for _, state in self._shadows), return_exceptions=True
+        )
         for (base, _), answer in zip(self._shadows, answers, strict=True):
             if isinstance(answer, BaseException):
                 said: dict[str, Any] = {"note": f"error:{type(answer).__name__}"}

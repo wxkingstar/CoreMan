@@ -518,8 +518,13 @@ async def _needs_lead(row: WorkTask, verdict: Verdict, decider: Judge | None) ->
     return bool(decision.probability > JUDGE_THRESHOLD)
 
 
-async def tick(session: AsyncSession, now: datetime, decider: Judge | None = None) -> int:
-    """扫一遍调度员牵头的事，该叫醒的叫醒。返回叫醒了几件。每件各自提交。"""
+async def tick(
+    session: AsyncSession,
+    now: datetime,
+    decider: Judge | None = None,
+    judged: dict[int, datetime] | None = None,
+) -> int:
+    """扫一遍调度员牵头的事，该叫醒的叫醒。返回叫醒了几件。每件各自提交。`judged` 见 `judging`。"""
     led = (
         WorkTask.parent_id.is_(None),
         WorkTask.dispatcher_bot_id.is_not(None),
@@ -530,7 +535,7 @@ async def tick(session: AsyncSession, now: datetime, decider: Judge | None = Non
     ids = list(await session.scalars(select(WorkTask.id).where(*led).order_by(WorkTask.id)))
     await session.commit()
     woke = 0
-    asked = judging.Round(decider, now)
+    asked = judging.Round(decider, now, judged)
 
     async def one(row_id: int) -> int:
         nonlocal woke

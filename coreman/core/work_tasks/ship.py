@@ -705,9 +705,11 @@ def permitted(root: WorkTask, ask: dict[str, Any], user_id: uuid.UUID) -> bool:
     return str(user_id) in (str(ask.get("to_user_id") or ""), str(tech or ""))
 
 
-async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) -> str | None:
+async def hold(
+    session: AsyncSession, row: WorkTask, user: User, option: str, *, how: str = ""
+) -> str | None:
     """在合并卡、发布卡上点了同意：核对是谁点的（不能点的抛 403），返回要平台做的事
-    （平台做不了时 None）。平台做时，由平台记批准这一步。"""
+    （平台做不了时 None）。平台做时，由平台记批准这一步。`how`：不是在卡上点的，怎么同意的。"""
     ask = row.ask or {}
     action = approved_action(ask, option)
     if action is None:
@@ -729,7 +731,7 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
             env=str(card.get("env") or ""),
         ):
             raise WorkTaskError(409, f"{doing} 已经点过同意，平台正在做，不用再点")
-    await approve(session, root, user, ask, action)
+    await approve(session, root, user, ask, action, how=how)
     return action
 
 
@@ -771,11 +773,13 @@ async def approve(
     action: str,
     *,
     carried: str = "",
+    how: str = "",
 ) -> None:
-    """开发类任务由平台记批准这一步，拍板人就是点的人。`carried`：沿用上次的同意时，沿用自哪里。"""
+    """开发类任务由平台记批准这一步，拍板人就是点的人。`carried`：沿用上次的同意时，沿用自哪里；
+    `how`：不是在卡上点的（在 GitHub 上批准的），照实写。"""
     if root.goal_kind != "development":
         return
-    how = carried or "在卡上点了同意"
+    how = carried or how or "在卡上点了同意"
     merge = ask.get("merge") or {}
     light = bool(merge.get("light"))
     # 已经合并了的（几个 PR 一起问，它只差发布）不用再验收。
@@ -1397,6 +1401,8 @@ async def _load(
         job.memo.setdefault(
             "commits", {repo_of(card): _sha(root, waiting, card) for card in step["cards"]}
         )
+    if root.status == "cancelled":
+        return job, Failed("这件事已经取消了")
     if progress.is_paused(root):
         if "mcp" in fresh:
             # 刚记下要触发、还没去调就暂停了：没有触发过，继续后不能当成断在半路。
@@ -1609,9 +1615,7 @@ async def _merge(job: _Job) -> Outcome:
             back = await early_approval.taken_back(session, job.card, job.user_id)
         if back:
             # 和在发布服务那边拒绝了一样：这次同意不再用，改好后发卡请他重新点。
-            return Failed(
-                f"没有合并：{job.who}在 GitHub 上收回了批准，或要求修改", {"confirm": "declined"}
-            )
+            return Failed(f"没有合并：{back}", {"confirm": "declined"})
     if job.gh.armed:
         try:
             return await ship_steps.merge(

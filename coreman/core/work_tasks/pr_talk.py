@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import and_, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import (
@@ -27,11 +27,13 @@ from coreman.core.db.models import (
     BackgroundRun,
     GithubWebhookEvent,
     Task,
+    User,
     WorkTask,
+    WorkTaskEvent,
     WorkTaskRun,
 )
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import github_hooks, one_by_one, pr_news, ship
+from coreman.core.work_tasks import delivery, github_hooks, one_by_one, pr_news, ship
 from coreman.core.work_tasks.service import add_event, clip, name_of
 from coreman.core.work_tasks.ship_steps import parse_time
 
@@ -274,6 +276,43 @@ async def acting(session: AsyncSession, root: WorkTask, user_id: Any, at: dateti
             BackgroundRun.created_at <= at + SLACK,
             or_(BackgroundRun.ended_at.is_(None), BackgroundRun.ended_at >= at - SLACK),
         ),
+    ):
+        if await session.scalar(found.limit(1)) is not None:
+            return True
+    return False
+
+
+async def said_in_task(
+    session: AsyncSession, root: WorkTask, at: datetime, user: User | None = None
+) -> bool:
+    """`at` 之后有没有人在这件事里说过话：任务页、卡片上写的，任务群里说的，直接找员工说的。
+    `user`：只看他说的。平台按 GitHub 上的批准替他记的答复不算。"""
+    detail, note = WorkTaskEvent.agent_detail, WorkTaskEvent.agent_detail["note"].astext
+    wrote = and_(
+        WorkTaskEvent.actor_type == "human",
+        or_(func.coalesce(detail["text"].astext, "") != "", WorkTaskEvent.kind == "updated"),
+        func.coalesce(detail["channel"].astext, "") != "github",
+    )
+    # 群里的话由平台转进来，一条里可能有好几个人说的：写了他名字的就算。
+    in_group = and_(
+        WorkTaskEvent.kind == "comment",
+        WorkTaskEvent.actor_type == "bot",
+        func.coalesce(note, "") != "",
+    )
+    asked: ColumnElement[bool] = Task.user_id.is_not(None)
+    if user is not None:
+        wrote = and_(wrote, WorkTaskEvent.actor_id == str(user.id))
+        in_group = and_(in_group, note.contains(name_of(user), autoescape=True))
+        asked = Task.user_id == user.id
+    inside = or_(WorkTask.id == root.id, delivery.under(root))
+    for found in (
+        select(WorkTaskEvent.id)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(inside, WorkTaskEvent.created_at >= at, or_(wrote, in_group)),
+        select(WorkTaskRun.id)
+        .join(WorkTask, WorkTask.id == WorkTaskRun.work_task_id)
+        .join(Task, Task.id == WorkTaskRun.chat_task_id)
+        .where(inside, WorkTaskRun.started_at >= at, WorkTaskRun.trigger == "followup", asked),
     ):
         if await session.scalar(found.limit(1)) is not None:
             return True

@@ -967,6 +967,11 @@ async def _still_waiting(session: AsyncSession, row: WorkTask, answered: bool) -
             f"平台还替你等着：{waits.text(pending)}。没有等到，这一轮不重新安排也照旧等，"
             "到了交回你；活已经做完、不用再等的照常交付。"
         )
+    if any(ci.get("card") for ci in waits.cis(pending)):
+        lines.append(
+            "其中等检查的，变绿后平台自动发合并卡、或沿用他之前的同意接着做：有人说先不合并的，"
+            "用 wait_for 带 drop_ci=true 撤回。"
+        )
     if asked := waits.approval(row):
         lines.append(
             f"你登记过在等审批：{asked.get('what')}。这一轮不重新安排也照旧等，有结果平台叫你复查。"
@@ -1346,14 +1351,15 @@ async def _lead_continues(
     row.updated_at, row.closed_at = now, None
     left = waits.current(row)
     waiting: dict[str, Any] = {}
-    # 它停着、跑着时有了结果、还没交回它的：留在等的里面，下面马上交。不牵头的没有另外记，
-    # 在等的里面有结果的就是。
+    # 它停着、跑着时有了结果、还没交回它的：留在等的里面，下面马上交。
     waited = list(left.get("codes") or [])
+    if run is not None:
+        run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
+        await session.flush()
     if results.leads(row):
         unseen = [code for code in results.stored(row) if code in waited]
     else:
-        unsettled_codes = {c.code for c in children if not flow.settled(c)}
-        unseen = [code for code in waited if code not in unsettled_codes]
+        unseen = [str(c.code) for c in await flow.unshown(session, row)]
         results.hand_now(row, bool(unseen))
     codes = [*unseen, *(str(c.code) for c in opened if c.code not in unseen)]
     if codes:
@@ -1368,8 +1374,6 @@ async def _lead_continues(
         waiting = waits.shape({**waiting, **rest})
     waiting = await wakeups.resume_waiting(session, row, waiting, now)
     row.status, row.waiting_on = ("waiting", waiting) if waiting else ("in_progress", None)
-    if run is not None:
-        run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
     await session.flush()
     await flow.hand_over(session, row, base_url=base_url)
     if service.holds(row):
@@ -1982,6 +1986,7 @@ async def _settle_turn(
         # 它要交付时才看到结果，看完没有再交付：不当成做完，带着结果再叫它一轮。
         for code in shown:
             waits.owe(row, code)
+            results.store(row, code)
         return await _lead_continues(session, row, run, first, now, base_url)
     text = first[:SUMMARY_LIMIT] or (error_message or log_status)[:SUMMARY_LIMIT]
     result = re.sub(rf"^{re.escape(row.code)}\s*完成[:：]\s*", "", text)
@@ -2235,6 +2240,10 @@ async def _news_first(
     was = (run.status, run.ended_at) if run is not None else None
     if run is not None:
         run.status, run.outcome, run.ended_at = "waiting", text, now
+    if not results.leads(row):
+        # 被停掉的那一轮放回来的不在等的里面：放进去，下面才交得出去。
+        for child in await flow.unshown(session, row):
+            waits.owe(row, str(child.code))
     if left := waits.current(row):
         row.status, row.waiting_on = "waiting", left
     else:
