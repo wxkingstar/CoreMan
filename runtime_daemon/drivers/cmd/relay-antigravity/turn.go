@@ -270,7 +270,7 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 				req.result <- nil
 				continue
 			}
-			id, err := client.send("session/prompt", map[string]any{"sessionId": conversation, "prompt": []promptBlock{{Type: "text", Text: req.text}}})
+			id, err := client.send("session/prompt", map[string]any{"sessionId": conversation, "prompt": messageBlocks("", req.msg, resolveUploadDir(spec.WorkingDir, sessionStore.AbsDir(), spec.SessionID))})
 			if err != nil { // the process is gone; the loop hears of it next
 				req.result <- errNoTurn
 				continue

@@ -170,24 +170,15 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 // the model has read it. A message that never gets that frame belongs in the
 // next turn.
 func steerHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		openai.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is accepted")
+	sessionID, steerID, msg, ok := openai.ReadSteer(w, r)
+	if !ok {
 		return
 	}
-	var body struct {
-		SessionID string `json:"session_id"`
-		SteerID   string `json:"steer_id"`
-		Text      string `json:"text"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.SessionID == "" || body.SteerID == "" || body.Text == "" {
-		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "session_id, steer_id and text are required")
-		return
-	}
-	switch err := steer(body.SessionID, body.SteerID, body.Text); {
+	switch err := steer(sessionID, steerID, msg); {
 	case errors.Is(err, errNoTurn):
 		openai.WriteError(w, http.StatusNotFound, "no_active_turn", err.Error())
 	case err != nil:
-		log.Printf("steer refused session_id=%s: %v", body.SessionID, err)
+		log.Printf("steer refused session_id=%s: %v", sessionID, err)
 		openai.WriteError(w, http.StatusConflict, "steer_refused", err.Error())
 	default:
 		w.Header().Set("Content-Type", "application/json")
@@ -239,7 +230,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"resume_fallback_v1": true,
 			"session_fork_v1":    true,
 			// POST /steer adds a message to the session's running turn.
-			"turn_steer_v1": true,
+			"turn_steer_v1":       true,
+			"turn_steer_media_v1": true,
 		},
 	})
 }

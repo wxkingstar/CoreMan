@@ -34,7 +34,11 @@ func (r *liveRecorder) body() string {
 }
 
 func postSteer(id, text string) int {
-	data, _ := json.Marshal(map[string]string{"session_id": "s1", "steer_id": id, "text": text})
+	return postSteerBody(map[string]any{"session_id": "s1", "steer_id": id, "text": text})
+}
+
+func postSteerBody(body map[string]any) int {
+	data, _ := json.Marshal(body)
 	rec := httptest.NewRecorder()
 	steerHandler(rec, httptest.NewRequest("POST", "/steer", bytes.NewReader(data)))
 	return rec.Code
@@ -125,14 +129,22 @@ func TestAMessageAddedDuringAToolIsReadAfterIt(t *testing.T) {
 
 // The call that writes text does not see the message; the next one does.
 func TestAMessageAddedWhileWritingIsReadByTheNextCall(t *testing.T) {
-	newFake(t, "steer-text")
+	f := newFake(t, "steer-text")
 	rec, _, wait := startTurn(t, "first")
-	if code := postSteer("7", "and a kite"); code != 200 {
+	if code := postSteerBody(map[string]any{"session_id": "s1", "steer_id": "7", "content": []map[string]any{
+		{"type": "text", "text": "and a kite"},
+		{"type": "image_url", "image_url": map[string]string{"url": "data:image/png;base64,eA=="}},
+		{"type": "file_url", "file_url": map[string]string{"url": "data:text/plain;base64,aGk=", "filename": "a.txt"}},
+	}}); code != 200 {
 		t.Fatalf("steer = %d", code)
 	}
 	wait()
 	if got := answer(t, rec.body()); got != "first part<7>\n\nsecond" {
 		t.Fatalf("answer=%q", got)
+	}
+	blocks := f.params("session/prompt")[1]["prompt"].([]any)
+	if len(blocks) != 2 || blocks[1].(map[string]any)["data"] != "eA==" || !strings.Contains(blocks[0].(map[string]any)["text"].(string), "[File: ") {
+		t.Fatalf("blocks=%v", blocks)
 	}
 }
 

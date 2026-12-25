@@ -220,6 +220,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "done_suffix": "\n\n✅ 回复已生成",
         "background_started_suffix": "\n\n⏳ 已在后台开始 {n} 项，完成后会逐条回复在这条消息下",
         "steered_line": "💬 已看到你的补充：{text}",
+        "steered_image": "[图片]",
         "steer_waiting": (
             "收到。我正在跑一条命令，跑完就看你这句。要我马上停下，回复「停」（群聊里请 @ 我）。"
         ),
@@ -806,6 +807,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "\n\n⏳ バックグラウンドで {n} 件を開始しました。完了ごとにこのメッセージへ返信します"
         ),
         "steered_line": "💬 追加の内容を確認しました：{text}",
+        "steered_image": "[画像]",
         "steer_waiting": (
             "了解です。いまコマンドを実行中なので、終わり次第この内容を確認します。"
             "すぐ止めたいときは「停止」と返信してください（グループでは @ を付けてください）。"

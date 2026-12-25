@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
@@ -22,8 +21,9 @@ var errNoTurn = errors.New("the session has no running turn")
 
 // steerRequest is a message on its way to the loop of a running turn.
 type steerRequest struct {
-	id, text string
-	result   chan error
+	id     string
+	msg    openai.ChatMessage
+	result chan error
 }
 
 // steerTarget is a running turn: its loop receives from requests until done
@@ -53,14 +53,14 @@ func registerSteer(sessionID string) (target *steerTarget, unregister func()) {
 	}
 }
 
-func steer(sessionID, steerID, text string) error {
+func steer(sessionID, steerID string, msg openai.ChatMessage) error {
 	steerTargets.Lock()
 	target := steerTargets.m[sessionID]
 	steerTargets.Unlock()
 	if target == nil {
 		return errNoTurn
 	}
-	req := steerRequest{id: steerID, text: text, result: make(chan error, 1)}
+	req := steerRequest{id: steerID, msg: msg, result: make(chan error, 1)}
 	select {
 	case target.requests <- req:
 		return <-req.result
@@ -129,20 +129,11 @@ func (s *steered) finished() {
 }
 
 func steerHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		openai.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is accepted")
+	sessionID, steerID, msg, ok := openai.ReadSteer(w, r)
+	if !ok {
 		return
 	}
-	var body struct {
-		SessionID string `json:"session_id"`
-		SteerID   string `json:"steer_id"`
-		Text      string `json:"text"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.SessionID == "" || body.SteerID == "" || body.Text == "" {
-		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "session_id, steer_id and text are required")
-		return
-	}
-	if err := steer(body.SessionID, body.SteerID, body.Text); err != nil {
+	if err := steer(sessionID, steerID, msg); err != nil {
 		openai.WriteError(w, http.StatusNotFound, "no_active_turn", err.Error())
 		return
 	}

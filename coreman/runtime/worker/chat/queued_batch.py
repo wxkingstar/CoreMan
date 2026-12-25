@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -41,6 +41,8 @@ _NOTE = (
 class Entry:
     text: str
     at: datetime
+    # 中途插进来的那条自己带的图片、文件（见 `steering`）：这一轮断了重做时要再下载一次。
+    media: list[dict[str, Any]] = field(default_factory=list)
 
 
 def mergeable_text(task: Task, bot_name: str) -> str | None:
@@ -114,7 +116,10 @@ async def gather(
     ):
         head.payload = {**head.payload, MERGED: merged, "busy_wait": busy_wait}
     entries = [Entry(intake.text, intake.inbound.received_at)]
-    entries += [Entry(str(m["text"]), datetime.fromisoformat(str(m["at"]))) for m in merged]
+    entries += [
+        Entry(str(m["text"]), datetime.fromisoformat(str(m["at"])), list(m.get("media") or []))
+        for m in merged
+    ]
     return head, entries
 
 
@@ -134,6 +139,7 @@ def apply(
     text = f"{lines}\n\n{_NOTE}"
     return replace(intake, text=text), [
         *[p for p in parts if p.get("type") != "text"],
+        *[p for e in entries for p in e.media],
         {"type": "text", "text": text},
     ]
 

@@ -77,6 +77,8 @@ var (
 
 // appRun is one turn on an appProc.
 type appRun struct {
+	uploads string // where attachments of the session are written
+
 	emitMu sync.Mutex
 	closed bool // lines is closed
 	lines  chan string
@@ -118,7 +120,8 @@ func appRunOf(cmd *exec.Cmd) *appRun {
 // Cmd is only a handle for this turn; no process is behind it.
 func launchAppTurn(input codexInput, workingDir string, envExtra map[string]string) (*exec.Cmd, <-chan string, func() error, func() string, error) {
 	run := &appRun{
-		lines: make(chan string, 128), steered: map[string]bool{}, commands: map[string]bool{},
+		uploads: resolveCodexUploadDir(workingDir, sessionStore.AbsDir(), input.App.SessionID),
+		lines:   make(chan string, 128), steered: map[string]bool{}, commands: map[string]bool{},
 		turnDone: make(chan struct{}), done: make(chan struct{}),
 	}
 	p := takeWarm(input.App, workingDir)
@@ -248,11 +251,7 @@ func (r *appRun) drive(p *appProc, kept bool, input codexInput, workingDir strin
 	r.mu.Unlock()
 	r.emit(map[string]any{"type": "thread.started", "thread_id": started.Thread.ID})
 
-	content := []map[string]string{{"type": "text", "text": input.Stdin}}
-	for _, path := range input.ImagePath {
-		content = append(content, map[string]string{"type": "localImage", "path": path})
-	}
-	turn := map[string]any{"threadId": started.Thread.ID, "input": content}
+	turn := map[string]any{"threadId": started.Thread.ID, "input": userInput(input.Stdin, input.ImagePath)}
 	if input.App.Effort != "" {
 		turn["effort"] = input.App.Effort
 	}
@@ -386,9 +385,17 @@ func killCodex(cmd *exec.Cmd) {
 	proc.KillGroup(cmd)
 }
 
+func userInput(text string, images []string) []map[string]string {
+	input := []map[string]string{{"type": "text", "text": text}}
+	for _, path := range images {
+		input = append(input, map[string]string{"type": "localImage", "path": path})
+	}
+	return input
+}
+
 // steer hands one more user message to the turn running in a session. Asking
 // again with the same id never adds the message twice.
-func steer(sessionID, steerID, text string) error {
+func steer(sessionID, steerID string, msg openai.ChatMessage) error {
 	appRunsMu.Lock()
 	run := appTurns[sessionID]
 	appRunsMu.Unlock()
@@ -408,11 +415,12 @@ func steer(sessionID, steerID, text string) error {
 	if known {
 		return nil
 	}
+	text, images := lastUserMessage([]openai.ChatMessage{msg}, run.uploads)
 	ctx, cancel := context.WithTimeout(context.Background(), steerTimeout)
 	defer cancel()
 	_, err := p.call(ctx, "turn/steer", map[string]any{
 		"threadId": thread, "expectedTurnId": turn, "clientUserMessageId": steerID,
-		"input": []map[string]string{{"type": "text", "text": text}},
+		"input": userInput(text, images),
 	})
 	// Without an answer the message may still have arrived: only a refusal
 	// lets the same id be sent again.

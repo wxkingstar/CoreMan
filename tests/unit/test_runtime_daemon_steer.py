@@ -22,9 +22,21 @@ def test_known_fields_are_forwarded(daemon):
     assert daemon.validate_command(steer({**BODY, "env_vars": {"A": "b"}})) == BODY
 
 
+def test_attachments_are_forwarded(daemon):
+    body = {k: v for k, v in BODY.items() if k != "text"}
+    body["content"] = [
+        {"type": "text", "text": "照图上的改"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}},
+    ]
+    assert daemon.validate_command(steer(body)) == body
+
+
 @pytest.mark.parametrize(
     "change",
     [
+        {"content": []},
+        {"content": "x"},
+        {"content": [{"type": "tool_result"}]},
         {"session_id": "../x"},
         {"session_id": None},
         {"steer_id": ""},

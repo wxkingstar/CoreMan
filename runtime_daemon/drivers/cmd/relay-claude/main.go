@@ -265,7 +265,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			// Session history omits env vars, so the session owner may view it.
 			"owner_session_view_v1": true,
 			// POST /steer adds a message to the session's running turn.
-			"turn_steer_v1": true,
+			"turn_steer_v1":       true,
+			"turn_steer_media_v1": true,
 			// The business system catalog MCP (coreman_systems) can be mounted.
 			"systems_catalog_v1": true,
 			// Business systems served as MCP servers (system_<key>) can be mounted.

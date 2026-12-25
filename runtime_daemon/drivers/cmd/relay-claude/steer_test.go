@@ -127,3 +127,25 @@ func TestSteerRefusesMalformedAndUnknown(t *testing.T) {
 		t.Fatalf("unknown session: status %d", code)
 	}
 }
+
+// Images go in natively and files as paths, as in a turn's own message.
+func TestSteerCarriesAttachments(t *testing.T) {
+	e := newLiveEnv(t)
+	chat := e.stream(context.Background(), "/v1/chat/completions", chatBody("sess-att", "u1", "hang on", deadlineIn(time.Hour), nil))
+	chat.until("reply:", 5*time.Second)
+	resp := e.post(context.Background(), "/steer", []byte(`{"session_id":"sess-att","steer_id":"5","content":[
+		{"type":"text","text":"see these"},
+		{"type":"image_url","image_url":{"url":"data:image/png;base64,eA=="}},
+		{"type":"file_url","file_url":{"url":"data:text/plain;base64,aGk=","filename":"a.txt"}}]}`))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("steer status %d", resp.StatusCode)
+	}
+	chat.rest(5 * time.Second)
+	in := e.stdinLog()
+	for _, want := range []string{"see these", "[File: ", `"data":"eA=="`, "[Image file: "} {
+		if !strings.Contains(in, want) {
+			t.Fatalf("no %q in\n%s", want, in)
+		}
+	}
+}

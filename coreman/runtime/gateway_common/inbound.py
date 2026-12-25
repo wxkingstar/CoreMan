@@ -381,10 +381,7 @@ async def _enqueue_task(
         and not topic_offer
         and not new.payload.get("serialize_session")
         and not helper_reply
-        and _steerable_text(new, message)
-        and await steering.can_join(
-            session, bot.id, str(key), message.sender.platform_user_id or ""
-        )
+        and await _steers(session, bot, message, new)
     )
     if steer:
         # 正在做的就是这个人交代的事：这句补进那一轮，不发选择卡。没赶上就排在它后面照常处理。
@@ -441,14 +438,21 @@ async def _enqueue_task(
     return task
 
 
-def _steerable_text(new: NewTask, message: InboundMessage) -> bool:
-    """只有纯文字能中途插话；图片、引用、斜杠命令要走各自的入口。"""
-    return (
-        new.kind == "chat"
-        and bool(text_of(message).strip())
-        and not text_of(message).lstrip().startswith("/")
-        and all(part.type == "text" for part in message.parts)
-        and not message.reply_context.get("parent_id")
+async def _steers(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, new: NewTask
+) -> bool:
+    """这条能不能插进他自己正在跑的那一轮。"""
+    context = message.reply_context
+    needs = steering.needs([part.model_dump() for part in message.parts], context)
+    if new.kind != "chat" or needs is None:
+        return False
+    key = str(new.session_key)
+    sender = message.sender.platform_user_id or ""
+    if not await steering.can_join(session, bot.id, key, sender, needs):
+        return False
+    parent = context.get("parent_id")
+    return not parent or await steering.quotes_this_talk(
+        session, bot.id, message.chat_id, key, str(parent)
     )
 
 

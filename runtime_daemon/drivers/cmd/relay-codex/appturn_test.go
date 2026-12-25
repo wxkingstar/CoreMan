@@ -152,7 +152,11 @@ func TestManagedAssistantStaysOnExec(t *testing.T) {
 }
 
 func postSteer(session, id, text string) *httptest.ResponseRecorder {
-	body, _ := json.Marshal(map[string]string{"session_id": session, "steer_id": id, "text": text})
+	return postSteerBody(map[string]any{"session_id": session, "steer_id": id, "text": text})
+}
+
+func postSteerBody(steer map[string]any) *httptest.ResponseRecorder {
+	body, _ := json.Marshal(steer)
 	rec := httptest.NewRecorder()
 	steerHandler(rec, httptest.NewRequest("POST", "/steer", strings.NewReader(string(body))))
 	return rec
@@ -186,7 +190,11 @@ func TestSteerReachesTheRunningTurn(t *testing.T) {
 		done <- rec.Body.String()
 	}()
 	waitTurn(t, "s-steer")
-	if rec := postSteer("s-steer", "77", "make it red"); rec.Code != http.StatusOK {
+	if rec := postSteerBody(map[string]any{"session_id": "s-steer", "steer_id": "77", "content": []map[string]any{
+		{"type": "text", "text": "make it red"},
+		{"type": "image_url", "image_url": map[string]string{"url": "data:image/png;base64,eA=="}},
+		{"type": "file_url", "file_url": map[string]string{"url": "data:text/plain;base64,aGk=", "filename": "a.txt"}},
+	}}); rec.Code != http.StatusOK {
 		t.Fatalf("steer: %d %s", rec.Code, rec.Body.String())
 	}
 	body := <-done
@@ -197,8 +205,10 @@ func TestSteerReachesTheRunningTurn(t *testing.T) {
 		t.Fatalf("turn over: %d", rec.Code)
 	}
 	data, _ := os.ReadFile(applog)
-	if !strings.Contains(string(data), `"expectedTurnId":"u1"`) || !strings.Contains(string(data), "make it red") {
-		t.Fatal(string(data))
+	for _, want := range []string{`"expectedTurnId":"u1"`, "make it red", `[File: ` + filepath.Join(dir, ".relay_uploads", "s-steer"), `"type":"localImage"`} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("no %q in %s", want, data)
+		}
 	}
 }
 
