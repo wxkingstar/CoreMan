@@ -3,7 +3,9 @@
 - 哪些仓库要做，在「仓库放行」里打开（`RepoGate.watch_live`），没打开、没登记的不做。
 - 发到正式环境的卡上写明上线后盯什么（`plan`），或这次为什么不做（只影响后台、还没有流量）。
 - 上线后由牵头的调度员用 `create_task` 带 `watch` 派一位 AI 员工去看，只读不改。够不够按真实访问的
-  次数算，不按时长；一次看不够就约好时间再看（`wait_for` 的 wake_at，见 `tick`），最长 `LIMIT`。
+  次数算，不按时长。上线后马上看一次；还不够的，平台按访问量算好什么时候大概够了再叫它（`wait_for`
+  的 seen，见 `next_look`、`tick`）：访问多的很快，冷门的隔久一点，中间不看。
+  最多看 `LOOKS` 次，最长 `LIMIT`。
 - 结论用 `submit_watch` 交，原样交回牵头的调度员，由它定收尾、再看一段还是处理，不给需求负责人
   发卡。要修复重发、退回旧版本时才找人：点合并卡、发布卡。看过、能收尾的，交付时也不再发验收卡
   （见 `closed`）。
@@ -31,6 +33,11 @@ from coreman.core.work_tasks.ship_steps import parse_time
 log = get_logger(__name__)
 
 LIMIT = timedelta(days=3)
+# 一次线上验收最多看几次（上线后马上看的那次也算），两次之间至少隔多久。
+LOOKS = 4
+GAP = timedelta(minutes=30)
+# 按访问量算出来的时间多留一点，免得到点还差几次又要再约。
+SPARE = 1.2
 TRIGGER = "watch"
 # 计划里每一项、结论里每一项的字数，和不做的理由。
 FIELD_MAX = 120
@@ -61,6 +68,7 @@ PLAN_SCHEMA: dict[str, Any] = {
     "before": {"type": "string", "description": FIELDS["before"]},
     "normal": {"type": "string", "description": FIELDS["normal"]},
     "visits": {"type": "integer", "description": "要看到多少次真实访问才算看够"},
+    "per_day": {"type": "integer", "description": "平时每天多少次真实访问，用来定什么时候再看"},
     "rollback": {"type": "string", "description": FIELDS["rollback"]},
 }
 SKIP_SCHEMA: dict[str, Any] = {
@@ -71,9 +79,10 @@ SKIP_SCHEMA: dict[str, Any] = {
 HOW = (
     "只读：查日志、查数据、打开正式页面看，不改代码、不改数据、不发布，正常时不打扰人。\n"
     "1. 先看现有功能有没有新增报错，再看这次的改动走通没有。\n"
-    "2. 够不够看真实访问的次数，不看过了多久。没看够的用 wait_for 写 wake_at 约下次再看的时间"
-    "（按平时的访问量估），然后结束这一轮，到点平台叫你；不要在一轮里反复查。\n"
-    f"3. 看够了，或到了最长 {LIMIT.days} 天还不够，用 submit_watch 交结论，"
+    "2. 够不够看真实访问的次数，不看过了多久。没看够的用 wait_for，seen 写上线到现在"
+    "看到多少次，然后结束这一轮：平台按访问量算好什么时候够了再叫你，不要在一轮里反复查、等着。"
+    f"最多看 {LOOKS} 次。\n"
+    f"3. 看够了，或到了最后一次、最长 {LIMIT.days} 天还不够，用 submit_watch 交结论，"
     "再用 submit_result 交付。发现异常不等看够，马上交。\n"
     "4. 查不到日志、没有权限的，用 report_stuck 说明缺什么，不要当成正常。"
 )
@@ -136,10 +145,39 @@ def plan(raw: Any, given: dict[str, Any] | None = None) -> dict[str, Any]:
         key: _line(merged.get(key), FIELD_MAX, f"watch.{key}（{label}）")
         for key, label in FIELDS.items()
     }
-    visits = merged.get("visits")
-    if isinstance(visits, bool) or not isinstance(visits, int) or not 1 <= visits <= VISITS_MAX:
-        raise Refused("watch.visits 要写看到多少次真实访问才算看够：先查平时的访问量再定")
-    return {**out, "visits": visits}
+    visits = _count(
+        merged.get("visits"), "watch.visits 要写看到多少次真实访问才算看够：先查平时的访问量再定"
+    )
+    per_day = _count(
+        merged.get("per_day"), "watch.per_day 要写平时每天多少次真实访问：平台按它定什么时候再看"
+    )
+    if visits > per_day * LIMIT.days:
+        raise Refused(
+            f"平时每天 {per_day} 次，最长 {LIMIT.days} 天看不到 {visits} 次：把 visits 写小；"
+            "几乎没有访问的写 skip=no_traffic"
+        )
+    return {**out, "visits": visits, "per_day": per_day}
+
+
+def _count(raw: Any, why: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= VISITS_MAX:
+        raise Refused(why)
+    return raw
+
+
+def enough_in(chosen: dict[str, Any]) -> str:
+    """按平时的访问量，大约多久看够；写给放行人看。早先的计划没有每天的访问量，返回空。"""
+    if not (per_day := chosen.get("per_day")):
+        return ""
+    hours = chosen["visits"] / per_day * 24
+    took = (
+        "1 小时内"
+        if hours <= 1
+        else f"约 {hours:.0f} 小时"
+        if hours < 48
+        else f"约 {hours / 24:.0f} 天"
+    )
+    return f"（平时每天约 {per_day} 次，{took}看够）"
 
 
 async def _on(session: AsyncSession, repo: str) -> RepoGate | None:
@@ -175,7 +213,7 @@ def for_card(raw: Any, repos: list[str]) -> dict[str, Any] | None:
     if not isinstance(raw, dict) or not raw:
         raise Refused(
             f"{'、'.join(repos)} 上线后要做线上验收：带 watch 写明盯什么（look、before、normal、"
-            "visits、rollback，先查好平时的访问量和现在的数值），卡上会给放行人看；这次只影响后台、"
+            "visits、per_day、rollback，先查好平时的访问量和现在的数值），卡上会给放行人看；这次只影响后台、"
             "或还没有流量（开关关着、站点没开放）的，写 skip 和 reason"
         )
     said = skipped(raw) if raw.get("skip") else plan(raw)
@@ -340,7 +378,7 @@ async def begin(session: AsyncSession, root: WorkTask, child: WorkTask, raw: Any
             "",
             f"看这几个仓库刚上线的改动：{'、'.join(live)}",
             *(f"- {label}：{chosen[key]}" for key, label in FIELDS.items()),
-            f"- 要看到的真实访问：{chosen['visits']} 次",
+            f"- 要看到的真实访问：{chosen['visits']} 次{enough_in(chosen)}",
             f"- 最晚 {(at + LIMIT).isoformat(timespec='minutes')} 交结论",
             "",
             HOW,
@@ -384,6 +422,34 @@ def told(row: WorkTask) -> str:
             NEXT[watched["verdict"]],
         ]
     )
+
+
+def next_look(row: WorkTask, raw: Any) -> datetime:
+    """还没看够：`raw` 是上线到现在看到的次数，返回什么时候再看。
+
+    第一次按平时的访问量算，之后按这次上线后实际的速度算；一次都没看到的，隔的时间翻倍。"""
+    watched, at = of(row), now()
+    visits = watched["plan"]["visits"]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise Refused("seen 要写上线到现在看到了多少次真实访问（整数）：平台按它定什么时候再看")
+    if raw >= visits:
+        raise Refused(f"已经看到 {raw} 次，够 {visits} 次了：用 submit_watch 交结论")
+    looks, last = int(watched.get("looks") or 0) + 1, deadline(row)
+    if looks >= LOOKS or at >= last:
+        raise Refused(
+            f"这是最后一次了（最多看 {LOOKS} 次、最长 {LIMIT.days} 天）："
+            "用 submit_watch 交结论，还不够的写 short，写明实际看到多少"
+        )
+    passed = max(at - (last - LIMIT), GAP)
+    per_day = watched["plan"].get("per_day") if looks == 1 else None
+    if per_day:
+        gap = timedelta(days=(visits - raw) / per_day) * SPARE
+    elif raw:
+        gap = passed * ((visits - raw) / raw) * SPARE
+    else:
+        gap = passed
+    _put(row, {**watched, "looks": looks, "seen": raw})
+    return min(at + max(gap, GAP), last)
 
 
 def owes_verdict(row: WorkTask) -> bool:
@@ -438,13 +504,15 @@ async def tick(session: AsyncSession, now_: datetime) -> int:
 
 
 def _note(row: WorkTask, now_: datetime) -> str:
-    need = f"要看到 {of(row)['plan']['visits']} 次真实访问"
-    if now_ >= deadline(row):
+    watched = of(row)
+    looks = int(watched.get("looks") or 0) + 1
+    need = f"要看到 {watched['plan']['visits']} 次真实访问，上次看到 {watched.get('seen') or 0} 次"
+    if now_ >= deadline(row) or looks >= LOOKS:
         return (
-            f"到了你定的时间，这次线上验收也到最长时间了（{need}）：看最后一次，"
+            f"按访问量算该看够了，这是最后一次（{need}）："
             "用 submit_watch 交结论再交付。还不够的写 short，写明实际看到多少。"
         )
     return (
-        f"到了你定的时间，再看一次线上（{need}）：看够了、或发现异常就用 submit_watch "
-        "交结论再交付；还不够的，用 wait_for 写 wake_at 约下次。"
+        f"按访问量算该看够了，再看一次线上（{need}）：看够了、或发现异常就用 submit_watch "
+        "交结论再交付；还不够的，用 wait_for 写 seen，平台定下次。"
     )
