@@ -99,6 +99,27 @@ func TestSteerBeforeTheBackgroundPhase(t *testing.T) {
 	}
 }
 
+// Without a deadline the turn takes messages too, but has no background phase:
+// its result closes stdin whatever still runs.
+func TestSteerWithoutABackgroundPhase(t *testing.T) {
+	e := newLiveEnv(t)
+	chat := e.stream(context.Background(), "/v1/chat/completions", chatBody("sess-plain", "", "spawn busy", 0, nil))
+	chat.until("reply:", 5*time.Second)
+	if code := e.steer("sess-plain", "7", "one more thing"); code != http.StatusOK {
+		t.Fatalf("steer: status %d", code)
+	}
+	time.Sleep(200 * time.Millisecond)
+	e.touch("go")
+	chat.rest(5 * time.Second)
+	body := strings.Join(chat.seen, "\n")
+	if !strings.Contains(body, `"steered":"7"`) || !strings.Contains(body, "reply:one more thing") || strings.Contains(body, `"background`) {
+		t.Fatalf("turn:\n%s", body)
+	}
+	if lookupLive("sess-plain") != nil {
+		t.Fatal("the process must not outlive the turn")
+	}
+}
+
 // Stopping withdraws what the model has not read: the CLI must not start over
 // with it.
 func TestStopWithdrawsUnreadSteers(t *testing.T) {

@@ -195,10 +195,13 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, args []string,
 	handleStreamResponseLive(w, r, args, prompt, chatID, created, model, includeUsage, workingDir, envVars, sessionID, nil)
 }
 
-// handleStreamResponseLive is handleStreamResponse with an optional
-// background phase: with live set the process keeps stdin open, the stream
-// reports background task changes, and a turn that ends with background tasks
-// running hands the process to the live registry (see live.go).
+// handleStreamResponseLive is handleStreamResponse with live set: the process
+// keeps stdin open, so the turn takes more messages (see steer.go). With a
+// deadline it also has a background phase: the stream reports background task
+// changes, and a turn that ends with background tasks running hands the
+// process to the live registry (see live.go). Without one stdin is closed at
+// the result, and the CLI then waits for such tasks and reports on them as if
+// it had been closed after the first message (verified on 2.1.353).
 func handleStreamResponseLive(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string, live *liveStart) {
 	lines, ready, handle := startClaudeStreamOpts(args, prompt, workingDir, envVars, live != nil)
 	if live != nil {
@@ -224,6 +227,8 @@ func handleStreamResponseLive(w http.ResponseWriter, r *http.Request, args []str
 	var frames *taskFrames
 	if live != nil {
 		t.proc = handle.current()
+	}
+	if live != nil && live.deadline > 0 {
 		frames = newTaskFrames(t.proc.tasks)
 		defer frames.stop()
 	}
@@ -263,7 +268,9 @@ processLines:
 				d = t.proc.takeResult()
 			}
 			t.more = d.more
-			if d.open && !d.more {
+			if d.open && !d.more && live.deadline == 0 {
+				t.proc.closeStdin()
+			} else if d.open && !d.more {
 				// The turn is over but background tasks still run: answer now
 				// and leave the process to the session's background phase.
 				p := t.proc

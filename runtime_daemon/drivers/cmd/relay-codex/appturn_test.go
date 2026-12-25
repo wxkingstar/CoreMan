@@ -139,15 +139,21 @@ func TestAppServerExitMidTurnIsIncomplete(t *testing.T) {
 	}
 }
 
-// A managed assistant keeps exec's --ignore-user-config / --ignore-rules.
-func TestManagedAssistantStaysOnExec(t *testing.T) {
+func TestManagedAssistantIsClosedInAndNotKept(t *testing.T) {
 	req := appRequest("s")
-	req.ManagedAssistant = true
-	if input := buildCodexInput(req, "m", "", ""); input.App != nil {
-		t.Fatal("managed assistant must run through exec")
+	req.EnvVars = map[string]string{"COREMAN_PLATFORM_USER_ID": "u"}
+	if app := buildCodexInput(req, "m", "", "").App; app.Scope == "" || app.Config["web_search"] != nil {
+		t.Fatalf("ordinary turn: %+v", app)
 	}
-	if input := buildCodexInput(appRequest("s"), "m", "", ""); input.App == nil {
-		t.Fatal("an ordinary turn runs through app-server")
+	req.ManagedAssistant = true
+	app := buildCodexInput(req, "m", "", "").App
+	if app.Scope != "" || app.Config["web_search"] != "disabled" {
+		t.Fatalf("managed turn: %+v", app)
+	}
+	for _, feature := range []string{"hooks", "plugins", "apps"} {
+		if app.Config["features."+feature] != false {
+			t.Fatalf("%s: %+v", feature, app.Config)
+		}
 	}
 }
 

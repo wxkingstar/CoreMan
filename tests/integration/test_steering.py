@@ -20,12 +20,14 @@ from coreman.core.db.models import (
     RuntimeNode,
     Task,
     TaskStream,
+    User,
 )
 from coreman.core.i18n.messages import msg
 from coreman.core.prompting.defaults import STOPPED_TO_ADJUST_NOTE
 from coreman.runtime.worker.chat import steering
 from tests.fakes.fake_media import FakeMedia
 from tests.fakes.fake_relay import DONE, FINISH, FakeRelay, _text
+from tests.integration.assistant_helpers import into_assistant
 from tests.integration.test_busy_merge import _ask, _claim, _click, _done, _row, _say, _sent
 from tests.integration.test_chat_handler import run, stream_of
 from tests.integration.test_chat_handler_media import KEY, PNG, run_with_media
@@ -393,13 +395,33 @@ async def test_a_platform_turn_takes_no_follow_up(db_session: AsyncSession) -> N
     assert "steer" not in (await _say(db_session, bot, "只看本月的")).payload
 
 
-async def test_a_claude_turn_takes_it_on_feishu_only(db_session: AsyncSession) -> None:
-    """Claude 只有能进后台阶段的一轮收得下插话，企微没有这种一轮：照旧发选择卡。"""
+async def test_a_claude_turn_takes_it_on_wecom_too(db_session: AsyncSession) -> None:
     bot, relay, _c = await seed_bot(db_session)
     node = await db_session.get(RuntimeNode, relay.runtime_node_id)
     assert node is not None
     node.capabilities = {**node.capabilities, "claude": {"turn_steer_v1": True}}
     await db_session.commit()
-    assert bot.platform == "wecom" and not await core_steering.supported(db_session, bot, relay)
+    assert bot.platform == "wecom" and await core_steering.supported(db_session, relay)
+
+
+async def test_an_assistant_keeps_its_commands_out_of_the_running_turn(
+    db_session: AsyncSession,
+) -> None:
+    """「看板」「停用助理」这些由平台处理，进了模型就没人管；别的话照常插进去。"""
+    bot = await _seed(db_session)
+    owner = await db_session.get(User, bot.created_by)
+    assert owner is not None
+    await _say(db_session, bot, "查订单")
+    claimed = await _claim(db_session)
+    assert claimed is not None
     bot.platform = "feishu"
-    assert await core_steering.supported(db_session, bot, relay)
+    await into_assistant(db_session, bot, owner)
+    node = await db_session.scalar(select(RuntimeNode))
+    assert node is not None
+    node.capabilities = {**node.capabilities, "codex": {"turn_steer_v1": True}}
+    await db_session.commit()
+    for text, joins in (("只看本月的", True), ("看板", False), ("停用助理", False)):
+        assert (
+            await core_steering.can_join(db_session, bot.id, str(claimed.session_key), "zs", text)
+            is joins
+        ), text

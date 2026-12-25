@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants import sealed
+from coreman.core.assistants import own_turn, sealed
 from coreman.core.assistants.approvals import batch as assistant_writes
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus.tasks import ACTIVE, OPEN
@@ -102,15 +102,10 @@ async def quotes_this_talk(
 
 
 async def supported(
-    session: AsyncSession, bot: Bot, relay: RelayServer | None, capability: str = CAPABILITY
+    session: AsyncSession, relay: RelayServer | None, capability: str = CAPABILITY
 ) -> bool:
-    """这位员工此刻的节点能不能中途插话。个人助理的一轮另起沙箱跑，不支持。
-
-    Claude 只有能进后台阶段的一轮收得下（进程的输入一直开着），那只在飞书上有。
-    """
-    if relay is None or relay.runtime_node_id is None or is_assistant(bot):
-        return False
-    if relay.model_provider == "claude" and bot.platform != "feishu":
+    """这位员工此刻的节点能不能中途插话。"""
+    if relay is None or relay.runtime_node_id is None:
         return False
     node = await session.get(RuntimeNode, relay.runtime_node_id)
     declared = ((node.capabilities if node else None) or {}).get(relay.model_provider) or {}
@@ -122,18 +117,21 @@ async def can_join(
     bot_id: uuid.UUID,
     session_key: str,
     sender: str,
+    text: str,
     capability: str = CAPABILITY,
 ) -> bool:
     """这个人新发的一句能不能插进会话里正在跑的那一轮。
 
     那一轮得是他自己交代的：它用的是他的身份和凭证。他前面还有不能插话的消息在排队时也不插，
-    先后顺序不能乱。
+    先后顺序不能乱。个人助理的命令留给它们自己那一轮。
     """
     bot = await session.get(Bot, bot_id)
     if not sender or bot is None or bot.relay_server_id is None:
         return False
+    if is_assistant(bot) and own_turn.keeps_own_turn(text):
+        return False
     relay = await session.get(RelayServer, bot.relay_server_id)
-    if not await supported(session, bot, relay, capability):
+    if not await supported(session, relay, capability):
         return False
     running, waiting = await _his(session, bot_id, session_key, sender)
     return any(is_plain(task) for task in running) and all(joinable(task) for task in waiting)

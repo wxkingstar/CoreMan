@@ -77,10 +77,11 @@ class Steering:
         if not queued_batch.is_plain(task) and not self._works(task):
             return
         async with self.ctx.session_factory() as session:
-            bot, relay = self.pre.intake.bot, self.pre.relay
-            if not await steering.supported(session, bot, relay):
+            if not await steering.supported(session, self.pre.relay):
                 return
-            self._media = await steering.supported(session, bot, relay, steering.MEDIA_CAPABILITY)
+            self._media = await steering.supported(
+                session, self.pre.relay, steering.MEDIA_CAPABILITY
+            )
         self._job = asyncio.create_task(self._run())
 
     @staticmethod

@@ -197,9 +197,13 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	sessionStore.LogRequest(sessionID, &req)
 
 	// A background phase needs a session to come back to and a platform that
-	// set its deadline; other turns keep closing stdin after the message.
+	// set its deadline. The other turns of a session only stay open to
+	// messages while they run.
 	var live *liveStart
-	if req.Stream && !hasTools && sessionID != "" && req.LiveDeadline > 0 {
+	if req.Stream && !hasTools && sessionID != "" {
+		live = &liveStart{}
+	}
+	if live != nil && req.LiveDeadline > 0 {
 		live = &liveStart{owner: req.LiveOwner, deadline: req.LiveDeadline, private: openai.PersonalPrivate(envVars)}
 		withCeiling := make(map[string]string, len(envVars)+1)
 		for k, v := range envVars {
