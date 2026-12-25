@@ -682,11 +682,14 @@ async def approval(
     session: AsyncSession, root: WorkTask, user_id: str, pr_url: str
 ) -> dict[str, Any] | None:
     """这个 PR 最近一次在合并卡上的答复，是这位同事点的「同意合并」：返回那张卡的合并信息。
-    之后又有人在新的卡上答了别的、那张卡取消了，都不算。"""
+    之后又有人在新的卡上答了别的、那张卡取消了，都不算。他没在卡上点、平台按 GitHub 上的批准办的
+    （`exact`）也不算：只供平台自己合并，没合成的重新问，由平台核对那次批准还算不算。"""
     from coreman.core.work_tasks import carry  # carry 引用本模块
 
     given = await carry.approved_merge(session, root, pr_url)
-    return given.card if given is not None and str(given.user.id) == user_id else None
+    if given is None or str(given.user.id) != user_id or given.card.get("exact"):
+        return None
+    return given.card
 
 
 async def check_head(

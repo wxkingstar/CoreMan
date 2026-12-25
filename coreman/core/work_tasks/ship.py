@@ -895,7 +895,8 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
     不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算
     （在发布服务那边拒绝了也是），点过同意的那件后来取消了的不算；平台自己正在做的也不列，免得员工再
     做一遍。他同意的是复测通过后再上线的，还没通过的也不列：重新问时平台会先复测。前面各批的已经交付：
-    只留还开着的 PR 的合并。整件事暂停着的一件都不列：点过同意的现在也不做。"""
+    只留还开着的 PR 的合并。没在卡上点、平台按 GitHub 上的批准办的（`exact`）不列：没合成的重新问，
+    由平台再核对。整件事暂停着的一件都不列：点过同意的现在也不做。"""
     if progress.is_paused(root):
         return []
     opened = delivery.open_prs(root)
@@ -927,6 +928,7 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
             seen.add(key)
             if (
                 not agreed
+                or card.get("exact")
                 or status == "cancelled"
                 or _did(root, action, card, event.created_at)
                 or await void(session, event)
@@ -1600,6 +1602,16 @@ async def _ready(job: _Job) -> Outcome:
 
 
 async def _merge(job: _Job) -> Outcome:
+    if job.card.get("exact") and not job.memo.get("submitted"):
+        from coreman.core.work_tasks import early_approval  # 它引用本模块
+
+        async with job.factory() as session:
+            back = await early_approval.taken_back(session, job.card, job.user_id)
+        if back:
+            # 和在发布服务那边拒绝了一样：这次同意不再用，改好后发卡请他重新点。
+            return Failed(
+                f"没有合并：{job.who}在 GitHub 上收回了批准，或要求修改", {"confirm": "declined"}
+            )
     if job.gh.armed:
         try:
             return await ship_steps.merge(
@@ -2702,6 +2714,11 @@ def dropped(row: WorkTask, *, brief: bool = False) -> str:
             + (f"（{url}）" if url and not brief else "")
             + "，平台不再跟"
         )
+        steps = steps[1:]
+    if steps and steps[0]["do"] == "merge" and memo.get("submitted"):
+        # 请求已经交给 GitHub（例如在排队合并）。
+        name = f"{steps[0]['name']} " if steps[0].get("name") else ""
+        lines.append(f"{name}合并请求已经提交，取消不了，可能还会合上，平台不再跟")
         steps = steps[1:]
     rest = [
         (f"{step['name']} " if step.get("name") else "")

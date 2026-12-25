@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -14,12 +15,15 @@ from coreman.core.db.models import RepoGate, Task, WorkTask
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     agent_tools,
+    carry,
     execute,
     github_hooks,
     github_person,
     merge_ready,
     merge_review,
     service,
+    ship,
+    ship_steps,
     waits,
 )
 from tests.integration.test_work_task_carry import (
@@ -676,6 +680,103 @@ async def test_an_early_approval_is_only_good_for_the_commit_he_approved(
     assert bool(out.get("skipped")) is not pushed, out
     *_, last = await _questions(s)
     assert (last.ask is not None and "exact" not in last.ask["merge"]) is pushed
+
+
+async def _failed_once(s, hub: Hub, monkeypatch) -> WorkTask:
+    """按早到的批准办过一次、没合成。"""
+    await _bob_on_github(s)
+    hub.reviews = [_review()]
+    _head_is(monkeypatch, hub, HEAD)
+    assert (await _ask(s))["skipped"] == "approved"
+    return await _not_merged(s)
+
+
+async def _not_merged(s) -> WorkTask:
+    *_, question = await _questions(s)
+    question.status, question.waiting_on, question.summary = "done", None, "合并没成功：检查没过"
+    await _finish_runs(s.db, s.row)
+    s.row.status, s.row.waiting_on = "in_progress", None
+    await s.db.commit()
+    return question
+
+
+@pytest.mark.parametrize("then", ["DISMISSED", "CHANGES_REQUESTED", "COMMENTED", "off", "retarget"])
+async def test_an_early_approval_taken_back_is_not_used_again(db_session, monkeypatch, then):
+    """他只在 GitHub 上批准过，第一次没合成。之后他撤回批准、要求修改、又留了话，或那件被取消、改了
+    目标分支：同一个提交再问也发卡。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    first = await _failed_once(s, hub, monkeypatch)
+    if then == "off":
+        first.status = "cancelled"
+        await s.db.commit()
+    elif then == "retarget":
+        found = await merge_review.read(PR)
+
+        async def read(*_: Any, **__: Any) -> merge_review.PullRequest:
+            return replace(found, base="release")
+
+        monkeypatch.setattr(merge_review, "read", read)
+    else:
+        hub.reviews.append(_review(state=then, at=utcnow()))
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out
+
+
+async def test_an_early_approval_is_not_tried_forever(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _failed_once(s, hub, monkeypatch)
+    for _ in range(carry.CARRY_MAX):
+        assert (await _ask(s))["skipped"] == "approved"
+        await _not_merged(s)
+    assert "skipped" not in await _ask(s)
+
+
+async def test_an_early_approval_is_not_passed_on_to_the_employees(db_session, monkeypatch):
+    """没合成的要重新问、由平台核对批准还算不算：不写成「他在合并卡上同意过」让员工自己去合。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _failed_once(s, hub, monkeypatch)
+    assert await ship.cleared(s.db, s.row, s.bob) == []
+    assert await merge_review.approval(s.db, s.row, str(s.bob.id), PR) is None
+
+
+@pytest.mark.parametrize("state", ["APPROVED", "DISMISSED", "CHANGES_REQUESTED"])
+async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch, state):
+    """平台等着合并（例如整件事暂停过）时他在 GitHub 上收回了：不合并。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review()]
+    _head_is(monkeypatch, hub, HEAD)
+    assert (await _ask(s))["skipped"] == "approved"
+    (question,) = await _questions(s)
+    hub.reviews.append(_review(state=state, at=utcnow()))
+
+    @asynccontextmanager
+    async def factory():
+        yield s.db
+
+    async def merged(*_: Any) -> ship_steps.Done:
+        return ship_steps.Done("合并了")
+
+    monkeypatch.setattr(ship, "_mcp_merge", merged)
+    waiting = question.waiting_on
+    job = SimpleNamespace(
+        factory=factory,
+        card=waiting["steps"][0]["card"],
+        memo={},
+        user_id=s.bob.id,
+        who="bob",
+        gh=SimpleNamespace(armed=False),
+        cfg=SimpleNamespace(tool=lambda _: "merge"),
+    )
+    out = await ship._merge(job)
+    assert isinstance(out, ship_steps.Done) is (state == "APPROVED")
+    if state != "APPROVED":
+        assert "收回了批准" in out.line
+        assert "发卡请他重新点" in ship._after_failure(waiting, waiting["steps"][0], out.detail)
 
 
 @pytest.mark.parametrize("what", ["money", "tables"])

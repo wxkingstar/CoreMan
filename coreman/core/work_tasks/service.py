@@ -1050,12 +1050,14 @@ async def assign(
     via: str = "",
     resume_by: Bot | None = None,
     managed: bool = False,
+    stopping: bool = False,
 ) -> WorkTask:
     """指派或转交（AI 员工牵头的转给人见 `handover`）。交给 AI 员工时等人叫它开工
     （叫开工的人成为代表人，见 `start_refusal`）；先记转交人为代表人。要验收时默认由创建人验收：
     创建人是提需求的人。`via` 见 `create`。
     `resume_by`：整件事刚从这位 AI 员工手上交给人，卡上留着「交给 AI 接着做」。
-    `managed`：调用方核对过他能管整件事，下面这件不用再看。"""
+    `managed`：调用方核对过他能管整件事，下面这件不用再看。
+    `stopping`：下面没结束的调用方接着就停掉，点过同意、还没做完的合并和发布不会自己接着做。"""
     by = f"{via}（{name_of(user)}）" if via else name_of(user)
     if not managed:
         _manage(row, user)
@@ -1068,7 +1070,8 @@ async def assign(
         raise WorkTaskError(409, "这是在问人的问题：只能换个人来答，不能当任务派")
     unsettled.drop(row)
     note = _require(note, "交接说明", BRIEF_MAX, required=False)
-    if (row.waiting_on or {}).get("kind") == "paused" and await _shipping_below(session, row):
+    paused = (row.waiting_on or {}).get("kind") == "paused"
+    if paused and not stopping and await _shipping_below(session, row):
         # 改派会清掉暂停，点过同意、停在半路的合并和发布就自己接着做了。
         raise WorkTaskError(
             409,

@@ -10,11 +10,12 @@ from sqlalchemy import select
 
 from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import work_session_key
-from coreman.core.db.models import OutboxItem, WorkTaskEvent, WorkTaskMessage
+from coreman.core.db.models import OutboxItem, WorkTask, WorkTaskEvent, WorkTaskMessage
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     control,
     flow,
+    handover,
     later,
     progress,
     reach,
@@ -23,6 +24,7 @@ from coreman.core.work_tasks import (
     retest,
     service,
     sources,
+    stop,
     tools,
     waits,
 )
@@ -36,13 +38,15 @@ from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_patrol import _finish_runs
 from tests.integration.test_work_task_reach import _tick as _reach
 from tests.integration.test_work_task_reach import _unseen
-from tests.integration.test_work_task_results import REPORT, _done_with, _ready
+from tests.integration.test_work_task_results import REPORT, _done_with, _ready, _runs
 from tests.integration.test_work_task_retest import _retests, _shipping
 from tests.integration.test_work_task_ship import MERGE_CARD, _click
 from tests.integration.test_work_task_waits import _call, _ends, _opens, _speaks
 from tests.integration.test_work_task_waits_handed_back import (
     CIPHER,
+    _answer,
     _asks,
+    _child,
     _employee,
     _notes,
     _settles,
@@ -98,7 +102,128 @@ async def test_a_direct_task_is_told_however_its_turn_ends(db_session, monkeypat
     assert "".join(await _notes(db, row)).count(FAILED) == 1
 
 
+async def _kid(case, number: int):
+    child = await _child(case)
+    child.code = f"T-{number}"
+    await case.db.commit()
+    return child
+
+
+async def _stopped(s, turn, how: str) -> None:
+    """带着结果的这一轮被人停掉：正常收尾的、断了没走收尾的、还没开始的。"""
+    turn = await s.db.merge(turn)
+    if how != "unstarted":
+        await _opens(s, turn, speaker=s.bob)
+    turn.status, turn.cancel_requested_at = "running", utcnow()
+    await s.db.commit()
+    if how == "settled":
+        await _ends(s, turn, "", log_status="stopped")
+    turn.status = "cancelled"
+    if how != "settled":
+        await recover.lost(s.db, turn, error_code=None, reason="停了", now=utcnow(), base_url=BASE)
+    await s.db.commit()
+    await s.db.refresh(s.row)
+
+
+@pytest.mark.parametrize("how", ["settled", "lost", "unstarted"])
+@pytest.mark.parametrize("first", ["child", "merge"])
+async def test_stopping_a_direct_task_stops_it(db_session, monkeypatch, how, first):
+    """它在等两样，先有结果的那一样交给它的那一轮被人停掉：不马上又叫起来，结果存着，和后一样一起
+    交。"""
+    case = await _employee(db_session, monkeypatch)
+    db, row, s = db_session, case.row, _view(case)
+    s.cipher, s.bob = CIPHER, case.bob
+    later_one = await _kid(case, 902)
+    if first == "merge":
+        done = await _asks(case)
+        await _click(db, done, case.bob, "ship_ok")
+    else:
+        done = await _kid(case, 901)
+    await _finish_runs(db, row)
+    codes = [done.code, later_one.code]
+    row.status, row.waiting_on = "waiting", waits.shape({"codes": codes, "wake_on": "any"})
+    await db.commit()
+    before = done.status
+    done.status, done.summary = "done", FAILED
+    await _settles(case, done, before)
+    (turn,) = await _turns(db, row)
+    assert FAILED in turn.payload["work_note"]
+    await _stopped(s, turn, how)
+    assert await _turns(db, row) == [] and results.stored(row) == [done.code]
+    assert row.waiting_on["kind"] == "human" and row.waiting_on["codes"] == [later_one.code]
+    before = later_one.status
+    later_one.status, later_one.summary = "done", "都改好了"
+    await _settles(case, later_one, before)
+    (turn,) = await _turns(db, row)
+    assert FAILED in turn.payload["work_note"] and "都改好了" in turn.payload["work_note"]
+
+
+async def test_a_result_that_came_during_the_stopped_turn_is_still_told(db_session, monkeypatch):
+    """带着前一样结果的那一轮跑着时后一样也有了结果：停掉后交一次，两样都带上；再停就停住了。"""
+    case = await _employee(db_session, monkeypatch)
+    db, row, s = db_session, case.row, _view(case)
+    s.cipher, s.bob = CIPHER, case.bob
+    one, two = await _kid(case, 901), await _kid(case, 902)
+    await _finish_runs(db, row)
+    row.status, row.waiting_on = (
+        "waiting",
+        waits.shape({"codes": [one.code, two.code], "wake_on": "any"}),
+    )
+    await db.commit()
+    one.status, one.summary = "done", "文档好了"
+    await _settles(case, one, "in_progress")
+    (turn,) = await _turns(db, row)
+    await _opens(s, turn, speaker=case.bob)
+    turn.status, turn.cancel_requested_at = "running", utcnow()
+    two.status, two.summary = "done", "页面好了"
+    await _settles(case, two, "in_progress")
+    await _ends(s, turn, "", log_status="stopped")
+    turn.status = "cancelled"
+    await db.commit()
+    (turn,) = await _turns(db, row)
+    note = turn.payload["work_note"]
+    assert note.count("文档好了") == note.count("页面好了") == 1
+    await _stopped(s, turn, "settled")
+    assert await _turns(db, row) == [] and len(results.stored(row)) == 2
+
+
 # ---- 牵头的 ------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("how", ["stopped", "error", "reassigned"])
+async def test_an_answer_is_not_lost_with_the_turn_that_brought_it(db_session, monkeypatch, how):
+    """它问人的、合并卡发布卡的编号是 T-12-Q1 这样：带着答复的那一轮没做成，答复照样留给下一轮。"""
+    s = await _ready(db_session, monkeypatch, "A")
+    s.turn = await _runs(s)
+    asked = await _call(
+        s,
+        "ask_human",
+        question="用哪个口径",
+        options=["按天", "按周"],
+        context="两种都行，影响报表",
+        must="unsure",
+        to_user_id=str(s.alice.id),
+    )
+    question = await s.db.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    await _call(s, "wait_for")
+    await _ends(s, s.turn, "问了。")
+    await _finish_runs(s.db, s.row)
+    await _answer(s.db, question, s.alice, question.ask["options"][0]["key"])
+    await s.db.refresh(s.row)
+    (turn,) = await _turns(s.db, s.row)
+    assert "按天" in turn.payload["work_note"]
+    await _opens(s, turn)
+    if how == "reassigned":
+        await stop.stop_turns(s.db, s.row, "换人")
+        await s.db.commit()
+        assert results.stored(s.row) == [question.code]
+        return
+    turn.cancel_requested_at = utcnow() if how == "stopped" else None
+    code = {"error_code": "agent_error"} if how == "error" else {}
+    await _ends(s, turn, "", log_status=how, **code)
+    await _speaks(s, "接着做吧")
+    (turn,) = await _turns(s.db, s.row)
+    assert "按天" in turn.payload["work_note"]
 
 
 async def _sticks(s, child) -> None:
@@ -300,6 +425,57 @@ async def test_calling_off_the_ship_itself_says_how_far_it_got(db_session, monke
     assert told.target == {"user_id": "ou_bob"} and "没做的不做了" in str(told.payload["card"])
     await case.tick(20)
     assert question.status == "cancelled" and not case.github.pr["merged"]
+
+
+async def _paused(case) -> None:
+    case.row.status = "waiting"
+    case.row.waiting_on = {"kind": "paused", "human_text": "bob暂停了"}
+    await case.db.commit()
+    await case.tick(10)
+
+
+@pytest.mark.parametrize("children", ["stop", "keep"])
+async def test_handing_over_a_paused_goal(db_session, monkeypatch, children):
+    """暂停着、点过同意的还在等复测，整件转给人：选了停掉下面的照转，之后不会上线；选继续的会让它
+    自己接着上线，先不转。"""
+    case, question = await _shipping(db_session, monkeypatch)
+    await _retests(case, question)
+    await _paused(case)
+    to = service.Assignee("human", case.alice.id)
+    took = handover.hand_over(
+        db_session, case.row, case.bob, to, mode="whole", children=children, base_url=BASE
+    )
+    if children == "keep":
+        with pytest.raises(service.WorkTaskError, match="继续推进"):
+            await took
+        return
+    await took
+    await db_session.commit()
+    await case.tick(20)
+    await db_session.refresh(question)
+    assert case.row.assignee_user_id == case.alice.id and question.status == "cancelled"
+    assert not case.github.sent("/dispatches")
+
+
+async def test_calling_off_a_merge_github_already_has(db_session, monkeypatch):
+    """合并请求已经交给 GitHub、还没合上时暂停、取消：写明它可能还会合上，不说成没做。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.pr.update(mergeable=None, mergeable_state="unknown")
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    memo = {**question.waiting_on["memo"], "submitted": utcnow().isoformat()}
+    question.waiting_on = {**question.waiting_on, "memo": memo}
+    await db_session.commit()
+    await _paused(case)
+    await service.cancel(db_session, question, case.bob, "不做了", BASE)
+    event = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == question.id, WorkTaskEvent.kind == "cancelled"
+        )
+    )
+    said = event.agent_detail["platform"]
+    assert "合并请求已经提交" in said and "可能还会合上" in said
+    assert said.endswith("没做的不做了：发布到 sand")
 
 
 # ---- 依据的消息撤回了 --------------------------------------------------------------------------

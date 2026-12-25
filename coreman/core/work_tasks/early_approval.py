@@ -14,12 +14,14 @@
 - 卡上没有专门写给他看的（见 `cards.notices`；没能核对的也写在卡上）：在 GitHub 上批准的人没
   看过这些，请他看着卡点。
 
-他批准的只是那一个提交，记在卡上（`exact`）：之后又推了新提交的，没合成的这次停下，重新问也不沿用，
-照常发卡。
+他批准的只是那一个提交，记在卡上（`exact`）：之后又推了新提交的，没合成的这次停下，重新问照常发卡。
+还是那个提交、上次没合成的，重新问时上面几样从头核对一遍，动手合并之前也再看一眼（见
+`taken_back`）：他只在 GitHub 上同意过，撤回了、要求修改了，别处看不出来。
 """
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -31,6 +33,7 @@ from coreman.core.db.models import GithubWebhookEvent, User, WorkTask, WorkTaskE
 from coreman.core.logging import get_logger
 from coreman.core.work_tasks import (
     cards,
+    carry,
     delivery,
     execute,
     gate,
@@ -110,17 +113,36 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review
     ]
 
 
-async def _answered_since(session: AsyncSession, top: WorkTask, url: str, at: datetime) -> bool:
-    """批准（`at`）之后，这个 PR 在卡上又答过，或发过卡、没人点就收掉了；或最近一次点了同意、后来在
-    发布服务那边拒绝了。"""
+async def taken_back(session: AsyncSession, card: dict[str, Any], user_id: uuid.UUID) -> bool:
+    """平台动手合并之前：他在 GitHub 上最后的表态已经不是批准了。读不到的不算。"""
+    parsed = github_hooks.parse_pr(str(card.get("pr_url") or ""))
+    user = await session.get(User, user_id)
+    if parsed is None or user is None or not user.github_login:
+        return False
+    who = user.github_login.lower()
+    said = [
+        review.state
+        for review in await _reviews(session, *parsed)
+        if review.login.lower() == who and review.state in DECIDED
+    ]
+    return bool(said) and said[-1] != "approved"
 
-    def same(card: dict[str, Any]) -> bool:
-        return merge_review.same_pr(str(card.get("pr_url") or ""), url)
+
+async def _answered_since(
+    session: AsyncSession, top: WorkTask, card: dict[str, Any], at: datetime
+) -> bool:
+    """批准（`at`）之后，这个 PR 在卡上又答过，或发过卡、没人点就收掉了；或最近一次点了同意、后来在
+    发布服务那边拒绝了。平台按这次批准自己记的不是他答的，不算；那件取消了、改了目标分支、办了几次
+    都没成的，请他看着卡点。"""
+    url = str(card.get("pr_url") or "")
+
+    def same(old: dict[str, Any]) -> bool:
+        return merge_review.same_pr(str(old.get("pr_url") or ""), url)
 
     if await ship.unclicked(session, top, "merge", same, WorkTaskEvent.created_at >= at):
         return True
-    events = await session.scalars(
-        select(WorkTaskEvent)
+    events = await session.execute(
+        select(WorkTaskEvent, WorkTask.status)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
             delivery.under(top),
@@ -129,10 +151,21 @@ async def _answered_since(session: AsyncSession, top: WorkTask, url: str, at: da
         )
         .order_by(WorkTaskEvent.id.desc())
     )
-    for event in events:
-        for did, card, _ in ship.answered(event.agent_detail):
-            if did == "merge" and same(card):
+    tried = 0
+    for event, status in events:
+        for did, old, _ in ship.answered(event.agent_detail):
+            if did != "merge" or not same(old):
+                continue
+            if not old.get("exact"):
                 return event.created_at >= at or await ship.void(session, event)
+            tried += 1
+            if (
+                status == "cancelled"
+                or old.get("into") != card.get("into")
+                or tried > carry.CARRY_MAX
+                or await ship.void(session, event)
+            ):
+                return True
     return False
 
 
@@ -219,7 +252,7 @@ async def _approver(
             or await ship.unready(session, top, user.id, {"merge": {**card, "head": head}})
             or not await ship.able(session, ask, "merge", user)
             or await pr_talk.acting(session, top, user.id, review.at)
-            or await _answered_since(session, top, url, review.at)
+            or await _answered_since(session, top, card, review.at)
             or await _spoke_since(session, *parsed, reviews, review.login, review.at)
         ):
             continue

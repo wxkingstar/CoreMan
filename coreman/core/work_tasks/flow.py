@@ -449,8 +449,10 @@ def _head(pending: list[WorkTask]) -> str:
     return "你等的子任务都有结果了"
 
 
-async def _ready(session: AsyncSession, parent: WorkTask) -> tuple[list[WorkTask], list[WorkTask]]:
-    """现在该交回的几件，和在等的里面还没结果的几件。
+async def _ready(
+    session: AsyncSession, parent: WorkTask, *, kept: bool = True
+) -> tuple[list[WorkTask], list[WorkTask]]:
+    """现在该交回的几件，和在等的里面还没结果的几件。`kept` 为假：存着的不算，只看在等的。
 
     有一件有结果就交。写明 wake_on=all 的，做完了的要等齐；有失败、卡住、取消、要人确认的，或有
     没在等、存下来的，马上交；它说要等时已经有结果的也先交这一次（见 `results.hand_now`）。
@@ -458,7 +460,8 @@ async def _ready(session: AsyncSession, parent: WorkTask) -> tuple[list[WorkTask
     waiting = waits.current(parent)
     codes, lead = list(waiting.get("codes") or []), is_lead(parent)
     # 按编号找：换了一批的，之前那批做完的子任务不在这件下面。
-    kept, unread = results.stored(parent), await results.unread(session, parent)
+    held = results.stored(parent) if kept else []
+    unread = await results.unread(session, parent) if held else []
     rows = list(
         await session.scalars(
             select(WorkTask)
@@ -479,7 +482,7 @@ async def _ready(session: AsyncSession, parent: WorkTask) -> tuple[list[WorkTask
         if has_result(c)
         and (
             c.code in unread
-            or (c.code not in kept and not (lead and await results.handed(session, parent, c)))
+            or (c.code not in held and not (lead and await results.handed(session, parent, c)))
         )
     ]
     pending = [c for c in rows if c.code in codes and not settled(c)]
@@ -532,11 +535,13 @@ async def hand_over(
 ) -> None:
     """这一轮收尾了：跑着时存下的结果、话，现在接得了的就交（同一个事务，不等巡检）。
 
-    不牵头的没有另外存，在等的里面有结果的就是，也没有巡检兜底：这一轮是被人停掉的（`stopped`）
-    也照样交；牵头的先不又叫起来，留给下一轮。"""
+    不牵头的没有另外存，在等的里面有结果的就是，也没有巡检兜底：这一轮是被人停掉的（`stopped`），
+    跑着时才有的也照样交；只剩从这一轮放回来的不为它又叫起来，不然停一次叫一次，留给下一轮带。
+    牵头的停掉了先不又叫起来，都留给下一轮。"""
     if not results.leads(row):
         await session.flush()
-        await resume_parent(session, row.id, base_url=base_url)
+        if not stopped or (await _ready(session, row, kept=False))[0]:
+            await resume_parent(session, row.id, base_url=base_url)
     if stopped or not any((row.delivery or {}).get(key) for key in results.KEYS):
         return
     await session.flush()

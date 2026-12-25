@@ -10,7 +10,8 @@
   `merge_review.delta` 的 people；轻量通道看 diff 变没变）。出现新文件、没有冲突的文件变了的重新
   发卡，写明变了哪几个（`changed`）；解决冲突改了哪几个写进结果。评审报告、需求方验收照常要管到
   当前提交。上次选了「只合并」的，沿用时也只合并：几个 PR 里已经合并了的那几个，没有别的要他点。
-  发卡之前他就在 GitHub 上批准了、没在卡上点过的（`exact`），只认他批准的那一个提交。
+  发卡之前他就在 GitHub 上批准了、没在卡上点过的（`exact`）不沿用：他只在 GitHub 上同意过，也只会
+  在那里收回，每次都由 early_approval 重新核对。
 - 发布：同一个仓库、同一个环境，要发的是同一个版本（没指定版本的，是同一次合并），也不会变成回滚；
   一起上线的改动多出来的，和触发发布之前同一条规则：发到最后一个环境、又有不能不问就上线的，重新
   发卡（见 `ship_scope`），表结构改动、没过的主干构建也得他在卡上看过；他同意之后那里也没有换成
@@ -74,7 +75,6 @@ async def find(
         # 重新发卡：他看的是这张卡上列的，不再按上一次看过的比。
         for card in cards:
             (card.get("release") or card).pop("seen", None)
-            card.pop("exact", None)
             if action == "release":
                 # 也不沿用「复测通过后再上」：新卡上写的是点同意就直接上线。
                 for key in ("verify", "verify_prs"):
@@ -301,9 +301,7 @@ async def _same_change(
         if not await _same_scope(session, gate.normalize(str(card["pr_url"])), was, release):
             return ""
     if old.get("exact"):
-        # 他没在卡上点过，只在 GitHub 上批准了那一个提交（见 early_approval）。
-        card["exact"] = True
-        return "之后没有新提交" if old.get("head") == card.get("head") else ""
+        return ""  # 没在卡上点过：GitHub 上的批准现在还算不算，重新核对（见 early_approval）
     if card.get("light"):
         return "改动没变" if old.get("digest") == card.get("digest") else ""
     before, head = str(old.get("head") or ""), str(card.get("head") or "")

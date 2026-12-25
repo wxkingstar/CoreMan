@@ -288,7 +288,14 @@ async def _take_over(
     # 登记过在等的事接着看，有了结果告诉他（见 awaits）。
     awaited = waits.events(row.waiting_on)
     await service.assign(
-        session, row, user, target, note=note, review_required=review_required, resume_by=lead
+        session,
+        row,
+        user,
+        target,
+        note=note,
+        review_required=review_required,
+        resume_by=lead,
+        stopping=children == STOP,
     )
     waits.hold_events(row, awaited)
     if children == STOP:
