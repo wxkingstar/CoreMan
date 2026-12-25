@@ -108,6 +108,11 @@ func TestStreamTranslatesRecordedTurn(t *testing.T) {
 	if usage.PromptTokensDetails == nil || usage.PromptTokensDetails.CachedTokens != 1792+4992 || usage.PromptTokensDetails.CacheCreationTokens != 10 {
 		t.Fatalf("details=%+v", usage.PromptTokensDetails)
 	}
+	// x_context_tokens is the LAST step's single-request occupancy, not the
+	// sum of both steps (3053+1792 + 162+4992+10).
+	if usage.ContextTokens != 162+4992+10 {
+		t.Fatalf("x_context_tokens = %d, want last step %d", usage.ContextTokens, 162+4992+10)
+	}
 	if got := bindings.Get("client-1"); got != "ses_a" {
 		t.Fatalf("binding=%q", got)
 	}

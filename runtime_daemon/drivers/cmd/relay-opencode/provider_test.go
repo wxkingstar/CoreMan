@@ -144,3 +144,59 @@ func TestOpencodeNormalTurnHasNoProviderSection(t *testing.T) {
 		t.Fatalf("normal turn must not add a provider section: %s", cfg)
 	}
 }
+
+func TestOpencodeProviderModelGetsContextLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		maxContext int
+		wantLimit  bool
+		wantOutput int
+	}{
+		{"large cap uses default output", 100000, true, 16384},
+		{"small cap shrinks output", 8000, true, 2000},
+		{"no cap omits limit", 0, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &openai.ChatCompletionRequest{
+				MaxContextTokens: tc.maxContext,
+				ProviderConfig: &openai.ProviderConfig{
+					Protocol: openai.ProviderProtocolAnthropic,
+					ModelID:  "claude-sonnet-4-6",
+				},
+			}
+			raw, _ := buildTurnConfig(req, "")
+			var cfg struct {
+				Provider map[string]struct {
+					Models map[string]struct {
+						Limit *struct {
+							Context int `json:"context"`
+							Output  int `json:"output"`
+						} `json:"limit"`
+					} `json:"models"`
+				} `json:"provider"`
+			}
+			if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+				t.Fatalf("invalid OPENCODE_CONFIG_CONTENT: %v\n%s", err, raw)
+			}
+			model, ok := cfg.Provider["coreman_ext"].Models["claude-sonnet-4-6"]
+			if !ok {
+				t.Fatalf("provider model missing: %s", raw)
+			}
+			if !tc.wantLimit {
+				if model.Limit != nil {
+					t.Fatalf("limit = %+v, want omitted", model.Limit)
+				}
+				return
+			}
+			if model.Limit == nil {
+				t.Fatalf("limit missing: %s", raw)
+			}
+			if model.Limit.Context != tc.maxContext {
+				t.Fatalf("limit.context = %d, want %d", model.Limit.Context, tc.maxContext)
+			}
+			if model.Limit.Output != tc.wantOutput || model.Limit.Output >= tc.maxContext {
+				t.Fatalf("limit.output = %d, want %d (< context %d)", model.Limit.Output, tc.wantOutput, tc.maxContext)
+			}
+		})
+	}
+}

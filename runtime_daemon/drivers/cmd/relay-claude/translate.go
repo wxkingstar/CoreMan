@@ -58,9 +58,12 @@ type sseTranslator struct {
 
 	streamDeltaSent bool
 	streamUsage     *openai.UsageInfo
-	sawResult       bool // a result event reached feed (finish chunk emitted)
-	sawRateLimit    bool // a rate_limit_event updated the quota during this request
-	seenToolIDs     map[string]bool
+	// lastContextTokens is the latest assistant message's single-request
+	// context occupancy (x_context_tokens), not summed across tool steps.
+	lastContextTokens int
+	sawResult         bool // a result event reached feed (finish chunk emitted)
+	sawRateLimit      bool // a rate_limit_event updated the quota during this request
+	seenToolIDs       map[string]bool
 	// pendingTools: streamed tool_use blocks whose start is held until the
 	// block's arguments are complete, so the start can say what the tool does.
 	pendingTools    map[string]bool
@@ -159,6 +162,11 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 	noteTurnEvent(t.sessionID, &event)
 	if rateLimits.observe(event.RateLimitInfo) {
 		t.sawRateLimit = true
+	}
+	if event.Type == "assistant" {
+		if used := assistantMessageContext(event.Message); used > 0 {
+			t.lastContextTokens = used
+		}
 	}
 
 	if event.Type == "system" && event.Subtype == "init" {
@@ -421,6 +429,9 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 				eu.CacheReadInputTokens, eu.CacheCreationInputTokens, event.TotalCostUSD,
 				len(event.ModelUsage))
 			t.streamUsage = openai.BuildUsageInfo(eu.InputTokens, eu.OutputTokens, eu.CacheReadInputTokens, eu.CacheCreationInputTokens)
+			if t.streamUsage != nil {
+				t.streamUsage.ContextTokens = t.lastContextTokens
+			}
 		}
 
 		finishReason := "stop"

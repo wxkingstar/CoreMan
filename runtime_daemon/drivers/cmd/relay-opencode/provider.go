@@ -27,8 +27,10 @@ func setupOpencodeProvider(req *openai.ChatCompletionRequest) (func(), error) {
 }
 
 // opencodeProviderConfig builds the turnConfig provider section. The API key
-// is an env reference so the real credential never appears in the JSON.
-func opencodeProviderConfig(cfg *openai.ProviderConfig) map[string]any {
+// is an env reference so the real credential never appears in the JSON. A
+// positive maxContextTokens becomes the model's native context limit, so
+// opencode auto-compacts before the platform's hard cap.
+func opencodeProviderConfig(cfg *openai.ProviderConfig, maxContextTokens int) map[string]any {
 	if cfg == nil {
 		return nil
 	}
@@ -41,7 +43,18 @@ func opencodeProviderConfig(cfg *openai.ProviderConfig) map[string]any {
 	}
 	models := map[string]any{}
 	if cfg.ModelID != "" {
-		models[cfg.ModelID] = map[string]any{"name": cfg.ModelID}
+		model := map[string]any{"name": cfg.ModelID}
+		if maxContextTokens > 0 {
+			output := 16384
+			if maxContextTokens <= 2*output {
+				output = maxContextTokens / 4
+				if output < 1 {
+					output = 1
+				}
+			}
+			model["limit"] = map[string]any{"context": maxContextTokens, "output": output}
+		}
+		models[cfg.ModelID] = model
 	}
 	return map[string]any{
 		"coreman_ext": map[string]any{

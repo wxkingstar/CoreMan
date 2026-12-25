@@ -87,8 +87,12 @@ func (e *opencodeError) message() string {
 // turnTokens sums every step of one turn.
 type turnTokens struct {
 	input, output, cacheRead, cacheWrite int
-	cost                                 float64
-	seen                                 bool
+	// lastContext is the LAST step's context occupancy (input + cache read +
+	// cache write), not the sum across steps; the platform reports it as
+	// x_context_tokens and uses it to roll a session over.
+	lastContext int
+	cost        float64
+	seen        bool
 }
 
 func (t *turnTokens) add(part *opencodePart) {
@@ -101,4 +105,5 @@ func (t *turnTokens) add(part *opencodePart) {
 	t.cacheRead += part.Tokens.Cache.Read
 	t.cacheWrite += part.Tokens.Cache.Write
 	t.cost += part.Cost
+	t.lastContext = part.Tokens.Input + part.Tokens.Cache.Read + part.Tokens.Cache.Write
 }
