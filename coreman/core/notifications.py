@@ -101,6 +101,10 @@ async def send_notification(session: AsyncSession, item: OutboxItem, cipher: Cip
             await send_webhook(item, cipher)
         elif channel == "email":
             await send_email(session, item, cipher)
+        elif channel == "batch_alert":
+            from coreman.core.systems_catalog import batch_alert
+
+            await batch_alert.deliver(session, item, cipher)
         else:
             raise NotificationError("未知通知渠道")
         return

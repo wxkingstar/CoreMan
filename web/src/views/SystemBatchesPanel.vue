@@ -2,19 +2,24 @@
 import { errorMessage } from '@/utils/errors'
 import LoadState from '@/components/LoadState.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { systemBatches, type SystemBatch, type SystemBatchPhase } from '@/api/infrastructure'
 import { useCompactLayout } from '@/composables/useCompactLayout'
 import { formatDateTime } from '@/utils/format'
 import DurationSeconds from '@/components/DurationSeconds.vue'
 import SystemBatchItemsDrawer from '@/views/SystemBatchItemsDrawer.vue'
+import BatchAlertDialog from '@/components/BatchAlertDialog.vue'
+import { useAuthStore } from '@/stores/auth'
 
 // active：所在的 tab 是否正在显示；切走后不再定时刷新，切回来立即刷新一次。
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true })
 const { t } = useI18n()
 // 手机宽度下操作列不固定：固定列会盖住其余列。
 const compact = useCompactLayout()
+// 大批量提醒的地址和密钥只有平台管理员能设。
+const isPlatformAdmin = computed(() => useAuthStore().user?.role === 'platform_admin')
+const alertOpen = ref(false)
 const PER_PAGE = 20
 const REFRESH_MS = 5000
 // 这几种状态还会自己往前走，列表要跟着刷新；其余都是终态。
@@ -104,12 +109,21 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
   <div class="batches-panel">
     <div class="panel-header">
       <span class="panel-hint">{{ t('systemBatches.hint') }}</span>
-      <el-button
-        data-test="refresh-batches"
-        @click="load()"
-      >
-        {{ t('common.refresh') }}
-      </el-button>
+      <div class="panel-actions">
+        <el-button
+          v-if="isPlatformAdmin"
+          data-test="batch-alert"
+          @click="alertOpen = true"
+        >
+          {{ t('batchAlert.title') }}
+        </el-button>
+        <el-button
+          data-test="refresh-batches"
+          @click="load()"
+        >
+          {{ t('common.refresh') }}
+        </el-button>
+      </div>
     </div>
     <LoadState
       :error="error"
@@ -254,11 +268,13 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       v-model="detailOpen"
       :batch="detail"
     />
+    <BatchAlertDialog v-model="alertOpen" />
   </div>
 </template>
 
 <style scoped>
 .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.panel-actions { display: flex; flex-shrink: 0; }
 .panel-hint { color: var(--el-text-color-secondary); font-size: 13px; }
 .results { display: flex; flex-wrap: wrap; gap: 4px; }
 </style>

@@ -42,7 +42,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.logging import get_logger
 from coreman.core.object_store import object_store
-from coreman.core.systems_catalog import card_view, confirm, policy, proxy, uploads
+from coreman.core.systems_catalog import batch_alert, card_view, confirm, policy, proxy, uploads
 from coreman.core.systems_catalog.context import Context, carried
 from coreman.core.timeutils import aware_utc, utcnow
 
@@ -995,7 +995,8 @@ async def start(session: AsyncSession, state: InteractionState) -> None:
     state.status = "submitted"
     # 执行中不让清理任务碰它；跑完再给保留期。
     state.expires_at = None
-    now = utcnow().isoformat()
+    started = utcnow()
+    now = started.isoformat()
     # 确认后立刻显示 0 进度：从这一刻起按 progress_due 的节奏更新。
     meta = {
         **state.state,
@@ -1009,6 +1010,7 @@ async def start(session: AsyncSession, state: InteractionState) -> None:
         meta["trial"] = TRIAL_ITEMS
     state.state = meta
     await _enqueue(session, state, 1)
+    await batch_alert.on_start(session, state, started)
 
 
 async def _enqueue(

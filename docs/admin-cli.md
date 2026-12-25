@@ -375,6 +375,17 @@ coreman systems batch-items 3f2c1ab0 [--status ok|failed|unknown|skipped|pending
 coreman systems batch-stop 3f2c1ab0 --yes  # 批次 id 可以只写开头几位
 ```
 
+一批的项数超过阈值时，开始执行的那一刻可以向 Webhook 发一次提醒（平台管理员设置，说明见 [业务系统目录](business-system-catalog.md)「批量写操作」）：
+
+```bash
+coreman systems batch-alert                # 地址只显示主机名，请求头只显示名称
+coreman systems batch-alert-set --enabled on --threshold 1000 --timezone Asia/Shanghai \
+  --url-file url.txt --header-file X-API-Key=- --template-file alert.json
+coreman systems batch-alert-test           # 按已保存的设置发一条，并显示对方的响应
+```
+
+地址和请求头的值只从文件或标准输入读，不回显；没给的沿用原值，更换主机时须重新给请求头的值。
+
 `batches` 只列元数据；每一项的写入参数、HTTP 状态与结果摘要用 `batch-items` 分页看，查看别人提交的批次会记审计。批次与每一项长期留档、不清理，用 `--page` 翻页看早期的。`batch-stop` 只能停止执行中或已暂停的批次：执行中的在手上这一项做完后收尾，已暂停的立即结束，没执行的项记为未执行、已执行的不会撤回，发起人会收到是管理员停止的说明。
 
 个人助理遇到没权限的业务系统时，所有者可以在助理页提交申请，AI 委员会与平台管理员在这里处理：

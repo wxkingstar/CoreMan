@@ -602,6 +602,17 @@ const en = {
     reject: 'Reject', rejectPrompt: 'Reason for rejecting (the requester and the assistant will see it)', rejectRequired: 'Please enter a reason',
     approved: 'Approved', rejected: 'Rejected', empty: 'No access requests',
   },
+  batchAlert: {
+    title: 'Large batch alert',
+    hint: 'When a batch has more items than the threshold, one webhook is sent as it starts running after confirmation, so developers can watch the load. Batches are looked at one by one, each is reported at most once, and running is not affected.',
+    threshold: 'Alert when a batch has more than', timezone: 'Time zone', timezoneHint: 'Used for the start time in the message, for example Asia/Shanghai.',
+    url: 'Webhook URL', urlHint: 'HTTPS only. Stored encrypted; only the host name is shown after saving.', saved: 'Saved ({host}). Leave empty to keep it',
+    headers: 'Request headers', headersHint: 'For the authentication the receiver asks for. Values are stored encrypted and never shown again; enter them again when the host changes.',
+    headerName: 'Name', headerValue: 'Value', headerSaved: 'Saved. Leave empty to keep it', addHeader: 'Add header',
+    template: 'Message template (JSON)', variables: 'Variables, click to copy:', copied: 'Copied {name}',
+    test: 'Send test', testOk: 'Accepted by the receiver', testFailed: 'Not sent: {reason}', response: 'Response',
+    urlRequired: 'Enter the webhook URL', headerRequired: 'Enter a name and a value for each header',
+  },
   systemBatches: {
     items: "Items", allItems: "All", noItems: "No matching items", seq: "#", target: "Object", sent: "Sent", before: "Before (from the AI)", brief: "Result summary", finishedAt: "Finished",
     itemFilter: {"ok": "Succeeded", "failed": "Failed", "unknown": "Unknown", "skipped": "Not run", "pending": "Pending"},
