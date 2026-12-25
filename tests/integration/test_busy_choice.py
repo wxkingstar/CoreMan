@@ -166,7 +166,7 @@ async def test_feishu_follow_ups_refresh_the_card_already_sent(
         )
     )
     await db_session.commit()
-    second = await _say(db_session, bot, "好了吗")
+    second = await _say(db_session, bot, "再查一下库存")
     # 卡还没发出去：不改。
     await _say(db_session, bot, "在吗")
     assert await _updates(db_session) == []
@@ -198,7 +198,7 @@ async def test_feishu_follow_ups_refresh_the_card_already_sent(
 async def test_wecom_follow_ups_leave_the_card_alone(db_session: AsyncSession) -> None:
     bot, _r, _c = await seed_bot(db_session)
     await _say(db_session, bot, "找一下脚本")
-    await _say(db_session, bot, "好了吗")
+    await _say(db_session, bot, "再查一下库存")
     await _sent(db_session)
     await _say(db_session, bot, "人呢")
     assert await _updates(db_session) == []
@@ -305,7 +305,7 @@ async def test_progress_shows_a_progress_card_and_drops_the_new_message(
         )
     )
     await db_session.commit()
-    second = await _say(db_session, bot, "进展怎么样了？")
+    second = await _say(db_session, bot, "顺便看看退款")
 
     reply = await _click(db_engine, db_session, bot, second, busy_choice.PROGRESS)
     assert reply is not None
@@ -329,7 +329,7 @@ async def test_progress_after_the_previous_one_finished_keeps_the_new_message(
 ) -> None:
     bot, _r, _c = await seed_bot(db_session)
     first = await _say(db_session, bot, "导出上周订单")
-    second = await _say(db_session, bot, "进展怎么样了？")
+    second = await _say(db_session, bot, "顺便看看退款")
     await db_session.execute(update(Task).where(Task.id == first.id).values(status="succeeded"))
     await db_session.commit()
 
