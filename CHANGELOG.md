@@ -83,6 +83,7 @@ From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with t
 
 ### Fixed
 
+- Console pages can no longer be embedded in another page. They are now sent with `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, because one click on a task card is enough to run what it asks for. A deployment that shows the console inside an iframe has to open it in its own window instead. API responses are unchanged.
 - The results of finished tool calls of Antigravity AI employees were dropped by the driver and never shown in the thinking process. Runtime nodes need an upgrade.
 - When the platform's read-only GitHub token may not read commit statuses, the AI employee asking for a merge is told that they were not verified. Before, statuses reported by external CI were silently taken as absent, so a merge card could go out with a failed one and nobody was told. Give `WORK_TASK_GITHUB_TOKEN` read access to Commit statuses to have them verified. Fine-grained personal tokens cannot be given access to Checks, so results of GitHub Apps other than Actions stay invisible to the platform.
 - Questions in a task group that have already been reminded once no longer make the platform call Feishu to add the person to the group on every pass. With many unanswered questions this held up the other periodic steps of the task platform.
