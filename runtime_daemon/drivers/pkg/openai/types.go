@@ -44,6 +44,10 @@ type ChatCompletionRequest struct {
 	LiveOwner    string `json:"live_owner,omitempty"`
 	LiveDeadline int64  `json:"live_deadline,omitempty"`
 	LiveJoin     bool   `json:"live_join,omitempty"`
+	// MaxContextTokens is the platform's context cap for this turn. Relays use
+	// it to trigger their CLI's native compaction/proactive rollover before the
+	// context grows past what the platform can keep in one model request.
+	MaxContextTokens int `json:"max_context_tokens,omitempty"`
 }
 
 type StreamOptions struct {
@@ -203,6 +207,11 @@ type UsageInfo struct {
 	CompletionTokens    int                  `json:"completion_tokens"`
 	TotalTokens         int                  `json:"total_tokens"`
 	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	// ContextTokens rides on the final usage as x_context_tokens: the context
+	// occupancy of the turn's LAST model request (input + cache read + cache
+	// creation), never the sum of every step/tool call in the turn. The
+	// platform uses it as the hard backstop for rolling a session over.
+	ContextTokens int `json:"x_context_tokens,omitempty"`
 }
 
 type ModelListResponse struct {

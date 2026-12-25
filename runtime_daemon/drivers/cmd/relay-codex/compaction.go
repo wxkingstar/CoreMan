@@ -59,9 +59,10 @@ var (
 
 // ensureCompaction returns the compaction running on threadID, first starting
 // one when the thread's latest context use has reached compactRatio of its
-// window. nil means the thread is ready for a turn now. systemPrompt is the
-// current turn's: a compacted thread continues with it.
-func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compactJob {
+// window, or the turn's maxContextTokens cap when that is lower. nil means the
+// thread is ready for a turn now. systemPrompt is the current turn's: a
+// compacted thread continues with it.
+func ensureCompaction(threadID, workingDir, model, systemPrompt string, maxContextTokens int) *compactJob {
 	if threadID == "" {
 		return nil
 	}
@@ -75,7 +76,21 @@ func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compact
 	}
 	path := rolloutPath(threadID)
 	used, window := rolloutContextUse(path)
-	if window <= 0 || float64(used) < compactRatio*float64(window) {
+	threshold := 0
+	switch {
+	case window > 0:
+		threshold = int(compactRatio * float64(window))
+		if maxContextTokens > 0 && maxContextTokens < threshold {
+			threshold = maxContextTokens
+		}
+	case maxContextTokens > 0:
+		// A model whose window the CLI did not report still has the
+		// platform's cap as a hard trigger.
+		threshold = maxContextTokens
+	default:
+		return nil
+	}
+	if threshold <= 0 || used < threshold {
 		return nil
 	}
 	job := &compactJob{done: make(chan struct{})}

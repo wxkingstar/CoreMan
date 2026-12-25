@@ -58,10 +58,28 @@ type sseTranslator struct {
 
 	streamDeltaSent bool
 	streamUsage     *openai.UsageInfo
-	usage           *claudeUsage // summed over the chat's results
-	sawResult       bool         // a result event reached feed (finish chunk emitted)
-	sawRateLimit    bool         // a rate_limit_event updated the quota during this request
-	seenToolIDs     map[string]bool
+			if t.usage == nil {
+				t.usage = &claudeUsage{}
+			}
+			t.usage.InputTokens += eu.InputTokens
+			t.usage.OutputTokens += eu.OutputTokens
+			t.usage.CacheReadInputTokens += eu.CacheReadInputTokens
+			t.usage.CacheCreationInputTokens += eu.CacheCreationInputTokens
+			t.streamUsage = openai.BuildUsageInfo(t.usage.InputTokens, t.usage.OutputTokens, t.usage.CacheReadInputTokens, t.usage.CacheCreationInputTokens)
+			if t.streamUsage != nil {
+				t.streamUsage.ContextTokens = t.lastContextTokens
+			}
+		}
+
+		if t.more {
+			if t.streamDeltaSent {
+				// Keep the reply so far and the one that follows apart.
+				t.emit(w, flusher, openai.ChatCompletionResponse{
+					ID: t.chatID, Object: "chat.completion.chunk", Created: t.created, Model: t.model,
+					Choices: []openai.ChatCompletionChoice{{Index: 0, Delta: openai.NewChatMessage("assistant", "\n\n")}},
+				})
+			}
+			return outcomeContinue
 	// pendingTools: streamed tool_use blocks whose start is held until the
 	// block's arguments are complete, so the start can say what the tool does.
 	pendingTools    map[string]bool
@@ -166,6 +184,11 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 	noteTurnEvent(t.sessionID, &event)
 	if rateLimits.observe(event.RateLimitInfo) {
 		t.sawRateLimit = true
+	}
+	if event.Type == "assistant" {
+		if used := assistantMessageContext(event.Message); used > 0 {
+			t.lastContextTokens = used
+		}
 	}
 
 	if event.Type == "system" && event.Subtype == "init" {
@@ -445,6 +468,9 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 			t.usage.CacheReadInputTokens += eu.CacheReadInputTokens
 			t.usage.CacheCreationInputTokens += eu.CacheCreationInputTokens
 			t.streamUsage = openai.BuildUsageInfo(t.usage.InputTokens, t.usage.OutputTokens, t.usage.CacheReadInputTokens, t.usage.CacheCreationInputTokens)
+			if t.streamUsage != nil {
+				t.streamUsage.ContextTokens = t.lastContextTokens
+			}
 		}
 
 		if t.more {

@@ -736,6 +736,9 @@ func runClaudeAttempt(args []string, prompt, workingDir string, envVars map[stri
 			}
 			if eu := effectiveUsage(&event); eu != nil {
 				usage = openai.BuildUsageInfo(eu.InputTokens, eu.OutputTokens, eu.CacheReadInputTokens, eu.CacheCreationInputTokens)
+				if usage != nil {
+					usage.ContextTokens = lastAssistantContext(events)
+				}
 				rawUsage = eu
 				costUSD = event.TotalCostUSD
 			}

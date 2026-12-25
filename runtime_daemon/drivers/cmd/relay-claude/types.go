@@ -128,6 +128,37 @@ type nativeToolCall struct {
 type claudeMessage struct {
 	ID      string          `json:"id,omitempty"`
 	Content []claudeContent `json:"content"`
+	Usage   *claudeUsage    `json:"usage,omitempty"`
+}
+
+// assistantMessageContext returns one assistant message's single-request
+// context occupancy (input + cache read + cache creation), or 0 when the
+// message carries no usage block.
+func assistantMessageContext(message json.RawMessage) int {
+	if len(message) == 0 {
+		return 0
+	}
+	var msg claudeMessage
+	if json.Unmarshal(message, &msg) != nil || msg.Usage == nil {
+		return 0
+	}
+	return msg.Usage.InputTokens + msg.Usage.CacheReadInputTokens + msg.Usage.CacheCreationInputTokens
+}
+
+// lastAssistantContext returns the context occupancy of the last assistant
+// message in events, never the sum of every step (tool calls each resend the
+// growing context, so summing would over-report by a multiple).
+func lastAssistantContext(events []claudeEvent) int {
+	used := 0
+	for i := range events {
+		if events[i].Type != "assistant" {
+			continue
+		}
+		if v := assistantMessageContext(events[i].Message); v > 0 {
+			used = v
+		}
+	}
+	return used
 }
 
 type claudeContent struct {
