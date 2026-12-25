@@ -313,7 +313,7 @@ esac
 	var imported []map[string]any
 	data, _ := os.ReadFile(filepath.Join(dir, "imported.json"))
 	if json.Unmarshal(data, &imported) != nil || len(imported) != 1 || imported[0]["id"] != id || imported[0]["integrationID"] != "opencode-go" ||
-		imported[0]["value"].(map[string]any)["key"] != "sk-test-seat" {
+		imported[0]["active"] != true || imported[0]["value"].(map[string]any)["key"] != "sk-test-seat" {
 		t.Fatalf("imported=%s", data)
 	}
 	if _, err := os.Stat(strings.TrimPrefix(lines[1], "auth import ")); !os.IsNotExist(err) {

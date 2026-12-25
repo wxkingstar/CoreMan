@@ -17,10 +17,12 @@ async def reserve_workspace(
     directory: str,
     *,
     bot_id: uuid.UUID | None = None,
+    moving: bool = False,
 ) -> None:
     """目录必须位于实例所属节点的项目主目录之下，且同一节点上只归一个机器人。
 
     同一节点的 claude / codex 两个实例共用一棵目录树，所以占用检查按节点而不是按实例。
+    `moving`：还在换过去的路上，换成时会再来一次。
     """
     if relay_id is None:
         return
@@ -63,5 +65,8 @@ async def reserve_workspace(
             other_path = PurePosixPath(occupied)
             if path.is_relative_to(other_path) or other_path.is_relative_to(path):
                 raise ApiError(409, 409, "工作目录与另一位 AI 员工的目录重叠")
-    # 这份目录要有人用了：与它重叠的旧副本登记作废，正在清理的等它做完（见 stale_copies）。
-    await stale_copies.void(session, peers, directory)
+    # 与它重叠的旧副本：正在清理的等它做完，换成了登记才作废（见 stale_copies）。
+    if moving:
+        await stale_copies.hold(session, peers, directory)
+    else:
+        await stale_copies.void(session, peers, directory)

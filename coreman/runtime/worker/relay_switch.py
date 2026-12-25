@@ -2,9 +2,10 @@
 
 五个来源：限流切换卡片（card_actions._ratelimit 只负责在 5 秒内把卡收掉，结论回到聊天）、
 管理台的切换（载荷 origin=admin，管理台轮询任务状态，结论记在任务 result 里）、额度用完时
-平台自己排的切换（载荷 origin=auto，不往聊天里发回执，结论记进自动切换记录）、管理员
-迁出节点时排的（载荷 origin=evacuate，同一台节点的一个一个做，结论同样记进自动切换记录），
-以及调度员替人排的（载荷 origin=dispatcher，结论记进自动切换记录并回写确认卡）。
+平台自己排的切换（载荷 origin=auto，不往聊天里发回执，结论记进自动切换记录；员工所在的节点断了、
+平台替他换一台的也是这种）、管理员迁出节点时排的（载荷 origin=evacuate，同一台节点的一个一个做，
+结论同样记进自动切换记录），以及调度员替人排的（载荷 origin=dispatcher，结论记进自动切换记录并
+回写确认卡）。
 都不要求员工空闲：先隔离，等手上这一轮结束再迁移。作业中途没了由 reaper 解除隔离（绑定不变）。
 
 任务终态一律 succeeded：切换被规则挡下（权限没了、目标实例被下线）是业务结论，不是可重试
@@ -20,7 +21,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.bots import auto_switch, auto_switch_act, evacuate
+from coreman.core.bots import auto_switch, auto_switch_act, evacuate, workspace_restore
 from coreman.core.bots.switch_relay import SwitchError, switch_relay
 from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import outbox, tasks
@@ -28,6 +29,7 @@ from coreman.core.chat import interactions
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import Bot, BotMember, RelayServer, Task, User
 from coreman.core.i18n.messages import msg
+from coreman.core.work_tasks import wakeups
 from coreman.runtime.worker.context import TaskContext
 
 
@@ -68,6 +70,11 @@ class RelaySwitchHandler:
             # 模型换，不发回执，结论记进自动切换记录并回写确认卡。不按节点排队。
             dispatching = p.get("origin") == auto_switch.DISPATCHER_ORIGIN
             recorded = auto or evacuating or dispatching
+            # 员工所在的节点断了排的（见 core/work_tasks/failover.py）：原节点连不上，用目标上他
+            # 现成的目录和平台存的记忆。
+            failing_over = (
+                auto and (p.get("auto") or {}).get("trigger") == auto_switch.NODE_OFFLINE_TRIGGER
+            )
             if (
                 evacuating
                 and await evacuate.ahead(session, ctx.task.id, p)
@@ -119,6 +126,11 @@ class RelaySwitchHandler:
                     working = await evacuate.recheck(
                         session, bot, p, datetime.now(UTC), task_id=ctx.task.id
                     )
+                place = None
+                if failing_over and target is not None:
+                    place = await workspace_restore.find(session, bot, target)
+                    if place is None:
+                        raise auto_switch_act.Superseded("目标上已经没有他的工作目录了")
                 # 不要求员工空闲：隔离后等已在跑的这一轮结束（用户定：默认等它跑完）。
                 result = await switch_relay(
                     session,
@@ -131,7 +143,8 @@ class RelaySwitchHandler:
                     cipher=ctx.cipher,
                     workspace_mode=p.get("workspace_mode") or "copy",
                     target_directory=p.get("target_directory") if admin else None,
-                    allow_stored_memory=bool(p.get("allow_stored_memory")) and admin,
+                    allow_stored_memory=failing_over
+                    or (bool(p.get("allow_stored_memory")) and admin),
                     drain=True,
                     cancelled=ctx.cancel_event,
                     automatic=auto,
@@ -141,6 +154,7 @@ class RelaySwitchHandler:
                     presync=admin or working,
                     # 迁出是为了让原节点可以停：不走只改绑定那条把轮次和会话留在原节点上的路。
                     allow_rebind=not evacuating,
+                    place=place,
                 )
             except SwitchError as exc:
                 outcome = {
@@ -237,8 +251,9 @@ class RelaySwitchHandler:
                         "error": None,
                         "rebind": result.rebind,
                     }
-                # 换好了：这位员工等额度而排着的消息不用等到原定时间了。
+                # 换好了：这位员工等额度而排着的消息、停着的任务不用等到原定时间了。
                 await tasks.wake_quota_waiters(session, bot_id=bot.id)
+                await wakeups.quota_restored(session, datetime.now(UTC), bot_id=bot.id)
             if chat_id:
                 await outbox.add(
                     session,

@@ -171,9 +171,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(wecom_app_callback.router)
     app.include_router(infra_notify.router)
     app.include_router(infra_push.router)
-    from coreman.api.routers import api_tasks, bot_api_access
+    from coreman.api.routers import api_tasks, bot_api_access, infra_work_tasks
 
     app.include_router(api_tasks.router)
+    app.include_router(infra_work_tasks.router)
     app.include_router(bot_api_access.router)
     app.include_router(infra_system_test.router)
     app.include_router(systems_catalog.router)

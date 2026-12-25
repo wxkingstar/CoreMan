@@ -36,6 +36,7 @@ AUTO_SWITCH_TRIGGER_TEXT = {
     "limit_hit": "轮中撞限",
     "manual_evacuate": "手动迁出",
     "dispatcher_request": "调度员代切",
+    "node_offline": "节点断线",
 }
 AUTO_SWITCH_MODE_TEXT = {"off": "关", "observe": "只记录", "on": "开"}
 # 记录接口 /gates 返回的各项：（键，名称）。

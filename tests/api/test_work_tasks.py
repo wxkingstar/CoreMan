@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import httpx
-from sqlalchemy import func, select
+import pytest
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import (
@@ -14,9 +15,12 @@ from coreman.core.db.models import (
     UserReached,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskSignal,
 )
-from coreman.core.work_tasks import service
+from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import aftercare, service
 from tests.api.conftest import _attach_session, login_as
+from tests.api.my_assistant_helpers import as_bot_token, as_cli
 from tests.integration.worker_helpers import seed_bot
 
 
@@ -229,6 +233,35 @@ async def test_detail_lists_where_the_after_delivery_items_went(
     assert gone.status_code in (404, 405)
 
 
+async def test_starting_everything_handed_to_agents_after_delivery(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """交付后安排给 AI 员工的事：任务页上点一下一起开工，以点的人的身份做；管不了的人点不了。"""
+    bot = await _feishu_bot(db_session)
+    alice = await login_as(client, db_session, display_name="alice")
+    db_session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
+    await db_session.commit()
+    made = await client.post("/api/admin/work-tasks", json={"title": "对接仓储系统"})
+    row = await db_session.scalar(
+        select(WorkTask).where(WorkTask.code == made.json()["data"]["code"])
+    )
+    row.status, row.summary = "done", "已上线"
+    item = {"kind": "ai", "to_id": str(bot.id), "to_name": bot.name, "text": "补测试"}
+    await aftercare.route(db_session, row, [item], bot=bot, result="已上线", base_url="")
+    await db_session.commit()
+    page = f"/api/admin/work-tasks/{row.code}"
+    (code,) = (await client.get(page)).json()["data"]["overview"]["follow"]
+
+    started = await client.post(f"{page}/start-follow-ups")
+    assert started.json()["data"]["overview"]["follow"] == []
+    task = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
+    await db_session.refresh(task)
+    assert task.claimed_at is not None and task.principal_user_id == alice.id
+    assert (await client.post(f"{page}/start-follow-ups")).status_code == 409
+    await login_as(client, db_session, display_name="bob")
+    assert (await client.post(f"{page}/start-follow-ups")).status_code == 403
+
+
 async def test_the_list_leaves_out_automatic_records_unless_asked(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -286,6 +319,34 @@ async def _member(db_session: AsyncSession, name: str) -> User:
     return user
 
 
+@pytest.mark.parametrize("by", ["page", "command line", "bot token"])
+async def test_an_answer_says_whether_the_person_was_on_the_page(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """命令行、令牌可能在 Agent 手里：和本人在页面上点的分开记。"""
+    bob = await _member(db_session, "bob")
+    await login_as(client, db_session, display_name="alice")
+    made = await client.post(
+        "/api/admin/work-tasks",
+        json={"title": "整理名单", "assignee": {"type": "human", "id": str(bob.id)}},
+    )
+    task = made.json()["data"]
+    await _attach_session(client, db_session, bob)
+    if by == "command line":
+        await as_cli(client, db_session, bob)
+    elif by == "bot token":
+        as_bot_token(client, monkeypatch, bob)
+    ok = await client.post(
+        f"/api/admin/work-tasks/{task['code']}/answer",
+        json={"ask_id": task["ask"]["id"], "option": "accept"},
+    )
+    assert ok.status_code == 200, ok.text
+    event = await db_session.scalar(
+        select(WorkTaskEvent).where(WorkTaskEvent.kind == "accept_accept")
+    )
+    assert event.agent_detail["channel"] == ("web" if by == "page" else "api")
+
+
 async def _feishu_bot(db_session: AsyncSession):
     bot, _, _ = await seed_bot(db_session)
     bot.platform = "feishu"
@@ -310,7 +371,7 @@ async def test_person_to_person_accept_and_deliver(
     task = made.json()["data"]
     assert task["status"] == "todo" and task["assignee"]["name"] == "bob"
     assert task["ask"]["kind"] == "accept" and task["ask"]["mine"] is False
-    assert task["now"].startswith("等bob回答")
+    assert task["now"].startswith("等bob做")
     code = task["code"]
 
     await _attach_session(client, db_session, bob)
@@ -318,12 +379,13 @@ async def test_person_to_person_accept_and_deliver(
     assert [i["code"] for i in mine["items"]] == [code] and mine["needs_me"] == 1
     ask = mine["items"][0]["ask"]
     assert ask["mine"] is True
-    # 拒绝要写理由。
+    assert [o["label"] for o in ask["options"]] == ["已完成", "转给别人", "不该我做"]
+    # 不该我做要写理由。
     bad = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "decline"}
     )
     assert bad.status_code == 422
-    # 有话要问：转给提出人回复，不再是被派的人的待办；他回复后再来问接不接。
+    # 有话要问：转给提出人回复，不再是被派的人的待办；他回复后再回到被派的人手上。
     other = await client.post(
         f"/api/admin/work-tasks/{code}/answer",
         json={"ask_id": ask["id"], "option": "other", "text": "明天再看可以吗"},
@@ -350,7 +412,10 @@ async def test_person_to_person_accept_and_deliver(
     ok = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": renewed["id"], "option": "accept"}
     )
-    assert ok.json()["data"]["status"] == "in_progress" and ok.json()["data"]["ask"] is None
+    # 早先的「接受」（旧的命令行、接口调用）照收：等于自己做，问题还在他手上，等他点「已完成」。
+    own = ok.json()["data"]
+    assert own["status"] == "in_progress" and own["now"] == "bob在做，做完点「已完成」"
+    assert own["ask"]["mine"] and own["ask"]["options"][0] == {"key": "done", "label": "已完成"}
     # 同一个问题再答一次（例如卡片上又点了）：已经变了。
     again = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "accept"}
@@ -362,7 +427,7 @@ async def test_person_to_person_accept_and_deliver(
     data = done.json()["data"]
     assert data["status"] == "done" and data["summary"] == "名单已放进共享表"
     texts = [e["human_text"] for e in data["events"]]
-    assert "bob：有话要问，明天再看可以吗" in texts and "bob交付：名单已放进共享表" in texts
+    assert "bob：有话要问，明天再看可以吗" in texts and "bob已完成：名单已放进共享表" in texts
     assert alice.id != bob.id
 
 
@@ -577,6 +642,26 @@ async def test_stats_show_backlog_and_first_pass_rate(
     assert stats["agent_first_pass_rate"] is None
 
 
+async def test_signals_report(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
+    await login_as(client, db_session, display_name="alice")
+    task = await _seed(db_session)
+    db_session.add(
+        WorkTaskSignal(
+            work_task_id=task.id,
+            kind="stuck",
+            source="check",
+            occurred_at=utcnow(),
+            note="nobody",
+        )
+    )
+    await db_session.commit()
+    url = "/api/admin/work-tasks/signals"
+    out = (await client.get(url)).json()["data"]
+    assert out["days"] == 1 and out["wakes"] == []
+    assert [(r["reason"], r["count"]) for r in out["nobody"]["by_reason"]] == [("nobody", 1)]
+    assert (await client.get(url, params={"days": 31})).status_code == 422
+
+
 async def test_detail_lists_status_of_every_task_code_on_the_page(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -750,3 +835,165 @@ async def test_a_dispatched_task_waiting_on_a_person_can_be_handed_back(
     queued = await db_session.scalar(select(Task))
     assert queued.payload["work_trigger"] == "comment"
     assert queued.payload["work_note"] == "再查未匹配的邮件"
+
+
+async def _with_agent(client: httpx.AsyncClient, db_session: AsyncSession):
+    """alice 已经叫 AI 员工开工的一件事，第一轮还排着。"""
+    bot = await _feishu_bot(db_session)
+    alice = await login_as(client, db_session, display_name="alice")
+    db_session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
+    await db_session.commit()
+    made = await client.post(
+        "/api/admin/work-tasks",
+        json={
+            "title": "查上周退货率",
+            "brief": "只看上周",
+            "assignee": {"type": "bot", "id": str(bot.id)},
+            "start": True,
+        },
+    )
+    data = made.json()["data"]
+    assert data["status"] == "waiting", made.text
+    return bot, data["code"]
+
+
+async def _turns(db_session: AsyncSession) -> list[Task]:
+    query = select(Task).order_by(Task.id).execution_options(populate_existing=True)
+    return list(await db_session.scalars(query))
+
+
+async def test_changing_what_is_asked_for_reaches_the_agent_as_one_turn(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, code = await _with_agent(client, db_session)
+    path = f"/api/admin/work-tasks/{code}"
+    assert (await client.patch(path, json={"priority": "high"})).status_code == 200
+    assert len(await _turns(db_session)) == 1  # 优先级不影响怎么做，不叫它
+
+    changed = await client.patch(path, json={"brief": "上周和上上周都要"})
+    assert changed.status_code == 200, changed.text
+    assert (await client.patch(path, json={"title": "查两周退货率"})).status_code == 200
+    # 开工那一轮还没开始：改的并进去，不另排。
+    (turn,) = await _turns(db_session)
+    assert turn.payload["work_triggered_by"]["joined"] == ["edited"]
+    note = turn.payload["work_note"]
+    assert "只看上周" in note and "上周和上上周都要" in note and "查两周退货率" in note
+
+
+async def test_reopening_puts_the_agent_back_to_work_with_the_reason(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, code = await _with_agent(client, db_session)
+    path = f"/api/admin/work-tasks/{code}"
+    cancelled = await client.post(f"{path}/cancel", json={"text": "先不做了"})
+    assert cancelled.status_code == 200, cancelled.text
+    (stopped,) = await _turns(db_session)
+    assert stopped.status == "cancelled" or stopped.cancel_requested_at is not None
+
+    again = await client.post(f"{path}/reopen", json={"text": "还是要做，口径换成签收单"})
+    data = again.json()["data"]
+    assert data["status"] == "waiting" and "start_error" not in data
+    turn = (await _turns(db_session))[-1]
+    assert turn.id != stopped.id and "口径换成签收单" in turn.payload["work_note"]
+
+
+async def test_handing_it_to_someone_else_stops_the_queued_turn(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, code = await _with_agent(client, db_session)
+    bob = await _member(db_session, "bob")
+    await db_session.commit()
+    handed = await client.post(
+        f"/api/admin/work-tasks/{code}/assign",
+        json={"assignee": {"type": "human", "id": str(bob.id)}},
+    )
+    assert handed.status_code == 200, handed.text
+    (stopped,) = await _turns(db_session)
+    assert stopped.status == "cancelled" or stopped.cancel_requested_at is not None
+
+
+async def test_the_agents_own_command_line_does_not_wake_it(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """员工这一轮里用他登录过的命令行改任务、写进展：不把自己再叫起来。"""
+    _, code = await _with_agent(client, db_session)
+    await db_session.execute(update(Task).values(status="running"))
+    await db_session.execute(update(WorkTask).values(status="in_progress", waiting_on=None))
+    await db_session.commit()
+    path = f"/api/admin/work-tasks/{code}"
+    alice = await db_session.scalar(select(User).where(User.display_name == "alice"))
+    assert alice is not None
+    await as_cli(client, db_session, alice)
+    changed = await client.patch(path, json={"brief": "进展：已查完上周"})
+    assert changed.status_code == 200, changed.text
+    said = await client.post(f"{path}/comment", json={"text": "已查完上周"})
+    assert said.status_code == 200, said.text
+    assert len(await _turns(db_session)) == 1
+
+    # 没有以他的身份在跑的一轮：是他本人用命令行说的，照常叫。
+    await db_session.execute(update(Task).values(status="succeeded"))
+    await db_session.commit()
+    assert (await client.patch(path, json={"brief": "上上周也要"})).status_code == 200
+    assert "上上周也要" in (await _turns(db_session))[-1].payload["work_note"]
+
+
+async def test_changes_on_the_page_reach_an_agent_at_work(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, code = await _with_agent(client, db_session)
+    await db_session.execute(update(Task).values(status="running"))
+    await db_session.execute(update(WorkTask).values(status="in_progress", waiting_on=None))
+    await db_session.commit()
+    path = f"/api/admin/work-tasks/{code}"
+    assert (await client.post(f"{path}/comment", json={"text": "也看退款"})).status_code == 200
+    assert [turn.status for turn in await _turns(db_session)] == ["running", "queued"]
+
+
+async def test_handing_an_agent_led_task_to_a_person_from_the_page(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """任务页转交 AI 员工牵头的事：默认只换个人点卡；整件事由他负责要先选子任务怎么办。"""
+    bot = await _feishu_bot(db_session)
+    bob = await _member(db_session, "bob")
+    alice = await login_as(client, db_session, display_name="alice")
+    body = {"title": "上线新页面", "assignee": {"type": "bot", "id": str(bot.id)}}
+    code = (await client.post("/api/admin/work-tasks", json=body)).json()["data"]["code"]
+    row = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
+    question = WorkTask(
+        title="问：用哪个名字？",
+        brief="[问题]\n名字",
+        status="todo",
+        parent_id=row.id,
+        root_id=row.id,
+        requester_bot_id=bot.id,
+        assignee_user_id=alice.id,
+        principal_user_id=alice.id,
+        ask=service.make_ask(
+            kind="question",
+            to_user_id=alice.id,
+            question="用哪个名字？",
+            options=[{"key": "a", "label": "A"}],
+        ),
+    )
+    db_session.add(question)
+    await db_session.commit()
+    to_bob = {"assignee": {"type": "human", "id": str(bob.id)}}
+    path = f"/api/admin/work-tasks/{code}"
+    shown = (await client.get(path)).json()["data"]["handover"]
+    assert [c["code"] for c in shown["cards"]] == [question.code]
+
+    kept = await client.post(f"{path}/assign", json=to_bob)
+    assert kept.status_code == 200 and kept.json()["data"]["assignee"]["type"] == "bot"
+    asked = (await client.get(f"/api/admin/work-tasks/{question.code}")).json()["data"]
+    assert asked["ask"]["to"]["id"] == str(bob.id)
+
+    refused = await client.post(f"{path}/assign", json={**to_bob, "mode": "whole"})
+    assert refused.status_code == 422 and question.code in refused.text
+    whole = await client.post(
+        f"{path}/assign", json={**to_bob, "mode": "whole", "children": "stop"}
+    )
+    data = whole.json()["data"]
+    assert data["assignee"]["id"] == str(bob.id) and data["ask"]["kind"] == "accept"
+    assert data["handover"] is None
+    await db_session.refresh(question)
+    assert question.status == "cancelled"

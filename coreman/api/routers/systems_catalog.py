@@ -51,6 +51,7 @@ from coreman.core.systems_catalog import (
     spill,
     tools,
     uploads,
+    work_writes,
 )
 from coreman.core.timeutils import utcnow
 
@@ -210,6 +211,7 @@ async def call_tool(
             else None
         ),
         silent_writes=api_row is not None and api_row.silent,
+        in_work=await work_writes.direct(session, task, scope.user.id),
         owner_absent=kinds.unattended(task.kind),
         stageable=writable if stage else frozenset(),
         approval_cfg=tower.config(request.app.state.settings) if stage else None,

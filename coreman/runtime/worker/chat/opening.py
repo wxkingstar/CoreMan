@@ -78,6 +78,18 @@ HANDOFF_WRITES: set[asyncio.Task[None]] = set()
 HANDOFF_IN_FLIGHT: dict[tuple[uuid.UUID, str], asyncio.Task[None]] = {}
 
 
+async def lock_bot(session: AsyncSession, bot_id: uuid.UUID) -> Bot | None:
+    """开轮时锁住员工这一行：换机、改绑、认领任务都要等，开的是哪台、绑的是哪个不会中途变。
+
+    不拦外键检查（`key_share`）：子任务交回上级那边先锁任务、再给这位员工排一轮，插入时要查
+    这一行；开轮这边锁着它再改任务，拦住的话两边就互相等。
+    """
+    found: Bot | None = await session.scalar(
+        select(Bot).where(Bot.id == bot_id).with_for_update(key_share=True)
+    )
+    return found
+
+
 def session_viewer_url(ctx: TaskContext, relay: RelayServer, relay_session_id: uuid.UUID) -> str:
     """会话查看链接：运行时一律由节点提供，查看器走管理台对该节点的反向代理。"""
     return (
@@ -381,11 +393,17 @@ class OpenStage(ChatStageBase):
                     if root is not None:
                         from coreman.core.db.models import WorkTaskMessage
 
+                        # 调度器可能同时查到这条撤回：和它一样先锁任务、再锁依据的消息，锁住再看
+                        # 是不是已经处理过了。
+                        await session.refresh(root, with_for_update=True)
                         mark = await session.scalar(
-                            select(WorkTaskMessage).where(
+                            select(WorkTaskMessage)
+                            .where(
                                 WorkTaskMessage.work_task_id == root.id,
                                 WorkTaskMessage.message_id == event.platform_msg_id,
                             )
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
                         )
                         if mark is not None and mark.state == "alive":
                             await sources.recalled(
@@ -529,7 +547,7 @@ class OpenStage(ChatStageBase):
         # 换机事务持有 bot 行锁；等待提交后从当前实例构造请求，避免派发到旧实例。
         # 这把锁一直持有到开流提交，期间这个员工的其它任务都认领不了：要等外面回话的（签发方、
         # 飞书）在拿锁之前问好（见 `_prepare`），这里取用；只有这一会儿配置变了、对不上的才现问。
-        bot = await session.scalar(select(Bot).where(Bot.id == intake.bot.id).with_for_update())
+        bot = await lock_bot(session, intake.bot.id)
         current_relay = (
             await session.get(RelayServer, bot.relay_server_id)
             if bot and bot.relay_server_id
@@ -811,6 +829,11 @@ class OpenStage(ChatStageBase):
             elif ctx.task.payload.get("origin") == "dispatch":
                 # 这一批消息提到的任务编号：从本轮这条、再从新到旧看这一批。
                 texts = [intake.text, *(line.text for line in reversed(lines) if line.new)]
+                said = [line for line in lines if line.new and line.sender_kind == "human"]
+                ctx.dispatch_speakers = [
+                    intake.speaker.user_id,
+                    *await group_observe.speakers(session, said),
+                ]
                 ctx.turn_notes.append(await self._dispatch_note(session, ctx, intake, texts))
         from coreman.runtime.worker.chat import work
 
@@ -840,7 +863,8 @@ class OpenStage(ChatStageBase):
 
             ctx.turn_notes.append(STOPPED_PREVIOUS_NOTE)
         if bot.workspace_env_note:
-            # 上一次换运行时没带过来的依赖目录：换过来之后每个会话的第一轮说一次，让它自己重装。
+            # 上一次换运行时没带过来的（依赖目录，或者整份文件）：换过来之后每个会话的第一轮说一次，
+            # 让它自己补上。
             from coreman.core.bots import workspace_env
 
             env_note = await workspace_env.take_note(

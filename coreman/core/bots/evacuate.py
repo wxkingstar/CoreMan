@@ -443,8 +443,13 @@ async def queued_for(session: AsyncSession, bot_id: uuid.UUID) -> bool:
 
 def recorded(payload: dict[str, Any]) -> bool:
     """看护收走这个切换作业时要不要补记一条结论：迁出节点排的，和调度员替人排的（它们的结论
-    只靠自动切换记录交代，调度员的还要回写确认卡）。"""
-    return bool(payload.get(NODE_KEY)) or payload.get("origin") == auto_switch.DISPATCHER_ORIGIN
+    只靠自动切换记录交代，调度员的还要回写确认卡）；节点断了排的也要，不记的话看护马上又给他
+    排一个一样的。"""
+    return (
+        bool(payload.get(NODE_KEY))
+        or payload.get("origin") == auto_switch.DISPATCHER_ORIGIN
+        or (payload.get("auto") or {}).get("trigger") == auto_switch.NODE_OFFLINE_TRIGGER
+    )
 
 
 async def closed_early(
@@ -459,7 +464,8 @@ async def closed_early(
 ) -> None:
     """迁出的作业没走到切换就结束了（排着时被取消、被看护收走）：照样记一条结论（`skipped`
     记成跳过，否则记成失败）。耗时从作业开始做的时候（`started_at`，还没开始做的为现在）算起。
-    调度员替人排的作业被看护收走时同样记一条。别的切换作业不记。提交由调用方做。"""
+    调度员替人排的、节点断了排的作业被看护收走时同样记一条。别的切换作业不记。提交由调用方
+    做。"""
     if not recorded(payload):
         return
     await auto_switch_act.relay_done(

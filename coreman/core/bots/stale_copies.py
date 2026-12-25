@@ -2,12 +2,16 @@
 
 旧副本原样留着是为了换回来时当增量同步的基准，但没人清就一直占着盘、一个员工换几次就留几份。
 
-- 登记：「复制当前文件」换走成功时（`switch_relay`），内容都已经到了新目录，旧目录记成一条
-  `full`。「使用已有目录」换走的不登记——那时没有复制，旧目录里可能有别处没有的内容。员工再回到
-  这份目录时登记作废（`arrived`）。
+- 登记（`moved`）：「复制当前文件」换走成功时，内容都已经到了新目录，旧目录记成一条 `full`。员工
+  再回到这份目录时登记作废；还在换过来的路上时只锁着（`hold`），没换成登记还在。
+- 「使用已有目录」换走的没有复制（原节点断着、换到别处接着做的也是这样，见
+  work_tasks/failover.py），没推送的改动可能只在旧目录里：记成 `found`、原因 `UNCOPIED`，管理员确认
+  之前不清理，也不许把文件复制回去盖掉它（`uncopied`）。从共享盘的另一台节点、从这台机器重新安装
+  出来的节点看到的是同一份，一样护着（见 node_links.seen_at）。
 - 瘦身：离开 `SLIM_AFTER` 之后，节点只留 `.git`、被 Git 跟踪的文件、凭据文件和所有权标记
   （见 runtime_daemon/retire.py），记成 `slim`；换回来时照样能当基准。
 - 删除：离开 `REMOVE_AFTER` 之后整个删掉，登记跟着删。
+- 共享盘上的同一份可能从几台节点各登记过一次：以最后一次离开的为准，更早的到期时作废。
 - 节点自己报上来的（`found`，平台没有它的换走记录，如功能上线之前留下的）只列出来，管理员确认
   之后才按上面的期限处理。几个节点挂同一块共享盘时，一台会把员工在另一台上正用着的目录报上来：
   员工现在在别的节点上的，先现场探测一次（同下面的随机名文件），是同一份的标成 `SHARED`、不列给
@@ -20,9 +24,10 @@
 平台自己建的目录、登记之后有没有再被用过、里面有没有别的工作目录。节点答「来历不明」「之后又
 用过」的改成 `found`，等管理员确认。
 
-与换机并发：处理一条登记时一直锁着这一行；任何员工要用一份目录都先经 `reserve_workspace`，那里
-把与它重叠的登记删掉（`void`），删之前要等这把行锁。所以要么清理先做完、换机看到的是清理之后的
-目录，要么登记先没了、清理不再发生。
+与换机并发：清理一条登记时一直锁着这一行；任何员工要用一份目录都先经 `reserve_workspace`，那里
+要等这把行锁，换成的那一次把与它重叠的登记删掉（`void`）。所以要么清理先做完、换机看到的是清理
+之后的目录，要么清理看到员工正在换（`_moving`）或登记已经没了，不再动它。只是探测的不锁（见
+`_check_found`）。
 全平台开关 `workspace_copy_cleanup` 设为 `off` 时只登记、不动手。
 """
 
@@ -32,10 +37,11 @@ import asyncio
 import posixpath
 import time
 import uuid
+from contextlib import suppress
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, or_, select, text, update
+from sqlalchemy import ColumnElement, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -44,8 +50,10 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting, WorkspaceCopy
 from coreman.core.errors import ApiError
 from coreman.core.logging import failure_fields, get_logger
+from coreman.core.relay import node_links
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.labels import relay_label
+from coreman.core.timeutils import utcnow
 
 log = get_logger(__name__)
 SETTING_KEY = "workspace_copy_cleanup"
@@ -65,6 +73,8 @@ MOVING = frozenset({"migrating", "initializing", "busy"})
 HELD = frozenset({"unverified", "used_since"})
 # 节点报上来的 `found` 探测出是员工正用着的那份（共享盘）：记在 error_code 里，不列给管理员。
 SHARED = "shared_with_current"
+# 他换走时没把文件带过去，没推送的改动可能只在这份目录里：记在 error_code 里。
+UNCOPIED = "not_copied"
 FOUND_RECHECK = timedelta(days=1)
 # 换机要用的目录上正有一条登记在清理：等这么久，等不到就让换机稍后再试。
 VOID_WAIT = "15s"
@@ -103,17 +113,19 @@ async def register(
     now: datetime,
     source: str = "switch",
     left_at: datetime | None = None,
+    held: str | None = None,
 ) -> None:
-    """登记一份旧副本；同一节点同一路径只有一条，重新登记从头计时。调用方提交。"""
+    """登记一份旧副本；同一节点同一路径只有一条，重新登记从头计时。`held` 是先不处理、等管理员
+    确认的原因。调用方提交。"""
     left = left_at or now
     values: dict[str, Any] = {
         "bot_id": bot_id,
-        "stage": "full",
+        "stage": "found" if held else "full",
         "source": source,
         "left_at": left,
         "attempts": 0,
-        "next_attempt_at": max(now, left + SLIM_AFTER),
-        "error_code": None,
+        "next_attempt_at": None if held else max(now, left + SLIM_AFTER),
+        "error_code": held,
     }
     peers = [item for item in await node_relays(session, relay) if item != relay.id]
     if peers:
@@ -129,8 +141,11 @@ async def register(
     )
 
 
-async def void(session: AsyncSession, relay_ids: list[uuid.UUID], working_dir: str) -> None:
-    """有员工要用这份目录（或与它重叠的目录）：这台节点上与它重叠的登记作废。调用方提交。
+async def hold(
+    session: AsyncSession, relay_ids: list[uuid.UUID], working_dir: str
+) -> list[uuid.UUID]:
+    """有员工要用这份目录（或与它重叠的目录）：锁住这台节点上与它重叠的登记，直到事务结束。
+    返回锁住的。
 
     正在清理的那一条锁着行：等它做完；等不到（`VOID_WAIT`）报 409，让调用方稍后再试。"""
     rows = await session.execute(
@@ -140,21 +155,119 @@ async def void(session: AsyncSession, relay_ids: list[uuid.UUID], working_dir: s
     )
     found = [row_id for row_id, path in rows if overlaps(path, working_dir)]
     if not found:
-        return
+        return []
     try:
         async with session.begin_nested():
             await session.execute(text(f"SET LOCAL lock_timeout = '{VOID_WAIT}'"))
-            await session.execute(delete(WorkspaceCopy).where(WorkspaceCopy.id.in_(found)))
+            await session.execute(
+                select(WorkspaceCopy.id).where(WorkspaceCopy.id.in_(found)).with_for_update()
+            )
             await session.execute(text("SET LOCAL lock_timeout TO DEFAULT"))
     except DBAPIError as exc:
         if getattr(exc.orig, "sqlstate", None) != LOCK_NOT_AVAILABLE:
             raise
         raise ApiError(409, 409, "这个目录里的旧副本正在清理，请稍后再试") from exc
+    return found
 
 
-async def arrived(session: AsyncSession, *, relay: RelayServer, working_dir: str) -> None:
-    """员工换到了这份目录：它不再是旧副本，登记作废。调用方提交。"""
-    await void(session, await node_relays(session, relay), working_dir)
+async def void(session: AsyncSession, relay_ids: list[uuid.UUID], working_dir: str) -> None:
+    """有员工用上了这份目录（或与它重叠的目录）：这台节点上与它重叠的登记作废。调用方提交。"""
+    found = await hold(session, relay_ids, working_dir)
+    await session.execute(delete(WorkspaceCopy).where(WorkspaceCopy.id.in_(found)))
+
+
+# 登记的一份目录在一台节点上的位置：（登记，节点，路径）。
+Spot = tuple[uuid.UUID, uuid.UUID, str]
+
+
+def covering(spots: list[Spot], node_id: uuid.UUID | None, directory: str) -> set[uuid.UUID]:
+    """这些位置里，与这台节点上的 `directory` 重叠的登记。"""
+    return {row for row, node, path in spots if node == node_id and overlaps(path, directory)}
+
+
+async def _spots(
+    session: AsyncSession, *which: ColumnElement[bool], sure: bool = False
+) -> list[Spot]:
+    """这些登记的目录都在哪，从别的节点看得到的也算（见 node_links.seen_at，`sure` 同那里）。"""
+    rows = await session.execute(
+        select(WorkspaceCopy.id, WorkspaceCopy.working_dir, RuntimeNode)
+        .join(RelayServer, RelayServer.id == WorkspaceCopy.relay_server_id)
+        .join(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
+        .where(*which)
+    )
+    return [
+        (row_id, node_id, path)
+        for row_id, directory, node in rows.all()
+        for node_id, path in await node_links.seen_at(session, node, directory, sure=sure)
+    ]
+
+
+async def _left(session: AsyncSession, bot_id: uuid.UUID, *, sure: bool = False) -> list[Spot]:
+    """他换走时没带文件的目录都在哪。"""
+    return await _spots(
+        session, WorkspaceCopy.bot_id == bot_id, WorkspaceCopy.error_code == UNCOPIED, sure=sure
+    )
+
+
+async def _back_in(session: AsyncSession, bot: Bot, relay: RelayServer) -> set[uuid.UUID]:
+    """他现在的目录（在 `relay` 上）就是换走时没带文件的哪几份；拿不准的不算，仍旧护着。"""
+    left = await _left(session, bot.id, sure=True)
+    return covering(left, relay.runtime_node_id, bot.working_dir)
+
+
+async def uncopied(session: AsyncSession, bot: Bot) -> list[Spot]:
+    """不能把这位员工的文件复制过去的地方：他换走时没带走文件的目录还没人确认过，复制会盖掉它。
+    他现在就在里面的不算。"""
+    spots = await _left(session, bot.id)
+    if not spots or bot.relay_server_id is None:
+        return spots
+    current = await session.get(RelayServer, bot.relay_server_id)
+    here = await _back_in(session, bot, current) if current else set()
+    return [spot for spot in spots if spot[0] not in here]
+
+
+async def moved(
+    session: AsyncSession,
+    bot: Bot,
+    source: RelayServer | None,
+    source_dir: str,
+    *,
+    copied: bool,
+    now: datetime,
+) -> None:
+    """员工从 `source` 上的 `source_dir` 换到了另一份目录，`bot` 已经绑到新的实例与目录上：换到的
+    那份不再是旧副本，离开的那份登记下来；`copied` 是文件带过去了没有。调用方提交。"""
+    target = await session.get(RelayServer, bot.relay_server_id)
+    assert target is not None
+    await void(session, await node_relays(session, target), bot.working_dir)
+    # 没带走文件的那份，从共用盘的另一台节点、从重新安装后的新节点回到它也算回来了。
+    back = await _back_in(session, bot, target)
+    await session.execute(delete(WorkspaceCopy).where(WorkspaceCopy.id.in_(back)))
+    reported = (
+        WorkspaceCopy.bot_id == bot.id,
+        WorkspaceCopy.stage == "found",
+        WorkspaceCopy.source == "node",
+    )
+    if not copied:
+        # 从共用盘的另一台节点看到的，就是他刚离开的这份。
+        await session.execute(
+            update(WorkspaceCopy)
+            .where(*reported, WorkspaceCopy.error_code == SHARED)
+            .values(source="switch", left_at=now, next_attempt_at=None, error_code=UNCOPIED)
+        )
+    # 别的是不是他正在用的同一份，之前探的不作数了，重新探。
+    await session.execute(
+        update(WorkspaceCopy).where(*reported).values(error_code=None, next_attempt_at=None)
+    )
+    if source is not None:
+        await register(
+            session,
+            bot_id=bot.id,
+            relay=source,
+            working_dir=source_dir,
+            now=now,
+            held=None if copied else UNCOPIED,
+        )
 
 
 async def occupied(session: AsyncSession, relay: RelayServer, working_dir: str) -> bool:
@@ -209,12 +322,20 @@ async def _one(session: AsyncSession, cipher: Cipher, row: WorkspaceCopy, now: d
     if relay is None or bot is None or row.left_at is None:
         await session.delete(row)
         return "dropped"
+    if _moving(bot):
+        # 可能正要回到这份目录：没换成的话登记还要用。
+        row.next_attempt_at = now + BUSY_DELAY
+        return "waiting"
     if await occupied(session, relay, row.working_dir):
         await session.delete(row)
         return "dropped"
-    if _moving(bot):
-        row.next_attempt_at = now + BUSY_DELAY
-        return "waiting"
+    later = await _spots(
+        session, WorkspaceCopy.bot_id == row.bot_id, WorkspaceCopy.left_at > row.left_at
+    )
+    if covering(later, relay.runtime_node_id, row.working_dir):
+        # 之后他从共享盘的另一台节点回到过这份目录、又离开了：那次可能没带走文件，还没人确认。
+        await session.delete(row)
+        return "dropped"
     stage = "remove" if row.left_at + REMOVE_AFTER <= now else "slim"
     if stage == "slim" and row.stage == "slim":
         row.next_attempt_at = row.left_at + REMOVE_AFTER
@@ -301,30 +422,68 @@ async def _postpone(
         log.warning("workspace_copy_postpone_failed", **failure_fields(exc))
 
 
+def _to_check(now: datetime) -> tuple[ColumnElement[bool], ...]:
+    """节点报上来的，到了该探一次的时候。"""
+    return (
+        WorkspaceCopy.stage == "found",
+        WorkspaceCopy.source == "node",
+        or_(WorkspaceCopy.next_attempt_at.is_(None), WorkspaceCopy.next_attempt_at <= now),
+    )
+
+
 async def _check_found(
     session: AsyncSession, cipher: Cipher, row: WorkspaceCopy, now: datetime
 ) -> str:
-    """节点报上来的 `found`：员工现在在别的节点上时，探测这份是不是共享盘上员工正用着的那份。"""
+    """节点报上来的 `found`：员工现在在别的节点上时，探测这份是不是共享盘上员工正用着的那份。
+
+    探测可能要几分钟，这期间不锁登记：他换走、换回来都要改它（`moved`、`void`），等不了这么久。探完
+    再锁上写结论；登记已经改过、或者他换了地方的，这次不作数。"""
+    from coreman.core.bots.workspace_transfer import planned_path
+
     relay = await session.get(RelayServer, row.relay_server_id)
     bot = await session.get(Bot, row.bot_id)
     current = (
         await session.get(RelayServer, bot.relay_server_id) if bot and bot.relay_server_id else None
     )
-    row.next_attempt_at = now + FOUND_RECHECK
+    same = None
     if relay is None or bot is None or current is None or _moving(bot):
-        return "checked"
-    if current.id in await node_relays(session, relay):
+        pass
+    elif current.id in await node_relays(session, relay):
         # 同一节点上的重叠由 report_found 的 occupied 管，这里不用探。
-        row.error_code = None
-        return "checked"
-    try:
-        async with asyncio.timeout(NODE_SECONDS):
-            same = await _same_directory(bot, current, relay, row.working_dir, cipher)
-    except (AgentError, ApiError, TimeoutError):
+        same = False
+    else:
+        with suppress(AgentError, ApiError, TimeoutError):
+            async with asyncio.timeout(NODE_SECONDS):
+                same = await _same_directory(bot, current, relay, row.working_dir, cipher)
+        if (
+            same
+            and current.runtime_node_id is not None
+            and relay.runtime_node_id is not None
+            and row.working_dir == await planned_path(session, bot, relay)
+        ):
+            # 在两台节点的工作区里位置也一样：共用的是整个工作区，记下来（见 node_links）。
+            await node_links.record(
+                session, current.runtime_node_id, relay.runtime_node_id, True, utcnow()
+            )
+    still = await session.scalar(
+        select(WorkspaceCopy)
+        .where(WorkspaceCopy.id == row.id, *_to_check(now))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    # 锁上之后再看他在哪：要是在等一次换走提交，这时才看得到它改了什么。
+    where = await session.execute(
+        select(Bot.relay_server_id, Bot.working_dir).where(Bot.id == row.bot_id)
+    )
+    if still is None or bot is None or where.one() != (bot.relay_server_id, bot.working_dir):
+        return "stale"
+    if same is None:
+        # 没探成，不能当成「不是同一份」（workspace_restore.find 看 attempts）。
         row.attempts += 1
         row.next_attempt_at = now + _backoff(row.attempts)
         return "retry"
     row.attempts, row.error_code = 0, SHARED if same else None
+    row.next_attempt_at = now + FOUND_RECHECK
     return "checked"
 
 
@@ -336,11 +495,7 @@ async def tick(
     counts = {"slimmed": 0, "removed": 0, "retry": 0, "checked": 0}
     started = _clock()
     due_now = (WorkspaceCopy.stage != "found", WorkspaceCopy.next_attempt_at <= now)
-    check_now = (
-        WorkspaceCopy.stage == "found",
-        WorkspaceCopy.source == "node",
-        or_(WorkspaceCopy.next_attempt_at.is_(None), WorkspaceCopy.next_attempt_at <= now),
-    )
+    check_now = _to_check(now)
     async with factory() as session:
         if not await enabled(session):
             return counts
@@ -366,10 +521,11 @@ async def tick(
             break
         try:
             async with factory() as session:
+                mine = select(WorkspaceCopy).where(
+                    WorkspaceCopy.id == row_id, *(check_now if found else due_now)
+                )
                 row = await session.scalar(
-                    select(WorkspaceCopy)
-                    .where(WorkspaceCopy.id == row_id, *(check_now if found else due_now))
-                    .with_for_update(skip_locked=True)
+                    mine if found else mine.with_for_update(skip_locked=True)
                 )
                 if row is None:
                     continue
@@ -393,7 +549,9 @@ async def report_found(
     """节点报上来的、带员工标记却不在本实例分配里的目录。
 
     已经登记的更新占用；没登记、现在也没有员工在用的记成 `found` 等管理员确认。上次报过、这次
-    不在了的 `found` 删掉（目录没了，或又有员工用上了）。调用方提交。
+    不在了的 `found` 删掉（目录没了，或又有员工用上了）。员工正在迁移的不删：可能正要回到这份
+    目录，没换成还要用；没带走文件的（`UNCOPIED`）也不因为节点没报就删：断过线的节点刚恢复时
+    还当它是员工在用的。机器重新安装过的，从新节点又报上来的那份同样标成没带走文件。调用方提交。
 
     同一节点的几个实例各报各的，报的是同一批目录：按节点排队，后来的看得到先来的登记；排队之前
     已经重复登记的 `found` 在这里并成一条。
@@ -417,25 +575,26 @@ async def report_found(
         elif kept.stage == "found":
             await session.delete(kept)
             rows[entry.working_dir] = entry
+    moving = {
+        bot.id
+        for bot in await session.scalars(
+            select(Bot).where(Bot.id.in_({row.bot_id for row in rows.values()}))
+        )
+        if _moving(bot)
+    }
     seen: set[str] = set()
     for item in items:
         directory, size = item["working_dir"], item.get("bytes")
         seen.add(directory)
         row = rows.get(directory)
         in_use = await occupied(session, relay, directory)
-        if row is not None:
-            if in_use and row.stage == "found":
-                await session.delete(row)
-            elif size is not None:
-                row.size_bytes = size
-            continue
-        bot_id = item.get("bot_id")
-        if bot_id is None or in_use:
-            continue
-        if await session.scalar(select(Bot.id).where(Bot.id == bot_id)) is None:
-            continue
-        session.add(
-            WorkspaceCopy(
+        if row is None:
+            bot_id = item.get("bot_id")
+            if bot_id is None or in_use:
+                continue
+            if await session.scalar(select(Bot.id).where(Bot.id == bot_id)) is None:
+                continue
+            row = WorkspaceCopy(
                 bot_id=bot_id,
                 relay_server_id=relay.id,
                 working_dir=directory,
@@ -443,9 +602,29 @@ async def report_found(
                 source="node",
                 size_bytes=size,
             )
-        )
+            session.add(row)
+        elif in_use and row.stage == "found" and row.bot_id not in moving:
+            await session.delete(row)
+            continue
+        elif size is not None:
+            row.size_bytes = size
+        if row.source == "node" and row.error_code != SHARED:
+            behind = covering(await _left(session, row.bot_id), relay.runtime_node_id, directory)
+            left_at = await session.scalar(
+                select(func.max(WorkspaceCopy.left_at)).where(WorkspaceCopy.id.in_(behind))
+            )
+            if left_at is not None:
+                # 就是他没带走文件的那份：原来的节点删掉之后，这一条接着护着它。
+                row.source, row.error_code, row.left_at = "switch", UNCOPIED, left_at
+                row.next_attempt_at = None
     for directory, row in rows.items():
-        if row.stage == "found" and row.relay_server_id == relay.id and directory not in seen:
+        if (
+            row.stage == "found"
+            and row.relay_server_id == relay.id
+            and directory not in seen
+            and row.error_code != UNCOPIED
+            and row.bot_id not in moving
+        ):
             await session.delete(row)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from typing import Any
 
 from coreman.core.bus import tasks
@@ -14,6 +15,7 @@ from coreman.core.prompting import (
     sanitize_user_input,
 )
 from coreman.core.wecom.media import MediaFetcher
+from coreman.core.work_tasks import recover
 from coreman.runtime.worker.chat import lead_in
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared, Verdict
@@ -257,6 +259,16 @@ class ContentStage(ChatStageBase):
                 content=built,
             )
             logged = owned and await chat_logs.finish_turn(session, entry)
+            if owned and (turn := await tasks.get(session, ctx.task.id)) is not None:
+                # 任务会话的一轮：附件没取到的过一会儿重来，看不了的停下等人。
+                await recover.lost(
+                    session,
+                    turn,
+                    error_code=built.failed_code,
+                    reason=built.failed,
+                    now=datetime.now(UTC),
+                    base_url=ctx.public_base_url,
+                )
             await session.commit()
         if not owned:
             # reaper 已经替这一轮收过尾、也告诉过用户了，再改终稿、再补日志只会自相矛盾。

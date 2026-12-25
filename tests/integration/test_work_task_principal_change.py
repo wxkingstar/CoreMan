@@ -33,7 +33,7 @@ async def test_merge_cards_and_release_approvals_do_not_count_toward_the_lead_as
             parent,
             lead,
             "ask_human",
-            {"question": "怎么定？", "context": "背景", **args},
+            {"question": "怎么定？", "context": "背景", "must": "only_he", **args},
             chat_task_id=turn.id,
             base_url=BASE,
         )
@@ -46,7 +46,7 @@ async def test_merge_cards_and_release_approvals_do_not_count_toward_the_lead_as
     assert "code" in await ask({})
     refused = await ask({})
     assert refused["error"] == "ask_limit_reached" and refused["stop"] is False
-    assert "合并卡和批准发布不算" in refused["message"]
+    assert "合并、发布、验收、讨论结论和只填 settled 的不算" in refused["message"]
     assert "report_stuck" in refused["message"] and "release_repo" in refused["message"]
     # 用完了也照样能问合并、批准发布。
     assert "code" in await ask(merge)
@@ -67,7 +67,7 @@ async def test_asks_are_not_refused_for_how_many_a_person_already_has_pending(
             parent,
             lead,
             "ask_human",
-            {"question": "怎么定？", "context": "背景"},
+            {"question": "怎么定？", "context": "背景", "must": "only_he"},
             chat_task_id=turn.id,
             base_url=BASE,
         )

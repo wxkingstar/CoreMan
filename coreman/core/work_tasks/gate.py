@@ -23,6 +23,9 @@ _REPO = re.compile(r"^(?:https://github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?(?:
 REPO_NAME = re.compile(r"^[\w.-]+/[\w.-]+$")
 # 没登记的仓库用这一条的放行人。
 DEFAULT = "*"
+# `WorkTask.owners` 里主需求负责人（requirement）之外的几位，写成列表；连主的最多几位。
+MORE_OWNERS = "requirement_more"
+OWNERS_MAX = 5
 
 
 def normalize(raw: str) -> str:
@@ -43,19 +46,25 @@ async def lookup(session: AsyncSession, raw: str) -> RepoGate | None:
     return await session.get(RepoGate, repo) or await session.get(RepoGate, DEFAULT)
 
 
-def _owner(root: WorkTask | None, role: str) -> str:
-    return str((((root.owners if root else None) or {}).get(role) or {}).get("id") or "")
+def requirement_owners(root: WorkTask | None) -> list[str]:
+    """需求负责人，主的在前：几位都能直接交代调度员、拍板合并之前的事、验收；没写问谁时问主的。"""
+    owners = (root.owners if root else None) or {}
+    found = [owners.get("requirement") or {}, *(owners.get(MORE_OWNERS) or [])]
+    return list(dict.fromkeys(str(one["id"]) for one in found if one.get("id")))
 
 
-def _preferred(root: WorkTask | None, kind: str) -> str:
-    """这件事里优先问的人：外部仓库是技术负责人，内部系统是驱动这件事的人。"""
+def _tech_owner(root: WorkTask | None) -> str:
+    return str((((root.owners if root else None) or {}).get("tech") or {}).get("id") or "")
+
+
+def _preferred(root: WorkTask | None, kind: str) -> list[str]:
+    """这件事里优先问的人，按先后：外部仓库是技术负责人，内部系统是驱动这件事的人。"""
     if kind == "external":
-        return _owner(root, "tech")
-    owner = _owner(root, "requirement")
-    if owner or root is None or root.owners:
-        return owner
+        return [_tech_owner(root)]
+    if root is None or root.owners:
+        return requirement_owners(root)
     # 群里调度出来的事没有负责人：发起人就是驱动的人。
-    return str(root.requester_user_id or "")
+    return [str(root.requester_user_id or "")]
 
 
 async def resolve(
@@ -74,14 +83,64 @@ async def resolve(
     active = [uid for uid in ids if uid in users]
     if not active:
         return None
-    preferred = _preferred(root, gate.kind)
-    first = next((uid for uid in active if str(uid) == preferred), active[0])
+    listed = {str(uid): uid for uid in active}
+    first = next((listed[uid] for uid in _preferred(root, gate.kind) if uid in listed), active[0])
     return users[first], {
         "repo": gate.repo,
         **({"default": True} if gate.repo == DEFAULT else {}),
         "kind": gate.kind,
         "approvers": [str(uid) for uid in active],
     }
+
+
+Asked = tuple[User, dict[str, Any]]
+
+
+def _for_all(found: list[Asked]) -> tuple[User, list[str]] | None:
+    """几个仓库各自该问的人里，每个仓库都能放行的第一位，和每个仓库都能放行的全部人；没有返回
+    None。"""
+    lists = [info["approvers"] for _, info in found]
+    both = [uid for uid in lists[0] if all(uid in other for other in lists[1:])]
+    user = next((user for user, _ in found if str(user.id) in both), None)
+    return (user, both) if user is not None else None
+
+
+async def together(
+    session: AsyncSession, root: WorkTask | None, gates: list[RepoGate | None], names: list[str]
+) -> Asked | None:
+    """一张卡上的几个仓库问谁：先按各自的登记定该问的人，取每个仓库都能放行的第一位。都没登记
+    返回 None（问谁由调度员填）。没有这样的人，或有的登记了、有的没登记，抛 ValueError 写明分成
+    哪几张卡：不为了凑成一张卡，从名单里另找一个本来不该问的人。"""
+    from coreman.core.work_tasks.service import name_of
+
+    found = [await resolve(session, root, gate) if gate is not None else None for gate in gates]
+    if not any(found):
+        return None
+    groups: list[tuple[list[str], list[Asked]]] = []
+    alone: list[str] = []
+    for name, asked in zip(names, found, strict=True):
+        if asked is None:
+            alone.append(name)
+            continue
+        fits = next((group for group in groups if _for_all([*group[1], asked])), None)
+        if fits is None:
+            groups.append(([name], [asked]))
+        else:
+            fits[0].append(name)
+            fits[1].append(asked)
+    picked = [(of, asks, who) for of, asks in groups if (who := _for_all(asks))]
+    if len(picked) == 1 and not alone:
+        _, asks, (user, both) = picked[0]
+        if len(asks) == 1:
+            return asks[0]
+        return user, {"repos": names, "approvers": both}
+    cards = [f"{'、'.join(of)} 一张（问{name_of(who[0])}）" for of, _, who in picked]
+    if alone:
+        cards.append(f"{'、'.join(alone)} 一张（没登记放行人，to_user_id 填要问的人）")
+    raise ValueError(
+        f"这几个仓库的放行人不一样，不能放在一张卡里，分开问：{'；'.join(cards)}。"
+        "有先后的，被依赖的先问"
+    )
 
 
 def approvers(ask: dict[str, Any] | None) -> list[str]:
@@ -95,10 +154,8 @@ def may_approve(ask: dict[str, Any] | None, user_id: uuid.UUID | str) -> bool:
 
 
 def deciders(root: WorkTask | None) -> list[str]:
-    """合并之前能拍板的人：需求负责人和技术负责人，谁答都算数。"""
-    return [
-        uid for uid in dict.fromkeys((_owner(root, "requirement"), _owner(root, "tech"))) if uid
-    ]
+    """合并之前能拍板的人：需求负责人（可能几位）和技术负责人，谁答都算数。"""
+    return [uid for uid in dict.fromkeys([*requirement_owners(root), _tech_owner(root)]) if uid]
 
 
 def may_decide(ask: dict[str, Any] | None, user_id: uuid.UUID | str) -> bool:

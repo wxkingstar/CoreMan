@@ -257,6 +257,11 @@ SYSTEM_APPROVAL = "由业务系统审批"
 SYSTEM_APPROVAL_RULE = (
     f"标「{SYSTEM_APPROVAL}」的操作不发确认卡，直接发给业务系统，由它自己审批后执行。"
 )
+# A write to a test system inside a work task: it runs at once and is noted in the history.
+TEST_DIRECT = "测试系统，直接执行"
+TEST_DIRECT_CALL = (
+    "这是测试系统：任务里调用后直接执行，不发确认卡，平台记进任务经过；不用先请人确认。"
+)
 # The anonymous catalog keeps its own marker: callers there confirm these with the user themselves.
 ANONYMOUS_CONFIRM = ("destructive", "financial")
 
@@ -274,7 +279,9 @@ def call_note(ctx: Context, system: BusinessSystem, op: dict[str, Any], operatio
             and op["risk"] in proxy.CONFIRMED_RISKS
             and not (ctx.writes_preapproved or ctx.silent_writes)
         ):
-            return SYSTEM_APPROVAL if proxy.system_approves(system, op) else "需确认"
+            if proxy.system_approves(system, op):
+                return SYSTEM_APPROVAL
+            return TEST_DIRECT if ctx.in_work and proxy.test_direct(system, op) else "需确认"
         return CALL_NOTES.get(denied or "", "")
     return "需确认" if op["risk"] != "read" else ""
 
@@ -304,6 +311,20 @@ def call_rules(ctx: Context, system: BusinessSystem) -> str:
                 "平台代理：用 systems_call 调用。读操作直接执行；所有者不在场，write 调用后自动"
                 "提交给所有者审批，批准后由平台按原样执行并把结果交回本会话；destructive 不能做"
                 "（等所有者在场时由他在确认卡上确认）；financial 同样不能做。"
+            )
+        if (
+            ctx.in_work
+            and system.key in ctx.writable
+            and not ctx.owner_absent
+            and proxy.test_direct(system, {"risk": "write"})
+        ):
+            return (
+                "平台代理：用 systems_call 调用。读操作直接执行；这是测试系统，任务里的写操作"
+                "（write、destructive）也直接执行、不发确认卡，平台记进任务经过，不用先请人确认；"
+                "同一个操作要做多项时用 batch 整批提交一次（write 最多 "
+                f"{system.batch_write_max} 项、destructive 最多 {system.batch_destructive_max} "
+                "项）；financial 仍要在确认卡上确认，每次只能提交一个，不能用 batch。"
+                + (SYSTEM_APPROVAL_RULE if system.own_approval else "")
             )
         if ctx.owner_absent:
             writes = "所有者不在场，不能做"
@@ -618,7 +639,7 @@ async def search(ctx: Context, args: Search) -> dict[str, Any]:
     if args.system is not None:
         system = ctx.system(args.system)
         if system is None:
-            return context.no_system(args.system)
+            return context.no_system(ctx, args.system)
         targets = [system]
     else:
         targets = [s for s in ctx.systems if s.openapi_url]
@@ -784,6 +805,8 @@ def call_template(
         )
         if approves:
             template["message"] += SYSTEM_APPROVAL_CALL
+        elif denied is None and ctx.in_work and proxy.test_direct(system, op):
+            template["message"] += TEST_DIRECT_CALL
         form = (op.get("validate") or {}).get("body") or {}
         if form.get("multipart") and form.get("files") and ctx.settings is not None:
             template["upload"] = uploads.instructions(ctx.settings.public_base_url, form["files"])
@@ -1012,7 +1035,7 @@ async def dispatch(ctx: Context, name: str, arguments: Any) -> dict[str, Any]:
             return await browse_systems(ctx)
         system = ctx.system(args.system)
         if system is None:
-            return context.no_system(args.system)
+            return context.no_system(ctx, args.system)
         if args.module is None:
             return await browse_system(
                 ctx, system, view=args.view, group=args.group, cursor=args.cursor
@@ -1031,5 +1054,5 @@ async def dispatch(ctx: Context, name: str, arguments: Any) -> dict[str, Any]:
     assert isinstance(args, Describe)
     system = ctx.system(args.system)
     if system is None:
-        return context.no_system(args.system)
+        return context.no_system(ctx, args.system)
     return await describe(ctx, system, args.operation_id, args.expand)

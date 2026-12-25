@@ -37,6 +37,7 @@ from runtime_daemon import (
     files,
     install_service,
     live,
+    pkill_guard,
     scratch,
     worktree,
 )
@@ -1498,6 +1499,9 @@ class Daemon:
             # 员工把要留的文件存进平台对象存储（见 files）。
             "coreman-files": files.command_script(self.config_path, release),
         }
+        # 拦住会误伤整台机器的 pkill（见 pkill_guard）。
+        if guard := pkill_guard.command_script(os.getpid(), configured_path):
+            scripts["pkill"] = guard
         for name, script in scripts.items():
             command = bin_dir / name
             with contextlib.suppress(OSError):

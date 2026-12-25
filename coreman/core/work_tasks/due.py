@@ -7,7 +7,7 @@
 提醒发给手上拿着这件事的人：执行人是同事就发给他，是 AI 员工就发给代表人（AI 员工不看卡片）。
 镜像的账本记录不提醒（在原处处理）。
 
-另有一种提醒：AI 员工问人的问题发在群里（见 `cards`）之后一直没人答，过了
+另有一种提醒：AI 员工问人的问题、请人批准的事发在群里（见 `cards`）之后一直没人答，过了
 `ASK_REMIND_AFTER` 在那张卡下面 @ 被问的人说一次「还在等你定」。只提醒一次；事情停在等人
 回答上，群里的人不该靠别人去催。
 """
@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import DateTime, cast, or_, select
+from sqlalchemy import DateTime, and_, case, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
@@ -34,13 +34,13 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import aftercare, cards, view
+from coreman.core.work_tasks import aftercare, cards, reach, view
 from coreman.core.work_tasks.service import (
+    ACCEPT,
     add_event,
     ask_to,
     clip,
     current_line,
-    finish,
     name_of,
     parent_open,
 )
@@ -116,6 +116,10 @@ def _advice(row: WorkTask, to: uuid.UUID, names: dict[str, str], bot: str) -> tu
     person = waiting_person(row)
     if row.status == "review" and person == to:
         return "等你验收：去任务页看交付结果，通过或退回", True
+    if person == to and (row.ask or {}).get("kind") == ACCEPT:
+        if (row.ask or {}).get("proposal"):
+            return "等你批准：在卡片或任务页上选一项，同意后 AI 员工去做；确实来不及再延期", True
+        return "做完在卡片或任务页上点「已完成」；做不完就延期，让大家知道新的时间", True
     if person == to:
         return "这件事在等你：先去任务页处理，处理好它会接着做；确实来不及再延期", True
     if person is not None:
@@ -127,7 +131,7 @@ def _advice(row: WorkTask, to: uuid.UUID, names: dict[str, str], bot: str) -> tu
     if _unstarted(row):
         return f"{bot}还没开工：去任务页点「开工」；不急就延期", True
     if to == row.assignee_user_id:
-        return "做不完就延期，让大家知道新的时间", False
+        return "做完在任务页点「已完成」；做不完就延期，让大家知道新的时间", False
     return f"{bot}还没做完：去任务页看看进展；需要更多时间就延期", False
 
 
@@ -191,8 +195,8 @@ def due_card(
 async def _remind(
     session: AsyncSession, row: WorkTask, line: str, key: str, base: str, now: datetime
 ) -> None:
-    bot = await cards.sender(session, row)
     to = holder(row)
+    bot = await cards.sender(session, row, to=to)
     pid = await feishu_user_id(session, to) if to else None
     if bot is not None and pid and to is not None:
         names = await view.names_of(session, *view.ids_of([row]))
@@ -203,7 +207,10 @@ async def _remind(
             kind="send",
             dedupe_key=f"work-task:{row.id}:{key}:{row.due_at.isoformat() if row.due_at else ''}",
             target={"user_id": pid},
-            payload={"card": due_card(row, to, names, base, now)},
+            payload={
+                "card": due_card(row, to, names, base, now),
+                **reach.mark([row], to, remind=True),
+            },
         )
     add_event(session, row, kind=key, actor_type="system", actor_id=None, human_text=line)
 
@@ -230,6 +237,12 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
     sent = 0
     for row in rows:
         assert row.due_at is not None
+        hold = await aftercare.not_yet(session, row) if _unstarted(row) else ""
+        if hold == "wait":
+            continue  # 开不开工在验收卡上一起定：不为它另催一次
+        if hold == "declined":
+            row.due_reminded_at = row.overdue_notified_at = now
+            continue
         if row.due_at <= now:
             row.overdue_notified_at = now
             await _remind(
@@ -319,22 +332,33 @@ async def _ensure_in_group(
 
 
 async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | None = None) -> int:
-    """群里的提问卡没人答：在卡片下面 @ 被问的人提醒一次（不在群里的先拉进群）。
+    """群里的提问卡、批准卡没人答：在卡片下面 @ 被问的人提醒一次（不在群里的先拉进群）。
     返回这一轮提醒了几个。"""
     from coreman.core.db.models import OutboxItem
     from coreman.core.work_tasks import progress
 
+    # 请人批准：员工做之前请他点头（approve），或派给他、点头后交给 AI 做（accept 带方案）。
+    # 「我自己做」之后他在动手，不催。
+    question = and_(
+        WorkTask.assignee_user_id.is_not(None), WorkTask.brief.like(f"{progress.ASK_PREFIX}%")
+    )
+    kind = WorkTask.ask["kind"].astext
+    approving = or_(kind == "approve", and_(kind == "accept", WorkTask.ask.has_key("proposal")))
+    # 批准是任务做到一半才请的，从发出那张卡算起。
+    asked_at = case(
+        (approving, cast(WorkTask.ask["created_at"].astext, DateTime(timezone=True))),
+        else_=WorkTask.created_at,
+    )
     rows = list(
         await session.scalars(
             select(WorkTask)
             .where(
                 WorkTask.ask.is_not(None),
-                WorkTask.assignee_user_id.is_not(None),
-                WorkTask.brief.like(f"{progress.ASK_PREFIX}%"),
+                or_(question, approving),
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 parent_open(),
-                WorkTask.created_at <= now - ASK_REMIND_AFTER,
-                WorkTask.created_at >= now - ASK_REMIND_WINDOW,
+                asked_at <= now - ASK_REMIND_AFTER,
+                asked_at >= now - ASK_REMIND_WINDOW,
             )
             .order_by(WorkTask.id)
             .limit(BATCH)
@@ -343,14 +367,19 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
     sent = 0
     for row in rows:
         ask = row.ask or {}
-        if not ask.get("id"):
-            continue  # JSON 的 null：没有待答的问题
+        if not ask.get("id") or progress.is_paused(row):
+            continue  # JSON 的 null：没有待答的问题；暂停中答了也不生效，不催
         root = await session.get(WorkTask, row.root_id) if row.root_id else None
         if root is not None and (root.status not in WORK_TASK_OPEN or progress.is_paused(root)):
             continue  # 整件事暂停或已结束：问题不用再答，不催
+        key = f"work-task:{row.id}:ask:{ask.get('id')}"
+        # 提醒过的不再往下走：下面要调飞书拉人进群，每一轮都重来一遍会拖住排在后面的几步。
+        if await session.scalar(
+            select(OutboxItem.id).where(OutboxItem.dedupe_key == f"{key}:remind").limit(1)
+        ):
+            continue
         if await _being_answered(session, row, root, now):
             continue
-        key = f"work-task:{row.id}:ask:{ask.get('id')}"
         card = await session.scalar(
             select(OutboxItem).where(OutboxItem.dedupe_key == key, OutboxItem.status == "sent")
         )
@@ -395,46 +424,3 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
             )
             sent += 1
     return sent
-
-
-async def auto_pass(session: AsyncSession, now: datetime, base_url: str) -> int:
-    """交付后请人验收（见 aftercare.to_check）到点没人回：自动通过，记一笔，卡片跟着更新。
-
-    只管交付时写明请谁验收的；人建任务时要求的验收不自动通过。
-    """
-    from coreman.core.work_tasks import flow
-
-    rows = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(
-                WorkTask.status == "review",
-                WorkTask.ask["kind"].astext == "review",
-                cast(WorkTask.ask["auto_pass_at"].astext, DateTime(timezone=True)) <= now,
-            )
-            .order_by(WorkTask.id)
-            .limit(BATCH)
-            .with_for_update(skip_locked=True)
-        )
-    )
-    for row in rows:
-        before_ask, before_status = row.ask, row.status
-        finish(row, "")
-        add_event(
-            session,
-            row,
-            kind="review_auto_pass",
-            actor_type="system",
-            actor_id=None,
-            human_text=f"验收 {aftercare.AUTO_PASS_AFTER.days} 天没人回，自动通过",
-        )
-        await session.flush()
-        await flow.settle(
-            session,
-            row,
-            before_ask=before_ask,
-            before_status=before_status,
-            actor_id=None,
-            base_url=base_url,
-        )
-    return len(rows)
