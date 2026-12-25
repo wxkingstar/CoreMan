@@ -65,6 +65,7 @@ from coreman.core.work_tasks import (
     one_by_one,
     progress,
     service,
+    signals,
     turns,
     waits,
 )
@@ -1119,6 +1120,7 @@ async def _restart(
                 quiet=quiet and not unheard,
                 as_user=as_user,
                 said=said,
+                happened_at=signals.promised(waiting),
             )
     except WorkTaskError as exc:
         # 保存点回滚让行过期：先重新读，再改回原样。

@@ -16,6 +16,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Identity,
     Index,
@@ -354,6 +355,43 @@ class GithubWebhookEvent(Base):
     )
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     outcome: Mapped[str] = mapped_column(Text, server_default=text("''"))
+
+
+class WorkTaskSignal(Base):
+    """任务平台自己记的账，只看不用：谁在什么时候、因为什么被叫起来（wake），巡检问判断模型的每一次
+    （judge），哪件事没人管（stuck）。见 work_tasks.signals、judging、nobody。
+
+    不建外键：写这一行时不去碰任务那一行，免得和它的行锁互相等。保留 30 天。
+    """
+
+    __tablename__ = "work_task_signals"
+    __table_args__ = (
+        CheckConstraint("kind IN ('wake','judge','stuck')", name="kind"),
+        CheckConstraint(
+            "route IN ('direct','platform','model','held','shadow')",
+            name="route",
+        ),
+        Index("work_task_signals_task_idx", "work_task_id", "handled_at"),
+        Index("work_task_signals_time_idx", "handled_at"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    work_task_id: Mapped[int] = mapped_column(BigInteger)
+    kind: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text)
+    # 事情什么时候发生的，和平台什么时候处理的。排出的那一轮什么时候真正开始，看 work_task_runs。
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    handled_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    chat_task_id: Mapped[int | None] = mapped_column(BigInteger)
+    # direct 直接叫 / platform 平台自己接着做 / model 判断模型说叫 / held 判断模型说不叫 /
+    # shadow 新问法，只记录。没人管的不走哪条路。
+    route: Mapped[str | None] = mapped_column(Text)
+    probability: Mapped[float | None] = mapped_column(Float)
+    model: Mapped[str | None] = mapped_column(Text)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    note: Mapped[str] = mapped_column(Text, server_default=text("''"))
 
 
 REPO_GATE_KINDS = ("external", "internal")

@@ -458,7 +458,8 @@ class SchedulerService(Service):
             self._log.info("work_task_step_slow", step=name, seconds=round(seconds, 1))
 
     async def _work_tasks_loop(self) -> None:
-        """任务平台不赶时间的几步：账本镜像、截止提醒、巡检、等你处理、PR 轮询、附件清理。
+        """任务平台不赶时间的几步：账本镜像、截止提醒、巡检、等你处理、PR 轮询、附件清理、
+        看有没有没人管的事。
 
         一步一步来，各有各的会话：一步出错不跳过后面的。GitHub 事件、到点接着做、读群消息另有
         循环（见下面三条），不排在这些后面。
@@ -469,6 +470,7 @@ class SchedulerService(Service):
             due,
             github_hooks,
             ledger,
+            nobody,
             nudges,
             patrol,
             pr_watch,
@@ -476,6 +478,7 @@ class SchedulerService(Service):
         )
 
         base_url = get_settings().public_base_url
+        unattended = nobody.Watch()
 
         async def patrolled(session: AsyncSession, now: datetime) -> int:
             # 调度员牵头的事停了就叫醒它；复盘前先问判断模型。
@@ -504,6 +507,8 @@ class SchedulerService(Service):
             ("digest", lambda session, now: waiting_digest.tick(session, now, base_url)),
             ("pr_watch", watched),
             ("attachments", swept),
+            # 没人管的事：只记下来、写告警日志，不补叫。
+            ("nobody", lambda session, now: nobody.tick(session, now, unattended)),
         )
         while not self._stop.is_set():
             if self.is_leader:

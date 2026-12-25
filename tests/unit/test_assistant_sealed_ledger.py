@@ -170,6 +170,11 @@ ENTITY_SELECTS = {
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {
+    # 巡检的新问法：取子任务正在跑的那一轮的计划与活动；个人助理不接任务，没有封存的行
+    "coreman/core/work_tasks/judging.py": 2,
+    # 没人管的事：进展卡上画着哪些要人处理的，和那一轮出不出声；
+    # 都是任务平台写的明文键，不属于个人助理
+    "coreman/core/work_tasks/nobody.py": 3,
     # 本人点击的文件确认卡，只用明文记账键 _feishu_message_id 匹配送达记录。
     "coreman/runtime/worker/browser_file_cards.py": 1,
     # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录

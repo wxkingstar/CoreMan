@@ -70,6 +70,7 @@ from coreman.core.work_tasks import (
     service,
     ship,
     ship_steps,
+    signals,
     turns,
     waits,
 )
@@ -501,11 +502,17 @@ def _loud(wakes: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # ---- 叫醒 --------------------------------------------------------------------------------------
 
 
-async def _wake(session: AsyncSession, row: WorkTask, note: str, trigger: str) -> str | None:
+async def _wake(
+    session: AsyncSession,
+    row: WorkTask,
+    note: str,
+    trigger: str,
+    since: datetime | None = None,
+) -> str | None:
     """排一轮叫它接着做，调用方已锁住这一行。返回 None 表示叫了；否则是没叫的原因：running 这一轮
     还在跑，not_active 已经不归它做了，其余是没叫起来（给人看的一句，见 `_missed`）。
 
-    在等的 CI、约好的时间、没答的卡不因为叫了这一轮作废（见 waits）。
+    在等的 CI、约好的时间、没答的卡不因为叫了这一轮作废（见 waits）。`since`：事情是什么时候发生的。
     """
     if row.assignee_bot_id is None or row.status not in ("in_progress", "waiting"):
         return "not_active"
@@ -526,6 +533,7 @@ async def _wake(session: AsyncSession, row: WorkTask, note: str, trigger: str) -
                 note=note,
                 silent=row.requester_bot_id is not None or progress.group_root(row),
                 said=turns.news(note),
+                happened_at=since,
             )
     except WorkTaskError as exc:
         reason = exc.message
@@ -1108,7 +1116,8 @@ async def _ci_waits(
         # 只摘掉有结论的这几个 PR，其余的 PR、子任务、约好的时间照旧等。
         urls = [str(ci.get("pr_url")) for ci, _ in done]
         waits.drop(row, prs=urls)
-        reason = await _wake(session, row, note[:NOTE_LIMIT], "ci")
+        since = await signals.ci_done(session, [ci for ci, _, result in still if result])
+        reason = await _wake(session, row, note[:NOTE_LIMIT], "ci", since)
         if reason == "running":
             row.waiting_on = waiting
             return 0
@@ -1225,7 +1234,9 @@ async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: d
     if ev.action == "closed":
         done = 0
         for root in roots:
-            if await _lock_open(session, root) and await on_closed(session, root, p, url, now):
+            if await _lock_open(session, root) and await on_closed(
+                session, root, p, url, ev.received_at
+            ):
                 done += 1
         return f"closed: {done} task(s)"
     if ev.action in HEAD_ACTIONS and ev.head_sha:
@@ -1727,7 +1738,7 @@ async def _on_workflow_run(
         )
         # 没人在等的发布成功只记下来，跟着下一轮一起交。
         quiet = ok and not await _expected(session, root, env)
-        _queue(root, now, note, **({"quiet": True} if quiet else {}))
+        _queue(root, ev.received_at, note, **({"quiet": True} if quiet else {}))
     return f"deploy {env}: {told} task(s)" if told else f"deploy {env}: no task"
 
 
@@ -1943,7 +1954,8 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
         if row is None or not _wakeable(row, now):
             return 0
         wakes = (row.delivery or {}).get("github_wake")
-        reason = await _wake(session, row, _told(wakes), "github") if wakes else "empty"
+        since = signals.told_since(wakes or [])
+        reason = await _wake(session, row, _told(wakes), "github", since) if wakes else "empty"
         if reason == "running":
             return 0
         if reason not in (None, "not_active", "empty"):

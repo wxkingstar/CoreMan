@@ -1,0 +1,565 @@
+"""没人管的事：正常在等的一种都不能误报；真没人管的连着两次都看到才记一条，不补叫。"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+import pytest
+from sqlalchemy import func, select, update
+from structlog.testing import capture_logs
+
+from coreman.core.bus import tasks
+from coreman.core.db.models import (
+    BackgroundRun,
+    Bot,
+    CredentialRequest,
+    InteractionState,
+    OutboxItem,
+    Task,
+    User,
+    WorkTask,
+    WorkTaskEvent,
+    WorkTaskFeishuGrant,
+    WorkTaskRun,
+    WorkTaskSignal,
+)
+from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import cards, nobody, service
+from tests.integration.test_work_task_group_create import BASE
+from tests.integration.test_work_task_group_manage import _group
+from tests.integration.test_work_task_patrol import _finish_runs, _use
+
+LONG = timedelta(hours=1)
+
+
+@dataclass
+class World:
+    db: Any
+    now: datetime
+    lead: Bot
+    worker: Bot
+    alice: User
+    bob: User
+    turn: Task
+
+    async def task(self, **values: Any) -> WorkTask:
+        """AI 员工手里的一件顶层的事，一小时没人动过。"""
+        given: dict[str, Any] = {
+            "title": "核对退货单",
+            "status": "waiting",
+            "assignee_bot_id": self.worker.id,
+            "requester_user_id": self.alice.id,
+            "principal_user_id": self.alice.id,
+            "claimed_at": self.now - LONG,
+            "updated_at": self.now - LONG,
+            **values,
+        }
+        row = WorkTask(**given)
+        self.db.add(row)
+        await self.db.flush()
+        if row.root_id is None:
+            row.root_id = row.id
+            await self.db.flush()
+        return row
+
+    async def turn_of(self, row: WorkTask, status: str = "succeeded", **values: Any) -> Task:
+        """它跑过（或正在跑、在排队）的一轮。"""
+        turn = await tasks.enqueue(
+            self.db,
+            tasks.NewTask(
+                bot_id=row.assignee_bot_id,
+                kind="chat",
+                user_id=self.alice.id,
+                session_key=f"work:{row.code}",
+                payload=values.pop("payload", {}),
+            ),
+        )
+        assert turn is not None
+        turn.status = status
+        for key, value in values.items():
+            setattr(turn, key, value)
+        if status != "queued":
+            self.db.add(
+                WorkTaskRun(
+                    work_task_id=row.id,
+                    bot_id=row.assignee_bot_id,
+                    chat_task_id=turn.id,
+                    session_key=turn.session_key,
+                    trigger="chat",
+                    status="done" if status == "succeeded" else "running",
+                )
+            )
+        await self.db.flush()
+        return turn
+
+    async def outbox(self, key: str, status: str = "sent", **payload: Any) -> OutboxItem:
+        item = OutboxItem(
+            bot_id=self.lead.id,
+            platform="feishu",
+            kind="send",
+            dedupe_key=key,
+            target={},
+            payload=payload,
+            status=status,
+        )
+        self.db.add(item)
+        await self.db.flush()
+        return item
+
+    def ask(self, kind: str = "handle", **values: Any) -> dict[str, Any]:
+        made = service.make_ask(
+            kind=kind, to_user_id=self.bob.id, question="文案用哪一版？", options=[]
+        )
+        return {**made, "created_at": (self.now - LONG).isoformat(), **values}
+
+    async def reasons(self, now: datetime | None = None) -> dict[str, str]:
+        await self.db.flush()
+        return {left.code: left.reason for left in await nobody.find(self.db, now or self.now)}
+
+
+@pytest.fixture
+async def world(db_session: Any, monkeypatch: pytest.MonkeyPatch) -> World:
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    # 建群带出来的那件事不看：下面的都自己造。
+    row.status = "done"
+    await _finish_runs(db_session, row)
+    return World(db_session, utcnow(), lead, staff[0], alice, bob, turn)
+
+
+HUMAN = {"kind": "human", "human_text": "等他回话"}
+
+
+async def _running(w: World) -> None:
+    row = await w.task(status="in_progress")
+    await w.turn_of(row, "running", heartbeat_at=w.now - timedelta(seconds=20))
+
+
+async def _long_running(w: World) -> None:
+    """跑了几个小时，心跳还在：时间长不算没人管。"""
+    row = await w.task(status="in_progress")
+    await w.turn_of(row, "running", started_at=w.now - 5 * LONG, heartbeat_at=w.now)
+
+
+async def _running_in_a_chat(w: World) -> None:
+    """有人在对话里直接叫它做，那一轮不在任务会话里。"""
+    row = await w.task(status="in_progress")
+    turn = await w.turn_of(row, "running", heartbeat_at=w.now)
+    turn.session_key = "chat-1"
+
+
+async def _queued(w: World) -> None:
+    row = await w.task(waiting_on={"kind": "queue"})
+    await w.turn_of(row, "queued", run_after=w.now - timedelta(minutes=3))
+
+
+async def _postponed(w: World) -> None:
+    """等额度的一轮放回队列，约了几小时以后。"""
+    row = await w.task(waiting_on={"kind": "queue"})
+    await w.turn_of(row, "queued", run_after=w.now + 3 * LONG, payload={"work_redo": "true"})
+
+
+async def _background(w: World) -> None:
+    row = await w.task(status="in_progress")
+    turn = await w.turn_of(row)
+    w.db.add(
+        BackgroundRun(
+            bot_id=w.worker.id,
+            session_key=f"work:{row.code}",
+            relay_session_id=uuid.uuid4(),
+            origin_task_id=turn.id,
+            owner_platform_user_id="alice",
+            platform="feishu",
+            chat_id="c",
+            chat_type="single",
+            deadline=w.now + LONG,
+        )
+    )
+
+
+async def _just_moved(w: World) -> None:
+    await w.task(status="in_progress", updated_at=w.now - timedelta(seconds=90))
+
+
+async def _paused(w: World) -> None:
+    root = await w.task(waiting_on={"kind": "paused"})
+    # 整件事暂停了，下面的跟着停。
+    await w.task(status="in_progress", parent_id=root.id, root_id=root.id)
+
+
+async def _shipping(w: World) -> None:
+    """平台正在替人合并：问合并的那一件，和不在等它的牵头的事，都不算没人管。"""
+    root = await w.task(status="in_progress", assignee_bot_id=w.lead.id)
+    await w.task(
+        waiting_on={"kind": "ship", "state": "merging"},
+        parent_id=root.id,
+        root_id=root.id,
+        assignee_bot_id=None,
+        assignee_user_id=w.bob.id,
+    )
+
+
+async def _to_be_started(w: World) -> None:
+    await w.task(status="todo", claimed_at=None)
+    await w.task(status="todo", claimed_at=None, assignee_bot_id=None)
+
+
+async def _in_a_persons_hands(w: World) -> None:
+    await w.task(status="in_progress", assignee_bot_id=None, assignee_user_id=w.bob.id)
+
+
+async def _private_card(w: World) -> None:
+    ask = w.ask()
+    row = await w.task(ask=ask, waiting_on=HUMAN)
+    await w.outbox(f"work-task:{row.id}:ask:{ask['id']}", _feishu_message_id="om_1")
+
+
+async def _card_on_its_way(w: World) -> None:
+    ask = w.ask()
+    row = await w.task(ask=ask, waiting_on=HUMAN)
+    await w.outbox(f"work-task:{row.id}:ask:{ask['id']}", "pending")
+
+
+async def _group_card(w: World) -> None:
+    """问题画在群里的进展卡上：后来又原地更新过，看最新的那次。"""
+    root = await w.task(status="waiting", waiting_on={"kind": "task", "codes": []})
+    ask = w.ask("accept")
+    child = await w.task(
+        status="todo",
+        claimed_at=None,
+        parent_id=root.id,
+        root_id=root.id,
+        assignee_bot_id=None,
+        assignee_user_id=w.bob.id,
+        ask=ask,
+    )
+    root.waiting_on = {"kind": "task", "codes": [child.code]}
+    key = f"work-task:{root.id}:progress"
+    await w.outbox(key, _progress={"attn": []})
+    await w.outbox(f"{key}:u:1", _progress={"attn": [f"ask:{ask['id']}"]})
+
+
+async def _in_review(w: World) -> None:
+    ask = w.ask("review")
+    row = await w.task(status="review", waiting_on=None, ask=ask)
+    await w.outbox(f"work-task:{row.id}:ask:{ask['id']}")
+
+
+async def _old_card(w: World) -> None:
+    """卡发出去 8 天了：出站记录已经清掉，查不到不等于没发。"""
+    old = (w.now - timedelta(days=8)).isoformat()
+    await w.task(ask=w.ask(created_at=old), waiting_on=HUMAN)
+
+
+async def _told_in_the_group(w: World) -> None:
+    """没有问题要他点，进展卡上点了他的名、写着在群里回复。"""
+    row = await w.task(
+        waiting_on=HUMAN,
+        dispatcher_bot_id=w.lead.id,
+        platform="feishu",
+        chat_id="oc_1",
+        tracked=True,
+    )
+    await w.outbox(f"work-task:{row.id}:progress", _progress={"attn": ["wait:等他回话"]})
+
+
+async def _told_in_the_chat(w: World) -> None:
+    """直接派给员工的事停下等人：那一轮的回复就发在他的对话里。"""
+    row = await w.task(waiting_on=HUMAN)
+    await w.turn_of(row, payload={"work_silent": False})
+
+
+async def _stopped_subtask(w: World) -> None:
+    """员工拆出来的子任务卡住了：算有了结果，交给上级安排，它自己不算没人管。"""
+    parent = await w.task(status="in_progress")
+    await w.turn_of(parent, "running", heartbeat_at=w.now)
+    await w.task(
+        waiting_on=HUMAN, parent_id=parent.id, root_id=parent.id, requester_bot_id=w.lead.id
+    )
+
+
+async def _write_card(w: World) -> None:
+    row = await w.task(waiting_on={**HUMAN, "write_card": True})
+    turn = await w.turn_of(row, payload={"work_silent": True})
+    w.db.add(
+        InteractionState(
+            bot_id=w.worker.id,
+            kind="systems_write",
+            scope_key=str(turn.id),
+            state={},
+            expires_at=w.now + LONG,
+        )
+    )
+
+
+async def _credential_form(w: World) -> None:
+    row = await w.task(waiting_on={**HUMAN, "credential": {"keys": ["TOKEN"]}})
+    turn = await w.turn_of(row, payload={"work_silent": True})
+    w.db.add(
+        CredentialRequest(
+            bot_id=w.worker.id,
+            user_id=w.bob.id,
+            origin_kind="chat",
+            origin_task_id=turn.id,
+            origin_chat_id="c",
+            origin_chat_type="single",
+            expires_at=w.now + LONG,
+        )
+    )
+
+
+async def _feishu_grant(w: World) -> None:
+    row = await w.task(waiting_on=None, status="in_progress")
+    grant = WorkTaskFeishuGrant(
+        root_id=row.id,
+        work_task_id=row.id,
+        bot_id=w.worker.id,
+        user_id=w.bob.id,
+        chat_id="c",
+        expires_at=w.now + LONG,
+    )
+    w.db.add(grant)
+    await w.db.flush()
+    row.status = "waiting"
+    row.waiting_on = {"kind": "feishu_grant", "grant_id": str(grant.id)}
+
+
+async def _runtime(w: World) -> None:
+    await w.task(waiting_on={**HUMAN, "auto": {"on": "runtime", "at": w.now.isoformat()}})
+
+
+async def _ci(w: World) -> None:
+    since = (w.now - timedelta(minutes=80)).isoformat()
+    await w.task(waiting_on={"kind": "ci", "ci": {"pr_url": "u", "since": since}})
+
+
+async def _merge_card(w: World) -> None:
+    """等检查过了自动发合并卡：没有时限。"""
+    since = (w.now - 9 * LONG).isoformat()
+    ci = {"pr_url": "u", "since": since, "card": "x"}
+    await w.task(waiting_on={"kind": "ci", "ci": ci})
+
+
+async def _quota(w: World) -> None:
+    at = (w.now + 2 * LONG).isoformat()
+    await w.task(waiting_on={"kind": "retry", "reason": "quota", "resume_at": at})
+
+
+async def _node(w: World) -> None:
+    at = (w.now - 2 * LONG).isoformat()
+    await w.task(waiting_on={"kind": "retry", "reason": "offline", "at": at, "node_id": "n"})
+
+
+async def _approval(w: World) -> None:
+    at = (w.now + timedelta(minutes=5)).isoformat()
+    await w.task(waiting_on={"kind": "approval", "approval": {"what": "发票", "next_at": at}})
+
+
+async def _wake_at(w: World) -> None:
+    at = (w.now + 20 * LONG).isoformat()
+    await w.task(waiting_on={"kind": "task", "codes": [], "wake_at": at})
+
+
+async def _events(w: World) -> None:
+    event = {"key": "k", "what": "web 发布到测试环境", "since": w.now.isoformat()}
+    await w.task(waiting_on={"kind": "task", "codes": [], "events": [event]})
+
+
+async def _children(w: World) -> None:
+    """等两件，一件停了、一件在跑：还会有结果。"""
+    root = await w.task()
+    going = await w.task(status="in_progress", parent_id=root.id, root_id=root.id)
+    await w.turn_of(going, "running", heartbeat_at=w.now)
+    done = await w.task(status="done", parent_id=root.id, root_id=root.id)
+    root.waiting_on = {"kind": "task", "codes": [going.code, done.code]}
+
+
+async def _github_news(w: World) -> None:
+    """GitHub 有动静、刚才没叫起来，过一会儿再叫。"""
+    wake = {"at": w.now.isoformat(), "note": "合并了", "tries": 1, "next": w.now.isoformat()}
+    await w.task(status="in_progress", delivery={"github_wake": [wake]})
+
+
+async def _record(w: World) -> None:
+    """自动记下的，跟着原处走；上级关了还开着的，不再找人。"""
+    await w.task(waiting_on={"kind": "external"}, origin_ref="chat:9")
+    closed = await w.task(status="done")
+    await w.task(status="in_progress", parent_id=closed.id, root_id=closed.id)
+
+
+FINE: list[Callable[[World], Awaitable[None]]] = [
+    _running,
+    _long_running,
+    _running_in_a_chat,
+    _queued,
+    _postponed,
+    _background,
+    _just_moved,
+    _paused,
+    _shipping,
+    _to_be_started,
+    _in_a_persons_hands,
+    _private_card,
+    _card_on_its_way,
+    _group_card,
+    _in_review,
+    _old_card,
+    _told_in_the_group,
+    _told_in_the_chat,
+    _stopped_subtask,
+    _write_card,
+    _credential_form,
+    _feishu_grant,
+    _runtime,
+    _ci,
+    _merge_card,
+    _quota,
+    _node,
+    _approval,
+    _wake_at,
+    _events,
+    _children,
+    _github_news,
+    _record,
+]
+
+
+@pytest.mark.parametrize("given", FINE, ids=lambda f: f.__name__.lstrip("_"))
+async def test_no_false_alarm(world: World, given: Callable[[World], Awaitable[None]]) -> None:
+    await given(world)
+    assert await world.reasons() == {}
+
+
+async def test_each_kind_of_nobody(world: World) -> None:
+    w, ago = world, (world.now - LONG).isoformat()
+    expect: dict[str, str] = {}
+
+    async def left(reason: str, **values: Any) -> WorkTask:
+        row = await w.task(**values)
+        expect[row.code] = reason
+        return row
+
+    await left("nobody", status="in_progress")
+    await left("nobody", status="todo")
+    await left("no_turn", waiting_on={"kind": "queue"})
+    lost = await left("turn_lost", status="in_progress")
+    await w.turn_of(lost, "running", heartbeat_at=w.now - timedelta(minutes=20))
+    slow = await left("queued_long", waiting_on={"kind": "queue"})
+    await w.turn_of(slow, "queued", run_after=w.now - timedelta(minutes=45))
+    await left("no_card", ask=w.ask(), waiting_on=HUMAN)
+    failed = w.ask()
+    row = await left("no_card", ask=failed, waiting_on=HUMAN)
+    await w.outbox(f"work-task:{row.id}:ask:{failed['id']}", "failed")
+    silent = await left("no_card", waiting_on=HUMAN)
+    await w.turn_of(silent, payload={"work_silent": True})
+    gone = User(login_name="gone", display_name="gone", status="disabled")
+    w.db.add(gone)
+    await w.db.flush()
+    await left("asked_inactive", ask=w.ask(to_user_id=str(gone.id)), waiting_on=HUMAN)
+    await left("write_card_gone", waiting_on={**HUMAN, "write_card": True})
+    await left("credential_gone", waiting_on={**HUMAN, "credential": {"keys": []}})
+    await left("grant_gone", waiting_on={"kind": "feishu_grant", "grant_id": str(uuid.uuid4())})
+    late = (w.now - timedelta(hours=2)).isoformat()
+    await left("ci_overdue", waiting_on={"kind": "ci", "ci": {"pr_url": "u", "since": late}})
+    await left("retry_overdue", waiting_on={"kind": "retry", "resume_at": ago})
+    await left("approval_overdue", waiting_on={"kind": "approval", "approval": {"next_at": ago}})
+    await left("wake_overdue", waiting_on={"kind": "task", "codes": [], "wake_at": ago})
+    done = await left("children_done")
+    child = await w.task(status="done", parent_id=done.id, root_id=done.id)
+    done.waiting_on = {"kind": "task", "codes": [child.code]}
+    stuck = await left("children_stuck")
+    child = await left("nobody", status="in_progress", parent_id=stuck.id, root_id=stuck.id)
+    stuck.waiting_on = {"kind": "task", "codes": [child.code]}
+
+    assert await w.reasons() == expect
+    assert set(expect.values()) == set(nobody.REASONS)
+
+
+async def test_a_question_really_asked_in_the_group_is_not_nobody(
+    db_session: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """走真的问人：卡画在群里的进展卡上，认得出；卡没发出去就认得出是没有卡。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "文案用哪一版？",
+            "context": "两版都行",
+            "must": "unsure",
+            "to_user_id": str(bob.id),
+        },
+    )
+    assert asked.get("code"), asked
+    assert (await _use(db_session, row, lead, turn, "wait_for", {}))["ok"]
+    await _finish_runs(db_session, row)
+    later = utcnow() + LONG
+    assert await nobody.find(db_session, later) == []
+
+    await db_session.execute(update(OutboxItem).values(status="failed"))
+    found = {left.code: left.reason for left in await nobody.find(db_session, later)}
+    assert found == {row.code: "children_stuck", asked["code"]: "no_card"}
+
+
+async def test_an_approval_card_sent_privately_is_not_nobody(world: World) -> None:
+    """走真的发卡：不在群里的事，批准卡私聊发给他。"""
+    row = await world.task()
+    service.ask_approve(row, world.bob.id, "删掉测试数据")
+    await cards.sync(
+        world.db, row, before_ask=None, before_status="waiting", actor_id=None, base_url=BASE
+    )
+    assert row.ask is not None
+    row.updated_at = world.now - LONG
+    assert await world.reasons() == {}
+    await world.db.execute(update(OutboxItem).values(status="skipped"))
+    assert await world.reasons() == {row.code: "no_card"}
+
+
+async def _signals(w: World) -> list[WorkTaskSignal]:
+    return list(await w.db.scalars(select(WorkTaskSignal).where(WorkTaskSignal.kind == "stuck")))
+
+
+async def test_only_twice_in_a_row_counts_and_once_a_day(world: World) -> None:
+    w, watch = world, nobody.Watch()
+    row = await w.task(status="in_progress")
+    before = await w.db.scalar(select(func.count()).select_from(WorkTaskEvent))
+    turns = await w.db.scalar(select(func.count()).select_from(Task))
+    now = w.now
+    assert await nobody.tick(w.db, now, watch) == 0
+    # 没到 5 分钟不再看。
+    assert await nobody.tick(w.db, now + timedelta(minutes=4), watch) == 0
+    with capture_logs() as logs:
+        assert await nobody.tick(w.db, now + timedelta(minutes=5), watch) == 1
+    [said] = [log for log in logs if log["event"] == "work_task_nobody"]
+    assert (said["code"], said["reason"], said["log_level"]) == (row.code, "nobody", "warning")
+    [signal] = await _signals(w)
+    assert (signal.kind, signal.note, signal.work_task_id) == ("stuck", "nobody", row.id)
+    assert signal.occurred_at == now and signal.snapshot["status"] == "in_progress"
+
+    # 同一个原因一天只记一次；看护换了一台，从头数，也不重记。
+    assert await nobody.tick(w.db, now + timedelta(minutes=10), watch) == 0
+    other = nobody.Watch()
+    assert await nobody.tick(w.db, now + timedelta(hours=1), other) == 0
+    assert await nobody.tick(w.db, now + timedelta(hours=1, minutes=5), other) == 0
+    assert await nobody.tick(w.db, now + timedelta(hours=25), other) == 1
+
+    # 只记录，不补叫、不写经过。
+    assert await w.db.scalar(select(func.count()).select_from(WorkTaskEvent)) == before
+    assert await w.db.scalar(select(func.count()).select_from(Task)) == turns
+
+
+async def test_a_new_reason_starts_over(world: World) -> None:
+    w, watch = world, nobody.Watch()
+    row = await w.task(status="in_progress")
+    assert await nobody.tick(w.db, w.now, watch) == 0
+    row.status, row.waiting_on = "waiting", {"kind": "queue"}
+    assert await nobody.tick(w.db, w.now + timedelta(minutes=5), watch) == 0
+    assert await nobody.tick(w.db, w.now + timedelta(minutes=10), watch) == 1
+    [signal] = await _signals(w)
+    assert signal.note == "no_turn"

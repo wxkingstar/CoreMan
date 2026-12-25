@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from functools import partial
 from typing import Any
 
 from sqlalchemy import func, select
@@ -36,6 +37,7 @@ from coreman.core.work_tasks import (
     progress,
     results,
     service,
+    signals,
     stand_in,
     turns,
     waits,
@@ -113,6 +115,7 @@ async def start(
     wake: bool = False,
     said: list[dict[str, Any]] | None = None,
     run_after: datetime | None = None,
+    happened_at: datetime | None = None,
 ) -> None:
     """排一轮执行员工的对话。`silent`：子任务这样没人在看的一轮，回复不发到任何会话。
 
@@ -135,6 +138,8 @@ async def start(
     `said`：说明里有谁在子任务上说的话、哪些是平台告诉它的动静（见 `turns.SAID_KEY`）。
 
     `run_after`：到这时才开始（还等着他把话说全，见 people）。
+
+    `happened_at`：因为什么事叫的，那件事发生的时刻；只用来记账（见 signals）。
 
     回复发到哪：不出声的一轮不发；调度员交来的任务回到原群；其余发到代表人和它的私聊。
     代表人还没和它私聊过时也不出声：结果记在任务上，要他验收、回答时平台照常发卡片给他，
@@ -317,11 +322,13 @@ async def start(
             **({"reply": "task_page"} if unreached else {}),
         },
     )
+    woke = partial(signals.woke, trigger=trigger, triggered_by=triggered_by, note=note)
     if folded:
+        await woke(session, row, folded, happened_at=happened_at)
         return
     if chat_type == "single" and not silent:
         await _announce(session, row, bot, chat_id, principal, pid, event_id, line)
-    await tasks.enqueue(
+    turn = await tasks.enqueue(
         session,
         tasks.NewTask(
             bot_id=bot.id,
@@ -346,6 +353,7 @@ async def start(
             },
         ),
     )
+    await woke(session, row, turn, happened_at=happened_at)
 
 
 async def _opening(

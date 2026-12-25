@@ -114,15 +114,16 @@ async def fold(
     quiet: bool,
     priority: int = 0,
     run_after: datetime | None = None,
-) -> bool:
-    """把新来的一轮并进排着的，返回并进去没有。`told`：`turns.with_left_over` 给的载荷键；`said`：
-    里面有谁在子任务上说的话（见 `turns.SAID_KEY`）；`run_after`：还等着他把话说全，到这时才开始。
+) -> Task | None:
+    """把新来的一轮并进排着的，返回并进了哪一轮，没并返回空。`told`：`turns.with_left_over`
+    给的载荷键；`said`：里面有谁在子任务上说的话（见 `turns.SAID_KEY`）；`run_after`：还等着他把话
+    说全，到这时才开始。
     """
     if run_after is None:
         await hurry(session, row)
     speaker = str(triggered_by.get("user_id") or "") or None
     if trigger in _ALONE or quiet or not note:
-        return False
+        return None
     for turn in await session.scalars(_queued(row)):
         payload = turn.payload or {}
         earlier = _speaker(payload)
@@ -169,8 +170,8 @@ async def fold(
         else:
             since = datetime.fromisoformat(by.get(SINCE) or triggered_by[SINCE])
             turn.run_after = min(run_after, since + GATHER_MAX)
-        return True
-    return False
+        return turn
+    return None
 
 
 def head(turn: Task, text: str) -> None:

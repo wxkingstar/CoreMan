@@ -796,6 +796,7 @@ coreman tasks list [--view all|needs_me|created|watching] [--status todo] [--ass
 # 默认只列人建的顶层的事；--records 把自动记下的接口任务、求助记录也列出来，--unfinished 只看还没结束的
 coreman tasks show T-12                     # 现在在等什么、待回答的问题、子任务、产出、事件、运行记录、完整汇报
 coreman tasks stats [--days 30]             # 积压、各来源处理时长、交接次数、AI 员工一次验收通过率
+coreman tasks signals [--days 1]            # 叫醒快慢、没人管的事、判断模型新旧问法的差别（1-30 天，只读）
 
 # 新建与指派
 coreman tasks create "整理供应商名单" [--summary 一句话] [--brief 文字 | --brief-file brief.md] \
