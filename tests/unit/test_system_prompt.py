@@ -349,6 +349,9 @@ def test_file_storage_rules_only_where_the_node_offers_them() -> None:
         section = out[out.index("# File Storage") : out.index("# Preinstalled Tools")]
         assert "`$TMPDIR`" in section
         assert "coreman-files put <path>" in section
+        # 旧笔记里还写着 tmp/，不说清楚就会照着继续往工作目录里放
+        assert "is the old place for such files" in section
+        assert "Before you finish a task, store what will be needed again" in section
         # 回复里的附件由平台从工作目录读回来，放在 $TMPDIR 里发不出去
         assert "`outputs/`" in section
         # 哪些会被清掉，两种说法里都要有

@@ -369,6 +369,79 @@ async def open_request(
     return Opened("form_sent", row.id, row.save, to_deliver is not None)
 
 
+async def ask_by_platform(
+    session: AsyncSession,
+    bot: Bot,
+    user: User,
+    *,
+    fields: list[dict[str, Any]],
+    purpose: str,
+    base_url: str,
+    now: datetime,
+) -> CredentialRequest | None:
+    """平台自己请他存一份凭证（不是哪一轮对话里要的）：由这位飞书员工私信他安全表单，填了就保存。
+
+    同一份还没填、没过期的表单不重复发。发不了私信返回 None。
+    """
+    identity = await _identity(session, user.id, "feishu")
+    if bot.platform != "feishu" or identity is None:
+        return None
+    keys = sorted(str(field["key"]) for field in fields)
+    await store.lock(session, bot.id, user.id)
+    pending = await session.scalars(
+        select(CredentialRequest).where(
+            CredentialRequest.bot_id == bot.id,
+            CredentialRequest.user_id == user.id,
+            CredentialRequest.status == "open",
+            CredentialRequest.expires_at > now,
+            CredentialRequest.origin_chat_id == "",
+        )
+    )
+    for existing in pending:
+        if sorted(str(field["key"]) for field in existing.fields) == keys:
+            return existing
+    row = CredentialRequest(
+        bot_id=bot.id,
+        user_id=user.id,
+        origin_kind="chat",
+        origin_chat_id="",
+        origin_chat_type="single",
+        fields=fields,
+        purpose=purpose,
+        save=True,
+        status="open",
+        expires_at=now + policy.PLATFORM_REQUEST_TTL,
+    )
+    session.add(row)
+    await session.flush()
+    options, defaults = await store.choices(
+        session, bot_id=bot.id, user_id=user.id, fields=row.fields
+    )
+    web = await login_available(session, "feishu")
+    item = await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"credential-request:{row.id}:form",
+        target={"user_id": identity.platform_user_id},
+        payload={
+            "card": cards.form_card(
+                row.id,
+                bot_name=bot.name,
+                purpose=purpose,
+                fields=row.fields,
+                web_url=page_url(base_url, row.id) if web else None,
+                choices=options,
+                defaults=defaults,
+                valid=f"{policy.PLATFORM_REQUEST_TTL.days} 天内有效。",
+            )
+        },
+    )
+    row.request_outbox_id = item.id if item else None
+    return row
+
+
 async def _open_browser(
     session: AsyncSession,
     cipher: Cipher,
@@ -1134,6 +1207,8 @@ async def _settle(
         tail = "AI 员工会继续之前的任务。"
     elif not row.save:
         tail = DISCARDED
+    elif not row.origin_chat_id:
+        tail = "平台会接着做。"
     else:
         tail = "下次执行时生效。" if row.origin_kind == "cron" else "下次对话时生效。"
     if row.save:

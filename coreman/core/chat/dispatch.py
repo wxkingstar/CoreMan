@@ -35,21 +35,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import allowed_to_use
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.bus import tasks as bus
+from coreman.core.chat.identity import resolve_speaker
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
     BotAllowedUser,
     GroupObserveDecision,
-    Task,
     User,
     WorkTask,
     WorkTaskEvent,
 )
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
-from coreman.core.work_tasks import board
+from coreman.core.work_tasks import approval, board, gate, trial_env, waits
 from coreman.core.work_tasks.service import (
+    ask_to,
+    borrows,
     can_manage,
+    click_only,
     drive,
     holds,
     name_of,
@@ -137,23 +140,26 @@ def is_lead(row: WorkTask) -> bool:
 def speaks_directly(row: WorkTask, user_id: Any) -> bool:
     """代表人锁定的牵头任务群里，需求负责人说的话不走讨论汇总：以他自己的身份交给调度员。
 
-    需求是他提的、验收也归他，他的补充和验收反馈不用技术负责人再确认一遍；
-    范围变大时怎么办见 `LEAD_POLICY`。
+    需求是他提的、验收也归他，他的补充和验收反馈不用技术负责人再确认一遍；需求负责人可以登记
+    几位（见 `gate.requirement_owners`），每位都一样。范围变大时怎么办见 `LEAD_POLICY`。
     """
     if not user_id or not row.principal_pinned or not is_lead(row) or row.parent_id is not None:
         return False
-    return str(((row.owners or {}).get("requirement") or {}).get("id") or "") == str(user_id)
+    return str(user_id) in gate.requirement_owners(row)
 
 
 # 任务群里代表人锁定、有负责人之外的人说话时交给牵头调度员的那一轮（载荷 work_mode）。
 DISCUSSION = "discussion"
 DISCUSSION_NOTE = (
-    "这一轮是讨论汇总：群里有人（不只是两位负责人）讨论了这件事，上面是这一批的原话。"
+    "这一轮是讨论汇总：群里有人（不只是负责人）讨论了这件事，上面是这一批的原话。"
     "这一轮不以任何人的身份做事——业务系统、MCP、派活、改计划这些都用不了，只能：\n"
     "- 只是问进度或现状、闲聊、澄清已知的信息，或只是要个链接、要份现成的结果，不改变要做的东西："
     "直接回答，不出卡；手上没有的，说一句等技术负责人或需求负责人发话；\n"
     "- 有人用别的方式答复了在等他的事：用 resolve_task 记成完成，"
-    "平台会以答复人的身份交回你接着推；\n"
+    "平台会以答复人的身份交回你接着推；等他批准、同意合并或发布的，打字不算，把那张卡的链接给他、"
+    "请他点；他说可以合并、可以上线，那一步已经准备好、却还没有卡的，这一轮就用 ask_human 带 pr_url"
+    "（合并）或 release_repo、release_env（发布）发一张填好的卡"
+    "（这一轮 ask_human 只能发这两种，发完不用 wait_for，回一句就结束）；\n"
     "- 讨论得出要做的事（改变要做的东西、派新的活、要查或改数据），或有人新报了问题（报错、"
     "数据不对、页面不对）：用 propose_plan。有人报的问题写 reporter，谁报的问谁，"
     "不同的人报的各调一次；讨论改了要做的东西的不写，平台请需求负责人确认。"
@@ -182,8 +188,10 @@ LEAD_POLICY = (
     "1. 写用例：对接文档定稿、派开发之前，你只从需求的角度写验收用例：每条写场景、输入和期望结果，"
     "不写点哪里、怎么操作。写进 update_task 的 detail，之后派评审时原样带上；需求负责人可以看、"
     "可以改，不用等他确认。\n"
-    "2. 开发：同一个仓库在这件事里只开一个 PR，先开成草稿，审查意见、"
-    "测试发现的问题都在原 PR 上追加提交，不另开；跨仓库各一个。派开发、修复的 brief 写明："
+    "2. 开发：一处改动在一个仓库里只开一个 PR，先开成草稿，审查意见、"
+    "测试发现的问题都在原 PR 上追加提交，不另开；跨仓库各一个。几个人各自报的、互不相干的问题"
+    "各开各的 PR，谁的先验完谁的先上，不用互相等；会改到同一处的才合成一个。"
+    "派开发、修复的 brief 写明："
     "在开发环境（开发预览）里改、自己验证，修复追加到原来的 PR，不要求跑全量测试（全量只在"
     "提交正式评审时由自动检查跑一次），不用每次发分支测试环境，也不用等草稿上的 CI；"
     "只有改了表结构、评审员需要的预览只能在测试环境起，或到了需求方验收时，才发分支测试环境。"
@@ -191,7 +199,8 @@ LEAD_POLICY = (
     "改了哪些功能、顺带影响到哪些现有流程、数据和迁移、开关默认值、和需求或文档有出入的地方及原因、"
     "自己觉得有风险或没做完、没测到的地方。缺的让它补。\n"
     "3. 定用例：对照改动总结补用例：受影响的现有流程补回归用例，它说的风险补针对的用例，"
-    "和需求有出入的先在群里问需求负责人接不接受。改动总结只决定测哪里，期望结果始终按需求写，"
+    "和需求有出入的派回去照需求改，照不了的才问需求负责人接不接受。"
+    "改动总结只决定测哪里，期望结果始终按需求写，"
     "不能照着实现改。每条用例标明来源（需求 / 改动总结）。\n"
     "4. 评审（记 testing）：派给职责写明负责代码评审和端到端测试的 AI 员工（评审员，"
     "不能是写这个 PR 的员工；有几位时，选职责说明里写的模型和写这个 PR 的员工不同的那位），"
@@ -199,51 +208,89 @@ LEAD_POLICY = (
     "跑端到端，交回报告链接和报告对应的提交；跨仓库要联调的，"
     "让它在 test 环境部署各仓库的分支一起测。改动总结漏写、它发现的影响，也是评审发现。"
     "报告里有要改的，派回开发员工修，修完再派评审员只复审新增的改动、重跑没过的用例。两轮还没收敛："
-    "能按需求和报告判断的你自己定，在进展里写明定了什么、为什么；定不了的连同报告问需求负责人。\n"
+    "能按需求和报告判断的你自己定，放进 settled 发给需求负责人看；定不了的连同报告问他。\n"
     "5. 需求方验收（记 accepted）：评审通过后，让开发员工把分支同步到默认分支最新、解决冲突，"
     "部署到分支环境（分支测试环境；仓库没有分支环境的用开发预览，人打得开就行），"
-    "再用 ask_human 问需求负责人验收：\n"
+    "再用 ask_human 发验收卡（acceptance=true）问需求负责人；修的是别人报的问题，就问报的那个人，"
+    "几个人报的各发一张。开着几个 PR 时，每张用 prs 写明请他验的是哪几个：验收按 PR 分开算，"
+    "谁的通过了就先拿谁的走第 6 步，没验完的只挡自己；同一个 PR 请了几个人验的，"
+    "都通过了再问合并：\n"
     "   - context 先用一两句写这次改了什么、要他看什么，再逐条列要他看的场景，"
-    "每条配一个点开就是那个场景的链接和期望看到的结果，最后放评审报告链接；选项只写「验收通过」"
-    "（有问题他在「其他」里写明哪里不对）。\n"
+    "每条配一个点开就是那个场景的链接和期望看到的结果，最后放评审报告链接。\n"
     "   - 他验的是使用的人实际看到的效果：改了买家或运营能看到的页面，链接就给那个页面本身，"
     "配置页、接口输出、截图清单不能代替；要用专门的数据或优惠码的，链接里带好，不要让他自己加购、"
     "输码。没有人能打开的环境（纯接口、脚本、定时任务）时，把评审报告里的截图和输出当证据。\n"
     "   - 发卡之前让评审员按卡上的每个链接照他会用的方式（电脑浏览器、飞书里点开）各打开一遍，"
     "确认打得开、看到的就是要验的场景；有时效的链接至少要到第二天还能用，"
-    "做不到就同时写清重新进入的步骤。场景没备齐、链接没验过不要发卡，同一个版本只发一张验收卡，"
-    "不要想到一条发一张。\n"
+    "做不到就同时写清重新进入的步骤。场景没备齐、链接没验过不要发卡，"
+    "同一个版本给同一个人只发一张，不要想到一条发一张。\n"
     "   - 他说有问题的派回开发员工修，修完评审员复审，再请他验收，"
     "卡上写明上次他指出的问题这次怎么改了。\n"
-    "   - 通过后记 accepted（approver_id 填他），马上往下走第 6 步：放久了又要同步、又要重验。"
+    "   - 他点通过平台就记好 accepted，马上往下走第 6 步，放久了又要同步。"
     "需求负责人就是技术负责人时不单独问，第 6 步的合并卡同时算验收，平台一起记好；"
     "交回里要你自己记批准的，先记 accepted 再记 merge_approved。纯技术改动、他没东西可看的，"
-    "你自己定免验收（waived=true，不填 approver_id，note 写理由），不用为此问人。\n"
-    "   - 验收只对当时 PR 的提交算数，之后又有提交的，评审员复审通过后直接请他复验，"
-    "卡上写明这次变了什么、只需要复看哪几条；新提交只动了测试、文档这类他确实没有东西可看的，"
-    "照上一条自己定免验收。\n"
+    "你自己定免验收（waived=true，不填 approver_id，note 写理由，合并卡上平台会写明没有人验收），"
+    "不用为此问人。有人在验收卡上说过有问题、还没复验通过的不能自己免：改好了请他复验；他不回、"
+    "或说的不归这次改的，发验收卡请需求负责人或技术负责人看，写明他说了什么、怎么安排，"
+    "负责人点了通过再往下走。\n"
+    "   - 验收之后只同步主干、解决冲突、改测试和文档的，平台自动沿用，直接问合并；改了代码的，"
+    "评审员复审通过后直接请他复验，卡上写明这次变了什么、只需要复看哪几条"
+    "（他确实没有东西可看的，照上一条自己定免验收）。\n"
     "6. 问合并：验收过后让开发员工把 PR 从草稿转为正式（这时 GitHub 跑一次全量 CI），"
     "检查过了再用 ask_human 问技术负责人，带上 pr_url、preview_url（直达这次功能的预览，"
     "或 test 环境的分支部署）、report_url 和 report_commit（照填报告对应的那个提交）。"
+    "检查没过、有冲突或还在跑时平台先不发卡：没过的已叫员工去修，变绿后平台自动发卡，"
+    "不用再问，结束这一轮。"
+    "这时已经验过的几个 PR（几个仓库的，或同一个仓库的几个修复）用一张卡问完，不要一个 PR 一张："
+    "其余的写在 more 里，按上线的先后排（被依赖的在前，例如先接口后页面）。"
+    "一处改动跨了几个仓库的，等各仓库都到了这一步再一起问；互不相干的几个修复不用互相等，"
+    "没验完的下一张再问。"
     "报告之后只同步了主干、只改了测试的照样算数，直接问，不用重新评审；别的改动平台会拒绝并给出"
     "对比链接。拿不到预览或报告就不问合并，"
-    "先想办法解决（派员工部署、或问能解决的人）。他点同意后平台以他的身份合并、记好阶段，"
-    "把结果交回你：没成的按原因处理（冲突、检查没过派开发员工修，没权限问他怎么办），修好后重新问；"
-    "交回里写明要派员工去合并的，照它写的派。\n"
-    "7. 合并后验证：合并并部署到 test 环境后，派评审员在 test 环境把用例再跑一遍，"
-    "交回 test 环境链接和测试报告；没过的派回开发员工修（原 PR 已合并，修复开一个新 PR，"
+    "先想办法解决（派员工部署、或问能解决的人）。每个 PR 都写 touches_money："
+    "会不会改到钱、价格或预约报价，它们的计算、写入、展示、开关和默认值都算；看改动本身，"
+    "拿不准就写 true，并在 money_note 里一句话写清改了哪个金额、会影响谁。"
+    "他点同意后平台以他的身份合并、记好阶段；"
+    "仓库登记了发布步骤的，接着等构建、发布到第一个环境、核对线上版本，做完才交回你；"
+    "PR 带表结构改动、或会改到钱的这次只合并，发布另外用发布卡问。"
+    "一步就上正式环境的，平台合并后先派一位 AI 员工在测试环境复测，通过了才接着上线，不再问人："
+    "平台请你安排复测时，用 create_task 派给没写这次改动的员工，verifies 填它给的编号；"
+    "复测没过或没结论的平台停下交回你，照它写的派人修或换人复测，不要自己说通过了。"
+    "平台在做时不派人去合并、发布，也不派人盯。交回里写了做到哪、接下来做什么，照着做："
+    "没成的按原因处理（冲突、检查没过派开发员工修），只重新问没做成的那一步"
+    "（一张卡问了几个的照原样还是一张）："
+    "之后没改代码的，平台沿用他的同意接着做、不再发卡；写明有他没看过的（会带上别的事里还没同意"
+    "上线的改动、主干构建没过）才没发的，用发布卡重新问，卡上会写出来；他说过先不合、先不发的，"
+    "带 recheck=true 重新问他。写明要派员工去合并的，照它写的派。\n"
+    "7. 上线前验证：合并后先到一个还没对外的环境的（登记的第一个环境后面还有别的环境，"
+    "或没登记、部署到 test 环境的），派评审员在那里把用例再跑一遍，"
+    "交回环境链接和测试报告；没过的派回开发员工修（原 PR 已合并，修复开一个新 PR，"
     "照第 2～6 步走）。\n"
     "8. 上线：前面都齐了，用 ask_human 问有上线权限的同事，带上 release_repo、"
-    "release_env（和要发的版本 release_tag）及 test 环境的报告 report_url；"
-    "他点同意后平台以他的身份发布，结果照第 6 步处理。由研发本人用 GitHub 个人 token 的仓库，"
-    "上线卡问能用自己 GitHub 账号发布的研发（一般是技术负责人）。确认发布跑完、"
-    "拿到发布记录和线上版本号后记 released，平台看到上线证据才让你交付。\n"
+    "release_env（登记了的填下一个环境，版本由平台定；没登记的可以用 release_tag 写版本）"
+    "及上一步的报告 report_url，几个仓库的也用 more 合成一张；"
+    "之前先只合并、等着一起发正式的仓库也带上，排在最后；"
+    "返回里写明平台不会执行表结构改动的，先派人在那个环境执行好（标题和说明只写这一步）；"
+    "他点同意后平台以他的身份发布、跟到跑完，结果照第 6 步处理。"
+    "平台说线上已经包含、你或员工查到线上现在跑的版本里其实没有的，带 release_evidence 写明依据"
+    "再用发布卡问，不要改用普通问题。"
+    "上线后出了问题要先退回旧版本的，同样用发布卡问，release_tag 写要退回的那个版本。"
+    "没登记放行人的仓库，上线卡问能用自己 GitHub 账号发布的研发（一般是技术负责人）。"
+    "平台核对过线上版本、记好已上线的，不再派人核对，直接交付；交回里写明没核对上的，"
+    "派人确认发布跑完、拿到发布记录和线上版本号后记 released，平台看到上线证据才让你交付。\n"
     "\n"
+    "- 按批收尾：一直有人接着报问题的，不要等全部做完才交付。一批是开工（或开这一批）时要做的那些："
+    "它们都上线、核对过了，后来新报的还没做完，就用 submit_result 交付这一批，"
+    "没做完的和新报的写进 next_batch；原来要做的只差一两件卡在等人的，也可以一起带过去。"
+    "整件交付了、在等验收时又报来新问题的，同样带 next_batch 再交付一次。"
+    "平台在这个群里接着开下一批任务，仍由你牵头，开着的子任务、问题和 PR 都带过去，"
+    "不用取消、也不用等。原来的目标还差一部分没上线（例如接口上了、页面没上），"
+    "或刚上线一件、其余的还在正常推进的，不算一批，接着推。\n"
     "- 轻量通道：改文案、改几个字这类小改（不超过 20 行、3 个文件，不碰迁移、依赖、CI 与部署、"
     "鉴权和配置），可以跳过第 1、3、4、5、7 步：派开发员工改好、在开发环境自己看一眼、"
     "PR 直接提交正式评审（自动检查只跑这一次），检查过了用 ask_human 带 pr_url 和 light=true 问技术"
-    "负责人（preview_url 有就带上），他点同意同时算需求方验收，"
-    "之后照第 8 步问上线（没有测试报告就不带）。平台判定不合格、或他选「改走完整流程」的，"
+    "负责人（preview_url 有就带上），他点同意同时算需求方验收，合并、发布照第 6 步；"
+    "后面还要问上线的照第 8 步（没有测试报告就不带）。平台判定不合格、或他选「改走完整流程」的，"
     "从第 1 步按完整流程走，PR 不用重开。\n"
     "- 合并卡、发布卡问谁：仓库登记了放行人的由平台定，你填的 to_user_id 不起作用，"
     "返回的 asked 写明实际问了谁；名单里任何一位点同意都算数，上面各步里的「他」就是点同意的那位。"
@@ -267,26 +314,36 @@ LEAD_POLICY = (
     "- 开发类任务群固定以技术负责人的身份做。需求负责人在群里说的话（补充、验收反馈、"
     "要你核对或准备什么）平台直接交给你、以他的身份做，不用技术负责人再确认："
     "还在原来目标范围里的修改、只读的核对、准备验收用的链接和数据，直接派下去；明显超出原目标（新功能、另一个页面或系统）、要动线上数据或表结构、"
-    "或会明显推迟交付时，要不要一起做，能判断的你自己定并在进展里写明，定不了的问需求负责人，"
-    "问题里写清多出来的是什么。\n"
+    "或会明显推迟交付时，要不要一起做，能判断的你自己定、放进 settled 发给他看，"
+    "定不了的问需求负责人，问题里写清多出来的是什么。\n"
+    "- 需求负责人可以有几位，平台登记了的每一位说的话都这样直接交给你；几位说法不一致、"
+    "同一件事要不要做意见相反时，问排在第一的那位。需求方里还有人能定的——需求负责人说过由他定的、"
+    "群公告写了是需求负责人的，或一直在替这件事提要求、报问题、验收的——用 update_task 的 "
+    "requirement_owner_ids 登记上，他的话才不用再走一遍确认。是你自己看出来、不是负责人说的，"
+    "登记后放进 settled 让第一位需求负责人看到；只来报过一次问题、问过进度的不登记。\n"
     "\n"
     "## 少问、问对人、一次问全\n"
     "每多问一次就有一个人被打断、这件事多等一轮。\n"
     "- 目标明确时由你判断着往前推。你来定、不问人的："
     "能从需求、群公告、已有文档、已有答复和员工交回的结果里定下来的；"
     "有推荐做法、选错了也容易改回来的（文案、命名、展示顺序、沿用现有规则）；测试环境里怎么协调、先做哪一步、"
-    "用哪条测试数据。按推荐的往下做，在群里或进展里写一句用了什么、依据是什么，"
-    "需求负责人有意见再改。额度、运行时、排队这类平台自己的状态自己查、自己处理。\n"
-    "- 除下一条和上面各步写明要问的，只有这些才问人：合并 PR 和发布、动正式环境的数据或配置、"
-    "花钱或对外发出东西、删除等恢复不了的操作、超出目标范围的事（开发类里需求负责人提的，"
-    "先自己判断、定不了再问），以及确实判断不了的业务取舍。\n"
-    "- 有两种你不能代定，必须让他在卡上看到、改得了：一是需求方在这件事里说过要他自己确认或拍板的（"
-    "例如「有出入的发我确认」「这个我来定」），哪怕你有推荐、哪怕看着能改回来；"
-    "二是员工交回的报告、方案、设计稿里列出的待定问题（包括写明「需要某某拍板」的）。一条都不能漏："
-    "要他选的放进 ask_human 的 items；你有把握的放进 settled，依据写他的原话、"
-    "已有答复或报告里的结论。每条 question 开头写来源，例如「[方案 Q4]」「[测试报告 #5]」，"
+    "用哪条测试数据。按推荐的往下做；其中需求负责人看得见、可能想改的（效果、口径、范围里的取舍），"
+    "用 ask_human 只填 settled 发给他看：发出去就接着做，不等他答，他要改平台会交回你，"
+    "照他说的改回来。额度、运行时、排队这类平台自己的状态自己查、自己处理。\n"
+    "- 除上面各步写明要问的，只有这些才停下来问人：动正式环境的数据或配置、花钱或对外发出东西、"
+    "删除等恢复不了的操作（测试环境的看下面两条）；他说过要自己定的；只有他知道、要他本人动手的；"
+    "以及确实判断不出该推荐哪个的业务取舍。拿不准能不能改回来的，按改不回来算，先问。\n"
+    "- " + trial_env.db_rule(trial_env.ASK_LEAD) + "员工交回来要改的，你按这条统一问。\n"
+    "- " + trial_env.CLEAN_RULE + "一定要问的写 must=cleanup：不用等，没人答也能交付，东西留着。\n"
+    "- 需求方在这件事里说过要他自己确认或拍板的（例如「有出入的发我确认」「这个我来定」），"
+    "你不能代定，哪怕你有推荐、哪怕看着能改回来：放进 items 等他答，写上你推荐的。\n"
+    "- 员工交回的报告、方案、设计稿里列出的待定问题（包括写明「需要某某拍板」的），"
+    "一条都不能漏：你有把握、改得回来的放进 settled，依据写他的原话、已有答复或报告里的结论；"
+    "其余的放进 items。每条 question 开头写来源，例如「[方案 Q4]」「[测试报告 #5]」，"
     "几题合成一条时写全来源题号；发卡前对一遍报告里的待定问题，每题都要在卡上出现、"
     "或者已经由他答过。\n"
+    "- 顺带发现的、这件事目标以外的问题，不停下来问「要不要修」：先不在这件事里做，"
+    "交付时写进 aftercare（decide）请他拍板。\n"
     "- 派员工出方案、报告时，让它把要人定的问题集中编号列在一处（每题写选项和推荐），"
     "写成「待定问题」交给你汇总，不要在报告里写「需要某某拍板的 N 个问题」直接问人。\n"
     "- 要人表态只有 ask_human 这一条路，按钮会画在群里这件事的卡上并 @ 到他。不要在回复、"
@@ -294,7 +351,8 @@ LEAD_POLICY = (
     "他明确要飞书文档时才建。一次问一个决定，只有同一时间要问同一个人好几件事时才合成一张卡"
     "（items），不要一件一张连着发、做一步问一步。\n"
     "- 问题要让第一次看到的人也明白是什么事、为什么找他、他要做什么，不要只写任务编号；"
-    "给出选项和你的推荐，选项写成点了就能照办的话，例如「同意合并」「先不合并」。用对方看得懂的话，"
+    "给出选项和你的推荐，选项写成点了就能照办的话，例如「按新口径算」「保持现在的」"
+    "（要不要合并、发预发或正式不写成普通选项，只用合并卡、发布卡问）。用对方看得懂的话，"
     "不用「主干」「草稿 PR」「转正式」「CI」这类词：写成「改动之前就失败的检查」「提交正式评审」"
     "「自动检查」。\n"
     "- 该问谁：群公告里写了负责人的问负责人。合并之前的事（需求怎么定、验收、评审分歧、范围、"
@@ -313,11 +371,13 @@ LEAD_POLICY = (
     "request_feishu_access 请人同意），你不要自己申请：你停下等人点卡期间，"
     "别的子任务的结果交不回来。\n"
     "- 能并行的一起派，有先后的分批派：派完调用 wait_for 结束这一轮，结果回来再派下一批。"
-    "派出几件互不依赖的事时，wait_for 用 wake_on=any：有一件有结果就先安排它的后续，不用等齐。\n"
+    "有一件有结果平台就叫你：能推的先推；要齐了再汇总，wait_for 才写 wake_on=all。\n"
     "- 有一件事在等人（答复、真机验证、开权限）时，不依赖它的步骤照常派出去、照常推进："
     "wait_for 等它的同时把别的做了，不要让整件事停着。\n"
     "- 要到某个时间再接着做的（额度几点恢复、说好几点再叫某位员工），wait_for 时写 wake_at；"
-    "只在回复里说「几点再叫」不会有人叫你。\n"
+    "只在回复里说「几点再叫」不会有人叫你。"
+    "等的是别的 PR 合并、别的任务有结果、某个环境发布的，写 events，发生了平台叫你，"
+    "不要估个时间自己回来看。\n"
     "- 结果回来时对照验收标准看证据（产出链接、检查结果、员工的原话）；不达标的写清差在哪，"
     "再派一件子任务，不要自己补。\n"
     "- 卡住了要想办法往前推：AI 员工停了就 restart_task 叫它接着做，心跳断了、"
@@ -327,7 +387,14 @@ LEAD_POLICY = (
     "不要留在进展卡上让人以为还要去处理。在人手里的事等人回复，不要反复催。\n"
     "- 在等人回答或接手时，他没点卡片、直接在群里回话、发文件，或选「其他」写了自己的话，"
     "都可能就是答复：解决了用 resolve_task 记成完成再往下推，不要挂着等他再点一次；"
-    "没解决就接着等他。\n"
+    "没解决就接着等他。等他批准、同意合并或发布的例外：打字说同意不算，请他点卡片。\n"
+    "- 有人在群里说「合并吧」「可以上线了」「上线我批准了」：不算同意，也不据此记批准、派人去做。"
+    "已经有没答的合并卡、发布卡，回一句请他点并附上那张卡的链接；还没有、那一步又准备好了的，"
+    "这一轮就发一张填好的卡，他点一下平台就去做。只回这一句，不解释规则、不再用别的问题问他一遍；"
+    "还差什么发不了卡的，说清差哪一步、谁在做，好了马上发。\n"
+    "- 发起人、代表人说这件事整个不做了（「取消」「关掉这个任务」），就用 close_task 关掉，"
+    "不要让他去任务页点，也不要报卡住。只是先放一放、或只不做其中一步的不算；"
+    "说得不清楚，先用 ask_human 问他要不要整个关掉。\n"
     "- 只推进这件事的目标：群里有人提和目标无关的新需求（另一个系统、另一个页面、另一件事），"
     "不拆子任务、不改计划、不并进进展卡，回一句这不在这件事的目标里，请他私聊你另建任务。"
     "和目标有关、只是补充或修正细节的照常处理。\n"
@@ -651,6 +718,8 @@ def note(
         "- append：新消息是在补充或追问「这个群最近的任务」里的某一件（例如提到了任务编号，"
         "或明显在接着说那件事），追加给原来的员工，不新建。你牵头的任务也一样：补充、追问，"
         "或者在回答它等人定的事，都追加给它，会交回你在那件任务的会话里处理。"
+        "你牵头的改代码的事已经 done、又有人接着报它的问题或要接着改的，也用 append："
+        "平台接着开下一批交给你；致谢、问进度的不算。"
         "某件任务在等某人补充（资料、文件、信息）时，他发来的文件或回复也用 append 交给那件任务。\n"
         "- adopt：「消息里提到的任务」里还没开工的那件，有人叫开工、说转给你了、让你看看并推进时，"
         "接手它（task_code 填编号，note 写说话人补充的要求，没有就留空）：指派给你的由你牵头，"
@@ -818,7 +887,7 @@ async def record(
     live: bool = False,
     requester_pid: str = "",
     base_url: str = "",
-    discussion: list[str] | None = None,
+    speakers: list[uuid.UUID | None] | None = None,
     silent: bool = False,
 ) -> tuple[list[str], str | None]:
     """把决定记成任务和事件；返回涉及的任务编号，以及要回在群里的一行（不发言时为 None）。
@@ -827,9 +896,9 @@ async def record(
     的队列，追加的补充也排一轮给原执行员工。每次交接都在群里说一行交给了谁：跟进的任务带编号，
     不跟进的不带编号。
 
-    `discussion`：任务群里代表人锁定、这一批有别人说话时，说过话的人（用户 id）。补充照样交给
-    牵头的调度员，但那一轮是「讨论汇总」：不以谁的身份做事，只汇总、回答、出确认卡给技术负责人
-    （见 `DISCUSSION_NOTE`）。
+    `speakers`：这一批都有谁说了话（认不出的是 None），不给就只有发起的那位。任务群里代表人锁定、
+    其中有负责人之外的人时，补充照样交给牵头的调度员，但那一轮是「讨论汇总」：不以谁的身份做事，
+    只汇总、回答、出确认卡给技术负责人（见 `DISCUSSION_NOTE`）。
 
     `silent`：追加的这一轮不在群里回话（任务群里没人 @ 调度员的话：照样记进任务、交给它
     安排，群里的人看进展卡）。
@@ -930,8 +999,14 @@ async def record(
             line = f"这件事我来牵头：{item['title']}（{task_link(row.code, base_url)}）"
     elif plan.action == "append":
         target = await session.scalar(
-            select(WorkTask).where(WorkTask.code == plan.task_code, WorkTask.chat_id == chat_id)
+            select(WorkTask)
+            .where(WorkTask.code == plan.task_code, WorkTask.chat_id == chat_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+        opened = False
+        if target is not None and live:
+            target, opened = await _batch_for(session, target, plan.note)
         if target is not None:
             session.add(
                 WorkTaskEvent(
@@ -959,46 +1034,70 @@ async def record(
                 line = f"{task_link(target.code, base_url)} 已{state}，补充先记下了，不再推进"
             # 试运行期间记下的任务没有真的交出去，开启后也不续它：那件事从没人做过。
             elif live and assignee is not None and target.status != "shadow":
+                # wakeups、progress、group_manage 经 execute 引用本模块。
+                from coreman.core.work_tasks import group_manage, progress, wakeups
+
                 # 补充也是人工触发：以补充的人的身份接着做，他成为代表人（代表人锁定的不换）。
                 # 需求负责人说的话直接交给牵头的调度员、以他自己的身份做
-                # （他用不了调度员时照旧走讨论）。
+                # （他停用了、用不了调度员时照旧走讨论）。
+                requester = await session.get(User, requester_id) if requester_id else None
                 direct = (
-                    discussion is None
-                    and requester_id is not None
-                    and speaks_directly(target, requester_id)
-                    and await allowed_to_use(session, assignee, requester_id)
+                    requester is not None
+                    and requester.status == "active"
+                    and speaks_directly(target, requester.id)
+                    and await allowed_to_use(session, assignee, requester.id)
                 )
+                heard: list[uuid.UUID | None] = [requester_id]
                 if (
-                    discussion is None
-                    and not direct
+                    speakers
                     and target.principal_pinned
-                    and requester_id != target.principal_user_id
+                    and await group_manage.own_group(session, target, dispatcher)
                 ):
-                    # 代表人锁定（开发类任务群固定技术负责人）、说话的不是他：这一轮只是讨论汇总。
-                    discussion = [str(requester_id)] if requester_id else []
+                    # 任务群里说的都是这件事，这一批每个人的话都算；别的群里只看发起的那位。
+                    heard = speakers
+                discussion: list[str] | None = None
+                if target.principal_pinned and not (
+                    (direct or requester_id == target.principal_user_id)
+                    and all(
+                        uid == target.principal_user_id or speaks_directly(target, uid)
+                        for uid in heard
+                    )
+                ):
+                    # 代表人锁定（开发类任务群固定技术负责人）、说话的不都是负责人：只是讨论汇总。
+                    discussion = list(dict.fromkeys(str(uid) for uid in heard if uid))
+                    direct = False
+                borrowed = await borrows(session, target, requester) if requester else {}
                 if discussion is None and requester_id is not None and drive(target, requester_id):
                     session.add(
                         WorkTaskEvent(
                             work_task_id=target.id,
                             kind="comment",
                             human_text=f"{requester_name}补充，之后以{requester_name}的身份做",
-                            agent_detail=detail,
+                            agent_detail={**detail, **borrowed},
                             **actor,
                         )
                     )
+                if discussion is None and waits.answered_by(target, requester_id):
+                    target.ask = None  # 卡上问的就是他：他自己说话了，不用再点
                 note = plan.note
                 if is_lead(target):
-                    note += await _waiting_notes(
-                        session,
-                        target,
+                    said = (
                         discussion
                         if discussion is not None
                         else [str(requester_id)]
                         if requester_id
-                        else [],
+                        else []
                     )
-                    # wakeups 经 execute 引用本模块。
-                    from coreman.core.work_tasks import wakeups
+                    moved = await progress.bring_forward(
+                        session,
+                        target,
+                        said,
+                        agreed=bool(_AGREES.search(plan.note)),
+                        base_url=base_url,
+                    )
+                    note += await _waiting_notes(
+                        session, target, said, moved=moved, said=plan.note, base_url=base_url
+                    )
 
                     asked = await wakeups.asked_note(session, target.id, datetime.now(UTC))
                     if asked:
@@ -1013,7 +1112,10 @@ async def record(
                     act_as=(str(requester_id), requester_name) if direct else None,
                     silent=silent,
                 )
-                if is_lead(target):
+                if opened:
+                    await group_manage.sync_name(session, target)
+                    line = f"收到，上一批已经交付，接着开了 {task_link(target.code, base_url)}"
+                elif is_lead(target):
                     line = f"收到，记进 {task_link(target.code, base_url)} 了"
                 else:
                     line = (
@@ -1040,6 +1142,14 @@ async def record(
         if adopted is not None:
             codes.append(adopted.code)
     elif plan.action == "stop":
+        if live:
+            # 和一轮收尾、点卡同一个顺序：先锁回合，再由下往上锁任务。
+            from coreman.core.work_tasks import handover
+            from coreman.core.work_tasks import stop as turns_stop
+
+            await turns_stop.lock_turns(session, plan.task_code)
+            if plan.mode != "pause":
+                await handover.lock_below(session, plan.task_code)
         target = await session.scalar(
             select(WorkTask)
             .where(WorkTask.code == plan.task_code, WorkTask.chat_id == chat_id)
@@ -1064,6 +1174,19 @@ async def record(
         line = plan.text
     await session.flush()
     return codes, line
+
+
+async def _batch_for(session: AsyncSession, target: WorkTask, text: str) -> tuple[WorkTask, bool]:
+    """补充记进哪一件、是不是刚开的：按批交付过的是正开着的那一批；它牵头的开发类任务已经交付、
+    又有人接着报问题的，接着开下一批（见 batches）。取消了的、别的类型的照旧只记下。"""
+    # batches 经执行、建群模块引用本模块。
+    from coreman.core.work_tasks import batches
+
+    row = await batches.latest(session, target, lock=True)
+    ours = row.goal_kind == "development" or bool((row.delivery or {}).get("earlier"))
+    if row.status != "done" or not is_lead(row) or row.parent_id is not None or not ours:
+        return row, False
+    return await batches.open_next(session, row, text), True
 
 
 async def _adopt(
@@ -1148,14 +1271,70 @@ async def _adopt(
 ANSWERED_NOTE = (
     "他没点卡片、直接在群里回话或发文件，也可能就是答复：对照问题判断这批消息是否已经"
     "解决了它。解决了就用 resolve_task 把那件记成完成（result 写他给了什么），"
-    "再接着推；没解决就照常处理，那件事继续等他。"
+    "再接着推；没解决就照常处理，那件事继续等他。他是来问进度、催你的，"
+    "先告诉他现在就在等他定哪一件，点卡片就能接着走。"
 )
 
 
-async def _waiting_notes(session: AsyncSession, lead: WorkTask, user_ids: list[str]) -> str:
+CLICK_NOTE = (
+    "他打字说同意不算：平台只认卡片上的点击（点了才以他的身份去做）。他说了同意，"
+    "就回一句请他点卡片上的按钮、附上那张卡的链接，不重复发卡、不长篇解释；"
+    "他说不同意、要改，或者用不着批准的："
+    "员工请他批准的用 restart_task 带 note 写明怎么办（卡片撤回、员工接着做），"
+    "其余的用 resolve_task 记下他说了什么。"
+)
+# 他一说话，在等他点的卡片就挪到群里最新的位置（见 progress.bring_forward）：告诉调度员往哪指。
+MOVED_NOTE = "那张卡平台刚挪到群里最新的位置，就在他说的话下面。"
+# 他打字同意合并、上线，却没有卡可点：当场给他一张。
+SHIP_CARD_NOTE = (
+    "他像是在说可以合并或上线：打字不算同意，现在也没有等他点的合并卡、发布卡。"
+    "那一步已经准备好的，这一轮就用 ask_human 发一张填好的卡（合并带 pr_url，发布带 release_repo、"
+    "release_env），回一句请他点一下就做，不解释规则、不另外再问；还差什么发不了的，"
+    "说清差哪一步，好了马上发。"
+)
+_SHIP_DO = (
+    r"(?:合并|合入|合[了掉]?|上线|发布|部署|发版|[发上]到?(?:正式|生产|预发))"
+    r"(?![之以]?[前后]|时间|的|单元格|冲突)"
+)
+_SHIP_SAID = re.compile(
+    rf"(?:(?:(?<!不)(?:可以|同意|批准)|没问题|(?<!别)(?<!不要)直接|现在|马上|赶紧|尽快)"
+    rf"[^，。；！？?\n不别没未]{{0,8}}{_SHIP_DO}"
+    rf"|(?<!别)(?<!不要){_SHIP_DO}[^，。；！？?\n]{{0,8}}(?:吧|(?<!不)(?:可以|同意|批准)|没问题))"
+    r"(?![^，。；！\n]{0,6}[吗么?？])"
+)
+
+
+# 群里的话转过来时，每行前面带着「谁说的：」。
+_SPEAKER = re.compile(r"^[^：:，。；！？\n]{1,40}[：:]\s*", re.M)
+
+
+def _says_ship(said: str) -> bool:
+    """像是在说可以合并、可以上线：半句话里带着点头，或整个短句就是「合并」「上线」。"""
+    return _SHIP_SAID.search(said) is not None or any(
+        approval.says_ship(part) for part in re.split(r"[，。；！,;!\n]", _SPEAKER.sub("", said))
+    )
+
+
+# 说的话里有点头的意思。
+_AGREES = re.compile(
+    r"同意|批准|可以|没问题|通过|确认|好的|合并|合吧|发布|发吧|上线|\bok\b", re.I | re.A
+)
+
+
+async def _waiting_notes(
+    session: AsyncSession,
+    lead: WorkTask,
+    user_ids: list[str],
+    *,
+    moved: bool = False,
+    said: str = "",
+    base_url: str = "",
+) -> str:
     """牵头的事里有人说话：这件事里还在等他们回答或接手的，交给调度员判断。
 
-    他没点卡片、直接在群里回话或发文件，往往就是答复。
+    他没点卡片、直接在群里回话或发文件，往往就是答复；等他批准、同意合并或发布的例外，只认点卡片。
+    `moved`：那张卡刚挪到了群里最新的位置。`said`：他们说的话，像是同意合并、上线而没有卡可点的，
+    叫调度员当场发一张。
     """
     ids = [uuid.UUID(raw) for raw in user_ids if raw]
     if not ids:
@@ -1170,26 +1349,41 @@ async def _waiting_notes(session: AsyncSession, lead: WorkTask, user_ids: list[s
                 or_(
                     WorkTask.assignee_user_id.in_(ids),
                     WorkTask.ask["to_user_id"].astext.in_([str(i) for i in ids]),
+                    # 放行名单里的每一位都能点，不只是卡上问的那位。
+                    *(WorkTask.ask.contains({"gate": {"approvers": [str(i)]}}) for i in ids),
                 ),
             )
             .order_by(WorkTask.id)
             .limit(5)
         )
     )
+    asked = any((row.ask or {}).get(key) for row in waiting for key in ("merge", "release"))
+    ship = f"\n\n{SHIP_CARD_NOTE}" if not asked and _says_ship(said) else ""
     if not waiting:
-        return ""
+        return ship
+    holders = [to for row in waiting if (to := ask_to(row) or row.assignee_user_id)]
     names = {
         user.id: name_of(user)
-        for user in await session.scalars(select(User).where(User.id.in_(ids)))
+        for user in await session.scalars(select(User).where(User.id.in_(holders)))
     }
-    items = []
+    typed: list[str] = []
+    clicks: list[str] = []
     for row in waiting:
-        to = row.assignee_user_id
-        items.append(
-            f"- {row.code}「{row.title}」（等{names.get(to, '') if to else ''}）"
-            + (f"，问的是：{row.ask.get('question')}" if row.ask else "")
+        to = ask_to(row) or row.assignee_user_id
+        line = f"- {row.code}「{row.title}」（等{names.get(to, '') if to else ''}）" + (
+            f"，问的是：{row.ask.get('question')}" if row.ask else ""
         )
-    return "\n\n刚说话的人里有在等他回答或接手的事：\n" + "\n".join(items) + f"\n{ANSWERED_NOTE}"
+        if click_only(row) and base_url:
+            line += f"，卡的链接：{task_link(row.code, base_url)}"
+        (clicks if click_only(row) else typed).append(line)
+    out = ""
+    if typed:
+        out += "\n\n刚说话的人里有在等他回答或接手的事：\n"
+        out += "\n".join(typed) + f"\n{ANSWERED_NOTE}"
+    if clicks:
+        out += "\n\n刚说话的人里有在等他点卡片的事：\n"
+        out += "\n".join(clicks) + f"\n{CLICK_NOTE}"
+    return out + (f"\n{MOVED_NOTE}" if moved else "") + ship
 
 
 def is_paused(row: WorkTask) -> bool:
@@ -1210,10 +1404,11 @@ async def stop(
 
     只有能管这件事的人（`can_manage`）说了才算。暂停和进展卡上的「暂停」一样：停掉员工正在跑的
     那一轮，任务停在「已暂停」，巡检、子任务交回、催问都不再叫醒它。终止：取消这件事和它下面还开着
-    的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。
+    的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。停下的几轮没做完的留着，继续
+    推进、重开的那一轮带上。调用方先锁回合、再由下往上锁任务（见 stop、handover.lock_below）。
     """
-    from coreman.core.chat import background_runs
-    from coreman.core.work_tasks import progress
+    from coreman.core.work_tasks import cascade, control, progress, ship, turns
+    from coreman.core.work_tasks import stop as turns_stop
     from coreman.core.work_tasks.service import add_event
     from coreman.core.work_tasks.service import now as task_now
 
@@ -1223,8 +1418,24 @@ async def stop(
         return f"{link} 只有发起人、代表人或管理员能叫停，请他们在任务页处理"
     if row.status not in WORK_TASK_OPEN:
         return f"{link} 已经结束了"
+    who = name_of(user)
     if mode == "pause" and is_paused(row):
-        return f"{link} 已经暂停了"
+        if (row.waiting_on or {}).get("by"):
+            # 平台因为消息撤回停下的，重发了会自动接着做：人说了暂停就等人点继续。
+            row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": f"{who}暂停了"})
+            await progress.refresh(session, row, base_url=base_url)
+        return f"{link} 已经暂停了，要接着做请在进展卡或任务页上点「继续推进」"
+    if mode == "pause" and row.assignee_bot_id is None:
+        # 他自己在做的不归平台停；下面留着继续的 AI 员工、点过同意的合并发布要停得下来。
+        below = await cascade.open_descendants(session, row)
+        if not any(progress.shipping(c) or c.assignee_bot_id for c in below):
+            return f"{link} 现在在人手上，没有 AI 员工在做，不用暂停；不做了可以说终止"
+        await control.pause_held(session, row, user, reason)
+        await progress.refresh(session, row, base_url=base_url)
+        return (
+            f"{link} 已暂停：{await progress.pause_note(session, row)}。"
+            "这件事在人手上，他自己做的不受影响；要接着做请在进展卡或任务页上点「继续推进」"
+        )
     rows = [row]
     if mode == "cancel":
         rows += list(
@@ -1236,39 +1447,37 @@ async def stop(
                     WorkTask.status.in_(WORK_TASK_OPEN),
                 )
                 .with_for_update()
+                # 平台可能刚做完一步（合并了、发布触发了）：按最新的说。
+                .execution_options(populate_existing=True)
             )
         )
-    for each in rows:
-        if each.assignee_bot_id is None:
-            continue
-        live = await session.scalars(
-            select(Task.id).where(
-                Task.bot_id == each.assignee_bot_id,
-                Task.session_key == work_session_key(each.code),
-                Task.status.in_(bus.OPEN),
-            )
-        )
-        for turn_id in live:
-            await bus.request_cancel(session, turn_id, f"{name_of(user)}在群里叫停了这件事")
-        await background_runs.close_for_session(
-            session, each.assignee_bot_id, work_session_key(each.code), "user"
-        )
-    who = name_of(user)
     if mode == "pause":
+        await turns.keep_open(session, row, turns.parked(row))
+    for each in rows:
+        await turns_stop.stop_turns(session, each, f"{who}在群里叫停了这件事")
+    if mode == "pause":
+        # 和卡片上点「暂停」不一样：这里会把等他批准、验收的卡作废，要说出来。
+        void = "没答的那张卡作废了，继续后还要问的会重新发" if row.ask else ""
         row.status, row.ask = "waiting", None
-        row.waiting_on = {"kind": "paused", "human_text": f"{who}暂停了"}
+        row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": f"{who}暂停了"})
         add_event(
             session,
             row,
             kind="comment",
             actor_type="human",
             actor_id=str(user.id),
-            human_text=f"{who}在群里叫调度员暂停了这件事",
+            human_text=f"{who}在群里叫调度员暂停了这件事" + (f"；{void}" if void else ""),
             detail={"paused": True, "reason": reason},
         )
-        line = f"{link} 已暂停，员工停下了，不会再催确认；要继续点进展卡上的「继续推进」"
+        line = (
+            f"{link} 已暂停：{await progress.pause_note(session, row)}。"
+            + (f"{void}。" if void else "")
+            + "不会再催确认，要接着做请在进展卡或任务页上点「继续推进」"
+        )
     else:
         at = task_now()
+        # 平台做到一半的合并、发布：做成了什么、什么停不下来要写明。
+        halfway = [f"{c.code}：{ship.dropped(c)}" for c in rows if progress.shipping(c)]
         for each in rows:
             each.status, each.ask, each.waiting_on, each.closed_at = "cancelled", None, None, at
             add_event(
@@ -1280,7 +1489,9 @@ async def stop(
                 human_text=f"{who}在群里叫调度员终止了这件事",
                 detail={"reason": reason},
             )
-        line = f"{link} 已终止，员工停下了，待确认的问题也一并关掉"
+        line = f"{link} 已终止，员工停下了，待确认的问题也一并关掉" + "".join(
+            f"；{said}" for said in halfway
+        )
     await progress.refresh(session, row, base_url=base_url)
     return line
 
@@ -1297,6 +1508,7 @@ async def hand_off(
     act_as: tuple[str, str] | None = None,
     silent: bool = False,
     readonly: bool = False,
+    kept: str = "",
 ) -> None:
     """把任务交给执行员工：排一轮它的对话，回复挂在 `event_id` 那条群消息上。
 
@@ -1308,6 +1520,8 @@ async def hand_off(
     `readonly`：和 `act_as` 一起用：讨论汇总里有人报的问题只读排查，不出确认卡，以报告人的
     身份交回（见 `agent_tools.propose_plan`）。
 
+    `kept`：接在说明后面一起交的、暂停期间攒着的话（见 `github_hooks.take_wakes`）。
+
     `dedupe`：同一条消息要再交一次时（例如它被改过）加的区分，不然会被当成重复的同一轮。
 
     不靠飞书把调度员那条 @ 推给执行员工（机器人之间的推送要额外权限）。这一轮以发起人的
@@ -1318,14 +1532,45 @@ async def hand_off(
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
         return
+    # 这一轮以说话的人的身份做（回合里按 requester_pid 认人）：任务也记在他名下，不记发起人，
+    # 不然补充的人和发起人不是同一个时，确认卡这类「只认这一轮是谁」的核对都对不上。
+    speaker = await resolve_speaker(session, platform="feishu", platform_user_id=requester_pid)
+    from coreman.core.work_tasks import flow, github_hooks, turns
+
+    plain = discussion is None and not readonly
+    stored, by, said = "", dict[str, Any](), list[dict[str, Any]]()
+    if plain:
+        # 汇总讨论、只读排查的那种不接着推进这件事，不带。
+        kept = await github_hooks.with_missed(session, row, kept)
+        as_id = uuid.UUID(act_as[0]) if act_as is not None else speaker.user_id
+        if (actor := await session.get(User, as_id) if as_id else None) is not None:
+            # 它忙着、停着时存下的子任务结果和他说的话，和这一轮一起交（同 execute.start）。
+            stored, by, said = await flow.with_stored(session, row, actor, words=True)
+    left, lost = await turns.left_over(
+        session,
+        row,
+        platform_user_id=requester_pid,
+        silent=silent,
+        plain=plain,
+        spoken=True,
+    )
+    others = turns.join(kept, stored)
+    note, told = turns.with_left_over(turns.join(note + kept, stored), left, others=others)
+    act: dict[str, Any] = {}
+    if by.get("children"):
+        act["children"] = by["children"]
+    if act_as is not None and discussion is None:
+        act |= {"act_as": act_as[0], "act_as_name": act_as[1]}
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
-    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。
+    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等别的事、等人处理的，这一轮
+    # 没有另作安排就接着等（见 waits）。
     if holds(row):
         wait_on_ask(row)
-    elif not (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"):
-        row.status, row.ask = "waiting", None
-        row.waiting_on = {"kind": "queue", "human_text": f"排队等{bot.name}开始"}
+    elif waits.only_events(row) or not (
+        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"
+    ):
+        waits.queue(row, bot.name)
     if row.claimed_at is None:
         row.claimed_at = row.updated_at
     await bus.enqueue(
@@ -1333,13 +1578,15 @@ async def hand_off(
         bus.NewTask(
             bot_id=bot.id,
             kind="chat",
-            user_id=row.requester_user_id,
+            user_id=speaker.user_id or row.requester_user_id,
             inbound_event_id=event_id,
             session_key=work_session_key(row.code),
             dedupe_key=f"work:{row.id}:{event_id}" + (f":{dedupe}" if dedupe else ""),
             payload={
                 "work_task_id": row.id,
                 "work_note": note,
+                **told,
+                **turns.said_with({turns.SAID_KEY: [*lost, *turns.news(kept), *said]}),
                 "work_trigger": "dispatch",
                 "bot_key": bot.bot_key,
                 "platform_user_id": requester_pid,
@@ -1351,11 +1598,7 @@ async def hand_off(
                     if discussion is not None
                     else {}
                 ),
-                **(
-                    {"work_triggered_by": {"act_as": act_as[0], "act_as_name": act_as[1]}}
-                    if act_as is not None and discussion is None
-                    else {}
-                ),
+                **({"work_triggered_by": act} if act else {}),
                 **({"work_readonly": True} if readonly and act_as is not None else {}),
             },
         ),

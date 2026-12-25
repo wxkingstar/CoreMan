@@ -544,6 +544,7 @@ async def test_retention_deletes_old_rows_in_batches_and_keeps_referenced_ones(
         "old_outbox": 2,
         "old_feishu_sent": 0,
         "old_observe_decisions": 0,
+        "old_work_task_signals": 0,
         "old_auto_switch_events": 0,
         "old_account_readings": 0,
         "old_credential_requests": 0,
@@ -600,6 +601,27 @@ async def test_retention_drops_month_old_observe_decisions(
     await db_session.commit()
     counts = await reaper.run_retention(make_session_factory(db_engine), now, batch=1)
     assert counts["old_observe_decisions"] == 1
+
+
+async def test_retention_drops_month_old_work_task_signals(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    from coreman.core.db.models import WorkTaskSignal
+
+    now = datetime.now(UTC)
+    for age in (31, 32, 29):
+        at = now - timedelta(days=age)
+        db_session.add(
+            WorkTaskSignal(
+                work_task_id=1, kind="wake", source="github", occurred_at=at, handled_at=at
+            )
+        )
+    await db_session.commit()
+    counts = await reaper.run_retention(make_session_factory(db_engine), now, batch=1)
+    assert counts["old_work_task_signals"] == 2
+    async with make_session_factory(db_engine)() as s:
+        [left] = (await s.execute(select(WorkTaskSignal.handled_at))).scalars()
+    assert left > now - timedelta(days=30)
 
 
 async def test_retention_drops_auto_switch_events_after_90_days(

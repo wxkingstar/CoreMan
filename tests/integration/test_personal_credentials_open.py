@@ -11,8 +11,9 @@ from sqlalchemy import delete, select, text
 from coreman.core.bus import tasks
 from coreman.core.db.models import CredentialRequest, OutboxItem, UserIdentity
 from coreman.core.db.session import make_session_factory
-from coreman.core.personal_credentials import service, store
+from coreman.core.personal_credentials import policy, service, store
 from coreman.core.personal_credentials.policy import CredentialError
+from coreman.core.timeutils import utcnow
 from tests.integration.credential_helpers import (
     BODY,
     DEMO_RELAY_SESSION,
@@ -273,3 +274,40 @@ async def test_forms_in_groups_and_one_time_forms_offer_nothing(db_session):
     items = (await db_session.scalars(select(OutboxItem))).all()
     assert len(items) == 2
     assert "pick__" not in json.dumps([i.payload for i in items], ensure_ascii=False)
+
+
+async def test_platform_asks_the_owner_directly_and_only_once(db_session):
+    """平台自己要用的凭证：私信他一份表单；没填之前不重复发，换了要填的才另发。"""
+    bot, user, _, _ = await owner(db_session, reached=False)
+    bot.platform = "feishu"
+    now = utcnow()
+
+    async def ask(key: str, at=now):
+        return await service.ask_by_platform(
+            db_session,
+            bot,
+            user,
+            fields=[{"key": key, "label": "令牌", "secret": True}],
+            purpose="合并、发布",
+            base_url=BASE,
+            now=at,
+        )
+
+    first = await ask("DEMO_TOKEN")
+    assert first.save and first.expires_at == now + policy.PLATFORM_REQUEST_TTL
+    item = await db_session.get(OutboxItem, first.request_outbox_id)
+    assert item.target == {"user_id": "owner_pid"}
+    assert "3 天内有效" in str(item.payload) and "1 小时" not in str(item.payload)
+    assert (await ask("DEMO_TOKEN")).id == first.id
+    assert (await ask("OTHER_TOKEN")).id != first.id
+    assert (await ask("DEMO_TOKEN", now + policy.PLATFORM_REQUEST_TTL)).id != first.id
+
+
+async def test_platform_does_not_ask_someone_it_cannot_reach(db_session):
+    bot, user, _, _ = await owner(db_session)
+    await db_session.execute(delete(UserIdentity).where(UserIdentity.user_id == user.id))
+    fields = [{"key": "DEMO_TOKEN", "label": "令牌", "secret": True}]
+    asked = await service.ask_by_platform(
+        db_session, bot, user, fields=fields, purpose="p", base_url=BASE, now=utcnow()
+    )
+    assert asked is None and list(await db_session.scalars(select(CredentialRequest))) == []

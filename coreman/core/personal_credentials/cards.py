@@ -20,6 +20,10 @@ HANDOFF_NOTE = (
     "只在「{bot}」继续这一次任务时使用，任务结束即删除，不会保存，也不会出现在「我的凭证」里。"
     "请勿在此填写飞书、企业微信或邮箱的登录密码。"
 )
+# 平台自己也会用的凭证：安全说明里写明在什么时候用。
+PLATFORM_USES = {
+    "GITHUB_PERSONAL_TOKEN": "你在合并卡、发布卡上点同意时，平台也用它以你的身份合并、发布。"
+}
 # 直接投递：值不进环境变量、不进 AI 员工这一边，由 CoreMan 直接提交给业务系统的那个操作。
 DELIVER_NOTE = (
     "🔑 安全说明：表单内容由 CoreMan 直接提交给{target}，不经过聊天，不发送给 AI 模型，"
@@ -50,11 +54,22 @@ _MARKDOWN = re.compile(r"[\[\]()<>`*_#|]")
 _BARE_URL = re.compile(r"https?://\S+")
 
 
-def security_note(bot_name: str, *, save: bool = True, target: str | None = None) -> str:
-    """`target`：直接投递的目标（「系统」的「操作」），有它时用直接投递的说明。"""
+def security_note(
+    bot_name: str,
+    *,
+    save: bool = True,
+    target: str | None = None,
+    keys: list[str] | tuple[str, ...] = (),
+) -> str:
+    """`target`：直接投递的目标（「系统」的「操作」），有它时用直接投递的说明。
+    `keys`：表单里的变量名，保存下来平台自己也会用的，多写一句什么时候用。"""
     if target is not None:
         return DELIVER_NOTE.format(bot=bot_name, target=target)
-    return (SECURITY_NOTE if save else HANDOFF_NOTE).format(bot=bot_name)
+    if not save:
+        return HANDOFF_NOTE.format(bot=bot_name)
+    return SECURITY_NOTE.format(bot=bot_name) + "".join(
+        text for key, text in PLATFORM_USES.items() if key in keys
+    )
 
 
 def title(save: bool) -> str:
@@ -89,6 +104,7 @@ def form_card(
     defaults: dict[str, uuid.UUID] | None = None,
     target: str | None = None,
     details: str | None = None,
+    valid: str = "1 小时内有效。",
 ) -> dict[str, Any]:
     """`choices` 非空的字段多一个「选已有凭证」下拉框，输入框改为选填：选了又填了，以填的为准。
 
@@ -149,7 +165,10 @@ def form_card(
         elements.append({"tag": "markdown", "content": f"内容较长？[用网页填写]({web_url})"})
     elements.append(
         _plain(
-            security_note(bot_name, save=save, target=target) + "1 小时内有效。",
+            security_note(
+                bot_name, save=save, target=target, keys=[str(field["key"]) for field in fields]
+            )
+            + valid,
             text_size="notation",
             text_color="grey",
         )
@@ -425,7 +444,10 @@ def wecom_link(
             *([f"将提交给{_flat(target or '')}。{_flat(details)}"] if details else []),
             f"👉 [点这里安全填写]({url})（1 小时内有效，只有你本人能打开）",
             security_note(
-                _flat(bot_name), save=save, target=_flat(target) if target is not None else None
+                _flat(bot_name),
+                save=save,
+                target=_flat(target) if target is not None else None,
+                keys=[str(field["key"]) for field in fields],
             ),
         )
     )

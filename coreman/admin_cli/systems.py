@@ -68,6 +68,7 @@ OPTIONS = {
     "proxy_calls": "proxy_calls_per_turn",
     "batch_interval_ms": "batch_interval_ms",
     "own_approval": "own_approval",
+    "test_write_confirm": "test_write_confirm",
 }
 
 
@@ -122,6 +123,13 @@ def system_options(p: argparse.ArgumentParser, *, create: bool) -> None:
         metavar="on|off",
         help="系统自带审批：契约声明 approval: system 的 write 操作由系统自己审批，"
         "不再发确认卡；默认 off",
+    )
+    p.add_argument(
+        "--test-write-confirm",
+        type=on_off,
+        metavar="on|off",
+        help="测试环境写入也要确认：任务里写测试系统（--environment test）本来直接执行，"
+        "登录、权限类的系统打开后仍发确认卡；默认 off",
     )
 
 
@@ -261,6 +269,7 @@ async def show(c: AdminClient, args: argparse.Namespace) -> int:
             ("单轮代理调用上限", "proxy_calls_per_turn"),
             ("批量间隔（毫秒）", "batch_interval_ms"),
             ("系统自带审批", "own_approval"),
+            ("测试环境写入也要确认", "test_write_confirm"),
             ("开放给", lambda _: "全部员工" if ids is None else None),
             ("描述", "description"),
         ],

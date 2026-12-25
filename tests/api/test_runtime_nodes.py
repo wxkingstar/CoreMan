@@ -1199,6 +1199,61 @@ async def test_delete_runtime_refuses_while_assistant_directories_wait_for_remov
     assert (await client.delete(url)).status_code == 200
 
 
+async def test_delete_runtime_refuses_while_employees_have_files_left_there(client, db_session):
+    """换走时没带走文件的目录靠登记护着，删实例会连带删掉登记：先让人确认。"""
+    from coreman.core.bots import stale_copies
+    from coreman.core.db.models import Bot, WorkspaceCopy
+    from tests.api.test_bots import _bot_body
+    from tests.fakes.runtime_node import add_node_relay
+
+    _, body, _ = await enrollment(client, db_session)
+    node_id = uuid.UUID(body["node_id"])
+    relays = list(
+        await db_session.scalars(select(RelayServer).where(RelayServer.runtime_node_id == node_id))
+    )
+    for key, name, held in (
+        ("left", "甲", stale_copies.UNCOPIED),
+        ("copied", "乙", None),
+        ("reported", "丙", "unverified"),
+    ):
+        created = await client.post("/api/admin/bots", json={**_bot_body(), "bot_key": key})
+        assert created.status_code == 201, created.text
+        bot = await db_session.get(Bot, uuid.UUID(created.json()["data"]["id"]))
+        bot.name = name
+        # 同一台节点上哪个实例都算。
+        await stale_copies.register(
+            db_session,
+            bot_id=bot.id,
+            relay=relays[-1],
+            working_dir=f"/srv/coreman/{key}",
+            now=now(),
+            held=held,
+        )
+    # 他留在别的节点上的不碍这台的事。
+    await stale_copies.register(
+        db_session,
+        bot_id=bot.id,
+        relay=await add_node_relay(db_session, name="elsewhere"),
+        working_dir="/data/skills/reported",
+        now=now(),
+        held=stale_copies.UNCOPIED,
+    )
+    await db_session.commit()
+    url = f"/api/admin/runtime-nodes/{node_id}"
+    blocked = await client.delete(url)
+    assert blocked.status_code == 409
+    message = blocked.json()["message"]
+    assert "：甲。" in message and "确认清理" in message
+    db_session.expire_all()
+    assert await db_session.get(RuntimeNode, node_id) is not None
+    copy = await db_session.scalar(
+        select(WorkspaceCopy).where(WorkspaceCopy.working_dir == "/srv/coreman/left")
+    )
+    confirmed = await client.post(f"/api/admin/workspace-copies/{copy.id}/confirm", json={})
+    assert confirmed.status_code == 200, confirmed.text
+    assert (await client.delete(url)).status_code == 200
+
+
 async def test_install_link_accepts_home_relative_root(client, db_session):
     await login_as(client, db_session, role="platform_admin")
     url = "/api/admin/runtime-nodes/install-links"

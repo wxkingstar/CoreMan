@@ -97,6 +97,7 @@ async def test_questions_offer_to_forward_to_someone_else(
             "question": "按哪个口径？",
             "options": ["A", "B"],
             "context": "c",
+            "must": "only_he",
             "to_user_id": str(bob.id),
         },
     )

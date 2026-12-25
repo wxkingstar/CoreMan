@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -15,7 +14,7 @@ from coreman.core.db.models import BusinessSystem, Task, WorkTask, WorkTaskEvent
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.systems_catalog.service import Issuance
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import agent_tools, cards, merge_review, service, ship
+from coreman.core.work_tasks import agent_tools, cards, merge_review, service, ship, waits
 from coreman.core.work_tasks.service import WorkTaskError
 from tests.integration.test_work_task_delivery import PR, PREVIEW, REPORT, REVIEW
 from tests.integration.test_work_task_group_create import BASE
@@ -42,14 +41,16 @@ class Gateway:
     def __init__(self, result: mcp_client.ToolResult) -> None:
         self.result = result
         self.calls: list[dict[str, Any]] = []
+        self.headers: list[dict[str, str]] = []
         self.subjects: list[str] = []
 
     async def issue(self, session, issuance, system, operator, **kwargs):
         self.subjects.append(operator.user.login_name)
         return FakeToken()
 
-    async def call(self, url, token, name, arguments, *, http=None):
+    async def call(self, url, token, name, arguments, *, http=None, headers=None):
         self.calls.append({"url": url, "token": token, "name": name, "args": arguments})
+        self.headers.append(headers or {})
         return self.result
 
 
@@ -83,9 +84,10 @@ async def _setup(db_session, monkeypatch, result: mcp_client.ToolResult, *, merg
             )
         return merge_review.PullRequest("t", "a" * 40, "open", False, base="main")
 
-    async def call(url, token, name, arguments, *, http=None):
-        out = await gateway.call(url, token, name, arguments, http=http)
-        state["merged"] = merged_after and out.ok and name == CONFIG.merge_tool
+    async def call(url, token, name, arguments, *, http=None, headers=None):
+        out = await gateway.call(url, token, name, arguments, http=http, headers=headers)
+        did = out.ok and out.data.get("executed") is not False
+        state["merged"] = merged_after and did and name == CONFIG.merge_tool
         return out
 
     monkeypatch.setattr(merge_review, "read", read)
@@ -115,9 +117,11 @@ async def _ask(db_session, row, lead, turn, person, args: dict[str, Any]) -> Wor
     return await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
 
 
-async def _click(db_session, question: WorkTask, person, option: str) -> None:
+async def _click(db_session, question: WorkTask, person, option: str, channel: Any = "web") -> None:
     before_ask, before = question.ask, question.status
-    await service.answer(db_session, question, person, ask_id=question.ask["id"], option=option)
+    await service.answer(
+        db_session, question, person, ask_id=question.ask["id"], option=option, channel=channel
+    )
     from coreman.core.work_tasks import flow
 
     await flow.settle(
@@ -140,6 +144,7 @@ async def _resumed(db_session, row: WorkTask) -> Task | None:
 
 
 MERGE_CARD = {"pr_url": PR, "preview_url": PREVIEW, **REVIEW}
+RELEASE_CARD = {"release_repo": "https://github.com/o/r", "release_env": "production"}
 
 
 async def test_platform_merges_as_the_person_who_clicked(
@@ -174,9 +179,26 @@ async def test_platform_merges_as_the_person_who_clicked(
     resumed = await _resumed(db_session, row)
     assert resumed is not None and resumed.payload["work_trigger"] == "resume"
     assert "提交 ccccccc" in resumed.payload["work_note"]
+    # 要等测试环境的，登记 events，不要隔一会儿来看。
+    assert waits.AFTER_MERGE in resumed.payload["work_note"]
     # 做完了不会再做一遍。
     assert await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE) == 0
     assert len(gateway.calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["one pr", "no steps"])
+def test_work_queued_before_an_upgrade_is_still_recognised(kind: str):
+    """升级时正在做的：以前只记了一个 PR、或还没有步骤清单，照样认得出在合并哪个。"""
+    card = {"pr_url": PR}
+    old = {"kind": "ship", "action": "merge", "state": "queued"}
+    if kind == "one pr":
+        old |= {"pr_url": PR, "steps": [{"do": "merge", "card": card}], "memo": {"tries": 1}}
+    else:
+        old |= {"merge": card}
+    now = ship._state(old)
+    assert now["prs"] == [PR] and now["steps"] == [{"do": "merge", "card": card}]
+    assert now["memo"] == ({"tries": 1} if kind == "one pr" else {})
+    assert ship._state(now) == now
 
 
 async def test_merge_failure_is_handed_back_not_retried(
@@ -195,6 +217,7 @@ async def test_merge_failure_is_handed_back_not_retried(
     assert row.delivery["stage"] == "merge_approved"
     resumed = await _resumed(db_session, row)
     assert resumed is not None and "有冲突" in resumed.payload["work_note"]
+    assert waits.AFTER_MERGE not in resumed.payload["work_note"]
     event = await db_session.scalar(
         select(WorkTaskEvent)
         .where(WorkTaskEvent.work_task_id == question.id, WorkTaskEvent.kind == "ship")
@@ -222,6 +245,22 @@ async def test_new_commits_needing_review_block_the_merge(
     await db_session.refresh(question)
     assert gateway.calls == []
     assert "没有合并" in question.summary and "新提交" in question.summary
+
+
+@pytest.mark.parametrize(
+    ("into", "base", "why"),
+    [
+        ("", "release/9", "PR 的目标分支改成了 release/9（确认时是 main）"),
+        ("release/9", "main", "PR 的目标分支改成了 main（确认时是 release/9）"),
+        ("release/9", "release/9", ""),
+    ],
+)
+async def test_pr_moved_to_another_branch_needs_a_new_approval(into: str, base: str, why: str):
+    """他同意的是合进那个分支：点完以后改了目标分支的，不能照着合。"""
+    pr = merge_review.PullRequest("t", "a" * 40, "open", False, base=base, default="main")
+    card = {"pr_url": PR, "head": "a" * 40, **({"into": into} if into else {})}
+    assert (await merge_review.check_head(card, pr=pr) or "").startswith(why)
+    assert bool(await merge_review.check_head(card, pr=pr)) is bool(why)
 
 
 async def test_only_the_asked_person_or_tech_owner_can_approve(
@@ -254,26 +293,37 @@ async def test_without_a_ship_backend_the_dispatcher_is_told(
     assert resumed is not None and "平台没配合并" in resumed.payload["work_note"]
 
 
-async def test_repo_released_with_personal_token_is_handed_back_to_dispatch(
+PERSONAL = mcp_client.ToolResult(
+    False, "这个仓库由研发本人用自己的 GitHub 个人 token 合并、上线，不经 MCP"
+)
+
+
+async def test_repo_outside_the_gateway_asks_for_his_own_token(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    # 发布服务没接这个仓库：答复由研发本人用个人 token 做。
-    # 批准照样算数，交回写明派员工用他本人的凭证。
-    lead, bob, alice, turn, row, gateway = await _setup(
-        db_session,
-        monkeypatch,
-        mcp_client.ToolResult(
-            False, "这个仓库由研发本人用自己的 GitHub 个人 token 合并、上线，不经 MCP"
-        ),
-    )
+    """发布服务没接这个仓库、他也没存 GitHub 令牌：私信请他填一次，不派员工去合并。"""
+    lead, bob, alice, turn, row, gateway = await _setup(db_session, monkeypatch, PERSONAL)
     question = await _ask(db_session, row, lead, turn, bob, MERGE_CARD)
     await _click(db_session, question, bob, "merge_ok")
     await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE)
     await db_session.refresh(question)
+    assert question.status == "waiting" and question.waiting_on["state"] == "token"
+    assert "等bob填 GitHub 令牌" in question.waiting_on["human_text"]
+    assert await _resumed(db_session, row) is None
+
+
+async def test_release_of_an_unregistered_repo_is_handed_back_to_dispatch(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """发布服务没接、也没登记发布步骤：平台不知道怎么发。批准照样算数，交回写明派员工用他本人的凭证。"""
+    lead, bob, alice, turn, row, gateway = await _setup(db_session, monkeypatch, PERSONAL)
+    question = await _ask(db_session, row, lead, turn, bob, RELEASE_CARD)
+    await _click(db_session, question, bob, "release_ok")
+    await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE)
+    await db_session.refresh(question)
     await db_session.refresh(row)
     assert question.status == "done" and "不会自动重试" not in question.summary
-    assert "由研发本人用自己的 GitHub 个人 token 合并" in question.summary
-    assert row.delivery["stage"] == "merge_approved"
+    assert row.delivery["stage"] == "release_approved"
     resumed = await _resumed(db_session, row)
     assert resumed is not None and "不要为这个仓库申请 GitHub 授权" in resumed.payload["work_note"]
     event = await db_session.scalar(
@@ -282,7 +332,7 @@ async def test_repo_released_with_personal_token_is_handed_back_to_dispatch(
         .order_by(WorkTaskEvent.id.desc())
     )
     assert event.agent_detail["personal_token"] is True
-    assert "以bob的身份、用他本人个人凭证里的 GitHub token 合并" in event.agent_detail["result"]
+    assert "以bob的身份、用他本人个人凭证里的 GitHub token 发布" in event.agent_detail["result"]
 
 
 async def test_release_card_triggers_the_deploy(db_session, monkeypatch: pytest.MonkeyPatch):
@@ -322,20 +372,62 @@ async def test_release_card_triggers_the_deploy(db_session, monkeypatch: pytest.
     assert "触发发布（production）：run 42 started" in question.summary
 
 
-async def test_interrupted_ship_is_not_retried(db_session, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("action", ["merge", "release"])
+async def test_work_cut_off_by_an_upgrade_is_picked_up(
+    db_session, monkeypatch: pytest.MonkeyPatch, action: str
+):
+    """升级时正做到一半（旧格式的记录）：合并接着做；发布不知道触发没触发，写明结果不明。"""
     lead, bob, alice, turn, row, gateway = await _setup(
         db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
     )
-    question = await _ask(db_session, row, lead, turn, bob, MERGE_CARD)
-    await _click(db_session, question, bob, "merge_ok")
-    waiting = dict(question.waiting_on)
-    waiting["state"] = "running"
-    waiting["started_at"] = (utcnow() - timedelta(minutes=11)).isoformat()
-    question.waiting_on = waiting
+    card, option = (MERGE_CARD, "merge_ok") if action == "merge" else (RELEASE_CARD, "release_ok")
+    question = await _ask(db_session, row, lead, turn, bob, card)
+    ask = question.ask
+    await _click(db_session, question, bob, option)
+    question.waiting_on = {
+        "kind": "ship",
+        "action": action,
+        "state": "running",
+        "user_id": str(bob.id),
+        "ask_id": ask["id"],
+        "human_text": "平台正在处理",
+        "queued_at": utcnow().isoformat(),
+        "started_at": utcnow().isoformat(),
+        action: ask[action],
+    }
     await db_session.commit()
     await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE)
     await db_session.refresh(question)
-    assert gateway.calls == []
+    assert question.status == "done"
+    if action == "merge":
+        assert len(gateway.calls) == 1 and "以bob的身份合并" in question.summary
+    else:
+        assert gateway.calls == [] and "结果不明" in question.summary
+
+
+async def test_release_cut_off_while_calling_the_gateway_is_not_sent_twice(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """调发布工具时进程没了：不知道触发没触发，不再发一次，写明到哪里确认。"""
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "run 42 started")
+    )
+    question = await _ask(db_session, row, lead, turn, bob, RELEASE_CARD)
+    await _click(db_session, question, bob, "release_ok")
+
+    async def killed(*args: Any, **kwargs: Any) -> mcp_client.ToolResult:
+        gateway.calls.append({"name": "deploy"})
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mcp_client, "call_tool", killed)
+    at = utcnow()
+    with pytest.raises(KeyboardInterrupt):
+        await ship.tick(_factory(db_session), at, ISSUANCE, base_url=BASE)
+    assert await ship.tick(_factory(db_session), at, ISSUANCE, base_url=BASE) == 0
+    later = at + ship.STALE
+    assert await ship.tick(_factory(db_session), later, ISSUANCE, base_url=BASE) == 1
+    await db_session.refresh(question)
+    assert len(gateway.calls) == 1
     assert question.status == "done" and "结果不明" in question.summary
 
 
@@ -484,7 +576,7 @@ def _files(*items: tuple[str, int, str]) -> list[dict[str, Any]]:
 
 
 COPY_CHANGE = _files(("web/src/i18n/zh.ts", 2, "-  save: '保存',\n+  save: '保存修改',"))
-LIGHT_CARD = {"pr_url": PR, "light": True}
+LIGHT_CARD = {"pr_url": PR, "light": True, "touches_money": False}
 
 
 async def test_light_lane_rules_are_judged_from_the_real_diff(monkeypatch: pytest.MonkeyPatch):
@@ -699,9 +791,33 @@ def test_plan_shows_rollbacks_and_same_version():
     back = ship.plan_of({"rolled_back_prs": [{"number": 3, "title": "x", "url": ""}]})
     assert "**注意：这是回滚**，会撤下 1 个 PR" in cards.plan_text(back)
     assert "- #3 x" in cards.plan_text(back)
+    # 会撤下的提交查不到 PR：一样写明；同时还会带上新的，照样列出来。
+    bare = cards.plan_text(ship.plan_of({"rolled_back_commits": 2}))
+    assert "**注意：会撤下线上已有的 2 个提交**" in bare and "和线上一样" not in bare
+    both = cards.plan_text(
+        ship.plan_of({"rolled_back_commits": 2, "prs": [{"number": 4, "title": "y"}]})
+    )
+    assert "会撤下线上已有的 2 个提交" in both and "- #4 y" in both
     same = ship.plan_of({"same_as_online": True})
     assert "没有，要发的版本和线上一样" in cards.plan_text(same)
     unknown = ship.plan_of({"online_unknown": "还没有发布记录"})
     assert cards.plan_text(unknown).endswith("列不出这次会一起上线哪些 PR：还没有发布记录</font>")
     many = ship.plan_of({"prs": [{"number": n, "title": "t"} for n in range(1, 40)]})
     assert "还有 9 个没列出" in cards.plan_text(many)
+
+
+def test_plan_on_a_merge_card_and_changes_without_a_pr():
+    prs, back = [{"number": 5, "title": "新"}], [{"number": 3, "title": "旧"}]
+    both = cards.plan_text(ship.plan_of({"prs": prs, "rolled_back_prs": back}))
+    # 有增有减：两边都列，不说成回滚。
+    assert "这是回滚" not in both and "线上有的、要发的版本里没有**，会撤下 1 个 PR" in both
+    assert "- #3 旧" in both and "**这次会一起上线 1 个 PR**" in both and "- #5 新" in both
+    plan = ship.plan_of({"prs": prs, "other_commits": ["abc1234", "def5678"], "incomplete": True})
+    beside = cards.plan_text(plan, besides=True)
+    assert "**除了这次的改动，还会一起上线 1 个 PR**" in beside
+    assert (
+        "另有 2 个提交看不出是哪个 PR 的：`abc1234`、`def5678`" in beside and "没有列全" in beside
+    )
+    assert "没有别的一起上线" in cards.plan_text(ship.plan_of({}), besides=True)
+    only = cards.plan_text(ship.plan_of({"other_commits": ["abc1234"]}), besides=True)
+    assert only.startswith("另有 1 个提交")

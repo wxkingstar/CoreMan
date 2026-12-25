@@ -39,6 +39,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.object_store import MAX_SIZE, object_store
 from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import delivery
 from coreman.core.work_tasks.service import WorkTaskError, add_event, can_manage, clip
 
 if TYPE_CHECKING:
@@ -246,7 +247,8 @@ async def pending(session: AsyncSession, root: WorkTask, event: InboundEvent) ->
     }
     for detail in await session.scalars(
         select(WorkTaskEvent.agent_detail).where(
-            WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.agent_detail.has_key(REMOVED)
+            WorkTaskEvent.work_task_id.in_(delivery.batches(root)),
+            WorkTaskEvent.agent_detail.has_key(REMOVED),
         )
     ):
         gone = detail.get(REMOVED) or {}

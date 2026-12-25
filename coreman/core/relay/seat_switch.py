@@ -12,6 +12,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, StrictBool, field_validator
@@ -123,8 +124,11 @@ async def activate(
             new_account=new_account,
             seat_id=seat_id,
         )
-        # 这台节点上等额度而排着的消息不用等到原定时间了：换了账号，再认领时重新看额度。
+        # 这台节点上等额度而排着的消息、停着的任务不用等到原定时间了：换了账号，再认领时重新看额度。
+        from coreman.core.work_tasks import wakeups
+
         await tasks.wake_quota_waiters(session, relay_id=relay.id)
+        await wakeups.quota_restored(session, datetime.now(UTC), relay_id=relay.id)
     return previous
 
 

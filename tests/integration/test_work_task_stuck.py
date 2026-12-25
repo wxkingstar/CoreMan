@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from sqlalchemy import select
 
 from coreman.core.db.models import (
     OutboxItem,
+    RuntimeNode,
     Task,
     User,
     UserIdentity,
     UserReached,
     WorkTask,
 )
+from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import agent_tools, execute, service
 from tests.integration.test_work_task_execution import _run
 from tests.integration.worker_helpers import seed_bot
@@ -28,8 +32,11 @@ async def _person(db_session, bot, name: str, pid: str) -> User:
 
 async def _started(db_session):
     """调度员那样自动交出去的任务（不是人派、等人叫开工的），已经排了一轮。"""
-    bot, _, _ = await seed_bot(db_session)
+    bot, relay, _ = await seed_bot(db_session)
     bot.platform = "feishu"
+    # 用例会把时间往后拨：节点一直在线。
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    node.heartbeat_at = utcnow() + timedelta(days=30)
     alice = await _person(db_session, bot, "alice", "ou_a")
     bob = await _person(db_session, bot, "bob", "ou_b")
     carol = await _person(db_session, bot, "carol", "ou_c")
@@ -54,6 +61,7 @@ async def _queued(db_session, row: WorkTask) -> list[Task]:
         await db_session.scalars(
             select(Task)
             .where(Task.session_key == f"work:{row.code}", Task.status == "queued")
+            .order_by(Task.id)
             .execution_options(populate_existing=True)
         )
     )
@@ -116,7 +124,10 @@ async def test_stuck_with_a_handler_goes_to_that_person_and_their_comment_resume
         {
             "reason": "要 bob 开数据库写权限",
             "handler_id": str(bob.id),
+            "todo": "给执行账号开写权限",
+            "where": "数据库管理台",
             "human_only": "只有管理员能开权限",
+            "human_reason": "account",
         },
         chat_task_id=turn.id,
         base_url="http://localhost",
@@ -153,7 +164,10 @@ async def test_unclear_handler_lets_the_requester_pick_from_suggestions(
         {
             "reason": "要有人开数据库写权限",
             "candidate_ids": [str(bob.id), str(carol.id)],
+            "todo": "给执行账号开写权限",
+            "where": "数据库管理台",
             "human_only": "只有管理员能开权限",
+            "human_reason": "account",
         },
         chat_task_id=turn.id,
         base_url="http://localhost",
@@ -179,7 +193,8 @@ async def test_unclear_handler_lets_the_requester_pick_from_suggestions(
     await db_session.commit()
     row = await _fresh(db_session, row)
     assert row.ask["kind"] == "handle" and row.ask["to_user_id"] == str(bob.id)
-    assert row.ask["human_only"] == "只有管理员能开权限"
+    assert row.ask["human_only"] == "要本人账号或权限：只有管理员能开权限"
+    assert row.ask["steps"] == {"todo": "给执行账号开写权限", "where": "数据库管理台"}
     assert row.waiting_on["user_id"] == str(bob.id)
     assert await _queued(db_session, row) == []
 
@@ -207,7 +222,7 @@ async def test_stuck_decision_shows_the_choices_instead_of_handled(
         row,
         bot,
         "report_stuck",
-        {"reason": "要 bob 定发不发布", "handler_id": str(bob.id), "choices": ["发布", "发布"]},
+        {"reason": "要 bob 定旧数据留不留", "handler_id": str(bob.id), "choices": ["保留", "保留"]},
         chat_task_id=turn.id,
         base_url="http://localhost",
     )
@@ -217,16 +232,16 @@ async def test_stuck_decision_shows_the_choices_instead_of_handled(
         row,
         bot,
         "report_stuck",
-        {"reason": "要 bob 定发不发布", "handler_id": str(bob.id), "choices": ["发布", "先不发"]},
+        {"reason": "要 bob 定旧数据留不留", "handler_id": str(bob.id), "choices": ["保留", "删掉"]},
         chat_task_id=turn.id,
         base_url="http://localhost",
     )
     await db_session.commit()
-    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要 bob 定发不发布")
+    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要 bob 定旧数据留不留")
 
     row = await _fresh(db_session, row)
     assert row.ask["kind"] == "handle" and row.ask["to_user_id"] == str(bob.id)
-    assert [o["label"] for o in row.ask["options"]] == ["发布", "先不发"]
+    assert [o["label"] for o in row.ask["options"]] == ["保留", "删掉"]
 
     await execute.answer(
         db_session,
@@ -239,7 +254,7 @@ async def test_stuck_decision_shows_the_choices_instead_of_handled(
     )
     await db_session.commit()
     (queued,) = await _queued(db_session, row)
-    assert queued.payload["work_note"] == "bob选了「先不发」：等周一"
+    assert queued.payload["work_note"] == "bob选了「删掉」：等周一"
 
 
 async def test_picked_handler_keeps_the_choices(db_engine, db_session, monkeypatch):
@@ -250,15 +265,15 @@ async def test_picked_handler_keeps_the_choices(db_engine, db_session, monkeypat
         bot,
         "report_stuck",
         {
-            "reason": "要人定发不发布",
+            "reason": "要人定旧数据留不留",
             "candidate_ids": [str(bob.id), str(carol.id)],
-            "choices": ["发布", "先不发"],
+            "choices": ["保留", "删掉"],
         },
         chat_task_id=turn.id,
         base_url="http://localhost",
     )
     await db_session.commit()
-    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要人定发不发布")
+    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要人定旧数据留不留")
     row = await _fresh(db_session, row)
     assert row.ask["kind"] == "pick"
     await execute.answer(
@@ -272,4 +287,4 @@ async def test_picked_handler_keeps_the_choices(db_engine, db_session, monkeypat
     )
     await db_session.commit()
     row = await _fresh(db_session, row)
-    assert [o["label"] for o in row.ask["options"]] == ["发布", "先不发"]
+    assert [o["label"] for o in row.ask["options"]] == ["保留", "删掉"]

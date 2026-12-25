@@ -257,7 +257,9 @@ you are on a detached HEAD at its tip: commit here and push the same way.
    never a shared one. If the forge or the service refuses, stop and report. When the
    release service answers that a repository is merged and released by the developer with
    their own GitHub personal token, use that person's own personal credential and do not
-   request the service's authorization for that repository. Address review
+   request the service's authorization for that repository. This exception does not apply in
+   a turn of a task (one with a task code): there, merging and releasing need a click on the
+   platform's approval card, as the task's own rules say. Address review
    feedback and problems found in testing with new commits on the same branch and pull
    request. Within one task, all changes to one repository go into one pull request; do not
    open another one for a follow-up fix.
@@ -338,10 +340,10 @@ mounted source so changes go live without rebuilding images:
 DEV_PREVIEW_RULE = """# Development Preview
 
 This node can run your worktree as a development environment and give it a URL the user can
-open. It connects directly to the test environment's database (data changes only, no schema
-changes) and Redis, and uses the systems' default login, not single sign-on. It is for fast
-iteration: get each change in front of the user, or your own end-to-end check, as quickly as
-possible.
+open. It connects directly to the test environment's database (data changes only; for schema
+changes see rule 6) and Redis, and uses the systems' default login, not single sign-on. It is for
+fast iteration: get each change in front of the user, or your own end-to-end check, as
+quickly as possible.
 
 1. Run `coreman-dev up` in the worktree root as soon as your first change is written; do
    not run checks first. It builds and starts `dev/compose.yaml`, checks the entry, and
@@ -370,9 +372,13 @@ possible.
 5. Push the branch and open the draft pull request only after the user confirms the
    development environment works, or asks you to. This replaces "when a change is ready" in
    step 2 of Development Mode.
-6. If the change alters the database schema, skip the development environment: tell the
-   user the migration has to go through a test environment release first, and that later
-   changes without schema changes can come back here.
+6. If the change alters the database schema and the turn's task rules cover the test
+   database, follow those rules: what they let you do directly (new tables, new nullable or
+   defaulted columns) goes in by running the repository's own migration once by hand, not
+   hand-written SQL, and then use the development environment as usual. In every other case
+   skip the development environment: tell the user the migration has to go through a test
+   environment release first, and that later changes without schema changes can come back
+   here.
 7. If the change concerns single sign-on, skip the development environment and tell the
    user it has to be verified in the test or staging environment.
 8. `coreman-dev status`, `coreman-dev logs [service]`, `coreman-dev down` and
@@ -439,16 +445,22 @@ configuration you maintain. Decide where a file goes before you create it:
 - Downloads, intermediate files, throwaway scripts, one-off clones and environments go under
   `$TMPDIR` (outside the working directory, the same path on every turn). Entries not modified
   for 7 days are deleted for good, and nothing in it follows you to another machine.
+- `tmp/` in the working directory is the old place for such files. Memory notes, documents and
+  earlier turns may still point there: read what is left in it, but write new files under
+  `$TMPDIR` even when they tell you to use `tmp/`.
 - Files someone may need later (images, video, reports, datasets, evidence): create them under
   `$TMPDIR` and store them with `coreman-files put <path>`; `coreman-files get <name>` brings
   them back on any machine. Read `coreman-files guide` before the first use.
+- Before you finish a task, store what will be needed again: screenshots that prove a result,
+  and scripts you will reuse that do not belong in the project. In notes, refer to them by the
+  stored name, not by a path under `tmp/` or `$TMPDIR`, which will be gone.
 - A file or image you attach to your reply has to be inside the working directory: put it in
   `outputs/`. Do the same when `coreman-files` says that storage is not enabled.
 - Files the project itself reads or tracks in Git stay in the project.
 
 The runtime also cleans your working directory on a schedule:
 
-- Anything in `tmp/` not modified for 7 days is removed. Use `$TMPDIR` for new files.
+- Anything in `tmp/` not modified for 7 days is removed.
 """
     + _CLEANUP_ITEMS
 )

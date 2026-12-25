@@ -135,3 +135,67 @@ async def test_default_entry_is_registered_as_a_star(
     assert saved.status_code == 200, saved.text
     assert saved.json()["data"]["repo"] == "*"
     assert (await client.delete(f"{GATES}/*")).status_code == 200
+
+
+async def test_release_steps_are_kept_until_given_again(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await add_user(db_session, "alice")
+    await login_as(client, db_session, role="platform_admin")
+    path = f"{GATES}/example-org/web-app"
+    body = {"kind": "external", "approvers": [str(alice.id)], "note": ""}
+    steps = [
+        {"env": "sand", "workflow": "promote.yml", "inputs": {"tag": "{tag}"}},
+        # 带表结构改动时才加上的输入；没填的不写进登记。
+        {
+            "env": "prod",
+            "workflow": "prod.yml",
+            "inputs": {},
+            "migrate_inputs": {"migrate": "true"},
+        },
+    ]
+    sent = [{**steps[0], "migrate_inputs": {}}, steps[1]]
+    saved = await client.put(path, json={**body, "releases": sent})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["data"]["releases"] == steps
+    # 没给发布步骤的是旧版命令行或只改放行人：原来登记的留着。
+    assert (await client.put(path, json=body)).json()["data"]["releases"] == steps
+    assert (await client.get(GATES)).json()["data"][0]["releases"] == steps
+    assert (await client.put(path, json={**body, "releases": []})).json()["data"]["releases"] == []
+    changed = [
+        log.diff.get("releases")
+        for log in await db_session.scalars(
+            select(AuditLog).where(AuditLog.target_type == "repo_gate").order_by(AuditLog.id)
+        )
+    ]
+    assert changed[0] and changed[1] is None and changed[2]
+    # 复测默认开着，不写；关掉的写明。
+    off = [{**steps[0], "verify": False}]
+    reply = await client.put(path, json={**body, "releases": off})
+    assert reply.json()["data"]["releases"] == off
+    on = {**body, "releases": [{**sent[0], "verify": True}, steps[1]]}
+    assert (await client.put(path, json=on)).json()["data"]["releases"] == steps
+
+
+async def test_release_steps_validation(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await add_user(db_session, "alice")
+    await login_as(client, db_session, role="platform_admin")
+    body = {"kind": "external", "approvers": [str(alice.id)], "note": ""}
+    step = {"env": "sand", "workflow": "promote.yml", "inputs": {}}
+    for bad in (
+        {**step, "env": "sand box"},
+        {**step, "workflow": "promote"},
+        {**step, "workflow": "../promote.yml"},
+        {**step, "inputs": {"a b": "1"}},
+        {**step, "migrate_inputs": {"migrate:x": "1"}},
+        {**step, "branch": "main"},
+    ):
+        reply = await client.put(f"{GATES}/example-org/web-app", json={**body, "releases": [bad]})
+        assert reply.status_code == 422, bad
+    twice = await client.put(f"{GATES}/example-org/web-app", json={**body, "releases": [step] * 2})
+    assert twice.status_code == 422
+    # 默认那一条管的是没登记的仓库，各自怎么发不知道，不能登记。
+    star = await client.put(f"{GATES}/*", json={**body, "releases": [step]})
+    assert star.status_code == 422 and "发布步骤" in star.json()["message"]
