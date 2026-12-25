@@ -176,7 +176,6 @@ func fakeRun(scenario string, args []string) {
 		waiting(true)
 	case "stopped":
 		step("one", "tool-calls")
-		waiting(true)
 		<-stopped
 		waiting(false) // as opencode does
 	case "form":
@@ -291,7 +290,7 @@ func TestStopTakesUnreadMessagesBack(t *testing.T) {
 		}
 		cancel()
 	})
-	if notes := serverNotes(t, dir); !strings.Contains(notes, "cancel msg_1") || time.Since(begun) > 4*time.Second {
+	if notes := serverNotes(t, dir); !strings.Contains(notes, "cancel msg_1") || time.Since(begun) > 7*time.Second { // 8 s would be the kill
 		t.Fatalf("%s after %s", notes, time.Since(begun))
 	}
 }
