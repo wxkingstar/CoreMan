@@ -266,17 +266,17 @@ def _seat_caps(account: str, plan: str = "codex") -> dict:
 async def test_quota_refresh_updates_runtimes_logged_into_same_account(db_session):
     a = await add_node_relay(
         db_session,
-        node=await add_node(db_session, name="a", capabilities=_seat_caps("Ops@Looply.com")),
+        node=await add_node(db_session, name="a", capabilities=_seat_caps("Ops@Example.com")),
         provider="codex",
     )
     b = await add_node_relay(
         db_session,
-        node=await add_node(db_session, name="b", capabilities=_seat_caps("ops@looply.com")),
+        node=await add_node(db_session, name="b", capabilities=_seat_caps("ops@example.com")),
         provider="codex",
     )
     other = await add_node_relay(
         db_session,
-        node=await add_node(db_session, name="c", capabilities=_seat_caps("dev@looply.com")),
+        node=await add_node(db_session, name="c", capabilities=_seat_caps("dev@example.com")),
         provider="codex",
     )
     await save_quota(
@@ -301,12 +301,12 @@ async def test_shared_quota_skips_failed_reads_stale_values_and_other_plans(db_s
     now = datetime.now(UTC)
     a = await add_node_relay(
         db_session,
-        node=await add_node(db_session, name="a", capabilities=_seat_caps("ops@looply.com")),
+        node=await add_node(db_session, name="a", capabilities=_seat_caps("ops@example.com")),
         provider="codex",
     )
     b = await add_node_relay(
         db_session,
-        node=await add_node(db_session, name="b", capabilities=_seat_caps("ops@looply.com")),
+        node=await add_node(db_session, name="b", capabilities=_seat_caps("ops@example.com")),
         provider="codex",
     )
     await save_quota(

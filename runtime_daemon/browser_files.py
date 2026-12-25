@@ -15,7 +15,7 @@ from .workspace import NOFOLLOW_DIR, forbidden, hash_fd, open_dirs_at, open_regu
 LIMIT = 200 << 20
 BLOCK = 1 << 20
 # 送出工作区时，除 workspace.secret_name 之外再拦下的名字：密钥、证书容器、密码库和没下载完的文件。
-# 和 Looply Browser 送出文件的规则一致。取进工作区只看 forbidden。
+# 和浏览器客户端送出文件的规则一致。取进工作区只看 forbidden。
 SEND_DENIED = tuple(
     ".p8 .pk8 .ppk .jks .keystore .kdbx .keychain .keychain-db .ovpn .env"
     " .crdownload .part .partial .download .opdownload .tmp".split()
@@ -126,7 +126,7 @@ class Files:
                     size = data["size"]
                     if not 0 <= size <= LIMIT or key in self.pending or len(self.pending) >= 32:
                         raise ValueError("transfer_limit")
-                    temporary = ".looply-" + secrets.token_hex(20)
+                    temporary = ".coreman-file-" + secrets.token_hex(20)
                     fd = os.open(
                         temporary,
                         os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,

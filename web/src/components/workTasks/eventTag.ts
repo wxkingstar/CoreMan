@@ -61,7 +61,7 @@ export function eventTag(kind: string, text = ''): { label: string; type: EventT
 }
 
 /**
- * 把一句「动作：内容」拆开（如「卡住了：缺权限」「王鑫问李雷：要不要……」），页面上动作淡一些、内容正常。
+ * 把一句「动作：内容」拆开（如「卡住了：缺权限」「张三问李雷：要不要……」），页面上动作淡一些、内容正常。
  * 冒号前太长的不拆，免得把正文里的冒号当分隔。
  */
 export function splitLead(text: string): [lead: string, body: string] {
