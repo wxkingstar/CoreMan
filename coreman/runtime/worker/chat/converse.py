@@ -188,6 +188,9 @@ class ConverseStage(ChatStageBase):
                         ctx.log.warning("cli_stuck_stopped")
                         out.cancelled, out.reason = True, "stuck_timeout"
                         return out
+                if not done:
+                    # 被节流挡下的最后一段：接着跑一条长命令时，好一会儿没有下一帧来带它。
+                    await pre.writer.flush()
                 await supervisor.on_progress(now, pre.writer.pending_text, pre.writer.boundaries)
                 if out.ask_user:
                     return out

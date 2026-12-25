@@ -83,6 +83,8 @@ From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with t
 
 ### Fixed
 
+- Images, files and quoted replies really go into the running turn now. The platform did not know the capability `turn_steer_media_v1` that runtime nodes report and dropped it, so these messages kept queueing. No node upgrade is needed beyond the one for follow-ups.
+- The progress of a turn no longer stops in the middle of a sentence while a long command runs. Text and steps that arrived within half a second of the last update were only shown with the next output of the AI; they are now shown within about a second.
 - Console pages can no longer be embedded in another page. They are now sent with `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`, because one click on a task card is enough to run what it asks for. A deployment that shows the console inside an iframe has to open it in its own window instead. API responses are unchanged.
 - The results of finished tool calls of Antigravity AI employees were dropped by the driver and never shown in the thinking process. Runtime nodes need an upgrade.
 - When the platform's read-only GitHub token may not read commit statuses, the AI employee asking for a merge is told that they were not verified. Before, statuses reported by external CI were silently taken as absent, so a merge card could go out with a failed one and nobody was told. Give `WORK_TASK_GITHUB_TOKEN` read access to Commit statuses to have them verified. Fine-grained personal tokens cannot be given access to Checks, so results of GitHub Apps other than Actions stay invisible to the platform.

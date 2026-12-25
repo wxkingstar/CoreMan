@@ -288,6 +288,14 @@ def test_both_drivers_declare_additive_personal_tools():
         assert "turn_steer_media_v1" in module.DRIVER_CAPABILITIES[provider]
 
 
+def test_the_platform_keeps_every_capability_the_drivers_declare():
+    """心跳里平台不认识的字段会被丢掉：节点声明了、平台没登记，就等于没有这个能力。"""
+    from coreman.api.routers.runtime_protocol import Capability
+
+    declared = {flag for flags in module.DRIVER_CAPABILITIES.values() for flag in flags}
+    assert declared <= set(Capability.model_fields)
+
+
 @pytest.mark.parametrize("advertised", [None, "true", True])
 async def test_tool_trace_capability_is_forwarded_for_claude_only(
     healing_daemon, monkeypatch, advertised
