@@ -477,6 +477,7 @@ class SchedulerService(Service):
             reach,
             review_pass,
             waiting_digest,
+            watch,
         )
 
         base_url = get_settings().public_base_url
@@ -509,6 +510,8 @@ class SchedulerService(Service):
             # 任务卡对方收不到（发卡的员工对他不可见）：换调度员补发，再不行就说出来。
             ("reach", lambda session, now: reach.tick(session, now, base_url)),
             ("patrol", patrolled),
+            # 线上验收约好再看的时间到了。
+            ("watch", lambda session, now: watch.tick(session, now)),
             # 等你处理的消息流卡片、每天 10 点发给被等的人的汇总卡：都不用模型。
             ("nudges", lambda session, now: nudges.pending_tick(session, now)),
             ("digest", lambda session, now: waiting_digest.tick(session, now, base_url)),

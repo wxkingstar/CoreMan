@@ -34,6 +34,7 @@ BUSINESS_TABLES = [
     "work_task_feishu_grants",
     "work_task_signals",
     "repo_gates",
+    "release_holds",
     "github_webhook_events",
     "knowledge_chats",
     "knowledge_items",

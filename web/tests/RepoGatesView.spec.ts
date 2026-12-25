@@ -12,7 +12,7 @@ const { ROW } = vi.hoisted(() => ({
       { env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}' } },
       { env: 'prod', workflow: 'promote.yml', inputs: { tag: '{tag}', 'to-prod': 'true' }, migrate_inputs: { 'run-migrations': 'true' } },
     ],
-    updated_by: 'me', updated_at: '2026-12-09T00:00:00Z',
+    watch_live: true, updated_by: 'me', updated_at: '2026-12-09T00:00:00Z',
   },
 }))
 
@@ -57,6 +57,7 @@ describe('RepoGatesView', () => {
     expect(text.indexOf('2. 甲')).toBeGreaterThan(text.indexOf('1. 乙'))
     expect(text).toContain(i18n.global.t('repoGates.inactive'))
     expect(text).toContain('sand → prod')
+    expect(wrapper.get('[data-test="watch-live-example-org/web-app"]').text()).toBe(i18n.global.t('repoGates.watchLive'))
     // 带表结构改动时才加上的输入也列出来；没登记的环境不写。
     expect(text).toContain('prod 执行表结构改动：run-migrations=true')
     expect(text).not.toContain('sand 执行表结构改动')
@@ -72,7 +73,7 @@ describe('RepoGatesView', () => {
     Object.assign(vm.form, { repo: ' example-org/admin-console ', kind: 'internal', approvers: ['u3', 'u1'], note: '后台' })
     await flushPromises()
     await clickSave()
-    expect(repoGates.save).toHaveBeenCalledWith('example-org/admin-console', { kind: 'internal', approvers: ['u3', 'u1'], note: '后台', releases: [] })
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/admin-console', { kind: 'internal', approvers: ['u3', 'u1'], note: '后台', releases: [], watch_live: false })
     wrapper.unmount()
   })
 
@@ -98,7 +99,7 @@ describe('RepoGatesView', () => {
     await flushPromises()
     await clickSave()
     expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', {
-      kind: 'external', approvers: ['u1'], note: '',
+      kind: 'external', approvers: ['u1'], note: '', watch_live: false,
       releases: [{ env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}', 'dry-run': 'false' }, migrate_inputs: { migrate: 'true' } }],
     })
     wrapper.unmount()
@@ -157,7 +158,7 @@ describe('RepoGatesView', () => {
     vm.form.kind = 'internal'
     await flushPromises()
     await clickSave()
-    expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', { kind: 'internal', approvers: ['u2', 'u1'], note: '主站', releases: ROW.releases })
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', { kind: 'internal', approvers: ['u2', 'u1'], note: '主站', releases: ROW.releases, watch_live: true })
     wrapper.unmount()
   })
 })

@@ -1793,6 +1793,14 @@ async def _check(job: _Job) -> Failed | Later | None:
     card, memo = job.card, job.memo
     if memo.get("checked") or "replaces" in card:
         return None
+    from coreman.core.work_tasks import holds, watch  # 它们引用的模块引用本模块
+
+    if watch.to_live(card):
+        async with job.factory() as session:
+            wait = await holds.stop(session, repo_of(card), job.waiting.get("sent") or [])
+            await session.commit()
+        if wait:
+            return Failed(f"没有发布到 {card['env']}（正式环境）：{wait}", {"hold": wait})
     env, last, repo = str(card.get("env") or ""), bool(card.get("last")), repo_of(card)
     plan, shown = await _going(job), card.get("seen") or {}
     mine = ship_scope.numbers(repo, [str(url) for url in job.waiting.get("prs") or []])
@@ -2420,6 +2428,9 @@ def _unsent(waiting: dict[str, Any], many: bool) -> str:
             f"涉及钱、价格或预约报价，这次只合并：在测试环境验过之后用{_release_card(money, many)}"
             "问上线，版本不用填"
         )
+    if early := [card for card in held if card["why"] == "wait"]:
+        lines += [f"{card['repo']} 这次只合并：{card['wait']}" for card in early]
+        lines.append(f"等到了再用{_release_card(early, many)}问上线，版本不用填")
     if after := [card for card in held if card["why"] == "with"]:
         lines.append(_later(after))
     return "\n".join(lines)
@@ -2525,7 +2536,7 @@ def _next(
         if held and not together:
             lines.append(_later(held))
     broken = list(dict.fromkeys(str(card["broken"]) for card in sent if card.get("broken")))
-    sure = "不用再派人核对，"
+    sure = "版本不用再派人核对，"
     if broken:
         lines.append(f"{'；'.join(broken)}：派人看清是不是这次的改动弄坏的，修好")
         sure = "主干构建看清楚了，"
@@ -2536,7 +2547,9 @@ def _next(
             f"{of(there)}这次合并已经上线，还有 {'、'.join(left)} 没有：接着推进{delivery.BY_BATCH}"
         )
     elif there:
-        lines.append(f"{of(there)}线上版本已核对，包含这次合并：{sure}直接交付")
+        lines.append(
+            f"{of(there)}线上版本已核对，包含这次合并：{sure}派人在正式环境看一次效果，正常就交付"
+        )
     return "\n".join(lines)
 
 
@@ -2841,6 +2854,8 @@ def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[s
         again = "新卡会写明主干构建没过，他看着点了同意平台才发"
     elif detail.get("reask") == "verify":
         return merged + _after_retest(waiting, detail[retest.KEY], many)
+    elif detail.get("hold"):
+        fix = "先等上面写的上线（用 wait_for 的 events 等），"
     elif detail.get("reask"):
         fix, again = _after_scope(detail.get("why") or {}), "新卡会把它们列出来，请他看过重新点"
     cards = [s["card"] for s in waiting["steps"] if s["do"] == "release"]

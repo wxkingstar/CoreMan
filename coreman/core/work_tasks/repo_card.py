@@ -19,7 +19,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import RepoGate, User, WorkTask
 from coreman.core.systems_catalog.service import Issuance
-from coreman.core.work_tasks import delivery, gate, live_check, merge_review, ship, ship_scope
+from coreman.core.work_tasks import (
+    delivery,
+    gate,
+    holds,
+    live_check,
+    merge_review,
+    ship,
+    ship_scope,
+)
 from coreman.core.work_tasks.merge_review import Links, PullRequest
 
 # 一张卡上最多几项：合并卡一个 PR 一项，发布卡一个仓库一项。
@@ -177,7 +185,7 @@ async def _merges(
         if isinstance(one, BaseException) and not isinstance(one, ValueError):
             raise one
     refuse(names, [str(one) if isinstance(one, ValueError) else "" for one in got])
-    got = _held(got)
+    got = _held(await _wait(session, got))
     on_card = [(one, found) for one, found in zip(got, gates, strict=True) if isinstance(one, dict)]
     into = {(ship.repo_of(card), card.get("into")) for card, _ in on_card}
     if len(into) > len({repo for repo, _ in into}):
@@ -190,6 +198,16 @@ async def _merges(
     )
 
 
+async def _wait(session: AsyncSession, got: list[Any]) -> list[Any]:
+    """合并完会直接上线、那个仓库却还在等别的先上线的（见 `holds`）：这次只合并。"""
+    cards = [one for one in got if isinstance(one, dict)]
+    for n, found in await holds.on_card(session, cards):
+        release = cards[n].pop("release")
+        said = "；".join(holds.text(hold) for hold in found)
+        cards[n]["held"] = {**release, "why": "wait", "wait": said}
+    return got
+
+
 def _held(got: list[Any]) -> list[Any]:
     """卡上这次先不发布的（见 `ship.hold_back`）；其中已经合并了的没有要他点的，不放上去。"""
     cards = iter(ship.hold_back([one for one in got if isinstance(one, dict)]))
@@ -200,6 +218,8 @@ def _held(got: list[Any]) -> list[Any]:
             card = "PR 已经合并了，没放到卡上：" + (
                 f"等 {'、'.join(held['after'])} 发正式时一起发"
                 if held["why"] == "with"
+                else held["wait"]
+                if held["why"] == "wait"
                 else "卡上有表结构改动，发布另外用发布卡问"
                 if held["why"] == "schema"
                 else "卡上有涉及钱、价格的改动，上线另外用发布卡问"
@@ -266,6 +286,8 @@ async def check_acceptance(
         gap = delivery.acceptance_gap(top, person.id, str(merge["pr_url"]), head, light)
         if not light and (why := delivery.waived(top, str(merge["pr_url"]), head)):
             merge["waived"] = why
+        if not light and (passed := delivery.accepted_by(top, str(merge["pr_url"]), head)):
+            merge["accepted"] = passed
         reasons.append(gap + (f"（{changed}）" if gap and changed else ""))
     refuse(card.names, reasons, "其余的可以先问合并：把上面这几个从卡上拿掉，不用等它们")
 
@@ -325,6 +347,12 @@ async def _releases(
             "next": "\n".join([*lines, NOT_LIVE]),
         }
     on_card = [(ask, found) for ask, found, hit in zip(asks, gates, hits, strict=True) if not hit]
+    waits = dict(await holds.on_card(session, [ask for ask, _ in on_card]))
+    refuse(
+        [str(ask["repo"]) for ask, _ in on_card],
+        [holds.refused(waits.get(n, [])) for n in range(len(on_card))],
+        "其余的可以先问：把上面这几个拿掉",
+    )
     if lines:
         lines.append(NOT_LIVE)
     if after := [str(ask["repo"]) for ask, _ in on_card if ask.get("next_env")]:

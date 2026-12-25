@@ -311,7 +311,8 @@ async def _line_text(
         text = clip(f"🟡 {head}：{waiting.get('human_text') or '等人处理'}", LINE_MAX)
         return f"{text} · {since} 开始"
     if child.status == "review":
-        return clip(f"🟡 {head}，等验收", LINE_MAX)
+        what = "等确认收尾" if (child.ask or {}).get("watched") else "等验收"
+        return clip(f"🟡 {head}，{what}", LINE_MAX)
     if child.status == "todo" and child.assignee_user_id:
         what = "批准" if (child.ask or {}).get("proposal") else "做"
         return clip(f"🟡 等 **{who}** {what}：{child.title}", LINE_MAX)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -27,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox
-from coreman.core.chat.liveness import escape_markdown
+from coreman.core.chat.liveness import clock, escape_markdown
 from coreman.core.db.models import (
     Bot,
     InboundEvent,
@@ -55,6 +56,7 @@ from coreman.core.work_tasks.service import (
     NEEDS_TEXT,
     OTHER,
     OWNER_KINDS,
+    WATCH_AGAIN,
     bot_subtask,
     clip,
     name_of,
@@ -63,6 +65,7 @@ from coreman.core.work_tasks.service import (
     owner_of,
     question_of,
     takes_words,
+    watch_lines,
     why_of,
 )
 
@@ -389,6 +392,10 @@ def ask_elements(
         elements += merge_elements(ask["merge"])
     elif ask.get("release"):
         elements += release_elements(ask["release"])
+    if seen := watch_lines(ask):
+        # 上线后盯什么、盯下来怎样，都是员工写的字。
+        said = "\n".join(f"**{one['label']}**：{_plain(one['text'])}" for one in seen)
+        elements.append({"tag": "markdown", "content": said})
     if ask.get("follow"):
         from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
 
@@ -454,6 +461,8 @@ def ask_elements(
             choices.append(submit(OTHER, "提问", False))
     if ask.get("acceptance") is not None:
         hint = "哪里不对"
+    if ask.get("watched"):
+        hint = f"哪里有问题，或{WATCH_AGAIN}要看什么"
     if ask.get("kind") in OWNER_KINDS:
         hint = f"选「{reasons}」时写给对方的话" if texted else "说明（可选）"
     # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
@@ -468,7 +477,9 @@ def ask_elements(
         elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
         return elements
     if words and not doing:
-        label = {"其他": "提交", "有话要问": "提问"}.get(other_label(row, ask), "有问题")
+        label = {"其他": "提交", "有话要问": "提问", WATCH_AGAIN: WATCH_AGAIN}.get(
+            other_label(row, ask), "有问题"
+        )
         body.append(_side_by_side([entry, submit(OTHER, label, False)], weights=[3, 1]))
     elif ask.get("kind") in OWNER_KINDS:
         body.insert(0, entry)
@@ -559,6 +570,8 @@ def _held(cards: list[dict[str, Any]]) -> list[str]:
     lines = []
     for card in cards:
         held = card.get("held") or {}
+        if held.get("why") == "wait":
+            lines.append(f"{held['repo']} 先只合并，不上线：{_plain(held['wait'])}")
         if held.get("why") == "with":
             after = "、".join(held["after"])
             lines.append(f"{held['repo']} 先只合并，等 {after} 发正式时一起发")
@@ -614,14 +627,29 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
         buttons.append(_open_button("看评审报告", merge["report_url"], False))
     # 三个按钮在手机上挤一行会截字，窄屏改成一个一行。
     narrow = "stretch" if len(buttons) > 2 else "none"
-    elements = [{"tag": "markdown", "content": line}, _side_by_side(buttons, narrow=narrow)]
+    elements = [
+        *({"tag": "markdown", "content": text} for text in _accepted(merge)),
+        {"tag": "markdown", "content": line},
+        _side_by_side(buttons, narrow=narrow),
+    ]
     if merge.get("report_note"):
         # 报告不是当前提交的，但之后只同步了主干或只改了测试：写明报告基于哪个提交。
         elements.append(
             {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
         )
     elements += [{"tag": "markdown", "content": line} for line in notices(merge)]
+    elements += [{"tag": "markdown", "content": f"**{line}**"} for line in _held([merge])]
     return elements + _then_release(merge)
+
+
+def _accepted(merge: dict[str, Any]) -> list[str]:
+    """谁在什么时候验收通过的：平台按验收记录写，不用再问员工。"""
+    passed = [
+        f"{_plain(one['who'])} {clock(at, at - timedelta(days=1))}"
+        for one in merge.get("accepted") or []
+        if (at := datetime.fromisoformat(one["at"]))
+    ]
+    return [f"**已验收**：{'、'.join(passed)} 通过"] if passed else []
 
 
 def _waived(why: str) -> str:
@@ -676,6 +704,7 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         mine = [
             f"[{links[key]}]({card[key]})" for key in links if card.get(key) and key not in shared
         ]
+        lines += _accepted(card)
         if mine:
             lines.append("　".join(mine))
         if card.get("merged"):

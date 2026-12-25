@@ -408,6 +408,7 @@ class RepoGate(Base):
     哪个 workflow 文件、带什么输入。登记了的，放行人点同意后平台自己发（见 work_tasks.ship）；最后
     一个就是正式环境。`migrate_inputs` 是带表结构改动时才加上的输入，没登记的平台不执行表结构改动。
     只有一个环境的，合并后默认先派 AI 在测试环境复测、通过了才上线；`verify` 写 false 的不复测。
+    `watch_live`：上线后要不要盯正式环境的日志和数据、请需求负责人确认收尾（见 work_tasks.watch）。
     """
 
     __tablename__ = "repo_gates"
@@ -421,11 +422,44 @@ class RepoGate(Base):
     releases: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, server_default=text("'[]'::jsonb")
     )
+    watch_live: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     note: Mapped[str] = mapped_column(Text, server_default=text("''"))
     updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")
     )
+
+
+class ReleaseHold(Base):
+    """`repo` 的正式发布要先等 `needs_pr` 发到 `needs_env`（见 work_tasks.holds）。
+
+    所有任务都拦，直到 `cleared_at` 写上：平台核对到它上线了，或登记的那件任务解除。`task_code` 是
+    登记的顶层任务。
+    """
+
+    __tablename__ = "release_holds"
+    __table_args__ = (
+        Index(
+            "release_holds_active_idx",
+            "repo",
+            "needs_pr",
+            unique=True,
+            postgresql_where=text("cleared_at IS NULL"),
+        ),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    # owner/name，小写。
+    repo: Mapped[str] = mapped_column(Text)
+    needs_pr: Mapped[str] = mapped_column(Text)
+    needs_env: Mapped[str] = mapped_column(Text)
+    why: Mapped[str] = mapped_column(Text)
+    task_code: Mapped[str] = mapped_column(Text)
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(Uuid())
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    cleared_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cleared_why: Mapped[str] = mapped_column(Text, server_default=text("''"))
 
 
 WORK_FEISHU_GRANT_STATUSES = ("asked", "authorizing", "active", "declined", "expired", "failed")

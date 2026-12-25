@@ -213,7 +213,7 @@ async def test_one_approval_merges_builds_and_ships(db_session, monkeypatch: pyt
     entry = case.row.delivery["deployments"][-1]
     assert (entry["env"], entry["run_id"], entry["merge_sha"]) == ("sand", 42, MERGED)
     note = await case.note()
-    assert f"平台已以bob的身份合并（提交 {MERGED[:7]}）" in note and "直接交付" in note
+    assert f"平台已以bob的身份合并（提交 {MERGED[:7]}）" in note and "正常就交付" in note
     # 每一步都是他的令牌做的，平台的凭据没用上。
     assert set(github.used) == {"tok-bob"} and case.gateway.calls == []
     actions = await db_session.scalars(

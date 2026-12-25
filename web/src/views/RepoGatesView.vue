@@ -42,8 +42,8 @@ const editingRepo = ref<string | null>(null)
 const formRef = ref<FormInstance>()
 /** 表单里一个环境的发布步骤；输入写成一行 `名称=值,名称=值`，`migrate` 是带表结构改动时才加上的。 */
 interface ReleaseRow { env: string; workflow: string; inputs: string; migrate?: string }
-interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[]; verify: boolean }
-const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [], verify: true })
+interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[]; verify: boolean; watchLive: boolean }
+const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [], verify: true, watchLive: false })
 const form = reactive<GateForm>(blank())
 /** 已登记的放行人交给选择器，已选项才显示得出名字。 */
 const initialApprovers = ref<{ id: string; display_name: string; login_name: string | null }[]>([])
@@ -96,7 +96,7 @@ function openEdit(row: RepoGateOut): void {
   editingRepo.value = row.repo
   Object.assign(form, {
     repo: row.repo, kind: row.kind, approvers: row.approvers.map((u) => u.id), note: row.note,
-    releases: (row.releases ?? []).map(toRow), verify: !skipsVerify(row),
+    releases: (row.releases ?? []).map(toRow), verify: !skipsVerify(row), watchLive: !!row.watch_live,
   })
   initialApprovers.value = row.approvers.map((u) => ({ id: u.id, display_name: u.name || u.id, login_name: null }))
   dialogVisible.value = true
@@ -115,6 +115,7 @@ async function submit(): Promise<void> {
       kind: form.kind, approvers: form.approvers, note: form.note,
       releases: form.releases.map(toRelease).filter((item) => item !== null)
         .map((item) => (form.verify || form.releases.length > 1 ? item : { ...item, verify: false })),
+      watch_live: form.repo.trim() !== '*' && form.watchLive,
     })
     ElMessage.success(t('common.saved'))
     dialogVisible.value = false
@@ -232,6 +233,13 @@ defineExpose({ form, load })
             class="hint"
           >
             {{ t('repoGates.verifyOffShown') }}
+          </div>
+          <div
+            v-if="row.watch_live"
+            class="hint"
+            :data-test="'watch-live-' + row.repo"
+          >
+            {{ t('repoGates.watchLive') }}
           </div>
         </template>
       </el-table-column>
@@ -390,6 +398,17 @@ defineExpose({ form, load })
           >
             {{ t('repoGates.verify') }}
           </el-checkbox>
+        </el-form-item>
+        <el-form-item
+          v-if="form.repo.trim() !== '*'"
+          :label="t('repoGates.watchLive')"
+          prop="watchLive"
+          data-test="form-watch-live"
+        >
+          <el-switch v-model="form.watchLive" />
+          <div class="hint">
+            {{ t('repoGates.watchLiveHint') }}
+          </div>
         </el-form-item>
         <el-form-item
           :label="t('repoGates.note')"

@@ -196,7 +196,10 @@ async def test_one_approval_merges_all_then_ships_in_order(
         f"web：sand 环境发布成功（版本 {web.tag}）",
     ]
     note = await case.note()
-    assert "r、web：线上版本已核对，包含这次合并：不用再派人核对，直接交付" in note
+    assert (
+        "r、web：线上版本已核对，包含这次合并：版本不用再派人核对，派人在正式环境看一次效果，正常就交付"
+        in note
+    )
     assert _stages(case.row)[-5:] == [
         *("merge_approved", "merged", "merged", "release_approved", "released"),
     ]

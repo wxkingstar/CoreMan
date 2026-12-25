@@ -107,6 +107,26 @@ async def test_upsert_validation(client: httpx.AsyncClient, db_session: AsyncSes
     assert len(list(await db_session.scalars(select(RepoGate)))) == 1
 
 
+async def test_watch_live_is_kept_when_left_out_and_never_on_the_default(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await add_user(db_session, "alice")
+    await login_as(client, db_session, role="platform_admin")
+    body = {"kind": "external", "approvers": [str(alice.id)], "note": ""}
+    path = f"{GATES}/example-org/web-app"
+
+    assert (await client.put(path, json=body)).json()["data"]["watch_live"] is False
+    on = await client.put(path, json={**body, "watch_live": True})
+    assert on.json()["data"]["watch_live"] is True
+    # 旧版命令行整条覆盖时不带它：保持原来的。
+    assert (await client.put(path, json=body)).json()["data"]["watch_live"] is True
+    off = await client.put(path, json={**body, "watch_live": False})
+    assert off.json()["data"]["watch_live"] is False
+
+    refused = await client.put(f"{GATES}/*", json={**body, "watch_live": True})
+    assert refused.status_code == 422 and "线上验收" in refused.json()["message"]
+
+
 async def test_delete(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
     alice = await add_user(db_session, "alice")
     await login_as(client, db_session, role="ai_committee")

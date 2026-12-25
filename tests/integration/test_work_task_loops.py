@@ -23,6 +23,7 @@ from coreman.core.work_tasks import (
     sources,
     waiting_digest,
     wakeups,
+    watch,
 )
 from coreman.runtime.scheduler import service as scheduler
 from coreman.runtime.scheduler.service import SchedulerService
@@ -36,6 +37,7 @@ STEPS = [
     (review_pass, "tick"),
     (reach, "tick"),
     (patrol, "tick"),
+    (watch, "tick"),
     (nudges, "pending_tick"),
     (waiting_digest, "tick"),
     (pr_watch, "tick"),

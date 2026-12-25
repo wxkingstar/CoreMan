@@ -209,6 +209,19 @@ def _source(root: WorkTask, entry: dict[str, Any]) -> dict[str, Any]:
     return next(same, entry)
 
 
+def accepted_by(root: WorkTask, pr_url: str, head: str) -> list[dict[str, str]]:
+    """这个 PR 的这个提交（之后没有要人再看的变化的也算）谁在什么时候验收通过，每人写最近一次。"""
+    found: dict[str, dict[str, str]] = {}
+    for entry, before in _passes(root, pr_url):
+        if before and head and not _same_commit(before, head):
+            continue
+        if entry.get("waived") or not entry.get("approver"):
+            continue
+        at = str(entry.get("passed_at") or entry["at"])
+        found.setdefault(str(entry["approver_id"]), {"who": str(entry["approver"]), "at": at})
+    return list(found.values())
+
+
 def waived(root: WorkTask, pr_url: str, head: str) -> str:
     """这个 PR 的这个提交没有人验收过、是员工自己定的免验收：返回理由；有人验过的是空。"""
     found = [
@@ -614,7 +627,7 @@ async def _accepting(
 
 
 # 看着像预发、测试的环境名：没登记发布步骤的仓库，只问过这种环境时不能当成批准了发正式。
-_BEFORE_LIVE = re.compile(r"test|dev|stag|pre|sand|uat|qa|beta|gray", re.I)
+BEFORE_LIVE = re.compile(r"test|dev|stag|pre|sand|uat|qa|beta|gray", re.I)
 
 
 async def _release_env(session: AsyncSession, root: WorkTask, repo: str, given: str) -> str:
@@ -632,7 +645,7 @@ async def _release_env(session: AsyncSession, root: WorkTask, repo: str, given: 
     if given:
         return given
     envs = [
-        env for env in await carry.release_envs(session, root, repo) if not _BEFORE_LIVE.search(env)
+        env for env in await carry.release_envs(session, root, repo) if not BEFORE_LIVE.search(env)
     ]
     if len(envs) > 1:
         raise WorkTaskError(422, f"{repo} 问过 {'、'.join(envs)}：release_env 写明是哪个环境")
