@@ -83,6 +83,7 @@ func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compact
 	log.Printf("[CODEX COMPACT] thread_id=%s context %d/%d, compacting", threadID, used, window)
 	go func() {
 		started := time.Now()
+		closeWarmThread(threadID, "compacting the thread")
 		ctx, cancel := context.WithTimeout(context.Background(), compactTimeout)
 		err := runCompaction(ctx, threadID, path, workingDir, model, systemPrompt)
 		cancel()

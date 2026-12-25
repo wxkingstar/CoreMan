@@ -6,6 +6,7 @@ CLI 用假脚本：Claude 打印授权链接后从终端读认证码，Codex 打
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -409,6 +410,40 @@ def test_rotation_keeps_the_old_driver_until_its_requests_finish(daemon):
     daemon.reap_retired()
     assert daemon.retired == []
     old.wait(timeout=10)
+
+
+def test_retired_codex_driver_is_told_to_keep_no_processes(daemon, monkeypatch):
+    signals = []
+    for provider in ("claude", "codex"):
+        daemon.drivers[provider] = old = sleeping_process()
+        monkeypatch.setattr(
+            old, "send_signal", lambda sig, name=provider: signals.append((name, sig))
+        )
+        daemon.task_info[provider] = {"provider": provider, "driver_gen": 0}
+        daemon.rotate_driver(provider)
+    assert signals == [("codex", signal.SIGUSR1)]
+
+
+@pytest.mark.parametrize(
+    ("provider", "config", "extra"),
+    [
+        ("codex", {}, []),
+        ("codex", {"codex_keep_idle": False}, ["--keep-idle", "0"]),
+        ("claude", {"codex_keep_idle": False}, []),
+    ],
+)
+def test_keeping_codex_processes_can_be_switched_off(
+    tmp_path, monkeypatch, provider, config, extra
+):
+    instance = make_daemon(tmp_path)
+    instance.socket_dir = tmp_path / "run"
+    instance.config.update(config)
+    commands = []
+    monkeypatch.setattr(
+        module.subprocess, "Popen", lambda command, **_: commands.append(command) or object()
+    )
+    instance._start_driver(provider)
+    assert commands[0][commands[0].index("--log-file") :] == ["--log-file", "-", *extra]
 
 
 def test_activating_a_seat_switches_the_driver_and_reports_seats(daemon, monkeypatch):

@@ -20,7 +20,7 @@ import (
 // set, every request is recorded there.
 func appServerStub(resume, turn string) string {
 	return `say() { printf '%s\n' "$1"; }
-[ -n "$APPLOG" ] && say "ARGS $*" >> "$APPLOG"
+[ -n "$APPLOG" ] && say "ARGS $* ENV $BOT_TOKEN_DEMO" >> "$APPLOG"
 while IFS= read -r line; do
   [ -n "$APPLOG" ] && say "$line" >> "$APPLOG"
   id=${line#*'"id":'}; id=${id%%,*}
@@ -29,6 +29,8 @@ while IFS= read -r line; do
     *'"method":"thread/start"'*) say "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"fresh-thread\"}}}" ;;
     *'"method":"thread/resume"'*) ` + resume + ` ;;
     *'"method":"turn/start"'*) ` + turn + ` ;;
+    *'"method":"thread/backgroundTerminals/list"'*) say "{\"id\":$id,\"result\":{\"data\":[$TERMINALS],\"nextCursor\":null}}" ;;
+    *'"method":"thread/unsubscribe"'*) say "{\"id\":$id,\"result\":{\"status\":\"unsubscribed\"}}" ;;
     *'"method":"turn/steer"'*) ` + steerStub + ` ;;
     *'"method":"turn/interrupt"'*) say "{\"id\":$id,\"result\":{}}"; say '{"method":"turn/completed","params":{"threadId":"fresh-thread","turn":{"id":"u1","status":"interrupted"}}}' ;;
   esac
@@ -111,7 +113,7 @@ say '{"method":"turn/completed","params":{"threadId":"fresh-thread","turn":{"id"
 	}
 	data, _ := os.ReadFile(applog)
 	args, requests, _ := strings.Cut(string(data), "\n")
-	if strings.Contains(args, "RULES-MARKER") || !strings.HasPrefix(args, "ARGS app-server -c ") || strings.Contains(args, "--json") {
+	if args != "ARGS app-server ENV " {
 		t.Errorf("args = %s", args)
 	}
 	for _, want := range []string{`"developerInstructions":"RULES-MARKER"`, `"sandbox":"read-only"`, `"approvalPolicy":"never"`, `"model":"m"`, `"effort":"low"`, `{"id":"q1","result":{"action":"cancel"}}`, `{"id":9,"error":`} {
