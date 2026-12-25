@@ -52,6 +52,7 @@ _SOURCES = {
     "subtask": "lead",
     "handoff": "lead",
     "batch": "lead",
+    "lead_note": "lead",
     "aftercare": "lead",
 }
 # 平台自己接着做，不是有新的事要它处理。

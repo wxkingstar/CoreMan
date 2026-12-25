@@ -20,6 +20,7 @@ from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.assistants import sealed
 from coreman.core.bus import outbox, tasks
+from coreman.core.chat import steering
 from coreman.core.chat.dispatch import is_lead, work_session_key
 from coreman.core.db.models import (
     Bot,
@@ -52,6 +53,7 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
 # 恢复或升级、人存好了凭证），见 wakeups。feishu：人点了「以你的身份操作飞书文档」的卡片（同意、
 # 不同意或过期），见 feishu_access。approved：人点了「同意，交给 AI 做」（见 approval）。
+# lead_note：它正在做，牵头的调度员转来补充（见 lead_note）。
 # try_ai：派给人的事他点了「交给 AI 试试」（见 service._try_ai）。
 # batch：上一批交付了，没做完的和新报的接着开下一批（见 batches）。
 # edited：人在任务页改了要求、传了附件（见 people）；expired：该他点的卡、该他填的表单过期了，
@@ -82,6 +84,7 @@ TRIGGERS = (
     "edited",
     "expired",
     "try_ai",
+    "lead_note",
 )
 # 不需要「待领取」状态就能开工的触发方式。
 _RESTART = (
@@ -118,6 +121,7 @@ async def start(
     said: list[dict[str, Any]] | None = None,
     run_after: datetime | None = None,
     happened_at: datetime | None = None,
+    steer: str = "",
 ) -> None:
     """排一轮执行员工的对话。`silent`：子任务这样没人在看的一轮，回复不发到任何会话。
 
@@ -140,6 +144,8 @@ async def start(
     `said`：说明里有谁在子任务上说的话、哪些是平台告诉它的动静（见 `turns.SAID_KEY`）。
 
     `run_after`：到这时才开始（还等着他把话说全，见 people）。
+
+    `steer`：可以送进正在跑的那一轮，写补充的原话（见 lead_note）；不并进别的一轮。
 
     `happened_at`：因为什么事叫的，那件事发生的时刻；只用来记账（见 signals）。
 
@@ -241,19 +247,23 @@ async def start(
         else:
             chat_id = reached.platform_chat_id
     # 会话里已经排着一轮没开始、又能并的，说明并进去；下面的状态、经过照常改。
-    folded = await folding.fold(
-        session,
-        row,
-        actor=actor,
-        platform_user_id=pid,
-        trigger=trigger,
-        triggered_by=triggered_by,
-        note=note,
-        told=told,
-        said=said,
-        silent=silent,
-        quiet=quiet,
-        run_after=run_after,
+    folded = (
+        None
+        if steer
+        else await folding.fold(
+            session,
+            row,
+            actor=actor,
+            platform_user_id=pid,
+            trigger=trigger,
+            triggered_by=triggered_by,
+            note=note,
+            told=told,
+            said=said,
+            silent=silent,
+            quiet=quiet,
+            run_after=run_after,
+        )
     )
     event_id = (
         None
@@ -317,6 +327,8 @@ async def start(
         "batch": f"接着上一批，{bot.name}开始这一批",
         "edited": f"{who}在任务页改了要求或传了附件，{bot.name}接着做",
         "expired": f"发出去的卡片或表单过期了，{bot.name}接着做",
+        "lead_note": f"{who}补充了要求，转给{bot.name}"
+        + (f"：{clip(steer, 120)}" if steer else ""),
         "try_ai": f"{who}交给{bot.name}做，以{who}的身份做",
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None and trigger != "approved":
@@ -360,6 +372,7 @@ async def start(
                 "work_trigger": trigger,
                 "work_silent": silent,
                 **({QUIET_KEY: True} if quiet else {}),
+                **({steering.STEER_KEY: steer} if steer else {}),
                 "work_triggered_by": triggered_by,
                 "bot_key": bot.bot_key,
                 "platform_user_id": pid,
@@ -527,7 +540,8 @@ async def waiting_note(session: AsyncSession, row: WorkTask, head: str) -> str:
     if asked:
         lines.append(asked)
     lines.append(
-        "看完补充的话自己定：还要等就 wait_for；不用再等的用 cancel_task 取消（reason 写原因），"
+        "看完补充的话自己定：改的是正在做的子任务的要求，用 restart_task 带 note 转给它；"
+        "还要等就 wait_for；不用再等的用 cancel_task 取消（reason 写原因），"
         "或 resolve_task 记成完成，再接着推。"
         + (
             "在等人批准的，他打字说同意不算，请他点卡片；用不着批准或要改方案的，"
