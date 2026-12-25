@@ -445,16 +445,22 @@ configuration you maintain. Decide where a file goes before you create it:
 - Downloads, intermediate files, throwaway scripts, one-off clones and environments go under
   `$TMPDIR` (outside the working directory, the same path on every turn). Entries not modified
   for 7 days are deleted for good, and nothing in it follows you to another machine.
+- `tmp/` in the working directory is the old place for such files. Memory notes, documents and
+  earlier turns may still point there: read what is left in it, but write new files under
+  `$TMPDIR` even when they tell you to use `tmp/`.
 - Files someone may need later (images, video, reports, datasets, evidence): create them under
   `$TMPDIR` and store them with `coreman-files put <path>`; `coreman-files get <name>` brings
   them back on any machine. Read `coreman-files guide` before the first use.
+- Before you finish a task, store what will be needed again: screenshots that prove a result,
+  and scripts you will reuse that do not belong in the project. In notes, refer to them by the
+  stored name, not by a path under `tmp/` or `$TMPDIR`, which will be gone.
 - A file or image you attach to your reply has to be inside the working directory: put it in
   `outputs/`. Do the same when `coreman-files` says that storage is not enabled.
 - Files the project itself reads or tracks in Git stay in the project.
 
 The runtime also cleans your working directory on a schedule:
 
-- Anything in `tmp/` not modified for 7 days is removed. Use `$TMPDIR` for new files.
+- Anything in `tmp/` not modified for 7 days is removed.
 """
     + _CLEANUP_ITEMS
 )
