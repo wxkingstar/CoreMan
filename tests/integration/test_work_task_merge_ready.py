@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import RepoGate, Task, WorkTask
+from coreman.core.db.models import OutboxItem, RepoGate, Task, WorkTask
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     agent_tools,
@@ -779,22 +779,22 @@ async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch
         assert "发卡请他重新点" in ship._after_failure(waiting, waiting["steps"][0], out.detail)
 
 
-@pytest.mark.parametrize("what", ["money", "tables"])
+@pytest.mark.parametrize("what", ["money", "tables", "unchecked"])
 @pytest.mark.parametrize("sent_first", [False, True])
-async def test_an_approval_made_before_the_card_does_not_answer_it(
+async def test_money_and_schema_changes_are_only_approved_on_the_card(
     db_session, monkeypatch, what, sent_first
 ):
-    """他先在 GitHub 上批准，卡上写着涉及钱、有表结构改动所以照常发了，批准的事件才处理到：那时
-    他还没看过这张卡，不算点了同意。看到卡之后再批准的照旧算。"""
+    """涉及钱、有表结构改动（或没能核对）只写在卡上：在 GitHub 上批准的，发卡之前之后都不算。
+    之后才批准的以为批过了，私聊告诉他要点卡，只说一次。"""
     s = await _lead(db_session, monkeypatch)
     hub = _hub(monkeypatch)
     await _bob_on_github(s)
-    if what == "tables":
+    files = {"tables": ["migrations/0001_x.py"], "unchecked": None}.get(what, [])
 
-        async def some(*_: Any, **__: Any) -> list[str]:
-            return ["migrations/0001_x.py"]
+    async def changed(*_: Any, **__: Any) -> list[str] | None:
+        return files
 
-        monkeypatch.setattr(merge_review, "migrations", some)
+    monkeypatch.setattr(merge_review, "migrations", changed)
     more = {"touches_money": True, "money_note": "改了预约报价"} if what == "money" else {}
     if not sent_first:
         hub.reviews = [_review()]
@@ -803,9 +803,16 @@ async def test_an_approval_made_before_the_card_does_not_answer_it(
     assert out.get("code") and "skipped" not in out, out
     if sent_first:
         await _approval_event(s)
+        await _approval_event(s)
     await tick(s, hub)
     (card,) = await _questions(s)
-    assert (card.ask is None) is sent_first
+    assert card.ask is not None and card.status != "done"
+    told = await s.db.scalars(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{card.id}:click:%"))
+    )
+    assert ["要在卡上点，没算数" in str(item.payload["card"]) for item in told] == (
+        [True] if sent_first else []
+    )
 
 
 async def test_waiting_for_another_card_does_not_reread_github_every_time(db_session, monkeypatch):

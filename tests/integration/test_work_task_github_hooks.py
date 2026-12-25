@@ -49,6 +49,12 @@ def _webhook_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(github_hooks, "enabled", lambda: True)
     monkeypatch.setattr(github_hooks, "config", lambda: github_hooks.Config())
 
+    async def none(*_: Any, **__: Any) -> list[str]:
+        return []
+
+    # PR 没有表结构改动：有的、没能核对的只能在卡上点同意（见 `cards.must_click`）。
+    monkeypatch.setattr(merge_review, "migrations", none)
+
 
 async def _event(db_session, event: str, payload: dict[str, Any]) -> GithubWebhookEvent:
     trimmed = github_hooks.trim(event, {"repository": {"full_name": "Acme/Shop"}, **payload})
