@@ -16,6 +16,13 @@ RESERVED_PREFIXES = ("api", "health", "callbacks", "metrics", "docs", "openapi.j
 ASSETS_CACHE_CONTROL = "public, max-age=31536000, immutable"
 INDEX_CACHE_CONTROL = "no-cache"
 
+# 点一次卡片就会执行，页面不能被内嵌，免得诱导或代替本人点击。
+# 只加在这里返回的页面上，接口返回的文件不受影响。
+NO_FRAME_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+}
+
 
 class _CacheControl:
     """给成功响应加 Cache-Control。"""
@@ -51,13 +58,15 @@ def mount_spa(app: FastAPI, dist_dir: Path) -> None:
             return JSONResponse(status_code=404, content={"code": 404, "message": "接口不存在"})
         candidate = (dist_dir / full_path).resolve() if full_path else index
         if full_path and candidate.is_file() and resolved_dist_dir in candidate.parents:
-            return FileResponse(candidate)
+            return FileResponse(candidate, headers=NO_FRAME_HEADERS)
         if _looks_like_file(full_path):
             # 前端路由不含点号；隐藏路径（/.git/config、/.env）与带扩展名的路径回退首页会返回 200，
             # 扫描器会误报为敏感文件可读，这里直接 404。
             return JSONResponse(status_code=404, content={"code": 404, "message": "文件不存在"})
         if index.is_file():
-            return FileResponse(index, headers={"Cache-Control": INDEX_CACHE_CONTROL})
+            return FileResponse(
+                index, headers={"Cache-Control": INDEX_CACHE_CONTROL, **NO_FRAME_HEADERS}
+            )
         return JSONResponse(status_code=404, content={"code": 404, "message": "管理台未构建"})
 
 

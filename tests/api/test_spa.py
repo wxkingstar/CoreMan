@@ -67,6 +67,25 @@ async def test_spa_assets_gzip_and_cache_headers(
                 assert r.headers["cache-control"] == "no-cache", path
 
 
+async def test_spa_pages_cannot_be_framed(
+    api_settings: Settings, dist: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """点一次卡片就会执行，页面被内嵌就可能被诱导点击；接口的响应不加这两个头。"""
+    (dist / "intro.html").write_text("<html>intro</html>", encoding="utf-8")
+    monkeypatch.setenv("WEB_DIST_DIR", str(dist))
+    app: FastAPI = create_app(Settings())  # type: ignore[call-arg]
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as c:
+            for path in ("/", "/work-tasks/T-130", "/index.html", "/intro.html"):
+                r = await c.get(path)
+                assert r.status_code == 200, path
+                assert r.headers["content-security-policy"] == "frame-ancestors 'none'", path
+                assert r.headers["x-frame-options"] == "DENY", path
+            assert "x-frame-options" not in (await c.get("/api/x")).headers
+
+
 async def test_spa_missing_dist_returns_json(client: httpx.AsyncClient) -> None:
     r = await client.get("/")
     assert r.status_code == 404
