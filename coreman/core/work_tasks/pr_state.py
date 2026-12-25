@@ -52,6 +52,8 @@ class State:
     outside: list[str] = field(default_factory=list)
     # 冲突、检查里有没核对到的：写明是什么。
     unread: str = ""
+    # 令牌没有权限看、一直核对不到的：写明是什么。
+    unseen: str = ""
 
     @property
     def key(self) -> str:
@@ -90,12 +92,20 @@ async def _deploy_runs(
 
 async def _checks(
     client: httpx.AsyncClient, cfg: github_hooks.Config, repo: str, head: str
-) -> list[Check] | None:
-    """这个提交上的检查和外部 CI 报的提交状态；读不到检查的返回 None。"""
+) -> tuple[list[Check], str] | None:
+    """这个提交上的检查和外部 CI 报的提交状态，和令牌没有权限看的是什么；读不到检查的返回 None。"""
     token = cfg.token or ""
-    rows = await github_hooks._check_runs(client, token, repo, head, cfg.deploy)
-    if rows is None:
+    data = await github_hooks._get(
+        client, token, f"/repos/{repo}/commits/{head}/check-runs?per_page=100"
+    )
+    unseen = []
+    if data is None:
+        # 只看得到 GitHub Actions 的，别的应用报的检查看不到。
+        unseen.append("GitHub Actions 以外的检查")
+        data = await github_hooks._action_jobs(client, token, repo, head, cfg.deploy)
+    if not isinstance(data, dict):
         return None
+    rows = list(data.get("check_runs") or [])
     rows = await github_hooks.newest_checks(client, token, repo, head, rows)
     found = [
         Check(
@@ -110,6 +120,8 @@ async def _checks(
     data = await github_hooks._get(
         client, token, f"/repos/{repo}/commits/{head}/status?per_page=100"
     )
+    if data is None:
+        unseen.append("外部 CI 报的提交状态")
     found += [
         Check(
             name=str(row.get("context") or "status"),
@@ -125,7 +137,7 @@ async def _checks(
     if any(c.failed or not c.done for c in found):
         deploys = await _deploy_runs(client, cfg, repo, head)
         found = [c for c in found if not any(run in f"{c.url}/" for run in deploys)]
-    return found
+    return found, "、".join(unseen)
 
 
 async def _failing_on(
@@ -135,8 +147,8 @@ async def _failing_on(
     path = f"/repos/{repo}/branches/{quote(branch, safe='')}"
     data = await github_hooks._get(client, cfg.token, path)
     sha = str(((data or {}).get("commit") or {}).get("sha") or "")
-    checks = await _checks(client, cfg, repo, sha) if sha else None
-    return {c.name for c in checks or [] if c.failed}
+    read = await _checks(client, cfg, repo, sha) if sha else None
+    return {c.name for c in (read[0] if read else []) if c.failed}
 
 
 async def _touched(session: AsyncSession, repo: str, number: int, head: str) -> datetime | None:
@@ -180,9 +192,10 @@ async def read(
         return State(url, head, open=False, merged=bool(pr.get("merged")))
     if pr.get("mergeable_state") == "dirty" or pr.get("mergeable") is False:
         return State(url, head, conflict=True)
-    checks = await _checks(client, cfg, repo, head)
-    if checks is None:
+    found = await _checks(client, cfg, repo, head)
+    if found is None:
         return State(url, head, unread="检查")
+    checks, unseen = found
     touched = await _touched(session, repo, number, head)
     fresh = now - touched if touched is not None else timedelta.max
     running = [c for c in checks if not c.done]
@@ -205,4 +218,5 @@ async def read(
         known=sorted({c.name for c in failed if c.name in known}),
         outside=[c.name for c in failed if c.outside],
         unread="" if pr.get("mergeable") is not None else "有没有冲突（GitHub 还没算出来）",
+        unseen=unseen,
     )

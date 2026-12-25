@@ -196,6 +196,11 @@ def _doubts(states: list[pr_state.State]) -> list[str]:
     for state in states:
         if state.unread:
             out.append(f"{_name(state)}：平台没核对到{state.unread}，你自己确认过了再请他点")
+        if state.unseen:
+            out.append(
+                f"{_name(state)}：平台的令牌没有权限看{state.unseen}，这些过没过没有核对，"
+                "你自己到 PR 上看一眼"
+            )
         if state.known:
             names = "、".join(state.known)
             out.append(f"{_name(state)}：{names} 没过，但目标分支上同样没过，没有拦")
