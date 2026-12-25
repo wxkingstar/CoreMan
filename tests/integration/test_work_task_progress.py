@@ -859,6 +859,10 @@ async def test_the_nudge_mentions_the_person_on_the_card_and_pulls_them_into_the
     )
     assert nudge.payload["_mention_user_id"] == "ou_alice"
     assert added == [(lead.id, GROUP, [("ou_alice", "alice")], [])]
+    # 提醒过的，后面每一轮都不再调飞书拉人。
+    again = later + timedelta(seconds=30)
+    assert await due.remind_asks(db_session, again, cipher=object()) == 0
+    assert len(added) == 1
 
 
 async def test_a_paused_or_closed_goal_does_not_nudge_its_questions(db_session):
