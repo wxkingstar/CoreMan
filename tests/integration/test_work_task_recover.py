@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import func, select
 
 from coreman.core.bus import instances, tasks
-from coreman.core.chat import dispatch
+from coreman.core.chat import dispatch, steering
 from coreman.core.chat.content import BuiltContent, ContentBuilder
 from coreman.core.chat.dispatch import DISCUSSION
 from coreman.core.db import outage
@@ -43,7 +43,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.runtime.scheduler import reaper
 from coreman.runtime.worker import work_task_control_cards
-from coreman.runtime.worker.chat import opening, queued_batch, work
+from coreman.runtime.worker.chat import opening, work
 from coreman.runtime.worker.chat.handler import ChatTaskHandler
 from coreman.runtime.worker.service import WorkerService
 from tests.fakes.fake_relay import FakeRelay
@@ -494,7 +494,7 @@ async def test_what_someone_said_to_the_employee_directly_is_repeated_as_him(db_
 def test_every_result_of_a_confirmed_write_is_known():
     """新加一种「点卡执行、结果写在载荷上」的续接，这里也要认得，不然断了就会重做。"""
     keys = {*turns.RESULTS, feishu_resume.PAYLOAD_KEY, browser_files.RESULT}
-    known = {key for key in queued_batch._NOT_PLAIN if key.endswith(("_result", "_resume"))}
+    known = {key for key in steering._NOT_PLAIN if key.endswith(("_result", "_resume"))}
     assert known == keys
 
 
