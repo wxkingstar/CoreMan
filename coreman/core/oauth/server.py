@@ -46,7 +46,7 @@ CODE_KIND = "oauth_code"
 CONSENT_KIND = "oauth_consent"
 # scope → 确认页上给人看的说明。没写 scope 时只给 mcp：最小权限。
 SCOPES = {
-    "mcp": "查业务系统目录（MCP）",
+    "mcp": "以你的身份查和操作业务系统、给 AI 员工建任务（MCP）",
     "api": "以你的身份使用 CoreMan 管理接口（与你在管理台里的权限相同）",
 }
 DEFAULT_SCOPE = "mcp"

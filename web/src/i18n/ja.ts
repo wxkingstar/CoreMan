@@ -649,6 +649,17 @@ const ja = {
     reject: '却下', rejectPrompt: '却下の理由（申請者とアシスタントに表示されます）', rejectRequired: '理由を入力してください',
     approved: '承認しました', rejected: '却下しました', empty: '権限申請はありません',
   },
+  batchAlert: {
+    title: '大量バッチ通知',
+    hint: '1 回のバッチの項目数がしきい値を超えると、確認後に実行が始まる時点で Webhook を 1 回送り、開発担当に負荷への注意を促します。バッチごとに判定し、通知は 1 バッチにつき 1 回までで、実行には影響しません。',
+    threshold: '通知する項目数（これを超えた場合）', timezone: 'タイムゾーン', timezoneHint: 'メッセージの開始時刻に使います。例：Asia/Shanghai',
+    url: 'Webhook URL', urlHint: 'HTTPS のみ。暗号化して保存し、保存後はホスト名だけを表示します。', saved: '保存済み（{host}）。空欄なら変更しません',
+    headers: 'リクエストヘッダー', headersHint: '送信先が求める認証に使います。値は暗号化して保存し、保存後は表示しません。ホストを変えた場合は再入力してください。',
+    headerName: '名前', headerValue: '値', headerSaved: '保存済み。空欄なら変更しません', addHeader: 'ヘッダーを追加',
+    template: 'メッセージテンプレート（JSON）', variables: '使える変数（クリックでコピー）：', copied: '{name} をコピーしました',
+    test: 'テスト送信', testOk: '送信先が受け付けました', testFailed: '送信できませんでした：{reason}', response: '送信先の応答',
+    urlRequired: 'Webhook URL を入力してください', headerRequired: 'ヘッダーの名前と値を入力してください',
+  },
   systemBatches: {
     items: "明細", allItems: "すべて", noItems: "該当する項目はありません", seq: "番号", target: "対象", sent: "送信内容", before: "変更前（AI 提供）", brief: "結果の要約", finishedAt: "完了時刻",
     itemFilter: {"ok": "成功", "failed": "失敗", "unknown": "結果不明", "skipped": "未実行", "pending": "未処理"},

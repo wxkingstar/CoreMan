@@ -127,7 +127,7 @@ async def test_member_catalog_is_filtered_and_proxied_as_the_member(
     _, member, grant, access = await setup(db_session)
     async with agent(app, access) as client:
         names = [t["name"] for t in (await rpc(client, "tools/list"))["result"]["tools"]]
-        assert names[-2:] == ["systems_call", "systems_call_result"]
+        assert names[-4:-2] == ["systems_call", "systems_call_result"]
         systems = await call(client, "systems_browse", {})
         stock = systems["systems"][0]
         assert stock["call_mode"] == "proxy" and stock["permission_check"] == "filtered"
@@ -552,7 +552,11 @@ async def test_stateless_revision_discovery_and_headers(
         found = (await modern(client, "server/discover")).json()["result"]
         assert found["resultType"] == "complete"
         assert found["supportedVersions"] == ["2026-07-28"]
-        assert found["capabilities"] == {"tools": {}, "extensions": {TASKS: {}}}
+        assert found["capabilities"] == {
+            "tools": {},
+            "resources": {},
+            "extensions": {TASKS: {}, "io.modelcontextprotocol/skills": {}},
+        }
         assert found["ttlMs"] > 0 and found["cacheScope"] == "public"
         assert found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "coreman-systems"
 
@@ -561,6 +565,8 @@ async def test_stateless_revision_discovery_and_headers(
         assert listed["resultType"] == "complete"
         assert (listed["ttlMs"], listed["cacheScope"]) == (0, "private")
         hints = {tool["name"]: tool["annotations"] for tool in listed["tools"]}
+        shown = (await modern(client, "skills/list")).json()["result"]
+        assert shown["resultType"] == "complete" and shown["cacheScope"] == "private"
         assert hints["systems_search"]["readOnlyHint"] is True
         assert hints["systems_call"] == {
             "readOnlyHint": False,

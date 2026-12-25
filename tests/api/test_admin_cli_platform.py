@@ -7,6 +7,7 @@ import base64
 import io
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -721,3 +722,48 @@ async def test_tasks_hand_to_an_agent_and_resolve_assignee(cli, db_session):
         "tasks", "assign", data["code"], "user:sales", "--note", "改人做", "--as", "alice"
     )
     assert code == 0 and "等销售做" in out, err
+
+
+async def test_batch_alert(cli, db_session, monkeypatch, tmp_path) -> None:
+    from coreman.core.systems_catalog import batch_alert
+
+    sent: list[Any] = []
+
+    async def post(url: str, headers: dict[str, str], body: Any) -> tuple[int, str]:
+        sent.append((url, headers, body))
+        return 202, '{"new": ["demo"]}'
+
+    monkeypatch.setattr(batch_alert, "post", post)
+    await add_user(db_session, "ops", "platform_admin")
+    url = tmp_path / "url.txt"
+    url.write_text("https://hooks.example.com/send?key=synthetic-url\n")
+    template = tmp_path / "alert.json"
+    template.write_text('{"text": "{{count}}"}')
+    monkeypatch.setattr("sys.stdin", io.StringIO("synthetic-key\n"))
+    code, out, err = await cli(
+        *("systems", "batch-alert-set", "--enabled", "on", "--url-file", str(url)),
+        *("--header-file", "X-API-Key=-", "--template-file", str(template), "--as", "ops"),
+    )
+    assert code == 0, err
+    # 只改阈值：地址和请求头沿用。
+    code, _, err = await cli("systems", "batch-alert-set", "--threshold", "200", "--as", "ops")
+    assert code == 0, err
+    code, out, _ = await cli("systems", "batch-alert", "--as", "ops")
+    assert code == 0 and "hooks.example.com" in out and "X-API-Key" in out and "200" in out
+    assert "synthetic" not in out
+    code, out, _ = await cli("systems", "batch-alert-test", "--as", "ops")
+    assert code == 0 and "对方已接收" in out
+    assert sent == [
+        (
+            "https://hooks.example.com/send?key=synthetic-url",
+            {"X-API-Key": "synthetic-key"},
+            {"text": "201"},
+        )
+    ]
+    code, _, err = await cli(
+        "systems", "batch-alert-set", "--remove-header", "X-API-Key", "--as", "ops"
+    )
+    assert code == 0, err
+    row = await db_session.get(Setting, "batch_alert", populate_existing=True)
+    assert row is not None and row.value["threshold"] == 200
+    assert batch_alert.unseal(CIPHER, row.value)[1] == {}

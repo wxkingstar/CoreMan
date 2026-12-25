@@ -643,6 +643,17 @@ export default {
     reject: '拒绝', rejectPrompt: '拒绝理由（申请人与助理都会看到）', rejectRequired: '请填写拒绝理由',
     approved: '已批准', rejected: '已拒绝', empty: '没有权限申请',
   },
+  batchAlert: {
+    title: '大批量提醒',
+    hint: '一批写操作的项数超过阈值时，在确认后开始执行的那一刻发一次 Webhook，提醒研发留意系统压力。只看单批，每批最多提醒一次，不影响执行。',
+    threshold: '一批超过多少项时提醒', timezone: '时区', timezoneHint: '用于消息里的开始时间，例如 Asia/Shanghai。',
+    url: 'Webhook 地址', urlHint: '只支持 HTTPS。加密保存，保存后只显示主机名。', saved: '已保存（{host}），留空则不修改',
+    headers: '请求头', headersHint: '用于对方要求的鉴权。值加密保存，保存后不再显示；更换主机后需要重新填写。',
+    headerName: '名称', headerValue: '值', headerSaved: '已保存，留空则不修改', addHeader: '添加请求头',
+    template: '消息模板（JSON）', variables: '可用变量，点击复制：', copied: '已复制 {name}',
+    test: '发送测试', testOk: '对方已接收', testFailed: '发送失败：{reason}', response: '对方返回',
+    urlRequired: '请填写 Webhook 地址', headerRequired: '请填写请求头的名称和值',
+  },
   systemBatches: {
     items: "明细", allItems: "全部", noItems: "没有符合条件的项", seq: "序号", target: "对象", sent: "写入参数", before: "修改前（AI 提供）", brief: "结果摘要", finishedAt: "完成时间",
     itemFilter: {"ok": "成功", "failed": "失败", "unknown": "结果未知", "skipped": "未执行", "pending": "待执行"},

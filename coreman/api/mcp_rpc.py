@@ -27,6 +27,7 @@ META_VERSION = "io.modelcontextprotocol/protocolVersion"
 META_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 META_SERVER = "io.modelcontextprotocol/serverInfo"
 TASKS_EXTENSION = "io.modelcontextprotocol/tasks"
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
 HEADER_MISMATCH = -32020
 MISSING_CAPABILITY = -32021
 UNSUPPORTED_VERSION = -32022
@@ -238,7 +239,11 @@ def parse(raw: bytes, headers: Mapping[str, str]) -> tuple[Any, str, dict[str, A
 
 
 def initialize(
-    rid: Any, params: dict[str, Any], server_name: str, instructions: str | None = None
+    rid: Any,
+    params: dict[str, Any],
+    server_name: str,
+    instructions: str | None = None,
+    skills: bool = False,
 ) -> Response:
     if set(params) - {"protocolVersion", "capabilities", "clientInfo"}:
         return error(rid, -32602, "Invalid params")
@@ -246,7 +251,10 @@ def initialize(
     version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
     result: dict[str, Any] = {
         "protocolVersion": version,
-        "capabilities": {"tools": {}},
+        "capabilities": {
+            "tools": {},
+            **({"resources": {}, "extensions": {SKILLS_EXTENSION: {}}} if skills else {}),
+        },
         "serverInfo": {"name": server_name, "version": SERVER_VERSION},
     }
     if instructions:
@@ -262,21 +270,25 @@ def hello(
     *,
     extensions: dict[str, Any] | None = None,
     instructions: str | None = None,
+    skills: bool = False,
 ) -> Response | None:
     """两代协议各自的开场：旧版 `initialize`，新版 `server/discover`。别的方法返回 None。
 
     每个端点解析完请求先调它：服务名也在这里记下，新版的每个结果都带上。`instructions` 是给
-    Agent 的服务说明，放在 `initialize` 的结果里。
+    Agent 的服务说明，放在 `initialize` 的结果里。`skills`：这个端点提供技能（Skills 扩展）。
     """
     call = _current()
     call.server = server_name
     if method == "initialize":
-        return initialize(rid, params, server_name, instructions)
+        return initialize(rid, params, server_name, instructions, skills)
     if method != "server/discover" or not call.modern:
         return None
     if params:
         return error(rid, -32602, "Invalid params")
     capabilities: dict[str, Any] = {"tools": {}}
+    if skills:
+        capabilities["resources"] = {}
+        extensions = {**(extensions or {}), SKILLS_EXTENSION: {}}
     if extensions:
         capabilities["extensions"] = extensions
     return response(

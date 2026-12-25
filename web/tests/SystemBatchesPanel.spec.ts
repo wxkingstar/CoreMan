@@ -1,11 +1,13 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus, { ElMessageBox } from 'element-plus'
+import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('@/api/infrastructure', () => ({ systemBatches: { list: vi.fn(), stop: vi.fn(), items: vi.fn() } }))
+vi.mock('@/api/infrastructure', () => ({ systemBatches: { list: vi.fn(), stop: vi.fn(), items: vi.fn() }, batchAlert: {} }))
 
 import { systemBatches, type SystemBatch, type SystemBatchItem } from '@/api/infrastructure'
 import { i18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import SystemBatchesPanel from '@/views/SystemBatchesPanel.vue'
 
 const base: SystemBatch = {
@@ -23,7 +25,7 @@ const t = i18n.global.t
 const plugins = [ElementPlus, i18n]
 
 describe('SystemBatchesPanel', () => {
-  beforeEach(() => { vi.clearAllMocks() })
+  beforeEach(() => { vi.clearAllMocks(); setActivePinia(createPinia()) })
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 
   it('lists batches with status, progress and non-zero result counts', async () => {
@@ -59,6 +61,15 @@ describe('SystemBatchesPanel', () => {
     expect(finishedDuration.get('.fraction').text()).toBe('.35')
     expect(wrapper.get('[data-test="batch-duration-b-running"]').text()).toBe('1.5')
     expect(wrapper.get('[data-test="batch-duration-b-paused"]').text()).toBe('—')
+    wrapper.unmount()
+  })
+
+  it.each([['platform_admin', true], ['ai_committee', false], ['member', false]])('offers the alert settings to %s: %s', async (role, offered) => {
+    useAuthStore().user = { id: 'me', login_name: 'c', display_name: 'C', role, locale: 'zh' } as never
+    vi.mocked(systemBatches.list).mockResolvedValue(page([]))
+    const wrapper = mount(SystemBatchesPanel, { global: { plugins } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="batch-alert"]').exists()).toBe(offered)
     wrapper.unmount()
   })
 
