@@ -19,6 +19,8 @@
   各个环境各算各的：同意发 sand 不能用来发 prod。
 - 一张卡上有几项的，每项都要满足上面的，而且是他同一次同意的（上次那张卡上还有别的不要紧）。
 - 他现在还在职、还能放行，平台能替他做；同一次同意最多沿用 `CARRY_MAX` 次，再做不成就请他看看。
+- 合并：他同意之后没有人在这个 PR 上说过话、要求修改，他也没有收回批准（见
+  `early_approval.doubted`）；涉及钱、有表结构改动的，上次得是在卡上点的。
 
 他在群里说过先不合、先不发的平台看不出来：调度员带 `recheck` 照常发卡。
 """
@@ -132,6 +134,8 @@ async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -
     if card.get("pr_url") and not card.get("merged"):
         given = merging
         since = await _same_change(session, root, merging, card) if merging else ""
+        if since and merging and await _doubted(session, root, merging, card):
+            return None
     elif merging is not None and merging.option == merge_review.APPROVE["key"]:
         given, since = merging, "已经合并"
     else:
@@ -300,6 +304,10 @@ async def _same_change(
             return ""  # 合并后发出去会是回滚：每次都请他看过再定
         if not await _same_scope(session, gate.normalize(str(card["pr_url"])), was, release):
             return ""
+    if merge_review.must_click(card) and given.agreed.get("channel") not in ship.ON_CARD:
+        return ""  # 涉及钱、有表结构改动的只认在卡上点的
+    if card.get("migrations") and not old.get("migrations"):
+        return ""  # 现在看到有表结构改动，他上次在卡上没看到
     if old.get("exact"):
         return ""  # 没在卡上点过：GitHub 上的批准现在还算不算，重新核对（见 early_approval）
     if card.get("light"):
@@ -318,6 +326,15 @@ async def _same_change(
     if moved.resolved:
         card["resolved"] = list(moved.resolved)
     return f"之后{moved.note}"
+
+
+async def _doubted(
+    session: AsyncSession, root: WorkTask, given: Given, card: dict[str, Any]
+) -> bool:
+    from coreman.core.work_tasks import early_approval  # 它引用本模块
+
+    at, channel = datetime.fromisoformat(given.agreed["at"]), given.agreed["channel"]
+    return await early_approval.doubted(session, root, card, given.user, at, channel)
 
 
 async def _same_release(

@@ -52,7 +52,7 @@ def _webhook_on(monkeypatch: pytest.MonkeyPatch) -> None:
     async def none(*_: Any, **__: Any) -> list[str]:
         return []
 
-    # PR 没有表结构改动：有的、没能核对的只能在卡上点同意（见 `cards.must_click`）。
+    # PR 没有表结构改动：有的、没能核对的只能在卡上点同意（见 `merge_review.must_click`）。
     monkeypatch.setattr(merge_review, "migrations", none)
 
 

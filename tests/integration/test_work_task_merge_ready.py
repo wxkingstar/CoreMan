@@ -787,6 +787,8 @@ async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch
         factory=factory,
         card=waiting["steps"][0]["card"],
         memo={},
+        waiting=waiting,
+        at=utcnow(),
         user_id=s.bob.id,
         who="bob",
         gh=SimpleNamespace(armed=False),

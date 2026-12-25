@@ -7,15 +7,15 @@
 - 他是仓库登记的放行人；没登记的仓库一律发卡（问谁由员工填，不能凭一次批准当成放行）；
 - 是他本人点的：AI 员工常用真人的 GitHub 令牌评审，批准那一刻正有以他的身份在跑的一轮，或这件事里
   有哪一轮、哪一轮的后台任务在跑（令牌可能是固定配给员工的）的不算；
-- 批准之后，他没有再在 PR 上、这件事里说过话，也没有别人的话还没人看过：平台不判断说的是不是
-  「先别合」，请他看着卡再点一次；
+- 批准时没有写别的话（只写了 LGTM 这类的算没写）；批准之后，他没有在这件事里说过话，也没有人在 PR 上
+  说过话、有话还没人看过：平台不判断说的是不是「先别合」，请他看着卡再点一次；
 - 批准之后，这个 PR 没有改过合到哪个分支；
 - 批准之后，这个 PR 没有在卡上答过，也没有为它发过卡、没人点就收掉的：他后来说先不合的不能拿更早
   的批准顶，同意过的由 carry 看能不能沿用；
 - 他点得了这张卡：验收、有人说的问题都了结了（见 `ship.unready`）；这个提交还没验收过的也不算，
   他就是需求负责人也一样：在 GitHub 上批准的是代码，不是验收；
-- 卡上没有专门写给他看的（见 `cards.notices`；没能核对的也写在卡上）：在 GitHub 上批准的人没
-  看过这些，请他看着卡点。
+- 卡上没有专门写给他看的，之前为它发的卡也没写过涉及钱（见 `cards.notices`、`money_before`；没能
+  核对的也写在卡上）：在 GitHub 上批准的人没看过这些，请他看着卡点。
 
 他批准的只是那一个提交，记在卡上（`exact`）：之后又推了新提交的，没合成的这次停下，重新问照常发卡。
 还是那个提交、上次没合成的，重新问时上面几样从头核对一遍，动手合并之前也再看一眼有没有人要求
@@ -74,6 +74,7 @@ class Review:
     at: datetime | None
     robot: bool = False
     association: Any = None
+    body: str = ""
 
 
 async def _head(session: AsyncSession, repo: str, number: int) -> str:
@@ -103,6 +104,7 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review
                 parse_time(row.get("submitted_at")),
                 pr_talk.robot(login, (row.get("user") or {}).get("type")),
                 row.get("author_association"),
+                str(row.get("body") or ""),
             )
             for row in rows
         ]
@@ -123,6 +125,7 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review
             parse_time(p.get("at")) or event.received_at,
             pr_talk.robot(login, p.get("user_type")),
             p.get("association"),
+            str(p.get("body") or ""),
         )
         for event in events
     ]
@@ -143,17 +146,27 @@ def _objects(latest: dict[str, Review]) -> str:
     return "、".join(r.login for r in latest.values() if r.state == "changes_requested")
 
 
-async def taken_back(session: AsyncSession, card: dict[str, Any], user_id: uuid.UUID) -> str:
-    """平台动手合并之前：有人还在要求修改，或他收回了批准，返回写给人看的一句。读不到的不算。"""
+async def taken_back(
+    session: AsyncSession, card: dict[str, Any], user_id: uuid.UUID, at: datetime, channel: str
+) -> str:
+    """平台动手合并之前：他同意（`at`）之后有人要求修改，或他收回了批准，返回写给人看的一句。
+    读不到的不算。`channel`：他从哪里同意的。"""
     parsed = github_hooks.parse_pr(str(card.get("pr_url") or ""))
     user = await session.get(User, user_id)
-    if parsed is None or user is None or not user.github_login:
+    if parsed is None or user is None:
         return ""
-    latest = _latest(await _reviews(session, *parsed) or [])
-    mine = latest.get(user.github_login.lower())
-    if mine is not None and mine.state != "approved":
+    reviews = await _reviews(session, *parsed)
+    # 只在 GitHub 上批准过这个提交的（`exact`）：不管什么时候说的，有人还在要求修改就停。
+    return _back(reviews or [], user, None if card.get("exact") else at, channel)
+
+
+def _back(reviews: list[Review], user: User, at: datetime | None, channel: str) -> str:
+    """`at`：只看这之后要求修改的；不填看所有还没了结的。"""
+    latest = _latest(reviews)
+    mine = latest.get((user.github_login or "").lower())
+    if channel == "github" and mine is not None and mine.state != "approved":
         return f"{name_of(user)}在 GitHub 上收回了批准"
-    who = _objects(latest)
+    who = _objects({k: r for k, r in latest.items() if at is None or r.at is None or r.at > at})
     return f"{who} 在 GitHub 上要求修改" if who else ""
 
 
@@ -199,67 +212,121 @@ async def _answered_since(
     return False
 
 
+def _wrote(state: str, body: str) -> str:
+    """这条评审里写给人看的话：只写意见的一定有（可能是行内的）；要求修改的另看 `_objects`。"""
+    if state == "commented":
+        return body.strip() or "（行内意见）"
+    return body if state == "approved" else ""
+
+
 async def _spoke_since(
     session: AsyncSession,
+    root: WorkTask,
     repo: str,
     number: int,
     reviews: list[Review],
-    login: str | None,
+    login: str,
     at: datetime,
 ) -> bool:
-    """`at` 之后他又在 PR 上说过话：写了评审意见，或留了言。读不到的当说过；只评论了合并口令的是
-    又同意了一次，不算。`login` 不填：看所有人的，机器人账号、不是成员的不算。"""
+    """同意（`at`）之后有没有人在 PR 上说过话：留了言，写了评审意见，批准时还写了话。读不到的当
+    说过；机器人、不是成员的人说的，和只说了同意的（见 `github_hooks.just_yes`）不算。
 
-    async def counts(name: str, kind: Any, association: Any) -> bool:
-        if login is not None:
-            return name.lower() == login.lower()
-        if pr_talk.robot(name, kind):
+    `login`：同意的人。他的账号说的都算；别人的账号，那一刻正有以他的身份在跑的一轮的，是 AI 员工
+    代发的，不算。"""
+
+    async def counts(name: str, kind: Any, association: Any, body: Any, when: datetime) -> bool:
+        if github_hooks.just_yes(body):
             return False
-        return await pr_talk.member(session, name, association)
+        if name.lower() == login.lower():
+            return True
+        if pr_talk.robot(name, kind) or not await pr_talk.member(session, name, association):
+            return False
+        user = await github_hooks._user_for(session, name)
+        return user is None or not await pr_talk.acting(session, root, user.id, when)
 
     for r in reviews:
-        if r.state == "commented" and (r.at is None or r.at > at):
-            if await counts(r.login, "Bot" if r.robot else None, r.association):
-                return True
+        if r.at is not None and r.at <= at:
+            continue
+        kind, body = ("Bot" if r.robot else None), _wrote(r.state, r.body)
+        if await counts(r.login, kind, r.association, body, r.at or at):
+            return True
     events = await session.scalars(
         select(GithubWebhookEvent).where(
-            GithubWebhookEvent.event == "issue_comment",
+            GithubWebhookEvent.event.in_(("issue_comment", "pull_request_review")),
             GithubWebhookEvent.repo == repo,
             GithubWebhookEvent.pr_numbers.contains([number]),
             GithubWebhookEvent.received_at >= at,
         )
     )
-    for p in [event.payload or {} for event in events]:
-        if not github_hooks.merge_command(p.get("body")) and await counts(
-            str(p.get("user") or ""), p.get("user_type"), p.get("association")
-        ):
+    for event in events:
+        p = event.payload or {}
+        when, name = parse_time(p.get("at")) or event.received_at, str(p.get("user") or "")
+        body = str(p.get("body") or "")
+        if event.event == "pull_request_review":
+            if when <= at:
+                continue  # 就是他批准的那一次，事件到得晚
+            body = _wrote(str(p.get("state") or ""), body)
+        if await counts(name, p.get("user_type"), p.get("association"), body, when):
             return True
     cfg = github_hooks.config()
-    if cfg.token:
-        # 事件可能没送到，再读一次。
-        since = at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        async with merge_ready.connect() as client:
-            path = f"/repos/{repo}/issues/{number}/comments?since={since}&per_page={PAGE}"
-            rows = await github_hooks._peek(client, cfg.token, path)
-        if not isinstance(rows, list) or len(rows) >= PAGE:
+    if not cfg.token:
+        return False
+    # 事件可能没送到，再读一次。
+    since = at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    async with merge_ready.connect() as client:
+        path = f"/repos/{repo}/issues/{number}/comments?since={since}&per_page={PAGE}"
+        rows = await github_hooks._peek(client, cfg.token, path)
+    if not isinstance(rows, list) or len(rows) >= PAGE:
+        return True
+    for row in rows:
+        user = row.get("user") or {}
+        if await counts(
+            github_hooks._login(user),
+            user.get("type"),
+            row.get("author_association"),
+            row.get("body"),
+            parse_time(row.get("created_at")) or at,
+        ):
             return True
-        for row in rows:
-            user = row.get("user") or {}
-            if not github_hooks.merge_command(row.get("body")) and await counts(
-                github_hooks._login(user), user.get("type"), row.get("author_association")
-            ):
-                return True
     return False
 
 
-async def said_on_pr(session: AsyncSession, key: str, at: datetime) -> bool:
-    """`at` 之后有没有人在这个 PR（`owner/repo#7`）上说过话，或现在还有人在要求修改：平台不判断
-    说的是不是「先别合」。员工用真人的账号留的言分不清是谁说的，也算；读不到的当说过。"""
-    repo, _, number = key.rpartition("#")
-    reviews = await _reviews(session, repo, int(number))
-    if reviews is None or _objects(_latest(reviews)):
+async def doubted(
+    session: AsyncSession,
+    root: WorkTask,
+    card: dict[str, Any],
+    user: User,
+    at: datetime,
+    channel: str,
+) -> bool:
+    """他同意（`at`）之后，有人在这个 PR 上说过话、要求修改，或他收回了批准：平台不判断说的是不是
+    「先别合」，不沿用那次同意，请他看着卡再点一次。读不到的也是。"""
+    parsed = github_hooks.parse_pr(str(card.get("pr_url") or ""))
+    if parsed is None:
         return True
-    return await _spoke_since(session, repo, int(number), reviews, None, at)
+    reviews = await _reviews(session, *parsed)
+    if reviews is None or _back(reviews, user, at, channel):
+        return True
+    return await _spoke_since(session, root, *parsed, reviews, user.github_login or "", at)
+
+
+async def money_before(session: AsyncSession, root: WorkTask, url: str) -> bool:
+    """这件事为这个 PR 发过的合并卡，有没有写过涉及钱的：这一项是员工每次自己填的，前后可能不一样，
+    说过一次就只认在卡上点。"""
+    details = await session.scalars(
+        select(WorkTaskEvent.agent_detail)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(
+            delivery.under(root),
+            WorkTaskEvent.kind == "asked",
+            WorkTaskEvent.agent_detail.has_key("merge"),
+        )
+    )
+    return any(
+        card.get("money") and merge_review.same_pr(str(card.get("pr_url") or ""), url)
+        for detail in details
+        for card in merge_review.each(detail["merge"])
+    )
 
 
 async def _behind(session: AsyncSession, top: WorkTask, at: datetime) -> bool:
@@ -317,6 +384,8 @@ async def _approver(
         return None
     if merge_review.pr_key(url) in pr_talk.unheard(top):
         return None
+    if await money_before(session, top, url):
+        return None
     if (
         top.goal_kind == "development"
         and not card.get("light")
@@ -333,6 +402,8 @@ async def _approver(
     for review in reversed(latest.values()):
         if review.state != "approved" or review.robot:
             continue
+        if not github_hooks.just_yes(review.body):
+            continue  # 批准时还写了话
         if not github_hooks._same_commit(review.commit.lower(), head.lower()):
             continue
         user = await github_hooks._user_for(session, review.login)
@@ -347,7 +418,7 @@ async def _approver(
             or await _behind(session, top, review.at)
             or await pr_talk.said_in_task(session, top, review.at, user)
             or await _answered_since(session, top, card, review.at)
-            or await _spoke_since(session, *parsed, reviews, review.login, review.at)
+            or await _spoke_since(session, top, *parsed, reviews, review.login, review.at)
             or await _moved_since(session, *parsed, review.at)
         ):
             continue

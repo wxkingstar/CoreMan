@@ -4,8 +4,8 @@
   登记下来。都没有的照常发卡；读不到 GitHub 的也照常发，在返回里说明没核对到。
 - 登记写在顶层任务的 `delivery["pending_cards"]`：谁请的、当时的全部参数。`tick` 看着这几个 PR，按
   最新的提交核对，都过了就替它再调一次 `ask_human`：同一个入口，验收、沿用上次的同意、一起问发布
-  这些都照原来的走。提它的那一轮开始之后，有人在这件事里、在这几个 PR 上说过话，或还有人在 GitHub 上
-  要求修改的，不沿用之前的同意，发卡请他点。
+  这些都照原来的走。提它的那一轮开始之后，有人在这件事里说过话的，不沿用之前的同意，发卡
+  请他点。
 - 登记着的时候，原来在等的子任务照旧等：做 PR 的员工没修好就交回、别的子任务做完，都交给提它的员工。
   一直没修好的，过一阵也叫它一次（见 `_stuck`）。
 - 牵头的员工又问了其中一个 PR、整件事暂停、结束、PR 都合并或关掉了，登记作废；平台正在合并其中一个
@@ -579,18 +579,10 @@ def _update(root: WorkTask, pending: dict[str, Any]) -> None:
 
 
 async def _spoken(session: AsyncSession, root: WorkTask, pending: dict[str, Any]) -> bool:
-    """提它的那一轮开始之后，有没有人在这件事里、在这几个 PR 上说过话，或在 GitHub 上要求修改。"""
-    from coreman.core.work_tasks import early_approval  # 它引用本模块
-
+    """提它的那一轮开始之后，有没有人在这件事里说过话。在 PR 上说的，沿用同意、认 GitHub 上的批准
+    之前都会看（见 early_approval）。"""
     since = datetime.fromisoformat(str(pending.get("since") or pending["at"]))
-    if await pr_talk.said_in_task(session, root, since) or pr_talk.unheard(root) & set(
-        pending["prs"]
-    ):
-        return True
-    for key in pending["prs"]:
-        if await early_approval.said_on_pr(session, key, since):
-            return True
-    return False
+    return await pr_talk.said_in_task(session, root, since)
 
 
 async def _send(
@@ -609,9 +601,10 @@ async def _send(
     assert me is not None
     args = pending["args"]
     using = _client.set(client)
+    spoken = False
     got: dict[str, Any] = {}
     try:
-        if await _spoken(session, root, pending):
+        if spoken := await _spoken(session, root, pending):
             # 平台不判断是不是「先别合」：不沿用之前的同意，请他看着卡点。
             args = {**args, "recheck": True}
         async with session.begin_nested():
@@ -639,7 +632,12 @@ async def _send(
         github_hooks._queue(
             asker,
             now,
-            f"你之前要问的合并，检查都过了，但自动发卡没发成：{refused}。处理好再用 ask_human 问。",
+            f"你之前要问的合并，检查都过了，但自动发卡没发成：{refused}。处理好再用 ask_human 问。"
+            + (
+                "等检查的时候有人在这件事里说过话：重新问时带 recheck=true，请他看着卡再定。"
+                if spoken
+                else ""
+            ),
         )
         return 0
     code = str(got["code"])

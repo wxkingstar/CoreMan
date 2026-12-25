@@ -706,10 +706,17 @@ def permitted(root: WorkTask, ask: dict[str, Any], user_id: uuid.UUID) -> bool:
 
 
 async def hold(
-    session: AsyncSession, row: WorkTask, user: User, option: str, *, how: str = ""
+    session: AsyncSession,
+    row: WorkTask,
+    user: User,
+    option: str,
+    *,
+    how: str = "",
+    channel: str = "web",
 ) -> str | None:
     """在合并卡、发布卡上点了同意：核对是谁点的（不能点的抛 403），返回要平台做的事
-    （平台做不了时 None）。平台做时，由平台记批准这一步。`how`：不是在卡上点的，怎么同意的。"""
+    （平台做不了时 None）。平台做时，由平台记批准这一步。`how`：不是在卡上点的，怎么同意的；
+    `channel`：从哪里答的，涉及钱、有表结构改动的合并只认在卡上点的。"""
     ask = row.ask or {}
     action = approved_action(ask, option)
     if action is None:
@@ -718,6 +725,10 @@ async def hold(
     if not permitted(root, ask, user.id):
         who = "这个仓库放行名单里的人" if gate.approvers(ask) else "被问的人或技术负责人"
         raise WorkTaskError(403, f"{WORDS[action]}要{who}自己看过点同意，别人不能代点")
+    if action == "merge" and channel not in ON_CARD:
+        for card in merge_review.each(ask["merge"]):
+            if why := merge_review.must_click(card):
+                raise WorkTaskError(403, f"{why}：要他本人在飞书的卡片或任务页上点同意")
     if not await able(session, ask, action, user):
         return None
     # GitHub 通知、平台合并发布时也在改这一行；两张卡前后脚点同意时，后一张要看得到前一张。
@@ -1608,11 +1619,15 @@ async def _ready(job: _Job) -> Outcome:
 
 
 async def _merge(job: _Job) -> Outcome:
-    if job.card.get("exact") and not job.memo.get("submitted"):
+    if not job.memo.get("submitted"):
         from coreman.core.work_tasks import early_approval  # 它引用本模块
 
+        agreed = job.waiting.get("agreed") or {}
+        at = parse_time(agreed.get("at")) or job.at
         async with job.factory() as session:
-            back = await early_approval.taken_back(session, job.card, job.user_id)
+            back = await early_approval.taken_back(
+                session, job.card, job.user_id, at, str(agreed.get("channel") or "")
+            )
         if back:
             # 和在发布服务那边拒绝了一样：这次同意不再用，改好后发卡请他重新点。
             return Failed(f"没有合并：{back}", {"confirm": "declined"})

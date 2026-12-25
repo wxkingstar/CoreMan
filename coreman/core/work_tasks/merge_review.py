@@ -134,6 +134,17 @@ def same_pr(a: str, b: str) -> bool:
 # ---- 一张卡上的几项 --------------------------------------------------------------------------
 
 
+def must_click(merge: dict[str, Any]) -> str:
+    """这个 PR 为什么只能在卡上点同意（GitHub 上的批准、评论不算）；可以不点的返回空。
+
+    涉及钱、有没有表结构改动只写在卡上：没点卡的，不知道他看过没有。"""
+    if merge.get("money"):
+        return "这个 PR 涉及钱、价格"
+    if merge.get("migrations"):
+        return "这个 PR 含表结构改动"
+    return "没能核对这个 PR 有没有表结构改动" if merge.get("migrations_unknown") else ""
+
+
 def each(card: dict[str, Any]) -> list[dict[str, Any]]:
     """合并卡上的每个 PR、发布卡上的每个仓库，按要做的顺序：第一个写在卡上，其余在 `more` 里。"""
     first = {key: value for key, value in card.items() if key != "more"}

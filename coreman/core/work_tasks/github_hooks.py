@@ -115,6 +115,12 @@ WAKES_MAX = 10
 # 一条评论、评审意见存多长。
 SAID_MAX = 2000
 MERGE_COMMAND = "/merge"
+# 只说了同意、没说别的；表情不算话。
+MARKS = re.compile("👍|✅|🎉|🚀|:\\+1:|\ufe0f")
+YES = (
+    *("", "lgtm", "looks good", "looks good to me", "approve", "approved", "ok", "+1"),
+    *("同意", "同意合并", "批准", "通过", "可以", "可以合", "可以合并", "没问题"),
+)
 # 发布被取消：等这么久，没有更新的一次才告诉牵头的员工（多半是被新的一次顶掉了）。
 CANCEL_GRACE = timedelta(minutes=3)
 # PR 当前提交、开着没有会变的动静。
@@ -1348,7 +1354,10 @@ async def _approve(
 ) -> str:
     """GitHub 上的批准当作在合并卡上点了同意：只认这件事的技术负责人或被问的人，
     提交要是合并卡上那个，而且卡要在他批准之前就发出了：之后才发、换的新卡他还没看过，那时已有的
-    批准算不算在发卡时核对过（见 early_approval）。涉及钱、有表结构改动的只认在卡上点。"""
+    批准算不算在发卡时核对过（见 early_approval）。涉及钱、有表结构改动的，批准时还写了话的，只认
+    在卡上点。"""
+    from coreman.core.work_tasks import early_approval  # 它引用本模块
+
     number = (ev.pr_numbers or [0])[0]
     user = await _user_for(session, login)
     if user is None:
@@ -1392,7 +1401,12 @@ async def _approve(
                 detail={"login": login, "repo": ev.repo, "number": number},
             )
             continue
-        if why := cards.must_click(merge):
+        why = merge_review.must_click(merge)
+        if not why and await early_approval.money_before(session, root, str(merge["pr_url"])):
+            why = "之前为这个 PR 发的卡上写着涉及钱、价格"
+        if not why and not just_yes((ev.payload or {}).get("body")):
+            why = "还写了话，平台不判断是不是先别合"
+        if why:
             line = f"GitHub 上{how}，但{why}：要在卡上点，没算数"
             add_event(
                 session,
@@ -1403,7 +1417,8 @@ async def _approve(
                 human_text=line,
                 detail={"login": login, "repo": ev.repo, "number": number},
             )
-            await _ask_to_click(session, question, user, line, cfg.base_url)
+            if ship.permitted(root, question.ask or {}, user.id):
+                await _ask_to_click(session, question, user, line, cfg.base_url)
             continue
         expected = str(merge.get("head") or merge.get("report_commit") or "").lower()
         if expected and current and not _same_commit(expected, current):
@@ -1451,7 +1466,7 @@ async def _approve(
 async def _ask_to_click(
     session: AsyncSession, question: WorkTask, user: User, line: str, base_url: str
 ) -> None:
-    """他以为批准过了，这件事其实还在等他点卡：私聊告诉他，一张卡只说一次。"""
+    """他以为批准过了，这件事其实还在等他点卡：私聊告诉他，每人每张卡只说一次。"""
     bot = await cards.sender(session, question, to=user.id)
     pid = await feishu_user_id(session, user.id)
     if bot is None or not pid:
@@ -1461,7 +1476,7 @@ async def _ask_to_click(
         bot_id=bot.id,
         platform="feishu",
         kind="send",
-        dedupe_key=f"work-task:{question.id}:click:{(question.ask or {}).get('id')}",
+        dedupe_key=f"work-task:{question.id}:click:{(question.ask or {}).get('id')}:{user.id}",
         target={"user_id": pid},
         payload={"card": cards.result_card(question, line, base_url)},
     )
@@ -1491,6 +1506,12 @@ async def _on_review(
 def merge_command(body: Any) -> bool:
     """这条评论就是合并口令，不是在说别的。"""
     return str(body or "").strip().lower() == MERGE_COMMAND
+
+
+def just_yes(body: Any) -> bool:
+    """没写什么，或只说了同意：不是在说别的。"""
+    said = MARKS.sub("", str(body or "").lower()).strip(" \t\r\n.,!~。，！")
+    return merge_command(body) or said in YES
 
 
 async def _on_comment(

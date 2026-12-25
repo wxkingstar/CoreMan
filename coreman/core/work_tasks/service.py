@@ -1257,7 +1257,7 @@ async def answer(
             from coreman.core.work_tasks import delivery, ship
 
             how = text if channel == "github" else ""
-            action = await ship.hold(session, row, user, option, how=how)
+            action = await ship.hold(session, row, user, option, how=how, channel=channel)
             if action is None:
                 led = is_lead(await delivery.root_of(session, row))
                 manual = ship.manual_note(ask, option, led=led)
