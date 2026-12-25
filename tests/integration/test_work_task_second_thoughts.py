@@ -427,17 +427,19 @@ async def test_a_release_is_not_carried_after_someone_spoke_on_the_pr(db_session
     assert (out.get("skipped") == "approved") is not bool(how), out
 
 
+@pytest.mark.parametrize("option", ["merge_ok", "ship_ok"])
 @pytest.mark.parametrize("spoke", [True, False])
 async def test_an_employee_is_not_told_he_agreed_after_he_changed_his_mind(
-    db_session, monkeypatch, spoke
+    db_session, monkeypatch, spoke, option
 ):
-    """同意过、没合成，之后他在 PR 上说先别合：派员工去做时不再写「他已同意合并」。"""
-    case, s, _ = await _waits_with_an_earlier_yes(db_session, monkeypatch)
+    """同意过、没合成，之后他在 PR 上说先别合：派员工去做时不再写「他已同意合并、发布」。"""
+    case, s, _ = await _waits_with_an_earlier_yes(db_session, monkeypatch, option)
     case.row.goal_kind = "development"
     if spoke:
         await _speaks(s, "comment")
     await case.db.commit()
-    assert bool(await ship.cleared(case.db, case.row, case.bob)) is not spoke
+    told = await ship.cleared(case.db, case.row, case.bob)
+    assert len(told) == (0 if spoke else 2 if option == "ship_ok" else 1)
 
 
 async def test_one_objection_holds_every_pr_on_the_card(db_session, monkeypatch):
@@ -450,6 +452,57 @@ async def test_one_objection_holds_every_pr_on_the_card(db_session, monkeypatch)
     await case.tick()
     assert _writes(case.github, "/merge") == []
     assert "web" in question.summary and "carol 在 GitHub 上要求修改" in question.summary
+
+
+async def test_one_merged_by_hand_does_not_hold_the_other(db_session, monkeypatch):
+    """第二个 PR 被要求修改之后已经有人在 GitHub 上合并了：不拦，接着合另一个。"""
+    from tests.integration.test_work_task_ship_repos import BOTH, WEB, _repos, _writes
+
+    case, web = await _repos(db_session, monkeypatch, [SAND])
+    question = await case.approve(BOTH, "merge_ok")
+    await _speaks(case, "changes_requested", "", "carol", WEB, ago=-1)
+    web.pr |= {"merged": True, "state": "closed", "merge_commit_sha": "c" * 40}
+    await case.tick()
+    assert _writes(case.github, "/merge") == ["o/r"]
+    assert "没有合并" not in question.summary
+
+
+@pytest.mark.parametrize("where", ["7", "9", "11"])
+async def test_every_pr_in_the_release_is_looked_at(db_session, monkeypatch, where):
+    """同一个仓库先后合并了 #9、#7 再一起发：在哪个上说先别上线都算；别的任务的 #11 不算。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.pushes = [_push()]
+    case.bob.github_login = "bob-gh"
+    earlier = {"stage": "merged", "url": MERGE_URL.replace("/7", "/9"), "at": "2026-01-01"}
+    case.row.delivery = {
+        **case.row.delivery,
+        "history": [earlier, *case.row.delivery["history"]],
+    }
+    await case.db.commit()
+    await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    case.github.fail(42, "Wait for rollout", "health check failed")
+    await case.tick(10)
+    url = MERGE_URL.replace("/7", f"/{where}")
+    said = {**_said("先别上线", "bob-gh", "MEMBER"), "html_url": url}
+    more = {"issue": {"number": int(where), "pull_request": {"html_url": url}}, "comment": said}
+    repo = {"repository": {"full_name": "o/r"}}
+    await _event(case.db, "issue_comment", {"action": "created", **more, **repo})
+    out, _ = await _again(case, SAND_CARD)
+    assert (out.get("skipped") == "approved") is (where == "11"), out
+
+
+async def test_a_carried_approval_can_still_be_withdrawn(db_session, monkeypatch):
+    """在 GitHub 上正式批准的，沿用之后、平台合并之前他收回了：不合并。"""
+    case, s, hub = await _waits_with_an_earlier_yes(db_session, monkeypatch)
+    hub.checks[NEXT] = [check("unit", "success", 5)]
+    (first,) = await _questions(s)
+    await _as_if(s, first.code, "github", reviewed=True)
+    out, question = await _again(case, MERGE_CARD)
+    assert out["skipped"] == "approved", out
+    hub.reviews = [_review(state="DISMISSED")]
+    await case.tick()
+    assert not case.github.pr.get("merged") and "批准已经作废" in question.summary
 
 
 async def test_merged_by_hand_is_not_reported_as_stopped(db_session, monkeypatch):

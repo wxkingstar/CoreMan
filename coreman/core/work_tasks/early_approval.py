@@ -174,6 +174,9 @@ def _back(reviews: list[Review], user: User, at: datetime | None, agreed: dict[s
     mine = latest.get((user.github_login or "").lower())
     formal = agreed.get("exact") or agreed.get("reviewed")
     if formal and mine is not None and mine.state != "approved":
+        if mine.state == "dismissed":
+            # 分不清是他收回的，还是推了新提交、仓库自动作废的。
+            return f"{name_of(user)}在 GitHub 上的批准已经作废（他收回了，或推了新提交后自动作废）"
         return f"{name_of(user)}在 GitHub 上收回了批准"
     who = _objects({k: r for k, r in latest.items() if at is None or r.at is None or r.at > at})
     return f"{who} 在 GitHub 上要求修改" if who else ""

@@ -801,7 +801,7 @@ async def test_the_platform_looks_again_before_it_merges(db_session, monkeypatch
     out = await ship._merge(job)
     assert isinstance(out, ship_steps.Done) is (state == "APPROVED")
     if state != "APPROVED":
-        said = "bob在 GitHub 上收回了批准" if login == "bob-gh" else "carol-gh 在 GitHub 上要求修改"
+        said = "bob在 GitHub 上" if login == "bob-gh" else "carol-gh 在 GitHub 上要求修改"
         assert said in out.line
         assert "发卡请他重新点" in ship._after_failure(waiting, waiting["steps"][0], out.detail)
 

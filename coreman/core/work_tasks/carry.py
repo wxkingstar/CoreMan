@@ -158,8 +158,10 @@ async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -
             and not _replaced(root, repo, given, release)
         )
         since = "要发的版本没变" if same else ""
-        if since and given and await _doubted(session, root, given, _shipped(root, repo, given)):
-            return None  # 合并之后有人在 PR 上说过话，可能是「先别上线」
+        if since and given is not None:
+            prs = shipped(root, repo, given.pr_urls, release.get("plan"))
+            if await _doubted(session, root, given, prs):
+                return None  # 合并之后有人在 PR 上说过话，可能是「先别上线」
     return replace(given, since=since) if given is not None and since else None
 
 
@@ -214,7 +216,7 @@ async def _last(
                 user,
                 str(detail["chosen"]),
                 card,
-                _merged_by(detail, card),
+                merged_by(detail, card),
                 agreed=clicked,
             )
     return None
@@ -278,7 +280,7 @@ async def release_envs(session: AsyncSession, root: WorkTask, repo: str) -> list
     return list(dict.fromkeys(env for env in envs if env))
 
 
-def _merged_by(detail: dict[str, Any], release: dict[str, Any]) -> list[str]:
+def merged_by(detail: dict[str, Any], release: dict[str, Any]) -> list[str]:
     """在合并卡上一起同意发布的：那张卡上这个仓库的 PR；不是合并卡返回空。"""
     repo = gate.normalize(str(release.get("repo_url") or ""))
     urls = [str(card.get("pr_url") or "") for card in merge_review.each(detail.get("merge") or {})]
@@ -349,11 +351,16 @@ async def _doubted(
     return False
 
 
-def _shipped(root: WorkTask, repo: str, given: Given) -> list[dict[str, Any]]:
-    """这次发布带着的、这件事自己的 PR。"""
-    merged = ((root.delivery or {}).get("merges") or {}).get(repo) or {}
-    urls = given.pr_urls or [str(merged.get("pr_url") or "")]
-    return [{"pr_url": url} for url in urls if url]
+def shipped(
+    root: WorkTask, repo: str, urls: list[str], plan: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """这次发布带着的、这件事自己的 PR。`urls`：他一起同意合并的；查得到会一起上线哪些的（`plan`），
+    只看其中的。"""
+    mine = ship.own_prs(root, repo)
+    if plan and ship_scope.listed(plan):
+        mine &= set(ship_scope.seen(plan)["prs"])
+    mine |= ship_scope.numbers(repo, urls)
+    return [{"pr_url": f"https://github.com/{repo}/pull/{number}"} for number in sorted(mine)]
 
 
 async def _same_release(
@@ -426,6 +433,9 @@ async def proceed(
     """不发卡，问题子任务直接停在「平台正在做」；返回给调度员的话。"""
     action = "merge" if ask.get("merge") else "release"
     who, basis = name_of(given.user), f"在 {given.code} 上同意过，{given.since}"
+    if action == "merge" and given.card.get("reviewed"):
+        # 他是在 GitHub 上正式批准的：动手合并之前照样看他收回了没有。
+        ask = {**ask, "merge": {**ask["merge"], "reviewed": True}}
     row.ask, row.assignee_user_id = None, given.user.id
     row.summary = f"沿用 {given.code} 的同意"
     await ship.approve(session, root, given.user, ask, action, carried=basis)
