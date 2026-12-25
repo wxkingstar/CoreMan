@@ -15,15 +15,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import sealed
-from coreman.core.assistants.approvals import batch as assistant_writes
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import busy_choice
-from coreman.core.cloud_proxy import confirm as cloud_confirm
+from coreman.core.chat.steering import is_plain as is_plain
 from coreman.core.db.models import Bot, InboundEvent, OutboxItem, Task
-from coreman.core.feishu_docs import resume
 from coreman.core.i18n.messages import msg
-from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.runtime.worker import assistant_board, assistant_shift, assistant_stop
 from coreman.runtime.worker.chat.inbound import joined_text, strip_mention
 from coreman.runtime.worker.chat.models import Intake
@@ -34,21 +31,6 @@ MERGED = "merged"
 # 额度中断后的续跑任务（`chat/capacity.py`）：载荷里记这是第几次续跑。续跑单独成一轮，
 # 不并进别的任务，也不收别的消息。
 CONTINUE_KEY = "continue_after_limit"
-_NOT_PLAIN = (
-    "origin",
-    "collaboration_id",
-    "collaboration_phase",
-    "human_collaboration_id",
-    "work_task_id",
-    "api_task_id",
-    # 授权、确认后的续接：标记要留到这一轮，不并入别的任务，也不收别的消息。
-    resume.PAYLOAD_KEY,
-    resume.CONFIRM_RESULT_KEY,
-    systems_confirm.RESULT_KEY,
-    "looply_file_result",
-    cloud_confirm.RESULT_KEY,
-    assistant_writes.RESULT_KEY,
-)
 _NOTE = (
     "（以上几条是你处理上一轮时，同一个人陆续发来的，按发送时间排列。"
     "以最新的为准；重复的问题只答一次；已被后面的话改掉或已经过时的，不用单独回应。）"
@@ -61,11 +43,7 @@ class Entry:
     at: datetime
 
 
-def is_plain(task: Task) -> bool:
-    return task.kind == "chat" and not any(task.payload.get(key) for key in _NOT_PLAIN)
-
-
-def _mergeable_text(task: Task, bot_name: str) -> str | None:
+def mergeable_text(task: Task, bot_name: str) -> str | None:
     message = task.payload.get("message") or {}
     parts = [p for p in (message.get("parts") or []) if isinstance(p, dict)]
     if not parts or any(p.get("type") != "text" for p in parts):
@@ -102,7 +80,7 @@ async def gather(
         )
         for task, received_at in rows.all():
             await sealed.open_row(session, task)
-            text = _mergeable_text(task, intake.bot.name)
+            text = mergeable_text(task, intake.bot.name)
             if (
                 text is None
                 # 个人助理的停用、上下班、看板与不开缺口的命令、现在处理与开通的按钮，不能并进

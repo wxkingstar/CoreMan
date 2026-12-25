@@ -183,14 +183,9 @@ func TestForkViaAppServerStopsBeforeTheRunningTurn(t *testing.T) {
 
 // The forked thread is resumed by the turn; the main session keeps its own.
 func TestForkedTurnResumesTheNewThread(t *testing.T) {
-	argsLog := filepath.Join(t.TempDir(), "args.log")
-	t.Setenv("ARGSLOG", argsLog)
-	dir := fakeCodex(t, `echo "$*" >> "$ARGSLOG"
-/bin/cat >/dev/null
-echo '{"type":"thread.started","thread_id":"forked-thread"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"from the group"}}'
-echo '{"type":"turn.completed"}'
-`)
+	applog := filepath.Join(t.TempDir(), "app.log")
+	t.Setenv("APPLOG", applog)
+	dir := fakeCodex(t, appServerStub(resumeAs("forked-thread"), answerOn("forked-thread", "from the group")))
 	withSessionState(t)
 	stubFork(t, "forked-thread", nil)
 	if err := threads.Set("main", "main-thread"); err != nil {
@@ -206,25 +201,19 @@ echo '{"type":"turn.completed"}'
 	if threads.Get("topic") != "forked-thread" || threads.Get("main") != "main-thread" {
 		t.Errorf("topic=%q main=%q", threads.Get("topic"), threads.Get("main"))
 	}
-	data, _ := os.ReadFile(argsLog)
-	if !strings.HasPrefix(string(data), "exec resume forked-thread ") {
-		t.Errorf("codex args = %q", data)
+	data, _ := os.ReadFile(applog)
+	if !strings.Contains(string(data), `"threadId":"forked-thread"`) || strings.Contains(string(data), `"method":"thread/start"`) {
+		t.Errorf("requests = %s", data)
 	}
 }
 
 // The app-server fork failed and the exec fork finds no source rollout: start
 // the topic fresh with the continuation.
 func TestForkMissingSourceStartsFresh(t *testing.T) {
-	stdinLog := filepath.Join(t.TempDir(), "stdin.log")
-	t.Setenv("STDINLOG", stdinLog)
-	dir := fakeCodex(t, `for a in "$@"; do
-  if [ "$a" = fork ]; then /bin/cat > /dev/null; echo 'Error: thread/fork: thread/fork failed: no rollout found for thread id main-thread (code -32600)' >&2; exit 1; fi
-done
-/bin/cat >> "$STDINLOG"
-echo '{"type":"thread.started","thread_id":"fresh-thread"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"fresh"}}'
-echo '{"type":"turn.completed"}'
-`)
+	applog := filepath.Join(t.TempDir(), "app.log")
+	t.Setenv("APPLOG", applog)
+	dir := fakeCodex(t, `if [ "$2" = fork ]; then /bin/cat > /dev/null; echo 'Error: thread/fork: thread/fork failed: no rollout found for thread id main-thread (code -32600)' >&2; exit 1; fi
+`+appServerStub("", answerOn("fresh-thread", "fresh")))
 	withSessionState(t)
 	stubFork(t, "", errors.New("no rollout found"))
 	if err := threads.Set("main", "main-thread"); err != nil {
@@ -237,9 +226,9 @@ echo '{"type":"turn.completed"}'
 	if !strings.Contains(rec.Body.String(), "fresh") || threads.Get("topic") != "fresh-thread" {
 		t.Fatalf("body:\n%s", rec.Body.String())
 	}
-	data, _ := os.ReadFile(stdinLog)
-	if !strings.Contains(string(data), "- speaker\n- carried\n[/SYS_TURN:t]") {
-		t.Errorf("fresh run stdin = %q", data)
+	data, _ := os.ReadFile(applog)
+	if !strings.Contains(string(data), `- speaker\n- carried\n[/SYS_TURN:t]`) {
+		t.Errorf("fresh run requests = %s", data)
 	}
 }
 
