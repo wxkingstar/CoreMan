@@ -24,6 +24,7 @@ from coreman.core.work_tasks import (
     progress,
     results,
     service,
+    ship,
     waits,
 )
 from tests.integration.test_work_task_awaits import _other, _wait, _waiting
@@ -39,7 +40,7 @@ from tests.integration.test_work_task_merge_ready import (
     _review,
 )
 from tests.integration.test_work_task_people import NEW, _edit, _lapses, _parked
-from tests.integration.test_work_task_pr_news import MINUTE, Hub, check, ci, tick
+from tests.integration.test_work_task_pr_news import MINUTE, Hub, check, ci, maker, tick
 from tests.integration.test_work_task_pr_talk import _comment as _on_the_pr
 from tests.integration.test_work_task_pr_talk import _quiet_down
 from tests.integration.test_work_task_results import REPORT, _ready, _runs
@@ -302,6 +303,20 @@ async def test_news_reaches_the_person_who_took_it_over(db_session, monkeypatch)
     assert not any(text in left for text in ("unit", REMARK, "T-900")) and len(await _told(s)) == 3
 
 
+async def test_the_employee_who_made_it_still_fixes_it(db_session, monkeypatch):
+    """转给人负责、子任务留着继续的：检查没过照旧叫做这个 PR 的员工去修，也告诉负责的人。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    await _taken_over(s)
+    hub.checks[HEAD] = [check("unit", "failure", 5)]
+    await ci(s, run=5)
+    for n in range(3):
+        await _looks(s, hub, 2 + 2 * n)
+    assert "unit" in await _note(s, child)
+    (told,) = await _told(s)
+    assert "unit" in told and "处理" in told and s.staff.name in told
+
+
 async def test_a_held_card_and_an_expired_one_are_told_to_him(db_session, monkeypatch):
     """压着的合并卡没人接着发了、员工发出去的确认卡过期了：都告诉负责的人，不停在没人知道的地方。"""
     s = await _lead(db_session, monkeypatch)
@@ -415,13 +430,24 @@ async def test_a_card_registered_without_the_money_answer_comes_back(db_session,
     assert "没发成" in note and "touches_money" in note
 
 
-async def test_a_closed_card_and_an_open_complaint_outweigh_an_earlier_approval(
-    db_session, monkeypatch
+@pytest.mark.parametrize("why", ["closed", "unready"])
+async def test_an_earlier_approval_goes_through_the_same_checks_as_a_click(
+    db_session, monkeypatch, why
 ):
-    """批准之后卡发过又收掉的（他打字说先不合），更早的批准不再沿用。"""
+    """批准之后卡发过又收掉的（他打字说先不合），或验收、有人说的问题还没了结的：更早的批准不沿用。"""
     s = await _lead(db_session, monkeypatch)
     hub = _hub(monkeypatch)
     await _bob_on_github(s)
+    if why == "unready":
+
+        async def unready(*_: Any) -> str:
+            return "有人验收时说有问题、还没有复验通过"
+
+        monkeypatch.setattr(ship, "unready", unready)
+        hub.reviews = [_review()]
+        out = await _ask(s)
+        assert out.get("code") and "skipped" not in out, out
+        return
     out = await _ask(s)
     (card,) = await _questions(s)
     assert out["code"] == card.code
