@@ -9,7 +9,7 @@
 或换节点）不定时跟进，有了结果平台照常交回；
 谁手里都没有（这一轮结束了却没在等任何事）停满 10 分钟就叫醒它；停下等人时下面还有子任务开着、
 有了它没看过的动静，满 30 分钟叫醒它；员工请人批准的卡 10 分钟没人点，每张卡叫它看一次；
-过了截止叫一次；它 wait_for 时定了到点叫醒（wake_at），到点叫它。见
+过了截止叫一次；人暂停着的一律不叫；它 wait_for 时定了到点叫醒（wake_at），到点叫它。见
 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md。
 """
 
@@ -34,7 +34,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import execute, one_by_one, service, view, waits, wakeups
+from coreman.core.work_tasks import execute, one_by_one, progress, service, view, waits, wakeups
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
@@ -207,6 +207,9 @@ async def _with_human(session: AsyncSession, row: WorkTask) -> bool:
 
 async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict | None:
     """要不要叫醒牵头的调度员：要的话返回给它的说明，不要返回 None。"""
+    if progress.is_paused(row):
+        # 人暂停的事等他点「继续推进」：过了截止也不叫（一叫就把暂停清掉了），由 due 提醒人。
+        return None
     if await _running(session, row):
         return None
     if row.due_at is not None and now >= row.due_at and not await _overdue_told(session, row):

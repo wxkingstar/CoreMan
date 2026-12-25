@@ -49,7 +49,8 @@ LOST_WAIT = timedelta(minutes=3)
 ACCEPTED_WAIT = timedelta(minutes=2)
 SENDS_MAX = 5
 INFRA_MINUTES = (1, 5, 15)
-RETRY_MINUTES = (3, 10, 20, 30, 60, 60, 120)
+# 在等别人确认的：他确认完最多再等这么久就发上去。
+RETRY_MINUTES = (3, 10, 15)
 RETRY_FOR = timedelta(hours=24)
 OLDER_MAX = 3
 # 构建机、GitHub 自己的问题，和代码无关：重发就行。
@@ -61,6 +62,8 @@ INFRA = re.compile(
 # 合并请求撞上别人刚合并、GitHub 还在算：过几秒再试。
 RACED = re.compile(r"was modified|not mergeable|already in progress", re.IGNORECASE)
 NOISE = re.compile(r"^Process completed with exit code \d+\.?$")
+# GitHub 自己加的提示，每次运行都有，和在等谁无关。
+SYSTEM_NOTE = re.compile(r"\bdeprecat|\bNode\.js \d+|ubuntu-latest", re.IGNORECASE)
 TAG_COMMIT = re.compile(r"^([0-9a-f]{7,40})(?:-|$)")
 
 Reader = Callable[[str], Awaitable[Any]]
@@ -479,7 +482,7 @@ async def build(
 ) -> Result:
     """合并之后主干上的构建都跑完再发布。看不到运行、没有构建的仓库直接往下走。
 
-    构建没过不在这里拦：可能是和镜像无关的 workflow；写进 `note`，发布也没成时一起交回。
+    构建没过的写进 `note`：发到前面的环境接着发、写明；发到最后一个环境的停下（见 `ship`）。
     """
     repo = repo_path(card)
     waited = _waited(memo, "since", at)
@@ -520,6 +523,29 @@ async def build(
     return Done("", {"note": _build_note(failed)})
 
 
+async def broken(get: Reader, repo: str, sha: str, *, latest: bool) -> str | None:
+    """这次合并在主干上的构建有没过的：写明是哪一项、链接；没有返回空，读不到返回 None。
+    `latest`：发的是主干最新的，它的构建被后来的合并顶掉时看最新那次（同 `build`）。"""
+    branch = str((await get(repo) or {}).get("default_branch") or "")
+
+    async def pushed(**only: str) -> list[dict[str, Any]] | None:
+        query = urlencode({"branch": branch, "event": "push", **only, "per_page": 50})
+        data = await get(f"{repo}/actions/runs?{query}") if branch else None
+        return list(data.get("workflow_runs") or []) if isinstance(data, dict) else None
+
+    found = await pushed(head_sha=sha)
+    if found is None:
+        return None
+    runs = [r for r in found if r.get("head_sha") == sha]
+    if latest and (not runs or any(r.get("conclusion") == "cancelled" for r in runs)):
+        newer = await pushed() or []
+        newest = str(newer[0].get("head_sha") or "") if newer else ""
+        if newest and await covers(get, repo, sha, newest):
+            runs = [r for r in newer if r.get("head_sha") == newest]
+    failed = [r for r in runs if r.get("conclusion") in FAILED]
+    return _build_note(failed) if failed else ""
+
+
 def _build_note(failed: list[dict[str, Any]]) -> str:
     shown = "、".join(f"{r.get('name')}（{r.get('html_url')}）" for r in failed[:3])
     return f"主干构建没过：{shown}"
@@ -534,6 +560,8 @@ class Reasons:
 
     show: str
     text: str
+    # 不算报错的批注：在等别人确认时，等谁多半写在这里。
+    aside: str = ""
 
 
 async def reasons(gh: Person, repo: str, run_id: Any) -> Reasons:
@@ -543,6 +571,7 @@ async def reasons(gh: Person, repo: str, run_id: Any) -> Reasons:
         return Reasons("", "")
     shown: list[str] = []
     full: list[str] = []
+    aside: list[str] = []
     for job in (data or {}).get("jobs") or []:
         if job.get("conclusion") not in FAILED:
             continue
@@ -550,24 +579,43 @@ async def reasons(gh: Person, repo: str, run_id: Any) -> Reasons:
             str(s.get("name")) for s in job.get("steps") or [] if s.get("conclusion") in FAILED
         ]
         line = str(job.get("name") or "job") + (f"（{'、'.join(steps[:3])}）" if steps else "")
-        notes = await _annotations(gh, repo, job.get("id"))
+        notes, others = await _annotations(gh, repo, job.get("id"))
+        aside += others
         full += [line, *notes]
         shown.append(line + ("：" + "；".join(clip(n, 300) for n in notes[:3]) if notes else ""))
-    return Reasons("\n".join(shown[:5]), "\n".join(full))
+    return Reasons("\n".join(shown[:5]), "\n".join(full), "\n".join(aside))
 
 
-async def _annotations(gh: Person, repo: str, job_id: Any) -> list[str]:
-    """失败的 job 在页面上标出来的报错（和 job 同编号的检查的批注）。"""
+async def _annotations(gh: Person, repo: str, job_id: Any) -> tuple[list[str], list[str]]:
+    """失败的 job 在页面上标出来的报错（和 job 同编号的检查的批注），和其余的提示。"""
     try:
         data = await gh.get(f"{repo}/check-runs/{job_id}/annotations?per_page=50")
     except Refused:
-        return []
-    notes = [
-        " ".join(str(row.get("message") or "").split())
-        for row in (data if isinstance(data, list) else [])
-        if row.get("annotation_level") == "failure"
-    ]
-    return [note for note in dict.fromkeys(notes) if note and not NOISE.match(note)]
+        return [], []
+    found: dict[bool, dict[str, None]] = {True: {}, False: {}}
+    for row in data if isinstance(data, list) else []:
+        note = " ".join(str(row.get("message") or "").split())
+        failed = row.get("annotation_level") == "failure"
+        if note and not NOISE.match(note) and (failed or not SYSTEM_NOTE.search(note)):
+            found[failed][note] = None
+    return list(found[True]), list(found[False])
+
+
+def _held_up(
+    memo: dict[str, Any], why: Reasons, patterns: list[re.Pattern[str]], url: str, at: datetime
+) -> str:
+    """发布在等别人确认：在等什么、等谁都照运行里的原文，记下来给人看（见 `ship_wait`）。"""
+    lines = [line for line in why.text.split("\n") if any(p.search(line) for p in patterns)]
+    said = [*(lines or why.show.split("\n")), *why.aside.split("\n")]
+    full = "；".join(dict.fromkeys(line for line in said if line))
+    memo["blocked"] = {
+        "since": at.isoformat(),
+        **(memo.get("blocked") or {}),
+        "text": clip(full, 300),
+        "full": clip(full, 4000),
+        "url": url,
+    }
+    return clip(full, 300)
 
 
 async def _deployments(get: Reader, repo: str, env: str) -> list[dict[str, Any]]:
@@ -738,12 +786,21 @@ def _quiet(gh: Person) -> Reader:
     return read
 
 
+def runs_migrations(card: dict[str, Any]) -> bool:
+    """这次发布要执行表结构改动：卡上写明了、登记了执行时用的参数，他看着点的同意。"""
+    return bool(card.get("migrate") and (card.get("schema") or {}).get("prs"))
+
+
 def _inputs(card: dict[str, Any]) -> dict[str, str]:
-    """按登记填输入：{tag} 是要发的版本，{env} 是环境名；填完是空的不传。"""
+    """按登记填输入：{tag} 是要发的版本，{env} 是环境名；填完是空的不传。执行表结构改动用的参数
+    只在他同意了执行时才带上。"""
     values = {"tag": str(card.get("tag") or ""), "env": str(card.get("env") or "")}
     filled = {
         key: re.sub(r"\{(tag|env)\}", lambda m: values[m.group(1)], str(value))
-        for key, value in (card.get("inputs") or {}).items()
+        for key, value in {
+            **(card.get("inputs") or {}),
+            **(card["migrate"] if runs_migrations(card) else {}),
+        }.items()
     }
     return {key: value for key, value in filled.items() if value}
 
@@ -788,19 +845,27 @@ async def _mine(gh: Person, runs: str, logins: list[str]) -> list[dict[str, Any]
 
 
 async def dispatch(
-    gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime, *, sha: str
+    gh: Person,
+    card: dict[str, Any],
+    memo: dict[str, Any],
+    at: datetime,
+    *,
+    sha: str,
+    check: Callable[[], Awaitable[Failed | Later | None]] | None = None,
 ) -> Result:
     """用他的令牌触发登记的发布流程，拿到运行编号写进 `memo["run"]`（之后由 `track` 跟）。
 
-    触发之前先落库（`since`），断了再来时先找他名下有没有新的运行，不会重复发布。
+    触发之前先落库（`since`），断了再来时先找他名下有没有新的运行，不会重复发布。`check`：确定还没
+    触发、马上要触发时再核对一次，不能发的返回原因，要再等等的过一会儿再来。
     """
     repo, env, workflow = repo_path(card), str(card["env"]), str(card["workflow"])
     runs = f"{repo}/actions/workflows/{workflow}/runs"
     text = f"平台正在把 {card['repo']} 发布到 {env}"
     if "since" not in memo:
         target = await wanted(gh, card, sha)
-        # 要换掉的版本本来就包含这次合并的（见 `swapped`），不能当成不用发。
-        online = await live(_quiet(gh), repo, env) if target and "replaces" not in card else None
+        # 要换掉的版本本来就包含这次合并的（见 `swapped`）、记录不准他也同意发的，不能当成不用发。
+        sure = "replaces" in card or card.get("evidence")
+        online = await live(_quiet(gh), repo, env) if target and not sure else None
         if online is not None and await contains(gh, repo, target, online.sha):
             return Done(
                 f"{env} 线上已经包含这次合并（版本 {online.version}），没有重复发布",
@@ -835,6 +900,10 @@ async def dispatch(
         if int(memo.get("sends") or 0) >= SENDS_MAX:
             return Failed(f"连不上 GitHub，{env} 的发布没触发成功")
         memo.pop("tried")
+        # 隔了一会儿再触发（整件事暂停过的可能隔了好几天）：重新核对会带上什么。
+        memo.pop("checked", None)
+    if check and (stopped := await check()):
+        return stopped
     memo["sends"] = int(memo.get("sends") or 0) + 1
     body = {"ref": memo["branch"], "inputs": _inputs(card), "return_run_details": True}
     try:
@@ -937,6 +1006,7 @@ async def track(
     broken = int(memo.get("infra") or 0)
     if INFRA.search(why.text) and broken < len(INFRA_MINUTES):
         memo["infra"] = broken + 1
+        memo.pop("blocked", None)
         minutes = INFRA_MINUTES[broken]
         return _again(memo, run, minutes, f"构建机掉线，{env} 的发布 {minutes} 分钟后重发")
     if not note and any(p.search(why.text) for p in retry_on):
@@ -944,6 +1014,8 @@ async def track(
         minutes = RETRY_MINUTES[min(tries, len(RETRY_MINUTES) - 1)]
         if _waited(memo, "retry_since", at) < RETRY_FOR:
             memo["retries"] = tries + 1
+            said = _held_up(memo, why, retry_on, url, at)
+            line = f"{env} 发布被拦住了，在等：{said}" + (f"（{url}）" if url else "")
             return _again(memo, run, minutes, f"{line}。平台 {minutes} 分钟后再发一次")
         return Failed(f"{line}（一天内重发了 {tries} 次都没成）", detail)
     return Failed(line + (f"；{note}" if note else ""), detail)
@@ -953,7 +1025,8 @@ def _again(memo: dict[str, Any], run: dict[str, Any], minutes: int, text: str) -
     """过一会儿重新触发。这期间他自己重发了、或有人把这次重跑了（见 `rerun`），就跟着那次。"""
     memo["seen"] = [*(memo.get("seen") or []), memo["run"]]
     memo["last"] = {"id": memo["run"], "attempt": run.get("run_attempt") or 1}
-    for key in ("run", "run_url", "run_at", "tried", "accepted", "sends", "mcp"):
+    # 再触发之前重新核对一次会带上什么。
+    for key in ("run", "run_url", "run_at", "tried", "accepted", "sends", "mcp", "checked"):
         memo.pop(key, None)
     return Later(minutes * 60, text)
 

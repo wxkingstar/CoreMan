@@ -16,7 +16,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
 )
-from coreman.core.work_tasks import service
+from coreman.core.work_tasks import aftercare, service
 from tests.api.conftest import _attach_session, login_as
 from tests.api.my_assistant_helpers import as_bot_token, as_cli
 from tests.integration.worker_helpers import seed_bot
@@ -231,6 +231,35 @@ async def test_detail_lists_where_the_after_delivery_items_went(
     assert gone.status_code in (404, 405)
 
 
+async def test_starting_everything_handed_to_agents_after_delivery(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """交付后安排给 AI 员工的事：任务页上点一下一起开工，以点的人的身份做；管不了的人点不了。"""
+    bot = await _feishu_bot(db_session)
+    alice = await login_as(client, db_session, display_name="alice")
+    db_session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
+    await db_session.commit()
+    made = await client.post("/api/admin/work-tasks", json={"title": "对接仓储系统"})
+    row = await db_session.scalar(
+        select(WorkTask).where(WorkTask.code == made.json()["data"]["code"])
+    )
+    row.status, row.summary = "done", "已上线"
+    item = {"kind": "ai", "to_id": str(bot.id), "to_name": bot.name, "text": "补测试"}
+    await aftercare.route(db_session, row, [item], bot=bot, result="已上线", base_url="")
+    await db_session.commit()
+    page = f"/api/admin/work-tasks/{row.code}"
+    (code,) = (await client.get(page)).json()["data"]["overview"]["follow"]
+
+    started = await client.post(f"{page}/start-follow-ups")
+    assert started.json()["data"]["overview"]["follow"] == []
+    task = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
+    await db_session.refresh(task)
+    assert task.claimed_at is not None and task.principal_user_id == alice.id
+    assert (await client.post(f"{page}/start-follow-ups")).status_code == 409
+    await login_as(client, db_session, display_name="bob")
+    assert (await client.post(f"{page}/start-follow-ups")).status_code == 403
+
+
 async def test_the_list_leaves_out_automatic_records_unless_asked(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -340,7 +369,7 @@ async def test_person_to_person_accept_and_deliver(
     task = made.json()["data"]
     assert task["status"] == "todo" and task["assignee"]["name"] == "bob"
     assert task["ask"]["kind"] == "accept" and task["ask"]["mine"] is False
-    assert task["now"].startswith("等bob回答")
+    assert task["now"].startswith("等bob做")
     code = task["code"]
 
     await _attach_session(client, db_session, bob)
@@ -348,12 +377,13 @@ async def test_person_to_person_accept_and_deliver(
     assert [i["code"] for i in mine["items"]] == [code] and mine["needs_me"] == 1
     ask = mine["items"][0]["ask"]
     assert ask["mine"] is True
-    # 拒绝要写理由。
+    assert [o["label"] for o in ask["options"]] == ["已完成", "转给别人", "不该我做"]
+    # 不该我做要写理由。
     bad = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "decline"}
     )
     assert bad.status_code == 422
-    # 有话要问：转给提出人回复，不再是被派的人的待办；他回复后再来问接不接。
+    # 有话要问：转给提出人回复，不再是被派的人的待办；他回复后再回到被派的人手上。
     other = await client.post(
         f"/api/admin/work-tasks/{code}/answer",
         json={"ask_id": ask["id"], "option": "other", "text": "明天再看可以吗"},
@@ -380,7 +410,10 @@ async def test_person_to_person_accept_and_deliver(
     ok = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": renewed["id"], "option": "accept"}
     )
-    assert ok.json()["data"]["status"] == "in_progress" and ok.json()["data"]["ask"] is None
+    # 早先的「接受」（旧的命令行、接口调用）照收：等于自己做，问题还在他手上，等他点「已完成」。
+    own = ok.json()["data"]
+    assert own["status"] == "in_progress" and own["now"] == "bob在做，做完点「已完成」"
+    assert own["ask"]["mine"] and own["ask"]["options"][0] == {"key": "done", "label": "已完成"}
     # 同一个问题再答一次（例如卡片上又点了）：已经变了。
     again = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "accept"}
@@ -392,7 +425,7 @@ async def test_person_to_person_accept_and_deliver(
     data = done.json()["data"]
     assert data["status"] == "done" and data["summary"] == "名单已放进共享表"
     texts = [e["human_text"] for e in data["events"]]
-    assert "bob：有话要问，明天再看可以吗" in texts and "bob交付：名单已放进共享表" in texts
+    assert "bob：有话要问，明天再看可以吗" in texts and "bob已完成：名单已放进共享表" in texts
     assert alice.id != bob.id
 
 
@@ -780,3 +813,53 @@ async def test_a_dispatched_task_waiting_on_a_person_can_be_handed_back(
     queued = await db_session.scalar(select(Task))
     assert queued.payload["work_trigger"] == "comment"
     assert queued.payload["work_note"] == "再查未匹配的邮件"
+
+
+async def test_handing_an_agent_led_task_to_a_person_from_the_page(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """任务页转交 AI 员工牵头的事：默认只换个人点卡；整件事由他负责要先选子任务怎么办。"""
+    bot = await _feishu_bot(db_session)
+    bob = await _member(db_session, "bob")
+    alice = await login_as(client, db_session, display_name="alice")
+    body = {"title": "上线新页面", "assignee": {"type": "bot", "id": str(bot.id)}}
+    code = (await client.post("/api/admin/work-tasks", json=body)).json()["data"]["code"]
+    row = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
+    question = WorkTask(
+        title="问：用哪个名字？",
+        brief="[问题]\n名字",
+        status="todo",
+        parent_id=row.id,
+        root_id=row.id,
+        requester_bot_id=bot.id,
+        assignee_user_id=alice.id,
+        principal_user_id=alice.id,
+        ask=service.make_ask(
+            kind="question",
+            to_user_id=alice.id,
+            question="用哪个名字？",
+            options=[{"key": "a", "label": "A"}],
+        ),
+    )
+    db_session.add(question)
+    await db_session.commit()
+    to_bob = {"assignee": {"type": "human", "id": str(bob.id)}}
+    path = f"/api/admin/work-tasks/{code}"
+    shown = (await client.get(path)).json()["data"]["handover"]
+    assert [c["code"] for c in shown["cards"]] == [question.code]
+
+    kept = await client.post(f"{path}/assign", json=to_bob)
+    assert kept.status_code == 200 and kept.json()["data"]["assignee"]["type"] == "bot"
+    asked = (await client.get(f"/api/admin/work-tasks/{question.code}")).json()["data"]
+    assert asked["ask"]["to"]["id"] == str(bob.id)
+
+    refused = await client.post(f"{path}/assign", json={**to_bob, "mode": "whole"})
+    assert refused.status_code == 422 and question.code in refused.text
+    whole = await client.post(
+        f"{path}/assign", json={**to_bob, "mode": "whole", "children": "stop"}
+    )
+    data = whole.json()["data"]
+    assert data["assignee"]["id"] == str(bob.id) and data["ask"]["kind"] == "accept"
+    assert data["handover"] is None
+    await db_session.refresh(question)
+    assert question.status == "cancelled"

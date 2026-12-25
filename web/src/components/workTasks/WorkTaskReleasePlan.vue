@@ -62,6 +62,7 @@ const groups = computed(() => {
               v-if="pr.by"
               class="muted"
             >（{{ pr.by }}）</span>
+            <strong v-if="pr.untested">{{ t('workTasks.releasePlanUntested') }}</strong>
           </li>
         </ul>
       </template>

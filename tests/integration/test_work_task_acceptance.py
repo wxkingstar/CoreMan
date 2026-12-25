@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import OutboxItem, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
@@ -71,7 +72,8 @@ class Dev:
     async def merge(self, *urls: str) -> dict[str, Any]:
         """问合并，几个 PR 的放一张卡。"""
         first, *more = [
-            {"pr_url": url, "report_commit": self.at(url)["head"]} for url in urls or (PR,)
+            {"pr_url": url, "report_commit": self.at(url)["head"], "touches_money": False}
+            for url in urls or (PR,)
         ]
         return await self.use(
             "ask_human",
@@ -380,7 +382,7 @@ async def test_the_light_lane_does_not_wait_for_acceptance_cards(
     monkeypatch.setattr(merge_review, "_get", get)
     await dev.ask()
     assert (await dev.merge())["error"]
-    light = {"to_user_id": str(dev.bob.id), "pr_url": PR, "light": True}
+    light = {"to_user_id": str(dev.bob.id), "pr_url": PR, "light": True, "touches_money": False}
     asked = {"question": "同意合并吗？", "context": "改文案", **light}
     assert (await dev.use("ask_human", asked)).get("code")
 
@@ -455,6 +457,28 @@ async def test_only_the_lead_of_a_development_task_sends_it(db_session, dev: Dev
     assert refused["error"] and "写进结果交回" in refused["message"]
 
 
+async def test_it_still_works_after_the_task_goes_to_another_employee(db_session, dev: Dev):
+    """牵头的开发任务转交给普通员工：平台照样要他先请人验收，验收卡就由他发，不算问人的次数。"""
+    dev.row.assignee_bot_id = dev.staff[0].id
+    await db_session.commit()
+    assert not is_lead(dev.row)
+
+    async def use(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        made = await _use(db_session, dev.row, dev.staff[0], dev.turn, name, args)
+        await db_session.commit()
+        return made
+
+    dev.use = use  # type: ignore[method-assign]
+    refused = await dev.merge()
+    assert refused["error"] and "acceptance=true" in refused["message"]
+    for _ in range(agent_tools.MAX_ASKS_PER_CHAIN + 1):
+        made = await use("ask_human", CARD)
+        assert made.get("code"), made
+        question = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+        await dev.click(question, dev.alice)
+    assert dev.accepted() and (await dev.merge()).get("code")
+
+
 async def test_other_kinds_of_tasks_ask_as_usual(db_session):
     lead, _, alice, root = await _setup(db_session)
     refused = await _tool(db_session, root, lead, "ask_human", CARD)
@@ -474,6 +498,7 @@ async def test_asking_someone_to_accept_is_not_a_task(db_session, dev: Dev):
     # 派给 AI 员工的、不是请人验收的，照常派。
     assert (await dev.use("create_task", _subtask(dev.staff[0], "准备验收数据"))).get("code")
     other = {**task, "title": "准备测试账号", "human_only": "账号只有他开得了"}
+    other["human_reason"] = "account"
     assert (await dev.use("create_task", other)).get("code")
     # 接子任务的员工交回去，由牵头的调度员发卡。
     made = await dev.use("create_task", _subtask(dev.staff[1], "改退货页"))
@@ -492,6 +517,7 @@ async def test_without_a_lead_it_is_handed_out_as_usual(db_session):
         "brief": "看一眼对不对",
         "assignee": {"type": "human", "id": str(alice.id)},
         "human_only": "要他本人看",
+        "human_reason": "account",
     }
     assert (await _tool(db_session, root, helper, "create_task", task)).get("code")
 

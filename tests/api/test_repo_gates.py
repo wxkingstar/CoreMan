@@ -146,9 +146,16 @@ async def test_release_steps_are_kept_until_given_again(
     body = {"kind": "external", "approvers": [str(alice.id)], "note": ""}
     steps = [
         {"env": "sand", "workflow": "promote.yml", "inputs": {"tag": "{tag}"}},
-        {"env": "prod", "workflow": "prod.yml", "inputs": {}},
+        # 带表结构改动时才加上的输入；没填的不写进登记。
+        {
+            "env": "prod",
+            "workflow": "prod.yml",
+            "inputs": {},
+            "migrate_inputs": {"migrate": "true"},
+        },
     ]
-    saved = await client.put(path, json={**body, "releases": steps})
+    sent = [{**steps[0], "migrate_inputs": {}}, steps[1]]
+    saved = await client.put(path, json={**body, "releases": sent})
     assert saved.status_code == 200, saved.text
     assert saved.json()["data"]["releases"] == steps
     # 没给发布步骤的是旧版命令行或只改放行人：原来登记的留着。
@@ -162,6 +169,12 @@ async def test_release_steps_are_kept_until_given_again(
         )
     ]
     assert changed[0] and changed[1] is None and changed[2]
+    # 复测默认开着，不写；关掉的写明。
+    off = [{**steps[0], "verify": False}]
+    reply = await client.put(path, json={**body, "releases": off})
+    assert reply.json()["data"]["releases"] == off
+    on = {**body, "releases": [{**sent[0], "verify": True}, steps[1]]}
+    assert (await client.put(path, json=on)).json()["data"]["releases"] == steps
 
 
 async def test_release_steps_validation(
@@ -176,6 +189,7 @@ async def test_release_steps_validation(
         {**step, "workflow": "promote"},
         {**step, "workflow": "../promote.yml"},
         {**step, "inputs": {"a b": "1"}},
+        {**step, "migrate_inputs": {"migrate:x": "1"}},
         {**step, "branch": "main"},
     ):
         reply = await client.put(f"{GATES}/example-org/web-app", json={**body, "releases": [bad]})

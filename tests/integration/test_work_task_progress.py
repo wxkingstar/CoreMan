@@ -44,7 +44,13 @@ from tests.integration.worker_helpers import seed_bot
 
 BASE = "https://coreman.example.com"
 GROUP = "oc_group"
-PLAN = {"action": "配告警群", "impact": "一个群", "verify": "发一条测试", "rollback": "删掉配置"}
+PLAN = {
+    "action": "配告警群",
+    "impact": "一个群",
+    "verify": "发一条测试",
+    "rollback": "删掉配置",
+    "ships_code": False,
+}
 
 
 async def _person(db_session, name: str) -> User:
@@ -832,8 +838,8 @@ async def test_the_nudge_mentions_the_person_on_the_card_and_pulls_them_into_the
         lead,
         "ask_human",
         {
-            "question": "确认合并 #91？",
-            "options": ["合并", "先不合"],
+            "question": "退货单保留几天？",
+            "options": ["三十天", "九十天"],
             "context": "背景",
             "must": "only_he",
         },
@@ -984,7 +990,8 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
             speaker=SimpleNamespace(user_id=root.principal_user_id),
         ),
     )
-    assert "建定时任务。" in own and "合并 PR；发测试环境以外的环境（预发、正式）；" in own
+    assert "建定时任务。" in own
+    assert "合并 PR；发测试环境以外的环境（预发、正式）（这两样只认合并卡、发布卡）；" in own
     assert "超出这个目标范围的事照「牵头一件事」的规则处理" in own
 
     # 不是调度员牵头的事：照旧，有后果的事都先确认。
@@ -1041,6 +1048,7 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
                     "to_id": str(bob.id),
                     "text": "给正式库开读取授权",
                     "human_only": "要管理员授权",
+                    "human_reason": "account",
                 }
             ],
         },
@@ -1181,8 +1189,8 @@ async def test_a_led_goal_cannot_be_delivered_while_a_question_is_still_open(db_
         lead,
         "ask_human",
         {
-            "question": "两个改动同意合并吗？",
-            "options": ["同意", "先不合并"],
+            "question": "两边的编号以哪边为准？",
+            "options": ["以订单为准", "以仓储为准"],
             "context": "背景",
             "must": "only_he",
         },
@@ -1267,7 +1275,7 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
     }
     assert len(made) == 3
     todo = made["配好告警群"]
-    # 待办：派给 bob，问他接不接，有截止（到期照常提醒），进他的「待我处理」。
+    # 待办：派给 bob，卡留到他点「已完成」，有截止（到期照常提醒），进他的「待我处理」。
     assert todo.assignee_user_id == bob.id and todo.ask["kind"] == "accept"
     assert todo.due_at is not None and todo.parent_id is None
     assert todo.principal_user_id == alice.id
@@ -1342,8 +1350,8 @@ async def test_aftercare_is_checked_before_delivery_is_recorded(db_session):
     assert (await submit([{"kind": "check", "to_id": str(bob.id), "text": "看一眼"}]))["ok"]
 
 
-async def test_check_waits_for_the_named_reviewer_and_passes_itself_after_three_days(db_session):
-    """请人验收：这件事先停在待验收、问写明的那个人；他三天没回就自动通过，卡片跟着更新。"""
+async def test_check_waits_for_the_named_reviewer(db_session):
+    """请人验收：这件事先停在待验收、问写明的那个人。"""
     lead, _, alice, root = await _setup(db_session)
     bob = await _person(db_session, "bob")
     await db_session.commit()
@@ -1356,31 +1364,9 @@ async def test_check_waits_for_the_named_reviewer_and_passes_itself_after_three_
     assert [o["key"] for o in root.ask["options"]] == ["pass", "reject"]
     mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(bob.id)))
     assert root.code in set(mine)
-
-    now = datetime.now(UTC)
-    assert await due.auto_pass(db_session, now, BASE) == 0
-    later = now + aftercare.AUTO_PASS_AFTER + timedelta(minutes=1)
-    assert await due.auto_pass(db_session, later, BASE) == 1
-    await db_session.commit()
-    assert root.status == "done" and root.ask is None and root.closed_at is not None
-    passed = await db_session.scalar(
-        select(WorkTaskEvent).where(
-            WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.kind == "review_auto_pass"
-        )
-    )
-    assert passed.human_text == "验收 3 天没人回，自动通过"
-
-    # 人建任务时要求的验收（没写自动通过时间）不会被自动通过。
-    other = WorkTask(
-        title="人要求验收的事",
-        status="review",
-        principal_user_id=alice.id,
-        reviewer_user_id=alice.id,
-        ask=service.ask_review(root, alice.id, "做完了"),
-    )
-    db_session.add(other)
-    await db_session.commit()
-    assert await due.auto_pass(db_session, now + timedelta(days=30), BASE) == 0
+    # 到期自动通过见 test_work_task_review_pass。
+    left = datetime.fromisoformat(root.ask[service.PASS_AT]) - datetime.now(UTC)
+    assert timedelta(days=2) < left <= service.AUTO_PASS_AFTER
 
 
 async def test_several_open_questions_are_answered_item_by_item(db_session):

@@ -22,7 +22,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import aftercare, progress, service
+from coreman.core.work_tasks import aftercare, approval, progress, review_pass, service
 
 
 async def names_of(
@@ -116,18 +116,26 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "id": ask["id"],
         "kind": ask["kind"],
         "to": actor_out(None, service.ask_to(row), names),
-        "question": ask["question"],
-        "why": ask.get("why") or "",
+        "question": service.question_of(ask),
+        "why": service.why_of(ask),
         "context": ask.get("context") or "",
         "context_full": _ask_context_full(row) if ask.get("context") else "",
         # 点同意之前要看清的方案（见 approval），或为什么只能由人做。
-        "proposal": ask.get("proposal"),
+        "proposal": approval.shown(ask.get("proposal")),
         "human_only": ask.get("human_only") or "",
+        # 他自己做时照着做的方案；卡住要人处理时写明的要他做什么、去哪做。
+        "doing": approval.shown(ask.get("doing")),
+        "steps": ask.get("steps"),
+        # 点「通过」会一起开工的；哪天自动通过、为什么先不自动通过（见 review_pass）。
+        "follow": ask.get("follow") or [],
+        "auto_pass_at": ask.get(service.PASS_AT),
+        "held": review_pass.PARKED if ask.get("parked") else ask.get("held") or "",
         "merge": ask.get("merge"),
         "release": ask.get("release"),
         "acceptance": ask.get("acceptance") is not None,
         "notice": service.is_notice(row),
         "options": service.options_of(row, ask),
+        "closes": service.closing(row, ask),
         # 选了要再选交给谁的选项。
         "needs_assignee": sorted(service.NEEDS_ASSIGNEE),
         "other_label": service.other_label(row, ask),
@@ -135,7 +143,7 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "said": ask.get("said") or "",
         "noted": ask.get("noted") or "",
         "items": ask.get("items") or [],
-        "other": bool(ask.get("other")),
+        "other": service.takes_words(row, ask),
         "needs_text": sorted(service.NEEDS_TEXT),
         "mine": viewer is not None and str(viewer.id) == ask.get("to_user_id"),
         "can_answer": viewer is not None and service.can_answer(row, viewer),
@@ -185,6 +193,10 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         # 在等子任务：能管这件事的人可以叫 AI 员工看一下（交回它，等不等由它定）。
         "can_wake": viewer is not None
         and service.waiting_for_children(row)
+        and service.can_manage(row, viewer),
+        # 人暂停了：能管这件事的人在任务页上也能点「继续推进」（见 execute.drive_start）。
+        "can_resume": viewer is not None
+        and progress.is_paused(row)
         and service.can_manage(row, viewer),
         "related_codes": list(row.related_codes or []),
         "artifacts": list(row.artifacts or []),
@@ -373,7 +385,7 @@ def _step_note(child: WorkTask, kind: str, asked: list[str], names: dict[str, st
         return "等验收"
     if child.status == "in_progress":
         return f"{who}处理中"
-    return f"等{who}接手"
+    return f"等{who}批准" if (child.ask or {}).get("proposal") else f"等{who}做"
 
 
 async def overview(
@@ -495,6 +507,8 @@ async def overview(
         "done": finished,
         # 交付后的安排：请谁验收、拍板、去办、哪位员工接着做、知会谁，建成的任务带上现状。
         "aftercare": await aftercare.view(session, row),
+        # 其中安排给 AI 员工、还没开工的：能一起开工（见 aftercare.offered）。
+        "follow": [task.code for task in await aftercare.offered(session, row)],
         "decisions": decisions_of(tree, names),
         "latest": (
             {
@@ -585,7 +599,7 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
     for c in children:
         linked[c.code] = {"title": c.title, "status": c.status}
     # batches 引用本模块。
-    from coreman.core.work_tasks import batches
+    from coreman.core.work_tasks import batches, handover
 
     current = await batches.latest(session, row)
     if current is not row:
@@ -608,6 +622,12 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
             for t in tree[1:]
             if row.status in WORK_TASK_OPEN and t.status == "in_progress"
         ],
+        # AI 员工牵头的事转交给人时选（见 handover）：能换人的卡，和没结束的子任务、问题。
+        "handover": (
+            handover.out(await handover.below(session, row), names)
+            if row.assignee_bot_id and row.status in WORK_TASK_OPEN
+            else None
+        ),
         "overview": await overview(session, row, children, tree, events, names, user),
         "events": [event_out(e, names) for e in events],
         # 给 Agent 看的那一层：页面上默认折叠，所有人都能展开。

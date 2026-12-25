@@ -513,6 +513,23 @@ describe('Infrastructure management', () => {
     expect(document.querySelector('[data-test="limit-batch_write_max"]')).toBeNull()
     wrapper.unmount()
   })
+
+  it('offers the write confirmation switch only for proxied test systems', async () => {
+    const proxied = { ...erp, token_delivery: 'proxy' as const, environment: 'test' as const }
+    vi.mocked(systems.list).mockResolvedValue({ ...page, items: [proxied] })
+    vi.mocked(systems.update).mockResolvedValue(proxied)
+    const wrapper = mount(SystemsView, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === i18n.global.t('common.edit'))!.trigger('click'); await flushPromises()
+    const vm = wrapper.vm as unknown as { form: { environment: string } }
+    vm.form.environment = 'sand'; await flushPromises()
+    expect(document.querySelector('[data-test="test-write-confirm"]')).toBeNull()
+    vm.form.environment = 'test'; await flushPromises()
+    document.querySelector<HTMLElement>('[data-test="test-write-confirm"]')!.click(); await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-test="save-system"]')!.click(); await flushPromises()
+    expect(systems.update).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ test_write_confirm: true }))
+    wrapper.unmount()
+  })
   it('creates an MCP system with a companion skill and drops the hidden OpenAPI URL', async () => {
     vi.mocked(allSkills).mockResolvedValue([guide, { ...guide, id: 'sk2', name: 'needs-input', user_env_vars: { API_KEY: { label: 'Key', placeholder: '', required: true } } }] as never)
     vi.mocked(systems.create).mockResolvedValue(erp)

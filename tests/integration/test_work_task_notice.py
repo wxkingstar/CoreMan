@@ -569,6 +569,7 @@ async def test_waiting_people_do_not_hold_up_the_agents(db_session):
         "brief": "开好写进结果",
         "assignee": {"type": "human", "id": str(root.principal_user_id)},
         "human_only": "账号只有他开得了",
+        "human_reason": "account",
     }
     refused = await _tool(db_session, root, lead, "create_task", person)
     assert refused["error"] and "同时在等人的问题和任务最多 5 个" in refused["message"]

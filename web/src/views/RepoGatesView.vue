@@ -40,30 +40,41 @@ const dialogVisible = ref(false)
 /** 正在改的仓库；新登记时为空，仓库名可填。 */
 const editingRepo = ref<string | null>(null)
 const formRef = ref<FormInstance>()
-/** 表单里一个环境的发布步骤；输入写成一行 `名称=值,名称=值`。 */
-interface ReleaseRow { env: string; workflow: string; inputs: string }
-interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[] }
-const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [] })
+/** 表单里一个环境的发布步骤；输入写成一行 `名称=值,名称=值`，`migrate` 是带表结构改动时才加上的。 */
+interface ReleaseRow { env: string; workflow: string; inputs: string; migrate?: string }
+interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[]; verify: boolean }
+const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [], verify: true })
 const form = reactive<GateForm>(blank())
 /** 已登记的放行人交给选择器，已选项才显示得出名字。 */
 const initialApprovers = ref<{ id: string; display_name: string; login_name: string | null }[]>([])
+
+/** 一行 `名称=值,名称=值` 拆开；写法不对返回 null。 */
+function toInputs(line: string): Record<string, string> | null {
+  const pairs = line.split(',').filter((part) => part.trim()).map((part) => {
+    const at = part.indexOf('=')
+    return [at < 0 ? '' : part.slice(0, at).trim(), part.slice(at + 1).trim()] as const
+  })
+  return pairs.some(([key, value]) => !key || !value) ? null : Object.fromEntries(pairs)
+}
 
 /** 表单里的一行拆成接口要的样子；写法不对返回 null。 */
 function toRelease(row: ReleaseRow): RepoRelease | null {
   const env = row.env.trim()
   const workflow = row.workflow.trim()
-  const pairs = row.inputs.split(',').filter((part) => part.trim()).map((part) => {
-    const at = part.indexOf('=')
-    return [part.slice(0, at).trim(), part.slice(at + 1).trim()] as const
-  })
-  if (!env || !/\.ya?ml$/.test(workflow) || pairs.some(([key, value]) => !key || !value)) return null
-  return { env, workflow, inputs: Object.fromEntries(pairs) }
+  const inputs = toInputs(row.inputs)
+  const migrate = toInputs(row.migrate ?? '')
+  if (!env || !/\.ya?ml$/.test(workflow) || !inputs || !migrate) return null
+  return { env, workflow, inputs, ...(Object.keys(migrate).length ? { migrate_inputs: migrate } : {}) }
 }
 
+const toLine = (inputs?: Record<string, string>) => Object.entries(inputs ?? {}).map(([key, value]) => `${key}=${value}`).join(',')
+
 function toRow(release: RepoRelease): ReleaseRow {
-  const inputs = Object.entries(release.inputs ?? {}).map(([key, value]) => `${key}=${value}`).join(',')
-  return { env: release.env, workflow: release.workflow, inputs }
+  return { env: release.env, workflow: release.workflow, inputs: toLine(release.inputs), migrate: toLine(release.migrate_inputs) }
 }
+
+/** 只有一个环境的仓库合并后默认先复测；登记里关掉的。 */
+const skipsVerify = (row: RepoGateOut) => (row.releases ?? []).some((item) => item.verify === false)
 
 const formRules = computed<FormRules>(() => ({
   repo: [{ required: true, message: t('repoGates.repoRequired'), trigger: 'blur' }],
@@ -85,7 +96,7 @@ function openEdit(row: RepoGateOut): void {
   editingRepo.value = row.repo
   Object.assign(form, {
     repo: row.repo, kind: row.kind, approvers: row.approvers.map((u) => u.id), note: row.note,
-    releases: (row.releases ?? []).map(toRow),
+    releases: (row.releases ?? []).map(toRow), verify: !skipsVerify(row),
   })
   initialApprovers.value = row.approvers.map((u) => ({ id: u.id, display_name: u.name || u.id, login_name: null }))
   dialogVisible.value = true
@@ -102,7 +113,8 @@ async function submit(): Promise<void> {
     // 贴的是链接时去掉站点前缀再放进路径；大小写、.git、PR 链接由后端归一。
     await api.save(form.repo.trim().replace(/^https:\/\/github\.com\//, ''), {
       kind: form.kind, approvers: form.approvers, note: form.note,
-      releases: form.releases.map(toRelease).filter((item) => item !== null),
+      releases: form.releases.map(toRelease).filter((item) => item !== null)
+        .map((item) => (form.verify || form.releases.length > 1 ? item : { ...item, verify: false })),
     })
     ElMessage.success(t('common.saved'))
     dialogVisible.value = false
@@ -208,6 +220,19 @@ defineExpose({ form, load })
       >
         <template #default="{ row }: { row: RepoGateOut }">
           {{ (row.releases ?? []).map((item) => item.env).join(' → ') || '—' }}
+          <div
+            v-for="item in (row.releases ?? []).filter((one) => one.migrate_inputs)"
+            :key="item.env"
+            class="hint"
+          >
+            {{ t('repoGates.releaseMigrateShown', { env: item.env, inputs: toLine(item.migrate_inputs) }) }}
+          </div>
+          <div
+            v-if="skipsVerify(row)"
+            class="hint"
+          >
+            {{ t('repoGates.verifyOffShown') }}
+          </div>
         </template>
       </el-table-column>
       <el-table-column
@@ -256,7 +281,7 @@ defineExpose({ form, load })
       v-model="dialogVisible"
       :close-on-click-modal="false"
       :title="editingRepo ? t('repoGates.edit') : t('repoGates.create')"
-      width="640px"
+      width="820px"
     >
       <el-form
         ref="formRef"
@@ -332,6 +357,11 @@ defineExpose({ form, load })
               v-model="item.inputs"
               :placeholder="t('repoGates.releaseInputs')"
             />
+            <el-input
+              v-model="item.migrate"
+              :placeholder="t('repoGates.releaseMigrate')"
+              :data-test="'release-migrate-' + index"
+            />
             <el-button
               link
               type="danger"
@@ -346,13 +376,20 @@ defineExpose({ form, load })
             link
             type="primary"
             data-test="add-release"
-            @click="form.releases.push({ env: '', workflow: '', inputs: '' })"
+            @click="form.releases.push({ env: '', workflow: '', inputs: '', migrate: '' })"
           >
             {{ t('repoGates.releaseAdd') }}
           </el-button>
           <div class="hint">
             {{ t('repoGates.releasesHint') }}
           </div>
+          <el-checkbox
+            v-if="form.releases.length === 1"
+            v-model="form.verify"
+            data-test="release-verify"
+          >
+            {{ t('repoGates.verify') }}
+          </el-checkbox>
         </el-form-item>
         <el-form-item
           :label="t('repoGates.note')"

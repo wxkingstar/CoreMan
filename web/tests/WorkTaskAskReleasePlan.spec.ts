@@ -36,6 +36,18 @@ describe('WorkTaskAsk release plan', () => {
     expect(plan.find('a').attributes('href')).toBe('https://github.com/o/r/pull/7')
   })
 
+  it('marks the PRs that have not passed the retest yet', () => {
+    const items = mountAsk(ask({
+      count: 2,
+      prs: [
+        { number: 7, title: '改退货页面', url: '', by: '' },
+        { number: 9, title: '修价格', url: '', by: '', untested: true },
+      ],
+    })).findAll('[data-test="ask-release-plan"] li')
+    expect(items[0].text()).not.toContain('复测')
+    expect(items[1].text()).toContain('还没在测试环境复测通过')
+  })
+
   it('warns about live commits that would go away even when no PR matches them', () => {
     const shown = (plan: NonNullable<Ask['release']>['plan']) => mountAsk(ask(plan)).find('[data-test="ask-release-plan"]').text()
     const only = shown({ prs: [], count: 0, rolled_back_commits: 2 })
@@ -71,6 +83,64 @@ describe('WorkTaskAsk what happens after approving', () => {
     const a = ask(undefined)
     expect(note({ ...a, release: { ...a.release!, workflow: 'deploy.yml' } })).toContain('跟到发布完成')
     expect(note(a)).toBe('')
+  })
+})
+
+describe('WorkTaskAsk warnings before approving', () => {
+  const warned = (a: Ask, compact = false) => {
+    const found = mountAsk(a, compact).find('[data-test="ask-warnings"]')
+    return found.exists() ? found.text() : ''
+  }
+  const base = ask(undefined)
+  const schema = { prs: [{ number: 9, title: '加价格表', url: 'https://github.com/o/r/pull/9' }] }
+
+  it('names the production environment, the failed build and the schema changes of a release', () => {
+    const a: Ask = { ...base, release: { ...base.release!, last: true, broken: { sha: 'c', note: '主干构建没过：image' }, schema } }
+    expect(mountAsk(a).find('[data-test="ask-release"]').text()).toContain('prod（正式环境）')
+    const text = warned(a, true)
+    expect(text).toContain('主干构建没过：image。点同意就带着它发')
+    expect(text).toContain('含表结构改动，影响 prod 环境')
+    expect(text).toContain('#9')
+    expect(text).toContain('平台发布时不会执行表结构改动，要先由人执行')
+    const run = warned({ ...a, release: { ...a.release!, migrate: { migrate: 'true' }, schema: { ...schema, unknown: true } } })
+    expect(run).toContain('点同意后，发布时一起执行')
+    expect(run).toContain('没能核对还有没有别的表结构改动')
+    expect(warned(base)).toBe('')
+  })
+
+  it('says what is only merged this time and what changed since the last approval', () => {
+    const merge: WorkTaskAskMerge = {
+      pr_url: 'https://github.com/o/r/pull/7', title: '改退货页面', head: 'abc1234', migrations: ['db/migrations/8.sql'],
+      changed: '改了 app/x.py', held: { repo: 'r', env: 'sand', why: 'with', after: ['web'] },
+    }
+    const text = warned({ ...base, release: null, merge })
+    expect(text).toContain('上次同意之后：改了 app/x.py')
+    expect(text).toContain('含表结构改动：db/migrations/8.sql。这次只合并，发布另外问')
+    expect(text).toContain('r 先只合并，等 web 发正式时一起发')
+    expect(warned({ ...base, release: null, merge: { ...merge, migrations: undefined, changed: undefined, held: undefined, migrations_unknown: true } }))
+      .toBe('没能核对有没有表结构改动')
+  })
+})
+
+describe('WorkTaskAsk with a retest or money involved', () => {
+  const base: Ask = { ...ask(undefined), release: null }
+  const merge: WorkTaskAskMerge = { pr_url: 'https://github.com/o/r/pull/7', title: '改报价', head: 'abc1234' }
+  const text = (a: Ask) => mountAsk(a).find('[data-test="ask-merge"]').text()
+
+  it('says the retest comes before going live', () => {
+    const release = { env: 'prod', last: true, verify: true }
+    expect(text({ ...base, merge: { ...merge, release } })).toContain('先由 AI 员工在测试环境复测，通过了就上线到 prod（正式环境）')
+    const more = [{ ...merge, pr_url: 'https://github.com/o/web/pull/7', release }]
+    expect(text({ ...base, merge: { ...merge, release, more } })).toContain('都通过了依次发布')
+    const failed = mountAsk({ ...ask(undefined), release: { ...ask(undefined).release!, retest: '复测没通过：金额是空的' } })
+    expect(failed.text()).toContain('复测没通过：金额是空的。点同意就直接上线')
+  })
+
+  it('says what money it touches, and that going live is asked about separately', () => {
+    const held = { repo: 'r', env: 'prod', why: 'money' as const }
+    expect(text({ ...base, merge: { ...merge, money: '改了报价', held } })).toContain('涉及钱、价格：改了报价。这次只合并，上线另外问')
+    expect(text({ ...base, merge: { ...merge, money: '改了报价' } })).toMatch(/涉及钱、价格：改了报价$/)
+    for (const money of ['', undefined]) expect(text({ ...base, merge: { ...merge, money } })).not.toContain('涉及钱')
   })
 })
 

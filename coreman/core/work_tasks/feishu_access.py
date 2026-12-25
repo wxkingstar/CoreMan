@@ -49,7 +49,7 @@ from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call, bounded
 from coreman.core.feishu_personal.tools import TOOLS
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import delivery
+from coreman.core.work_tasks import delivery, waits
 from coreman.core.work_tasks.service import add_event, clip, name_of
 
 CARD_EVENT = "work_feishu_grant"
@@ -223,13 +223,16 @@ async def _chat_for(cipher: Cipher, root: WorkTask, bot: Bot) -> str:
 def park(row: WorkTask, grant: WorkTaskFeishuGrant, user: User) -> str:
     """这件事停下等他点卡、或等他完成飞书授权：不算有结果，上级照旧等。"""
     text = clip(f"等{name_of(user)}同意以他的身份操作飞书文档", 60)
+    row.waiting_on = waits.aside(
+        waits.current(row),
+        {
+            "kind": WAITING_KIND,
+            "grant_id": str(grant.id),
+            "user_id": str(grant.user_id),
+            "human_text": text,
+        },
+    )
     row.status, row.ask, row.closed_at = "waiting", None, None
-    row.waiting_on = {
-        "kind": WAITING_KIND,
-        "grant_id": str(grant.id),
-        "user_id": str(grant.user_id),
-        "human_text": text,
-    }
     return text
 
 

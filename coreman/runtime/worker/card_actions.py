@@ -177,6 +177,7 @@ class CardActionHandler:
                 from coreman.core.feishu_personal import browser_files
                 from coreman.core.systems_catalog import batch as systems_batch
                 from coreman.core.systems_catalog import confirm as systems_confirm
+                from coreman.core.work_tasks import aftercare as work_task_aftercare
                 from coreman.core.work_tasks import cards as work_task_cards_core
                 from coreman.core.work_tasks import chat_create as work_task_chat_create
                 from coreman.core.work_tasks import due as work_task_due
@@ -225,6 +226,7 @@ class CardActionHandler:
                     work_task_cards_core.EVENT_KEY: work_task_cards.handle,
                     work_task_cards_core.PROGRESS_EVENT: work_task_cards.handle,
                     work_task_due.EVENT_KEY: work_task_cards.handle,
+                    work_task_aftercare.START_EVENT: work_task_cards.handle,
                     work_task_chat_create.CARD_EVENT: work_task_create_cards.handle,
                     work_task_group.DISSOLVE_EVENT: work_task_group_cards.handle,
                     CONTROL_EVENT: work_task_control_cards.handle,

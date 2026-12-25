@@ -26,10 +26,12 @@ from coreman.core.chat import solo_group
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     Bot,
+    BusinessSystem,
     InboundEvent,
     InteractionState,
     OutboxItem,
     Task,
+    User,
     UserReached,
 )
 from coreman.core.systems_catalog import card_view, uploads
@@ -95,10 +97,21 @@ SCHEDULED_HINT = (
     "卡片上。在结果里写明哪些修改在等确认，不要说已经完成。"
 )
 WORK_HINT = (
-    "已加入本轮的待确认列表，没有执行。本轮还要做的写操作继续提交；本轮结束时平台把确认卡发到"
-    "任务群（没有任务群时发到私聊），只有这一轮以其身份做事的人能点，点确认后才执行，执行结果"
-    "交回你接着做。任务会停在等确认：这一轮不要提交结果，也不要说已经完成。"
+    "已加入本轮的待确认列表，没有执行。本轮还要做的写操作继续提交；本轮结束时平台把确认卡发给"
+    "这一轮以其身份做事的人（这一轮在群里回复就发到那个群，否则发到他和你的私聊；没私聊过或发"
+    "不到时在任务群里 @ 他，或由调度员私聊他），只有他能点，点确认后才执行，执行结果交回你接着做。"
+    "卡这时还没发出，不要说「已发给他」，没送到时平台会告诉你原因。任务会停在等确认：这一轮不要"
+    "提交结果，也不要说已经完成。"
 )
+# 整批都写测试系统的，能替他点的人（见 `work_writes.stands_in`）也说清楚。
+ONLY_HE = "只有他能点"
+SHARED = "他和这件事的需求负责人、技术负责人都能点（有任务群就发在任务群里），以他的身份执行"
+
+
+def work_hint(text: str, staged: dict[str, Any]) -> str:
+    return text.replace(ONLY_HE, SHARED) if staged.get("test_systems") else text
+
+
 # 定时执行的确认卡有效期：到下一次执行前，但不短于 `TTL`、不长于暂存内容的保留期 `KEEP`。
 SCHEDULED_TTL_MAX = timedelta(hours=24)
 UNAVAILABLE = (
@@ -244,42 +257,84 @@ async def work_origin(
 
     The turn's own message is the platform's, not typed by anyone; only the person the turn runs
     as (`Task.user_id`: whoever answered, added a note or started it, else the task's principal)
-    counts. A turn that replies in the task's group sends the card there; any other goes to that
-    person's real private chat with the bot (`UserReached`). Discussion turns act as nobody."""
-    payload = task.payload or {}
-    if payload.get("work_mode") == "discussion" or str(task.user_id) != str(user_id):
+    counts, and not when all they did was add a note to work that is not theirs to move along.
+    A turn that replies in the task's group sends the card there; any other goes to that person's
+    real private chat with the bot (`UserReached`), else to the task's group or a dispatcher's
+    private chat (`work_writes`; chat_id is empty for the last one). Discussion turns act as
+    nobody."""
+    from coreman.core.systems_catalog import work_writes
+
+    place = await work_writes.where(session, task, user_id)
+    if place is None:
         return None
-    bot = await session.get(Bot, task.bot_id)
-    event = await session.get(InboundEvent, task.inbound_event_id)
-    if bot is None or bot.platform != "feishu" or event is None or event.platform != "feishu":
-        return None
-    if event.chat_type == "group" and event.chat_id and not event.chat_id.startswith("work:"):
-        return event.chat_id, "group"
-    reached = await session.get(UserReached, (bot.id, task.user_id), populate_existing=True)
-    if reached is None or not reached.platform_chat_id:
-        return None
-    return reached.platform_chat_id, "single"
+    return str(place.get("chat_id") or ""), str(place["chat_type"])
+
+
+async def staged_where(
+    session: AsyncSession,
+    task_id: int,
+    user_id: uuid.UUID,
+    origin: tuple[str, str],
+    systems: list[BusinessSystem | None],
+) -> dict[str, Any]:
+    """What a batch keeps about where its card goes; `origin` is what `confirmable_origin` said.
+
+    In a work task, a batch that only writes test systems (`systems`: those it writes) is marked:
+    the task's deciders may confirm it too (`work_writes.stands_in`)."""
+    from coreman.core.systems_catalog import work_writes
+    from coreman.core.work_tasks.service import name_of
+
+    task = await session.get(Task, task_id)
+    if task is not None and task.kind == "chat" and (task.payload or {}).get("work_task_id"):
+        keys = sorted({one.key for one in systems if one is not None and one.environment == "test"})
+        test = bool(keys) and all(one is not None and one.key in keys for one in systems)
+        if (place := await work_writes.where(session, task, user_id, test=test)) is not None:
+            if test:
+                name = name_of(await session.get(User, user_id))
+                return {**place, "test_systems": keys, "runs_as": name}
+            return place
+    return {"chat_id": origin[0], "chat_type": origin[1]}
+
+
+async def unavailable(session: AsyncSession, task_id: int, user_id: uuid.UUID) -> str:
+    """Why this turn cannot stage a write, as told to the AI employee."""
+    from coreman.core.systems_catalog import work_writes
+
+    task = await session.get(Task, task_id)
+    if task is not None and task.kind == "chat" and (task.payload or {}).get("work_task_id"):
+        return await work_writes.why_not(session, task, user_id) or UNAVAILABLE
+    return UNAVAILABLE
 
 
 async def _unsent(session: AsyncSession, task_id: int) -> InteractionState | None:
-    """The writes this turn staged and has not sent yet (single writes or a batch)."""
-    state = await session.scalar(
-        select(InteractionState)
-        .where(
+    """The writes this turn staged and has not sent yet (single writes or a batch).
+
+    A turn may stage both: what waits for someone to confirm comes before a batch that runs by
+    itself, else the task would not say it is waiting for him."""
+    found = await session.scalars(
+        select(InteractionState).where(
             InteractionState.kind.in_((KIND, "systems_batch")),
             InteractionState.scope_key == str(task_id),
             InteractionState.status == "open",
         )
-        .limit(1)
     )
-    return None if state is None or state.state.get("sent") else state
+    unsent = [state for state in found if not state.state.get("sent")]
+    return min(unsent, key=lambda state: bool(state.state.get("direct")), default=None)
 
 
 async def awaiting_where(session: AsyncSession, task_id: int) -> str:
-    """Where the card for this turn's unsent writes will go: `group` (the chat the turn replied
-    in) or `single` (the person's private chat with the bot); empty when it staged none."""
+    """Where the card for this turn's unsent writes will go: `direct` (no card: a batch on a test
+    system that runs once the turn ends), `group` (the chat the turn replied in) or `single` (the
+    person's private chat with the bot); `mention` (the task's group, by its dispatcher) or `dm` (a
+    dispatcher's private chat); empty when it staged none."""
     state = await _unsent(session, task_id)
-    return str(state.state.get("chat_type") or "") if state is not None else ""
+    if state is None:
+        return ""
+    if state.state.get("direct"):
+        return "direct"
+    if via := state.state.get("via"):
+        return "mention" if via == "group" else str(via)
+    return str(state.state.get("chat_type") or "")
 
 
 async def awaiting(session: AsyncSession, task_id: int) -> uuid.UUID | None:
@@ -325,12 +380,12 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
         session, member.task_id, member.user.id, api_tasks=True, scheduled=True, work_tasks=True
     )
     if origin is None:
+        message = await unavailable(session, member.task_id, member.user.id)
         await session.commit()
-        return {"error": "confirmation_unavailable", "message": UNAVAILABLE}
+        return {"error": "confirmation_unavailable", "message": message}
     if missing := note_missing(args.note, ("title", "target")):
         await session.commit()
         return {"error": "note_required", "missing": missing, "message": NOTE_REQUIRED}
-    chat_id, chat_type = origin
     state = await _batch(session, member.bot_id, member.task_id)
     if state is not None and (state.status != "open" or state.state.get("sent")):
         await session.commit()
@@ -385,8 +440,13 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     sealed = {
         "origin_task_id": member.task_id,
         "user_id": str(member.user.id),
-        "chat_id": chat_id,
-        "chat_type": chat_type,
+        **await staged_where(
+            session,
+            member.task_id,
+            member.user.id,
+            origin,
+            [ctx.system(item["system"]) for item in items],
+        ),
         "count": len(items),
         "enc": seal(cipher, member.task_id, items),
     }
@@ -409,7 +469,7 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     if task is not None and task.kind == "cron_run":
         hint = SCHEDULED_HINT
     elif task is not None and (task.payload or {}).get("work_task_id"):
-        hint = WORK_HINT
+        hint = work_hint(WORK_HINT, sealed)
     else:
         hint = PENDING_HINT
     return {"status": "pending_confirmation", "pending": len(items), "hint": hint}
@@ -586,13 +646,29 @@ def card_text(items: list[dict[str, Any]], *, full: bool = True) -> str:
     return "\n".join(rows)
 
 
+def full_text(items: list[dict[str, Any]]) -> str:
+    """Everything the staged requests change, uncut, for the page only its member can open."""
+    blocks = []
+    for index, item in enumerate(items, 1):
+        lines = [headline(index, item)]
+        if obj := target(item):
+            lines.append(f"   对象：{obj}")
+        lines += ["   " + card_view.line(r) for r in card_view.rows(item, item.get("labels") or {})]
+        request = {k: item[k] for k in ("path_params", "query", "headers", "body") if item.get(k)}
+        lines.append(f"   {item['system_name']} · {item['method']} {item['path']}")
+        lines.append(json.dumps(request, ensure_ascii=False, indent=2, default=str))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def _bytes(body: dict[str, Any]) -> int:
     return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
 
 
+ONLY_ASKER = "只有发起人能确认"
 FOOTER = (
     "一句话说明、对象名称、原值和影响由 AI 整理，新值取自实际发出的请求，以详情为准。"
-    "只有发起人能确认，60 分钟内有效。"
+    f"{ONLY_ASKER}，60 分钟内有效。"
 )
 
 
@@ -841,6 +917,10 @@ async def interrupted(session: AsyncSession, cipher: Cipher, state_id: uuid.UUID
         return False
     all_ok = all(status == "ok" for status in progress)
     lines = outcome_lines(items, progress)
+    if staged.get("brief"):
+        from coreman.core.systems_catalog import work_writes
+
+        lines = work_writes.brief_outcome(progress)
     await update_card(
         session,
         state,
@@ -898,8 +978,11 @@ async def release(
     if not send:
         state.status = "cancelled"
         return False
-    items = unseal(cipher, task_id, state.state)
-    await send_card(session, state, card(task_id, state.id, items), now=utcnow(), ttl=ttl)
+    from coreman.core.systems_catalog import work_writes
+
+    body = await work_writes.body(session, cipher, state)
+    assert body is not None
+    await send_card(session, state, body, now=utcnow(), ttl=ttl)
     return True
 
 
@@ -934,13 +1017,19 @@ async def send_card(
     state.expires_at = now + ttl
     await outbox.add(
         session,
-        bot_id=state.bot_id,
+        bot_id=card_bot(state),
         platform="feishu",
         kind="send",
         dedupe_key=key,
         target=_target(staged),
         payload={"card": body},
     )
+
+
+def card_bot(state: InteractionState) -> uuid.UUID:
+    """The bot that sends and updates this batch's cards: the one that staged it, unless its card
+    had to be sent by a dispatcher (`work_writes`)."""
+    return uuid.UUID(str(state.state.get("card_bot_id") or state.bot_id))
 
 
 def _target(staged: dict[str, Any]) -> dict[str, str]:
@@ -1055,7 +1144,7 @@ async def update_card(
     if message_id is None:
         sent = await session.scalar(
             select(OutboxItem.payload["_feishu_message_id"].astext).where(
-                OutboxItem.bot_id == state.bot_id,
+                OutboxItem.bot_id == card_bot(state),
                 OutboxItem.dedupe_key == str(state.state.get("card_key") or ""),
                 OutboxItem.status == "sent",
             )
@@ -1065,7 +1154,7 @@ async def update_card(
         message_id, chat_id = str(sent), str(state.state.get("chat_id") or "") or None
     await outbox.add(
         session,
-        bot_id=state.bot_id,
+        bot_id=card_bot(state),
         platform="feishu",
         kind="card_update",
         dedupe_key=dedupe_key,
@@ -1167,6 +1256,11 @@ async def sweep(session: AsyncSession, now: datetime) -> int:
                 )
             await session.delete(state)
             continue
+        if until is None and state.status == "open" and state.kind in (KIND, "systems_batch"):
+            from coreman.core.systems_catalog import work_writes
+
+            if not sealed.is_locked(state) and await work_writes.never_sent(session, state, now):
+                continue
         if sealed.is_locked(state) or until is None or now >= until:
             # 没发出过（那一轮没正常结束）、过了保留期、内容读不出来：清掉。卡片还停在能操作的
             # 样子时先改成不能重发。
@@ -1195,9 +1289,14 @@ UNDELIVERED = (
 UNDELIVERED_KINDS = (KIND, "cloud_write", "systems_batch", MEMBER_KIND, "browser_file")
 
 
+OUT_OF_SCOPE = "发卡的员工没法私聊他，他不在应用的可用范围里"
+
+
 def _undelivered_reason(error: str) -> str:
     if "too large" in error.lower():
         return "内容超过了飞书卡片的大小上限"
+    if "230013" in error:
+        return OUT_OF_SCOPE
     return "飞书没有接收这条消息"
 
 
@@ -1274,6 +1373,13 @@ async def undelivered(session: AsyncSession, now: datetime) -> int:
                 state.status = "cancelled"
             handled += 1
             continue
+        if state.kind in (KIND, "systems_batch"):
+            from coreman.core.systems_catalog import work_writes
+
+            # 任务回合的卡：换个地方再发，再不行把真实原因交回 AI 员工。
+            if await work_writes.undelivered(session, state, _undelivered_reason(error or ""), now):
+                handled += 1
+                continue
         count = staged.get("count") or len(staged.get("items") or [])
         # 发给成员私聊的卡发不出去，再发一条多半也到不了：作废即可，本机 Agent 查结果时会知道。
         if staged.get("chat_id"):

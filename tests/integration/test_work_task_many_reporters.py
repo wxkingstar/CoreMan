@@ -64,7 +64,9 @@ class Group:
         return await _question(self.case, made)
 
     async def to_merge(self, *urls: str) -> dict[str, Any]:
-        first, *more = [{"pr_url": url, "report_commit": HEAD} for url in urls]
+        first, *more = [
+            {"pr_url": url, "report_commit": HEAD, "touches_money": False} for url in urls
+        ]
         return await _tool(self.case, {**MERGE_CARD, **first, "more": more})
 
     async def waits(self) -> None:

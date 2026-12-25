@@ -34,8 +34,18 @@ from coreman.core.db.models import (
 from coreman.core.logging import get_logger
 from coreman.core.object_store import MAX_SIZE
 from coreman.core.s3_store import S3ObjectStore
+from coreman.core.systems_catalog import work_writes
 from coreman.core.wecom.media import mime_for
-from coreman.core.work_tasks import attachments, execute, flow, markdown, progress, service
+from coreman.core.work_tasks import (
+    aftercare,
+    attachments,
+    execute,
+    flow,
+    handover,
+    markdown,
+    progress,
+    service,
+)
 from coreman.core.work_tasks import view as task_view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError
 
@@ -426,6 +436,13 @@ class AssignIn(BaseModel):
     review_required: bool | None = None
     # 交给 AI 员工时马上开工（以转交的人的身份）。
     start: bool = False
+    # AI 员工牵头的事转交给人（见 handover）：只换个人点卡，还是整件事由他负责、AI 停下；
+    # 不给时有待答的卡就只换点卡的人。
+    mode: Literal["card", "whole"] | None = None
+    # 整件事由他负责时，没结束的子任务停掉还是继续。
+    children: Literal["stop", "keep"] | None = None
+    # 有几张卡在等人时换哪一张（那件任务的编号）。
+    card: str = Field(default="", max_length=20)
 
 
 class AnswerIn(BaseModel):
@@ -543,16 +560,21 @@ async def assign_work_task(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     async def op(row: WorkTask) -> str:
-        await service.assign(
+        await handover.hand_over(
             session,
             row,
             user,
             body.assignee.value(),
             note=body.note,
             review_required=body.review_required,
+            mode=body.mode,
+            children=body.children,
+            card=body.card,
+            base_url=request.app.state.settings.public_base_url,
         )
         return await execute.start_now(session, row, user) if body.start else ""
 
+    await handover.lock_below(session, code)
     return await _act(request, session, user, code, op)
 
 
@@ -567,6 +589,24 @@ async def start_work_task(
 
     async def op(row: WorkTask) -> None:
         await execute.drive_start(session, row, user)
+
+    return await _act(request, session, user, code, op)
+
+
+@router.post("/{code}/start-follow-ups")
+async def start_follow_ups(
+    code: str,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """交付后安排给 AI 员工、还没开工的一起开工：和飞书结果卡上的「全部开工」一样。"""
+
+    async def op(row: WorkTask) -> None:
+        if not service.can_manage(row, user):
+            raise WorkTaskError(403, "只有发起人、代表人、执行人、验收人或管理员能这样做")
+        if row.status != "done" or not await aftercare.start_all(session, row, user):
+            raise WorkTaskError(409, "没有还没开工的安排了，请刷新")
 
     return await _act(request, session, user, code, op)
 
@@ -686,6 +726,23 @@ async def watch_work_task(
     row = await _load(session, code)
     await service.watch(session, row, user, body.on)
     return await _done(session, row, user)
+
+
+@router.get("/{code}/writes")
+async def list_writes(
+    code: str,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """这件事里等本人确认的写操作全文：群里的确认卡只写摘要。别人（管理员也一样）看不到。"""
+    _active(user)
+    row = await _load(session, code)
+    cipher = request.app.state.cipher
+    return {
+        "code": 0,
+        "data": await work_writes.full_text(session, cipher, row, user, datetime.now(UTC)),
+    }
 
 
 # ---- 附件 ----------------------------------------------------------------------------------

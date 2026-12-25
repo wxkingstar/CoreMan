@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import clock
 from coreman.core.db.models import Bot, InboundEvent, User, UserIdentity, WorkTask
-from coreman.core.work_tasks import cards, due, execute, flow, progress
+from coreman.core.work_tasks import aftercare, cards, due, execute, flow, progress, service
 from coreman.core.work_tasks.service import (
     WorkTaskError,
     can_manage,
@@ -76,6 +76,8 @@ async def handle(
     user = await clicker(session, inbound)
     if action.get("event_key") == due.EVENT_KEY:
         return await _postpone(session, ctx, bot, inbound, row, user, option)
+    if action.get("event_key") == aftercare.START_EVENT:
+        return await _start_all(session, ctx, bot, inbound, row, user)
     # 群里进展卡上的问题：卡是根任务的，按问题编号找到被问的那一件。这张卡是整件事共用的，
     # 出错（答过了、没权限）时不能像单独的提问卡那样整张换成一句结果，只把卡重画一遍。
     shared = action.get("event_key") == cards.PROGRESS_EVENT
@@ -94,6 +96,10 @@ async def handle(
             return "stale"
     if row is None or user is None or not ask_id or not option:
         return "ignored"
+    # 「子任务有了结果」那张卡上的「交给 AI 接着做」：和他手上那张卡上点一样，不管那张换过没有。
+    resuming = option == cards.RESUME_AI
+    if resuming:
+        ask_id, option = str((row.ask or {}).get("id") or ask_id), service.TRY_AI
     text = cards.typed_text(action.get("selected"))
     picks, notes = cards.item_values(row, action.get("selected"))
     before_ask, before_status = row.ask, row.status
@@ -110,7 +116,7 @@ async def handle(
             notes=notes,
         )
     except WorkTaskError as exc:
-        if exc.status == 422:
+        if exc.status == 422 and not resuming:
             # 退回、拒绝没写理由：卡片不动，让他补上再点（网页上同样拒绝）。
             return "needs_text"
         if exc.status == 403:
@@ -137,10 +143,46 @@ async def handle(
         actor_id=user.id,
         base_url=ctx.public_base_url,
     )
+    if resuming:
+        line = await cards.outcome_line(session, row)
+        await _show(session, bot, inbound, row, line, ctx.public_base_url)
     if row.ask and before_ask and row.ask.get("id") == before_ask.get("id"):
         # 选了「其他」：话记下了，问题还在，卡片不动。
         return "noted"
     return "answered"
+
+
+async def _start_all(
+    session: AsyncSession,
+    ctx: TaskContext,
+    bot: Bot,
+    inbound: InboundEvent,
+    row: WorkTask | None,
+    user: User | None,
+) -> str:
+    """交付结果卡上的「全部开工」：能管这件事的人点了，后面安排给 AI 员工的一起开工。"""
+    if row is None or user is None:
+        return "ignored"
+    if not can_manage(row, user):
+        return "not_allowed"
+    line = await aftercare.start_all(session, row, user) if row.status == "done" else ""
+    await session.flush()
+    if progress.group_root(row) and row.chat_id == inbound.chat_id:
+        await progress.refresh(session, row, base_url=ctx.public_base_url)
+        return "started" if line else "expired"
+    said = await cards.outcome_line(session, row)
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="card_update",
+        dedupe_key=f"{inbound.id}:card_update",
+        target={"chat_id": inbound.chat_id, "message_id": inbound.reply_context.get("message_id")},
+        payload={
+            "card": await aftercare.result_card(session, row, said, ctx.public_base_url, user)
+        },
+    )
+    return "started" if line else "expired"
 
 
 async def _postpone(

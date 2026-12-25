@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from coreman.core.db.models import (
     GithubWebhookEvent,
     InboundEvent,
+    OutboxItem,
     Task,
     WorkTask,
     WorkTaskEvent,
@@ -24,6 +25,7 @@ from coreman.core.work_tasks import (
     delivery,
     execute,
     github_hooks,
+    handover,
     merge_review,
     progress,
     service,
@@ -358,6 +360,7 @@ async def _ask_merge(db_session, row, lead, turn, bob) -> WorkTask:
             "preview_url": "https://r-1.dev.example.com",
             "report_url": "https://files.example.com/review-7.html",
             "report_commit": HEAD,
+            "touches_money": False,
         },
     )
     assert asked.get("code"), asked
@@ -473,7 +476,7 @@ async def _main_moves(db_session, row: WorkTask, pr: dict[str, Any]) -> tuple[in
     await _event(db_session, "push", push)
     cfg = github_hooks.Config(token="t0ken")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-        await github_hooks.tick(db_session, utcnow(), cfg, http)
+        await github_hooks.tick(db_session, utcnow(), cfg, http, BASE)
     assert "mergeable_check" not in row.delivery
     await _finish_runs(db_session, row)
     recorded = select(func.count()).where(
@@ -937,6 +940,62 @@ async def test_a_long_pause_drops_no_github_news(db_session, monkeypatch: pytest
     (woke,) = await _turns(db_session, row)
     note = woke.payload["work_note"]
     assert "冲突了" in note and note.count("被关掉了") == github_hooks.WAKES_MAX
+
+
+# ---- 整件事在人手上 -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("back", ["card", "page"])
+async def test_github_news_while_a_person_holds_it_goes_to_the_ai_later(
+    db_session, monkeypatch: pytest.MonkeyPatch, back: str
+):
+    """整件事由人负责：动静攒着，交回 AI 员工时一起交。冲突要有人处理，私聊告诉他一次。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _finish_runs(db_session, row)
+    to = service.Assignee("human", bob.id)
+    await handover.hand_over(db_session, row, alice, to, mode="whole", base_url=BASE)
+    await db_session.commit()
+    await _news(db_session, row, "conflict")
+    await _news(db_session, row, "conflict")
+    reopened = {"number": 7, "state": "open", "html_url": PR, "head": {"sha": HEAD}}
+    for _ in range(github_hooks.WAKES_MAX):
+        await _news(db_session, row, "closed")
+        await _event(db_session, "pull_request", {"action": "reopened", "pull_request": reopened})
+        await _tick(db_session)
+    assert await _turns(db_session, row) == []
+    (told,) = await db_session.scalars(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{row.id}:news:%"))
+    )
+    assert told.target == {"user_id": "ou_bob"} and "冲突了" in str(told.payload["card"])
+
+    if back == "card":
+        await execute.answer(
+            db_session,
+            row,
+            bob,
+            ask_id=row.ask["id"],
+            option=service.TRY_AI,
+            text="",
+            channel="web",
+        )
+        await db_session.commit()
+        (woke,) = await _turns(db_session, row)
+        assert "由人负责期间 GitHub 上" in woke.payload["work_note"]
+        assert "冲突了" in woke.payload["work_note"]
+        await _no_more_turns(db_session, row)
+        return
+    # 任务页上转给它、还没叫它开工：先留着，开工之后再告诉它。
+    await handover.hand_over(
+        db_session, row, bob, service.Assignee("bot", staff[0].id), base_url=BASE
+    )
+    await db_session.commit()
+    assert await _tick(db_session) == 0 and row.delivery["github_wake"]
+    await execute.start_now(db_session, row, bob)
+    await _finish_runs(db_session, row)
+    assert await _tick(db_session) == 1
+    (woke,) = await _turns(db_session, row)
+    assert "冲突了" in woke.payload["work_note"]
 
 
 async def _message(db_session, row: WorkTask, bot, ago: timedelta) -> InboundEvent:

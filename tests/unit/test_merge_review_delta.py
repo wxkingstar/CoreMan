@@ -10,6 +10,8 @@ from coreman.core.work_tasks import merge_review
 
 PR = "https://github.com/o/r/pull/7"
 SEEN, NOW, MERGE, EXTRA = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+# 同步主干之前、之后，PR 从主干的哪个提交分出来。
+OLD_BASE, NEW_BASE = "1" * 40, "2" * 40
 
 
 def _file(name: str, body: str = "+x", **more: Any) -> dict[str, Any]:
@@ -32,17 +34,26 @@ async def _delta(
     commits: list[dict[str, Any]] | None = None,
     total: int | None = None,
     changed: dict[str, list[dict[str, Any]]] | None = None,
+    main: list[Any] | None = None,
     people: bool,
 ) -> merge_review.Delta:
     """`step`：之后改到的文件；`before`、`after`：PR 自己的改动；`commits`：PR 现在的提交；
-    `changed`：单个提交改到的文件。"""
+    `changed`：单个提交改到的文件；`main`：同步进来的主干改到的文件，默认和 PR 改了同一个。"""
     commits = commits or [_commit(SEEN), _commit(NOW)]
     answers: dict[str, Any] = {
         f"compare/{SEEN}...{NOW}": {"status": status, "files": step},
-        f"compare/main...{SEEN}": {"files": before or [CODE], "commits": [_commit(SEEN)]},
+        f"compare/{OLD_BASE}...{NEW_BASE}": (
+            {"files": [CODE] if main is None else main} if main != [None] else None
+        ),
+        f"compare/main...{SEEN}": {
+            "files": before or [CODE],
+            "commits": [_commit(SEEN)],
+            "merge_base_commit": {"sha": OLD_BASE},
+        },
         f"compare/main...{NOW}": {
             "files": after or [CODE],
             "commits": commits,
+            "merge_base_commit": {"sha": NEW_BASE},
             "total_commits": len(commits) if total is None else total,
         },
         **{f"commits/{sha}": {"files": files} for sha, files in (changed or {}).items()},
@@ -62,6 +73,7 @@ async def _delta(
         (["internal/generated/api.go", "src/schema.gen.ts"], True, True, "只重新生成了文件"),
         (["docs/guide.md", "README.md"], False, True, "只改了文档"),
         (["docs/guide.md", "tests/test_x.py"], False, True, "只改了文档、改了测试"),
+        (["web/pnpm-lock.yaml", "uv.lock", "go.sum"], False, True, "只更新了锁文件"),
         # 生成的文案、图标，内容目录里的 md：人看得见，照常要看。
         (["src/__generated__/copy.ts"], False, False, "src/__generated__/copy.ts"),
         (["src/copy.generated.ts"], False, False, "src/copy.generated.ts"),
@@ -115,8 +127,66 @@ async def test_resolving_conflicts_does_not_need_people_again():
         "changed": {NOW: [_file("tests/test_x.py")]},
     }
     found = await _delta([RECODED], people=True, **args)
-    assert found.ok and found.note == "只同步了主干、解决了冲突、改了测试"
+    assert found.ok and found.note == "只同步了主干、解决了冲突（改到 app/x.py）、改了测试"
+    assert found.resolved == ("app/x.py",)
     assert not (await _delta([RECODED], people=False, **args)).ok
+
+
+@pytest.mark.parametrize(
+    "why", ["new file", "no conflict", "same base", "main unread", "main full"]
+)
+async def test_a_merge_commit_that_brings_in_more_than_conflicts(why: str):
+    """合并提交不是免检的：带进了新文件、改了没有冲突的业务文件，或看不出是不是冲突的，要人再看。"""
+    after, main = [RECODED], [CODE]
+    named = "app/x.py"
+    if why == "new file":
+        after, named = [RECODED, _file("app/new.py", status="added")], "多了 app/new.py"
+    elif why == "no conflict":
+        other = _file("app/z.py", "+z")
+        after, main = [CODE, _file("app/z.py", "+z2")], [CODE]
+        named = "改了 app/z.py"
+    elif why == "same base":
+        main = []
+    elif why == "main full":
+        main = [_file(f"app/{n}.py") for n in range(merge_review.FILES_MAX)]
+        named = "看不出"
+    args: dict[str, Any] = {
+        "before": [CODE, other] if why == "no conflict" else [CODE],
+        "after": after,
+        "commits": [_commit(SEEN), _commit(NOW, 2)],
+        "main": main,
+    }
+    if why == "main unread":
+        args["before"] = [CODE]
+        args["main"] = [None]
+    found = await _delta(after, people=True, **args)
+    assert not found.ok and named in found.note and not found.resolved
+
+
+def _migration(number: int, body: str = "+op.add_column()") -> dict[str, Any]:
+    lines = f'+"""add\n+\n+Revision ID: {number:04d}\n+Revises: {number - 1:04d}\n+"""\n'
+    order = f'+revision = "{number:04d}"\n+down_revision = "{number - 1:04d}"\n'
+    return _file(
+        f"db/migrations/versions/{number:04d}_add.py", lines + order + body, status="added"
+    )
+
+
+async def test_a_migration_that_only_got_a_new_number():
+    """主干上先占了那个编号，只换了编号的不用再看；内容也变了的要看。"""
+    args: dict[str, Any] = {
+        "before": [CODE, _migration(7)],
+        "commits": [_commit(SEEN), _commit(MERGE, 2), _commit(NOW)],
+        "changed": {NOW: [_migration(8)]},
+    }
+    kept = await _delta([_migration(8)], after=[CODE, _migration(8)], people=True, **args)
+    assert kept.ok and kept.note == "只同步了主干、改了迁移编号"
+    # 同时还解决了冲突。
+    both = await _delta([_migration(8)], after=[RECODED, _migration(8)], people=True, **args)
+    assert both.ok and both.resolved == ("app/x.py",)
+    other = _migration(8, "+op.drop_table()")
+    changed = await _delta([other], after=[CODE, other], people=True, **args)
+    assert not changed.ok and "0008_add.py" in changed.note
+    assert not (await _delta([_migration(8)], after=[CODE, _migration(8)], people=False, **args)).ok
 
 
 @pytest.mark.parametrize("why", ["code", "no merge", "listed partly", "unread", "too many"])

@@ -18,7 +18,7 @@ from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import Bot, InboundEvent, Task, User, WorkTask, WorkTaskMessage
 from coreman.core.work_tasks import (
-    execute,
+    control,
     github_hooks,
     progress,
     service,
@@ -146,7 +146,10 @@ async def handle(
     user = await clicker(session, inbound)
     if row is None or user is None or row.chat_id != inbound.chat_id:
         return "ignored"
-    if not service.can_manage(row, user) or row.assignee_bot_id is None:
+    held = row.assignee_bot_id is None
+    if not service.can_manage(row, user) or (
+        held and not (verb == "resume" and progress.is_paused(row))
+    ):
         return "not_allowed"
     if row.status not in ("todo", "in_progress", "waiting"):
         return "expired"
@@ -162,49 +165,17 @@ async def handle(
     else:
         if not progress.is_paused(row):
             return "expired"
-        worker = await session.get(Bot, row.assignee_bot_id)
-        if worker is None:
+        worker = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
+        if worker is None and not held:
             return "ignored"
-        add_event(
-            session,
-            row,
-            kind="comment",
-            actor_type="human",
-            actor_id=str(user.id),
-            human_text=f"{name_of(user)}让这件事继续推进",
-            detail={"paused": False},
-        )
-        if service.holds(row):
-            # 暂停前在等人批准：那张卡仍有效，接着等他，点了才交回员工，暂停期间 GitHub 上的
-            # 动静也到那时一起交。
-            service.wait_on_ask(row)
-            github_hooks.keep_wakes(row)
-            await progress.refresh(session, row, base_url=ctx.public_base_url)
-            return "work_task_resumed"
-        if row.assignee_bot_id != row.dispatcher_bot_id and row.origin_event_id is not None:
-            # 交给员工直接办的事：交回它接着做，回复照常挂在群里原来那条消息下面。
-            note = f"{name_of(user)}在进展卡上点了「继续推进」：接着把这件事做完。"
-            kept = github_hooks.take_wakes(row)
-            await sources.hand_back(session, row, row.origin_event_id, note, kept=kept)
-            await progress.refresh(session, row, base_url=ctx.public_base_url)
-            return "work_task_resumed"
-        before = row.delivery
-        failed = waits.keep(row, {"kind": "paused", "human_text": "没能继续，请再点一次"})
-        note = f"{name_of(user)}在进展卡上点了「继续推进」：看一下各件事的状态，接着往下推。"
-        note += github_hooks.take_wakes(row)
         try:
-            async with session.begin_nested():
-                await execute.start(
-                    session,
-                    row,
-                    bot=worker,
-                    trigger="patrol",
-                    triggered_by={"resumed_by": str(user.id)},
-                    note=note,
-                    silent=row.requester_bot_id is not None or progress.group_root(row),
-                )
-        except WorkTaskError:
-            row.waiting_on, row.delivery = failed, before
+            if worker is None:
+                control.resume_held(session, row, user)
+            else:
+                await control.resume(session, row, user, worker, where="进展卡")
+        except WorkTaskError as exc:
+            said = service.clip(f"没能继续：{exc.message}", 60)
+            row.waiting_on = waits.keep(row, {"kind": "paused", "human_text": said})
             return "work_task_resume_failed"
         result = "work_task_resumed"
     await progress.refresh(session, row, base_url=ctx.public_base_url)

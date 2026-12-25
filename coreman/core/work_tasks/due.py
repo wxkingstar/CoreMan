@@ -34,13 +34,13 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import aftercare, cards, view
+from coreman.core.work_tasks import aftercare, cards, reach, view
 from coreman.core.work_tasks.service import (
+    ACCEPT,
     add_event,
     ask_to,
     clip,
     current_line,
-    finish,
     name_of,
     parent_open,
 )
@@ -116,6 +116,10 @@ def _advice(row: WorkTask, to: uuid.UUID, names: dict[str, str], bot: str) -> tu
     person = waiting_person(row)
     if row.status == "review" and person == to:
         return "等你验收：去任务页看交付结果，通过或退回", True
+    if person == to and (row.ask or {}).get("kind") == ACCEPT:
+        if (row.ask or {}).get("proposal"):
+            return "等你批准：在卡片或任务页上选一项，同意后 AI 员工去做；确实来不及再延期", True
+        return "做完在卡片或任务页上点「已完成」；做不完就延期，让大家知道新的时间", True
     if person == to:
         return "这件事在等你：先去任务页处理，处理好它会接着做；确实来不及再延期", True
     if person is not None:
@@ -127,7 +131,7 @@ def _advice(row: WorkTask, to: uuid.UUID, names: dict[str, str], bot: str) -> tu
     if _unstarted(row):
         return f"{bot}还没开工：去任务页点「开工」；不急就延期", True
     if to == row.assignee_user_id:
-        return "做不完就延期，让大家知道新的时间", False
+        return "做完在任务页点「已完成」；做不完就延期，让大家知道新的时间", False
     return f"{bot}还没做完：去任务页看看进展；需要更多时间就延期", False
 
 
@@ -191,8 +195,8 @@ def due_card(
 async def _remind(
     session: AsyncSession, row: WorkTask, line: str, key: str, base: str, now: datetime
 ) -> None:
-    bot = await cards.sender(session, row)
     to = holder(row)
+    bot = await cards.sender(session, row, to=to)
     pid = await feishu_user_id(session, to) if to else None
     if bot is not None and pid and to is not None:
         names = await view.names_of(session, *view.ids_of([row]))
@@ -203,7 +207,10 @@ async def _remind(
             kind="send",
             dedupe_key=f"work-task:{row.id}:{key}:{row.due_at.isoformat() if row.due_at else ''}",
             target={"user_id": pid},
-            payload={"card": due_card(row, to, names, base, now)},
+            payload={
+                "card": due_card(row, to, names, base, now),
+                **reach.mark([row], to, remind=True),
+            },
         )
     add_event(session, row, kind=key, actor_type="system", actor_id=None, human_text=line)
 
@@ -230,6 +237,12 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
     sent = 0
     for row in rows:
         assert row.due_at is not None
+        hold = await aftercare.not_yet(session, row) if _unstarted(row) else ""
+        if hold == "wait":
+            continue  # 开不开工在验收卡上一起定：不为它另催一次
+        if hold == "declined":
+            row.due_reminded_at = row.overdue_notified_at = now
+            continue
         if row.due_at <= now:
             row.overdue_notified_at = now
             await _remind(
@@ -406,46 +419,3 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
             )
             sent += 1
     return sent
-
-
-async def auto_pass(session: AsyncSession, now: datetime, base_url: str) -> int:
-    """交付后请人验收（见 aftercare.to_check）到点没人回：自动通过，记一笔，卡片跟着更新。
-
-    只管交付时写明请谁验收的；人建任务时要求的验收不自动通过。
-    """
-    from coreman.core.work_tasks import flow
-
-    rows = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(
-                WorkTask.status == "review",
-                WorkTask.ask["kind"].astext == "review",
-                cast(WorkTask.ask["auto_pass_at"].astext, DateTime(timezone=True)) <= now,
-            )
-            .order_by(WorkTask.id)
-            .limit(BATCH)
-            .with_for_update(skip_locked=True)
-        )
-    )
-    for row in rows:
-        before_ask, before_status = row.ask, row.status
-        finish(row, "")
-        add_event(
-            session,
-            row,
-            kind="review_auto_pass",
-            actor_type="system",
-            actor_id=None,
-            human_text=f"验收 {aftercare.AUTO_PASS_AFTER.days} 天没人回，自动通过",
-        )
-        await session.flush()
-        await flow.settle(
-            session,
-            row,
-            before_ask=before_ask,
-            before_status=before_status,
-            actor_id=None,
-            base_url=base_url,
-        )
-    return len(rows)

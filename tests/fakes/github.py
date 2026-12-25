@@ -51,7 +51,11 @@ class GitHub:
         self.runs: dict[int, dict[str, Any]] = {}
         self.jobs: dict[int, list[dict[str, Any]]] = {}
         self.annotations: dict[int, list[str]] = {}
+        # 同一个 job 上不算报错的批注（notice）。
+        self.notices: dict[int, list[str]] = {}
         self.deployments: list[dict[str, Any]] = []
+        # PR 编号 → 改到的文件（文件名）；写 None 的读不到。
+        self.files: dict[int, list[str] | None] = {}
         # 比 MERGED 旧、不包含它的提交；两个版本的比较（`<旧>...<新>`）里另外要答的内容。
         self.older: set[str] = set()
         self.compared: dict[str, dict[str, Any]] = {}
@@ -180,6 +184,13 @@ class GitHub:
             return 200, self.pr
         if (match := re.fullmatch(r"pulls/(\d+)", rest)) and int(match[1]) in self.open_prs:
             return 200, {**self.pr, "state": "open", "merged": False}
+        if match := re.fullmatch(r"pulls/(\d+)/files", rest):
+            names = self.files.get(int(match[1]), [])
+            page = int(request.url.params.get("page") or 1)
+            if names is None:
+                return None
+            shown = names[(page - 1) * 100 : page * 100]
+            return 200, [{"filename": name, "status": "modified"} for name in shown]
         if rest == "pulls/7/merge":
             return self._merge()
         if (match := re.fullmatch(r"pulls/(\d+)(/merge)?", rest)) and int(match[1]) in self.more:
@@ -202,8 +213,12 @@ class GitHub:
         if re.fullmatch(r"deployments/\d+/statuses", rest):
             return 200, [{"state": "success"}]
         if match := re.fullmatch(r"check-runs/(\d+)/annotations", rest):
-            notes = self.annotations.get(int(match[1]), [])
-            return 200, [{"annotation_level": "failure", "message": note} for note in notes]
+            job = int(match[1])
+            return 200, [
+                {"annotation_level": level, "message": note}
+                for level, found in (("failure", self.annotations), ("notice", self.notices))
+                for note in found.get(job, [])
+            ]
         params = dict(request.url.params)
         return self._actions(rest, login, params) if rest.startswith("actions/") else None
 

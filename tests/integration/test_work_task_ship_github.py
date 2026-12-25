@@ -22,6 +22,7 @@ from coreman.core.db.models import (
     GithubWebhookEvent,
     OutboxItem,
     RepoGate,
+    Task,
     User,
     WorkTask,
 )
@@ -36,6 +37,7 @@ from coreman.core.work_tasks import (
     github_hooks,
     github_person,
     merge_review,
+    patrol,
     pr_watch,
     progress,
     ship,
@@ -43,10 +45,12 @@ from coreman.core.work_tasks import (
 )
 from coreman.core.work_tasks.service import WorkTaskError
 from coreman.runtime.scheduler import service
+from coreman.runtime.worker.chat import work
 from tests.fakes.github import HEAD, MERGED, RUN_URL, TAG, GitHub
 from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_patrol import _use
+from tests.integration.test_work_task_reach import BLIND, _dispatcher
 from tests.integration.test_work_task_ship import (
     CONFIG,
     MERGE_CARD,
@@ -61,8 +65,15 @@ from tests.integration.test_work_task_ship import (
 )
 from tests.integration.worker_helpers import MASTER
 
-SAND = {"env": "sand", "workflow": "promote.yml", "inputs": {"tag": "{tag}"}}
-PROD = {"env": "prod", "workflow": "prod.yml", "inputs": {"tag": "{tag}", "dry-run": "false"}}
+# 这里看的是合并、发布本身：上线前的复测关掉（见 test_work_task_retest）。
+OFF = {"verify": False}
+SAND = {"env": "sand", "workflow": "promote.yml", "inputs": {"tag": "{tag}"}, **OFF}
+PROD = {
+    "env": "prod",
+    "workflow": "prod.yml",
+    "inputs": {"tag": "{tag}", "dry-run": "false"},
+    **OFF,
+}
 CIPHER = Cipher(MASTER)
 ISSUANCE = Issuance(cipher=CIPHER, issuer="coreman", external_key=None, providers={})
 FIELD = {"key": github_person.KEY, "label": "GitHub 令牌", "secret": True}
@@ -163,11 +174,14 @@ async def test_one_approval_merges_builds_and_ships(db_session, monkeypatch: pyt
     github = case.github
     question = await case.ask(MERGE_CARD)
     assert [(o["key"], o["label"]) for o in question.ask["options"]][:2] == [
-        ("ship_ok", "同意，合并并上线"),
+        ("ship_ok", "同意，合并并上线（正式环境）"),
         ("merge_ok", "只合并，先不上线"),
     ]
     shown = str(cards.ask_elements(question, question.ask))
-    assert "点同意后平台以你的身份合并，构建好就发布到 `sand`" in shown and "令牌" not in shown
+    assert (
+        "点同意后平台以你的身份合并，构建好就上线到 `sand`（正式环境）" in shown
+        and "令牌" not in shown
+    )
     await _click(db_session, question, case.bob, "ship_ok")
     assert question.waiting_on["human_text"] == "平台正在以bob的身份合并，合并后接着发布到 sand"
 
@@ -192,7 +206,9 @@ async def test_one_approval_merges_builds_and_ships(db_session, monkeypatch: pyt
     github.finish(42)
     await case.tick(20)
     assert question.status == "done"
-    assert question.summary.endswith(f"平台已以bob的身份发布到 sand（版本 {TAG}）")
+    # 这个仓库还没有发布记录，算不出来多带了哪些。
+    line = f"平台已以bob的身份发布到 sand（版本 {TAG}）；没能核对这次还带了哪些"
+    assert line in await case.note()
     assert case.row.delivery["stage"] == "released" and case.row.delivery["version"] == TAG
     entry = case.row.delivery["deployments"][-1]
     assert (entry["env"], entry["run_id"], entry["merge_sha"]) == ("sand", 42, MERGED)
@@ -400,6 +416,44 @@ async def test_missing_token_is_asked_for_and_the_work_goes_on(
     await case.tick(15)
     assert case.github.pr["merged"] and question.waiting_on["steps"][0]["do"] != "merge"
     assert len(list(await db_session.scalars(select(CredentialRequest)))) == 1
+
+
+@pytest.mark.parametrize("reachable", ["by another", "", "network"])
+async def test_the_token_form_that_never_arrived_is_sent_by_someone_else(
+    db_session, monkeypatch: pytest.MonkeyPatch, reachable: str
+):
+    """发表单的员工对他不可见：换发得到他的再发一份，填了接着合并；谁都发不到就马上交回，写明让他
+    自己去存，不写着「表单已私信」等上三天。"""
+    case = await _case(db_session, monkeypatch, [SAND], token=None)
+    other = await _dispatcher(db_session, "小通") if reachable else None
+    await db_session.commit()
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    first = await db_session.scalar(select(CredentialRequest))
+    form = await db_session.get(OutboxItem, first.request_outbox_id)
+    form.status, form.last_error = "failed", BLIND if reachable != "network" else "timeout"
+    await db_session.commit()
+    await case.tick(15)
+    await db_session.refresh(first)
+    assert first.status == "expired"
+    if reachable != "by another":
+        assert question.status == "done" and "没法私信他" in question.summary
+        assert github_person.KEY in await case.note()
+        return
+    again = await db_session.scalar(
+        select(CredentialRequest).where(CredentialRequest.status == "open")
+    )
+    assert again.bot_id == other.id and question.waiting_on["asked"] == 1
+    await credentials.submit(
+        db_session,
+        CIPHER,
+        again.id,
+        actor_id=case.bob.id,
+        values={github_person.KEY: "tok-bob"},
+    )
+    await db_session.commit()
+    await case.tick(15)
+    assert case.github.pr["merged"]
 
 
 async def test_token_never_filled_is_handed_back(db_session, monkeypatch: pytest.MonkeyPatch):
@@ -1117,6 +1171,71 @@ async def test_github_news_does_not_let_a_paused_merge_through(
     assert case.github.writes == [] and "任务暂停了" in question.waiting_on["human_text"]
 
 
+@pytest.mark.parametrize("bump", ["overdue", "mention"])
+async def test_overdue_or_a_mention_does_not_let_a_paused_merge_through(
+    db_session, monkeypatch: pytest.MonkeyPatch, bump: str
+):
+    """点了同意、接着暂停：过了截止、有人 @ 牵头的员工，也还是暂停，平台不合并、不触发发布。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await _pause(case, True)
+    if bump == "overdue":
+        case.row.due_at = case.at - timedelta(minutes=1)
+        await case.db.commit()
+        await patrol.tick(case.db, case.at)
+        await case.db.commit()
+    else:
+        turn = Task(
+            bot_id=case.lead.id,
+            kind="chat",
+            session_key=f"work:{case.row.code}",
+            status="running",
+            payload={},
+        )
+        case.db.add(turn)
+        await case.db.flush()
+        intake = SimpleNamespace(
+            session_key=turn.session_key,
+            bot=case.lead,
+            inbound=SimpleNamespace(id=0),
+            text="进展如何",
+            speaker=SimpleNamespace(user_id=case.alice.id, display_name="alice"),
+        )
+        ctx = SimpleNamespace(task=turn, public_base_url=BASE)
+        await work.mark_started(case.db, ctx, intake)
+        await case.db.commit()
+    await case.tick()
+    assert case.github.writes == [] and "任务暂停了" in question.waiting_on["human_text"]
+
+
+async def test_pausing_just_before_the_gateway_releases_does_not_lose_the_release(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """经发布服务发布，刚记下「要触发」、还没真的去调时暂停了：没有触发过，继续后照常发一次。"""
+    case = await _gateway_case(db_session, monkeypatch)
+    question = await case.approve(RELEASE_SAND, "release_ok")
+    save = ship._save
+
+    async def pausing(session: Any, row: WorkTask, job: Any, *args: Any, **kwargs: Any) -> bool:
+        again = await save(session, row, job, *args, **kwargs)
+        if job.memo.get("mcp") and not case.gateway.calls:
+            case.row.status = "waiting"
+            case.row.waiting_on = {"kind": "paused", "human_text": "alice暂停了"}
+        return again
+
+    monkeypatch.setattr(ship, "_save", pausing)
+    await case.tick()
+    assert progress.is_paused(case.row) and case.gateway.calls == []
+    assert "任务暂停了" in question.waiting_on["human_text"]
+    assert "已经触发" not in ship.dropped(question)
+
+    monkeypatch.setattr(ship, "_save", save)
+    await _pause(case, False)
+    await case.tick(20)
+    assert [c["name"] for c in case.gateway.calls] == [CONFIG.release_tool]
+    assert "结果不明" not in question.summary
+
+
 async def test_second_card_for_the_same_release_is_not_done_twice(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1126,7 +1245,12 @@ async def test_second_card_for_the_same_release_is_not_done_twice(
     await case.tick()
     case.github.pushes = [_push()]
     release = {"release_repo": "https://github.com/o/r", "release_env": "sand"}
-    first, second = await case.ask(release), await case.ask(release)
+    first = await case.ask(release)
+    # 一模一样的不再发一张：给出还没答的那张的链接。卡上内容不一样的才是另一张。
+    ask = {"question": "发布吗？", "context": "背景", "to_user_id": str(case.bob.id), **release}
+    again = await _use(db_session, case.row, case.lead, case.turn, "ask_human", ask)
+    assert again["skipped"] == "already_asked" and again["code"] == first.code
+    second = await case.ask({**release, "report_url": "https://files.example.com/other.html"})
     await _click(db_session, first, case.bob, "release_ok")
     with pytest.raises(WorkTaskError) as refused:
         await _click(db_session, second, case.bob, "release_ok")
@@ -1405,6 +1529,22 @@ async def test_environment_already_on_the_merge_is_not_released_again(
     assert case.github.sent("/dispatches") == []
     assert question.status == "done" and "线上已经包含这次合并" in question.summary
     assert case.row.delivery["stage"] == "released"
+
+
+async def test_release_he_agreed_to_despite_the_record_is_really_sent(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """发布记录说已经包含、卡上写明查到其实没有，他点了同意：不能又因为那条记录不发。"""
+    case = await _case(db_session, monkeypatch, [PROD])
+    await case.approve(MERGE_CARD, "merge_ok")
+    await case.tick()
+    case.github.start("prod.yml")
+    case.github.finish(42)
+    case.github.pushes = [_push()]
+    release = {"release_repo": "https://github.com/o/r", "release_env": "prod"}
+    await case.approve(release | {"release_evidence": "页面上还没有新按钮"}, "release_ok")
+    await case.tick(5)
+    assert len(case.github.sent("/dispatches")) == 1
 
 
 async def test_unverified_release_is_not_called_live(db_session, monkeypatch: pytest.MonkeyPatch):
