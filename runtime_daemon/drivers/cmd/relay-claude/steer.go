@@ -2,13 +2,14 @@ package main
 
 import (
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"sync"
 
+	"clawrelay-api/pkg/attachments"
 	"clawrelay-api/pkg/openai"
 )
 
@@ -42,7 +43,7 @@ func registerSteer(sessionID string, h *procHandle) (unregister func()) {
 	}
 }
 
-func steer(sessionID, steerID, text string) error {
+func steer(sessionID, steerID string, msg openai.ChatMessage) error {
 	steerTurns.Lock()
 	h := steerTurns.m[sessionID]
 	steerTurns.Unlock()
@@ -55,7 +56,11 @@ func steer(sessionID, steerID, text string) error {
 	if p == nil {
 		return errNoTurn
 	}
-	return p.steer(steerID, text)
+	prompt := []promptBlock{{Type: "text", Text: msg.ContentString()}}
+	if attachments.Has(msg.Content) {
+		prompt, _, _ = buildPromptFromMessages([]openai.ChatMessage{msg}, filepath.Join(sessionStore.AbsDir(), sessionID, "files"))
+	}
+	return p.steer(steerID, prompt)
 }
 
 // sentMessage is a message written to a running process.
@@ -67,7 +72,7 @@ type sentMessage struct {
 
 // steer writes one more message for the running turn. The same id is written
 // once.
-func (p *claudeProc) steer(steerID, text string) error {
+func (p *claudeProc) steer(steerID string, prompt []promptBlock) error {
 	p.mu.Lock()
 	for _, m := range p.sent {
 		if m.steerID == steerID {
@@ -82,7 +87,7 @@ func (p *claudeProc) steer(steerID, text string) error {
 	m := p.addSentLocked(steerID)
 	p.mu.Unlock()
 	// Listed before it is written: a result observed meanwhile waits for it.
-	if err := p.writeLine([]byte(userMessageLine([]promptBlock{{Type: "text", Text: text}}, m.uuid))); err != nil {
+	if err := p.writeLine([]byte(userMessageLine(prompt, m.uuid))); err != nil {
 		return errNoTurn
 	}
 	return nil
@@ -160,20 +165,11 @@ func newUUID() string {
 }
 
 func steerHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		openai.WriteError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Only POST is accepted")
+	sessionID, steerID, msg, ok := openai.ReadSteer(w, r)
+	if !ok {
 		return
 	}
-	var body struct {
-		SessionID string `json:"session_id"`
-		SteerID   string `json:"steer_id"`
-		Text      string `json:"text"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.SessionID == "" || body.SteerID == "" || body.Text == "" {
-		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "session_id, steer_id and text are required")
-		return
-	}
-	if err := steer(body.SessionID, body.SteerID, body.Text); err != nil {
+	if err := steer(sessionID, steerID, msg); err != nil {
 		openai.WriteError(w, http.StatusNotFound, "no_active_turn", err.Error())
 		return
 	}

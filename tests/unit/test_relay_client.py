@@ -138,7 +138,9 @@ async def test_steer_tells_accepted_from_refused() -> None:
     client = _client(handler)
     assert await client.steer("s-1", "42", "只看本月的") is True
     assert seen == [{"session_id": "s-1", "steer_id": "42", "text": "只看本月的"}]
-    assert await client.steer("s-1", "42", "x") is False
+    parts = [{"type": "text", "text": "x"}]
+    assert await client.steer("s-1", "42", parts) is False
+    assert seen[-1] == {"session_id": "s-1", "steer_id": "42", "content": parts}
     assert await client.steer("s-1", "42", "x") is False
     with pytest.raises(RelayError):
         await client.steer("s-1", "42", "x")

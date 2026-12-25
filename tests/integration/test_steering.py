@@ -6,18 +6,29 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import tasks
 from coreman.core.chat import steering as core_steering
-from coreman.core.db.models import Bot, ChatLog, OutboxItem, RuntimeNode, Task
+from coreman.core.db.models import (
+    Bot,
+    ChatLog,
+    InboundEvent,
+    OutboxItem,
+    RuntimeNode,
+    Task,
+    TaskStream,
+)
 from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.chat import steering
+from tests.fakes.fake_media import FakeMedia
 from tests.fakes.fake_relay import DONE, FINISH, FakeRelay, _text
 from tests.integration.test_busy_merge import _claim, _done, _row, _say, _sent
 from tests.integration.test_chat_handler import run, stream_of
-from tests.integration.worker_helpers import seed_bot
+from tests.integration.test_chat_handler_media import KEY, PNG, run_with_media
+from tests.integration.test_feishu_quote import _delivered_card as _delivered
+from tests.integration.worker_helpers import seed_bot, user_input
 
 
 @pytest.fixture(autouse=True)
@@ -61,23 +72,31 @@ class SteerRelay(FakeRelay):
         yield (_text("做完了") + FINISH + DONE).encode()
 
 
-async def _seed(session: AsyncSession, *, able: bool = True) -> Bot:
+async def _seed(session: AsyncSession, *, able: bool = True, media: bool = False) -> Bot:
     bot, relay, _c = await seed_bot(session, model="codex/gpt-6.2-sol")
     if able:
         node = await session.get(RuntimeNode, relay.runtime_node_id)
         assert node is not None
-        node.capabilities = {**node.capabilities, "codex": {"turn_steer_v1": True}}
+        node.capabilities = {
+            **node.capabilities,
+            "codex": {"turn_steer_v1": True, "turn_steer_media_v1": media},
+        }
         await session.commit()
     return bot
 
 
 async def _start(
-    engine: AsyncEngine, session: AsyncSession, relay: SteerRelay, bot: Bot, text: str = "查订单"
+    engine: AsyncEngine,
+    session: AsyncSession,
+    relay: SteerRelay,
+    bot: Bot,
+    text: str = "查订单",
+    media: FakeMedia | None = None,
 ) -> tuple[Task, asyncio.Task]:
     await _say(session, bot, text)
     claimed = await _claim(session)
     assert claimed is not None
-    turn = asyncio.create_task(run(engine, claimed, relay))
+    turn = asyncio.create_task(run_with_media(engine, claimed, relay, media or FakeMedia()))
     await asyncio.wait_for(relay.streaming.wait(), 10)
     return claimed, turn
 
@@ -112,6 +131,96 @@ async def test_a_follow_up_joins_the_running_turn(
     log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == first.id))
     assert log is not None and "查订单" in log.message_content
     assert "只看本月的" in log.message_content
+
+
+async def test_attachments_and_quotes_join_too(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """图片、引用和文字按先后一起送进去；这一轮断了重做时附件还在。"""
+    bot = await _seed(db_session, media=True)
+    media = FakeMedia()
+    image = {"type": "image", "ref": {"url": media.add("/p1", PNG, aeskey=KEY), "aeskey": KEY}}
+    relay = SteerRelay(wait=3)
+    first, turn = await _start(db_engine, db_session, relay, bot, media=media)
+    await _say(db_session, bot, parts=[image, {"type": "text", "text": "照图上的改"}])
+    quote = {"type": "quote", "kind": "text", "text": "上周的口径", "refs": []}
+    await _say(db_session, bot, parts=[quote, {"type": "text", "text": "按这个算"}])
+    await _say(db_session, bot, "快一点")
+    await asyncio.wait_for(turn, 10)
+
+    shown, quoted, plain = relay.steers
+    assert [p["type"] for p in shown["content"]] == ["image_url", "text"]
+    assert shown["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert "上周的口径" in quoted["text"] and "按这个算" in quoted["text"]
+    assert plain["text"] == "快一点"
+    assert await _claim(db_session) is None and await _cards(db_session) == []
+    stream = await stream_of(db_session, first.id)
+    assert msg("steered_line", text=f"照图上的改 {msg('steered_image')}") in stream.thinking_md
+
+    row = await _row(db_session, first)
+    row.status, row.finished_at = "queued", None
+    await db_session.execute(delete(TaskStream).where(TaskStream.task_id == first.id))
+    await db_session.commit()
+    again = await _claim(db_session)
+    assert again is not None and again.id == first.id
+    redo = FakeRelay("codex_normal")
+    await run_with_media(db_engine, again, redo, media)
+    parts = user_input(redo.requests[0])
+    assert [p["type"] for p in parts].count("image_url") == 1
+    assert "快一点" in str(parts) and "上周的口径" in str(parts)
+
+
+async def test_an_attachment_that_cannot_be_fetched_waits_for_its_own_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot = await _seed(db_session, media=True)
+    relay = SteerRelay(wait=99)
+    _first, turn = await _start(db_engine, db_session, relay, bot)
+    gone = {"type": "image", "ref": {"url": "https://media.example.com/gone", "aeskey": KEY}}
+    image = await _say(db_session, bot, parts=[gone])
+    after = await _say(db_session, bot, "照图上的改")
+    await asyncio.sleep(0.5)
+    relay.release.set()
+    await asyncio.wait_for(turn, 10)
+    assert relay.steers == []
+    assert [(await _row(db_session, t)).status for t in (image, after)] == ["queued", "queued"]
+
+
+async def test_only_what_was_said_in_this_talk_can_be_quoted(db_session: AsyncSession) -> None:
+    """引用它发的通知、别的任务的结果各有去处，不当成给这一轮的补充。"""
+    bot = await _seed(db_session, media=True)
+    said = await _say(db_session, bot, "查订单")
+    event = await db_session.get(InboundEvent, said.inbound_event_id)
+    assert event is not None
+    for message_id, key in (("om_mine", str(said.session_key)), ("om_other", "api:1")):
+        await _delivered(
+            db_session, bot_id=bot.id, message_id=message_id, chat_id=key, final_text="做完了"
+        )
+
+    async def ok(parent: str) -> bool:
+        return await core_steering.quotes_this_talk(
+            db_session, bot.id, "group", str(said.session_key), parent
+        )
+
+    assert await ok("om_mine") and await ok(event.platform_msg_id)
+    assert not await ok("om_other") and not await ok("om_notice")
+
+
+@pytest.mark.parametrize(
+    ("parts", "context", "needs"),
+    [
+        (["text"], {}, "turn_steer_v1"),
+        (["text"], {"parent_id": "om_1"}, "turn_steer_media_v1"),
+        (["image"], {}, "turn_steer_media_v1"),
+        (["file", "text"], {}, "turn_steer_media_v1"),
+        (["audio"], {}, None),
+        (["text"], {"self_render": "om_1"}, None),
+        ([], {}, None),
+    ],
+)
+def test_what_a_message_needs(parts: list[str], context: dict, needs: str | None) -> None:
+    built = [{"type": kind, **({"text": "x"} if kind == "text" else {})} for kind in parts]
+    assert core_steering.needs(built, context) == needs
 
 
 async def test_a_follow_up_the_model_never_read_gets_its_own_turn(

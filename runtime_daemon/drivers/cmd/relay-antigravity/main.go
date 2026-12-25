@@ -582,6 +582,7 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"resume_fallback_v1":      true,
 			"session_fork_v1":         true,
 			"turn_steer_v1":           true,
+			"turn_steer_media_v1":     true,
 		},
 	})
 }

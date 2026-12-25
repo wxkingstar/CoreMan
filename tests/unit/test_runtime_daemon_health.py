@@ -286,6 +286,7 @@ def test_both_drivers_declare_additive_personal_tools():
         assert "session_fork_v1" in module.DRIVER_CAPABILITIES[provider]
         steers = "turn_steer_v1" in module.DRIVER_CAPABILITIES[provider]
         assert steers is (provider != "opencode")
+        assert ("turn_steer_media_v1" in module.DRIVER_CAPABILITIES[provider]) is steers
 
 
 @pytest.mark.parametrize("advertised", [None, "true", True])
