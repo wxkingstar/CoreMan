@@ -93,15 +93,15 @@ async def _deploy_runs(
 async def _checks(
     client: httpx.AsyncClient, cfg: github_hooks.Config, repo: str, head: str
 ) -> tuple[list[Check], str] | None:
-    """这个提交上的检查和外部 CI 报的提交状态，和令牌没有权限看的是什么；读不到检查的返回 None。"""
+    """这个提交上的检查和外部 CI 报的提交状态，和令牌没有权限看的是什么；读不到检查的返回 None。
+
+    细粒度个人令牌没有 Checks 这项权限可选，只看得到 GitHub Actions 的：每个仓库都一样、
+    也补不上，不算进没有权限看的。"""
     token = cfg.token or ""
     data = await github_hooks._get(
         client, token, f"/repos/{repo}/commits/{head}/check-runs?per_page=100"
     )
-    unseen = []
     if data is None:
-        # 只看得到 GitHub Actions 的，别的应用报的检查看不到。
-        unseen.append("GitHub Actions 以外的检查")
         data = await github_hooks._action_jobs(client, token, repo, head, cfg.deploy)
     if not isinstance(data, dict):
         return None
@@ -120,8 +120,7 @@ async def _checks(
     data = await github_hooks._get(
         client, token, f"/repos/{repo}/commits/{head}/status?per_page=100"
     )
-    if data is None:
-        unseen.append("外部 CI 报的提交状态")
+    unseen = "外部 CI 报的提交状态" if data is None else ""
     found += [
         Check(
             name=str(row.get("context") or "status"),
@@ -137,7 +136,7 @@ async def _checks(
     if any(c.failed or not c.done for c in found):
         deploys = await _deploy_runs(client, cfg, repo, head)
         found = [c for c in found if not any(run in f"{c.url}/" for run in deploys)]
-    return found, "、".join(unseen)
+    return found, unseen
 
 
 async def _failing_on(

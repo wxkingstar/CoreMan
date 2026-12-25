@@ -274,20 +274,21 @@ async def test_an_unreadable_github_still_sends_the_card_and_says_so(db_session,
 @pytest.mark.parametrize(
     "denied,said",
     [
-        (("/status",), ["外部 CI 报的提交状态"]),
-        (("/check-runs",), ["GitHub Actions 以外的检查"]),
-        (("/check-runs", "/status"), ["GitHub Actions 以外的检查", "外部 CI 报的提交状态"]),
-        ((), []),
+        (("/status",), "外部 CI 报的提交状态"),
+        (("/check-runs",), ""),
+        (("/check-runs", "/status"), "外部 CI 报的提交状态"),
+        ((), ""),
     ],
 )
 async def test_checks_the_token_may_not_see_are_named(db_session, monkeypatch, denied, said):
-    """平台的令牌没有权限看的检查：照常发卡，告诉员工哪些没有核对。"""
+    """没有权限看提交状态：照常发卡，告诉员工没有核对；个人令牌都看不了的 Checks 不说。"""
     s = await _lead(db_session, monkeypatch)
     hub = _hub(monkeypatch)
     hub.denied = denied
     out = await _ask(s)
     assert out.get("code") and "skipped" not in out, out
-    assert ("没有权限看" + "、".join(said) in out.get("checks", "")) is bool(said), out
+    checks = out.get("checks", "")
+    assert f"没有权限看{said}，" in checks if said else "没有权限看" not in checks, out
 
 
 async def test_one_of_several_prs_holds_the_card_and_all_of_them_are_kept(db_session, monkeypatch):
