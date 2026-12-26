@@ -870,3 +870,20 @@ async def test_confirmation_words_reach_assistant(db_session, app, db_engine, te
     )
     assert await db_session.scalar(select(CronJob)) is None
     assert await db_session.scalar(select(InteractionState)) is None
+
+
+async def test_native_text_reminder_names_the_colleague_mentioned(db_session, app):
+    bot, user, task = await direct(db_session, app, "两分钟后提醒我检查接口")
+    mentions = [{"key": "@_user_1", "id": {"open_id": "ou_zhang"}, "name": "张三"}]
+    await set_native_content(
+        db_session,
+        bot,
+        task,
+        "text",
+        {"text": "两分钟后提醒我找 @_user_1 对接口"},
+        message_fields={"mentions": mentions},
+    )
+    assert "确认提醒" in await handle_request(db_session, task, app.state.cipher)
+    await set_native_content(db_session, bot, task, "text", {"text": "确认提醒"})
+    assert "已设置" in await handle_request(db_session, task, app.state.cipher)
+    assert (await db_session.scalar(select(CronJob))).prompt == "找 @张三 对接口"

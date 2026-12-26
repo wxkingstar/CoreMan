@@ -4,6 +4,7 @@ from coreman.runtime.worker.chat.converse import next_event
 from coreman.runtime.worker.chat.handler import ChatTaskHandler
 from coreman.runtime.worker.chat.inbound import (
     joined_text,
+    mentioned,
     message_type_of,
     part_kind,
     strip_mention,
@@ -21,6 +22,7 @@ __all__ = [
     "part_kind",
     "message_type_of",
     "joined_text",
+    "mentioned",
     "strip_mention",
     "log_entry",
     "next_event",

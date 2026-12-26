@@ -473,3 +473,117 @@ def test_broken_content_of_parsed_kinds_is_still_dropped_and_logged(monkeypatch)
     unmentioned["event"]["message"]["mentions"] = []
     assert normalize_event(unmentioned, **KW) is None
     assert seen == []
+
+
+_PEOPLE = [
+    {"key": "@_user_1", "id": {"open_id": "ou_bot"}, "name": "小助"},
+    {"key": "@_user_2", "id": {"open_id": "ou_zhang"}, "name": "张三"},
+    {"key": "@_user_10", "id": {"open_id": "ou_li"}, "name": "李四"},
+]
+
+
+def _received(kind: str, content: dict, mentions: list | None = None):
+    raw = copy.deepcopy(RAW)
+    raw["event"]["message"].update(
+        message_type=kind, content=json.dumps(content), mentions=mentions or _PEOPLE
+    )
+    message = normalize_event(raw, **KW)
+    assert message is not None and message.mentions_bot
+    return message
+
+
+def test_text_names_the_colleagues_mentioned_and_drops_the_bot():
+    message = _received("text", {"text": "@_user_1 帮我问下 @_user_2 和 @_user_10 进度"})
+    assert [p.text for p in message.parts] == ["帮我问下 @张三 和 @李四 进度"]
+
+
+def test_post_names_the_colleagues_mentioned_and_drops_the_bot():
+    message = _received(
+        "post",
+        {
+            "content": [
+                [
+                    {"tag": "at", "user_id": "@_user_1", "user_name": "小助"},
+                    {"tag": "text", "text": "帮我问下 "},
+                    {"tag": "at", "user_id": "@_user_2", "user_name": ""},
+                    {"tag": "at", "user_id": "@_user_10", "user_name": "李四"},
+                    {"tag": "text", "text": " 进度"},
+                ]
+            ]
+        },
+    )
+    assert [p.text for p in message.parts] == ["帮我问下 ", "@张三", "@李四", " 进度"]
+
+
+def test_post_markdown_names_the_colleagues_mentioned_and_drops_the_bot():
+    text = (
+        '<at user_id="ou_bot"></at>问下 <at user_id="ou_zhang"></at> <at user_id="ou_other"></at>'
+    )
+    message = _received("post", {"content_v2": [[{"tag": "md", "text": text}]]})
+    # 名字查不到的原样留着。
+    assert [p.text for p in message.parts] == ['问下 @张三 <at user_id="ou_other"></at>']
+
+
+def test_post_link_keeps_its_target():
+    message = _received(
+        "post",
+        {
+            "content": [
+                [
+                    {"tag": "text", "text": "按 "},
+                    {"tag": "a", "text": "这份说明", "href": "https://example.com/spec/42"},
+                    {
+                        "tag": "a",
+                        "text": "https://example.com/raw",
+                        "href": "https://example.com/raw",
+                    },
+                ]
+            ]
+        },
+    )
+    assert [p.text for p in message.parts] == [
+        "按 ",
+        "[这份说明](https://example.com/spec/42)",
+        "https://example.com/raw",
+    ]
+
+
+def _image_keys(message) -> list[str]:
+    return [p.ref["file_key"] for p in message.parts if p.type == "image"]
+
+
+def test_post_markdown_keeps_its_text_and_its_pictures():
+    """官方文档的形状：content_v2 的 md 里写 `![](key)`，独立的 img 节点只在 content 里。"""
+    markdown = "**看图**\n![img](img_v3_x)\n![img](img_v3_y)"
+    message = _received(
+        "post",
+        {
+            "content": [
+                [{"tag": "text", "text": "看图", "style": ["bold"]}],
+                [{"tag": "img", "image_key": "img_v3_x"}],
+                [{"tag": "img", "image_key": "img_v3_y"}],
+            ],
+            "content_v2": [[{"tag": "md", "text": markdown}]],
+        },
+    )
+    assert [p.text for p in message.parts if p.type == "text"] == [markdown]
+    assert _image_keys(message) == ["img_v3_x", "img_v3_y"]
+
+
+def test_post_without_markdown_takes_each_picture_once():
+    """没有 md 时 content_v2 与 content 一致：图片不重复。"""
+    rows = [[{"tag": "text", "text": "看图"}], [{"tag": "img", "image_key": "img_v3_x"}]]
+    message = _received("post", {"content": rows, "content_v2": rows})
+    assert _image_keys(message) == ["img_v3_x"]
+
+
+def test_colleague_whose_name_starts_with_the_bots_name_stays_whole():
+    from coreman.runtime.worker.chat.inbound import joined_text, mentioned, strip_mention
+
+    people = [_PEOPLE[0], {**_PEOPLE[1], "name": "小助手"}]
+    payload = _received("text", {"text": "@_user_1 问下 @_user_2 进度"}, people).model_dump(
+        mode="json"
+    )
+    text = strip_mention(joined_text(payload["parts"]), "小助", mentioned(payload))
+    assert text == "问下 @小助手 进度"
+    assert strip_mention("@小助 stop", "小助", mentioned(payload)) == "stop"

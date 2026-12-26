@@ -31,6 +31,7 @@ from coreman.core.db.models import (
     UserReached,
 )
 from coreman.core.errors import ApiError
+from coreman.core.platforms.feishu_content import mention_names, with_mentions
 
 MODE = "self_reminder"
 HELP = (
@@ -181,7 +182,8 @@ def _plain_message_parts(message: dict[str, Any]) -> list[dict[str, str]]:
         text = content.get("text")
         if not isinstance(text, str):
             raise ValueError("plain_message_required")
-        # The gateway strips text-message edges; do not otherwise rewrite its text.
+        # The gateway names the people mentioned and strips the edges; nothing else is rewritten.
+        text = with_mentions(text, mention_names(message.get("mentions")))
         return [{"type": "text", "text": text.strip()}]
     if message.get("message_type") != "post":
         raise ValueError("plain_message_required")
