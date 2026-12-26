@@ -69,7 +69,9 @@ async function start(reuse = true): Promise<void> {
 async function poll(current: number): Promise<void> {
   if (current !== generation || !row.value) return
   try {
-    await show(await wecomBots.provision(row.value.id), current)
+    const next = await wecomBots.provision(row.value.id)
+    if (current === generation) error.value = ''
+    await show(next, current)
   } catch (e) {
     if (current !== generation) return
     // 临时网络错误不打断扫码：提示后按原节奏继续，二维码有效期由服务端计时。

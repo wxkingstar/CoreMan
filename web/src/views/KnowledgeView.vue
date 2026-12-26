@@ -34,8 +34,8 @@ function useList<T>(fetcher: (query: Record<string, string | number>) => Promise
     } catch (e) {
       if (request !== generation) return
       error.value = errorMessage(e)
+      // 总数留着：清零的话分页条会以为只剩一页，自动跳回第 1 页，把失败原因冲掉。
       items.value = []
-      total.value = 0
     } finally {
       if (request === generation) loading.value = false
     }

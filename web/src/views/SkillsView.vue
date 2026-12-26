@@ -255,7 +255,7 @@ onMounted(load)
                 :data-test="'global-' + row.name"
                 :model-value="!!row.is_global"
                 :loading="globalizing === row.id"
-                :disabled="!row.is_global && (!row.enabled || row.security_level === 'internal')"
+                :disabled="globalizing === row.id || !row.is_global && (!row.enabled || row.security_level === 'internal')"
                 :aria-label="`${row.name} ${t('skillEditor.globalSkill')}`"
                 @change="setGlobal(row, $event)"
               />

@@ -269,4 +269,25 @@ describe('BotsView', () => {
     expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
     wrapper.unmount()
   })
+
+  // 下拉清空后的值是 undefined，不是 null 或空字符串。
+  it('stops counting a filter on a phone once its dropdown is cleared', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    // 前面用例筛选过的条件会从 sessionStorage 恢复。
+    sessionStorage.clear()
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }))
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { attachTo: document.body, global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const platform = wrapper.findAllComponents({ name: 'ElSelect' }).find((s) => s.props('placeholder') === '平台')!
+    platform.vm.$emit('update:modelValue', 'feishu')
+    await flushPromises()
+    expect(wrapper.get('[data-test="filter-toggle"]').text()).toBe('筛选（已用 1 项）')
+    await platform.trigger('mouseenter')
+    await platform.get('.el-select__clear').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="filter-toggle"]').text()).toBe('筛选')
+    vi.unstubAllGlobals()
+    wrapper.unmount()
+  })
 })

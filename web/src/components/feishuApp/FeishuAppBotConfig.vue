@@ -47,7 +47,9 @@ function onKindChange(menu: FeishuMenu): void {
 }
 
 function invalid(): string | null {
-  if (form.menu_enabled && !form.menus.length) return t('feishuApp.menuEmpty')
+  // 关掉菜单后表格不显示，没填完的行不检查也不提交（服务端关菜单时本来就清空）。
+  if (!form.menu_enabled) return null
+  if (!form.menus.length) return t('feishuApp.menuEmpty')
   for (const menu of form.menus) {
     if (!menu.name.trim()) return t('feishuApp.menuNameRequired')
     if (menu.kind === 'link' && !/^https:\/\//.test(menu.pc_url ?? '')) return t('feishuApp.menuLinkRequired')
@@ -69,7 +71,7 @@ async function save(): Promise<void> {
       get_started_desc: form.get_started_desc.trim() || null,
       menu_enabled: form.menu_enabled,
       menu_display_strategy: form.menu_display_strategy,
-      menus: form.menus.map((menu, index) => ({
+      menus: (form.menu_enabled ? form.menus : []).map((menu, index) => ({
         ...menu,
         name: menu.name.trim(),
         sort: index,

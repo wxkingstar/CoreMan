@@ -135,6 +135,15 @@ defineExpose({ open })
           data-test="content-withheld"
           :title="t('chatLogs.contentWithheld')"
         />
+        <el-alert
+          v-else-if="detail.data.content_locked"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="withheld"
+          data-test="content-locked"
+          :title="t('chatLogs.contentLocked')"
+        />
         <template v-else>
           <h4>{{ t('chatLogs.message') }}</h4>
           <MarkdownContent :content="detail.data.message_content ?? detail.data.message_preview ?? '—'" />

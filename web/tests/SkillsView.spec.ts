@@ -196,11 +196,19 @@ it('sets a skill global after confirmation and keeps auto-installed copies when 
   vi.mocked(allSkills).mockResolvedValue([row])
   vi.mocked(skills.sources).mockResolvedValue([{ id: 'source', key: 'tools', label: 'Tools' }] as never)
   vi.mocked(skills.presets).mockResolvedValue([])
-  vi.mocked(skills.setGlobal).mockResolvedValueOnce({ is_global: true, queued: [{ bot_id: 'b1', bot_name: 'demo-bot' }], skipped: [] })
   const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
   const wrapper = mount(SkillsView, { global: { plugins: [ElementPlus, i18n] } })
   await flushPromises()
+  let finish!: (value: never) => void
+  vi.mocked(skills.setGlobal).mockReset().mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
   await wrapper.get('[data-test="global-file-share"]').trigger('click')
+  await flushPromises()
+  // 保存期间再点：不再弹确认，也不重复提交。
+  await wrapper.get('[data-test="global-file-share"]').trigger('click')
+  await flushPromises()
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(skills.setGlobal).toHaveBeenCalledTimes(1)
+  finish({ is_global: true, queued: [{ bot_id: 'b1', bot_name: 'demo-bot' }], skipped: [] } as never)
   await flushPromises()
   expect(skills.setGlobal).toHaveBeenCalledWith(expect.objectContaining({ id: 's1' }), { is_global: true, keep_installed: false })
   // 取消全局时选「保留」：对话框以 cancel 结束，副本改按手动安装保留。

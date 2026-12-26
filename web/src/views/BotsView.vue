@@ -137,7 +137,7 @@ function fail(e: unknown): void {
 
 // 手机上筛选区收起时，按钮上写明用了几个条件；归属范围在上面单独可见，不算。
 const filtersOpen = ref(false)
-const activeFilters = computed(() => Object.entries(paged.filters).filter(([k, v]) => k !== 'scope' && v !== null && v !== '').length)
+const activeFilters = computed(() => Object.entries(paged.filters).filter(([k, v]) => k !== 'scope' && v != null && v !== '').length)
 
 function search(): void {
   filtersOpen.value = false

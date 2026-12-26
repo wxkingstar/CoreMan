@@ -80,7 +80,9 @@ async function start(reuse = true): Promise<void> {
 async function poll(current: number): Promise<void> {
   if (current !== generation || !row.value) return
   try {
-    await show(await feishuApps.registration(row.value.id), current)
+    const next = await feishuApps.registration(row.value.id)
+    if (current === generation) error.value = ''
+    await show(next, current)
   } catch (e) {
     if (current !== generation) return
     // 临时网络错误不打断扫码：提示后按原节奏继续。
