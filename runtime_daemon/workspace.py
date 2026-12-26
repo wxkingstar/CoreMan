@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import configparser
 import contextlib
 import errno
 import hashlib
@@ -3302,6 +3301,65 @@ class Workspace:
             overlay.parent.mkdir(parents=True, exist_ok=True)
             clone.rename(overlay)
 
+    @staticmethod
+    def git_env():
+        # Ignore inherited Git config, credential helpers and hooks, including repo config hooks.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(
+            {
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_LITERAL_PATHSPECS": "1",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_SSH_COMMAND": "ssh -oBatchMode=yes",
+            }
+        )
+        return env
+
+    def check_git_config(self, path):
+        """一份仓库配置里有执行类、凭证类设置就拒绝。内容交给 Git 自己解析：写法以它认的为准。"""
+        # Existing repositories can contain local executable filters, includes or
+        # alternate SSH/proxy programs. Never run admin Git with such configuration.
+        # 不跟随链接、不在管道上等、有上限：读不了与读坏了一样当作配置无效。
+        raw = read_small(path, GIT_CONFIG_LIMIT)
+        if raw is None:
+            raise self.error("Git 配置无效")
+        try:
+            # 从标准输入读、在根目录下跑：不会加载这个仓库的配置，也不跟随 include。
+            listed = subprocess.run(
+                ["git", "config", "--file", "-", "--no-includes", "--name-only", "-z", "--list"],
+                input=raw,
+                capture_output=True,
+                cwd="/",
+                env=self.git_env(),
+                timeout=30,
+                check=True,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise self.error("Git 配置无效") from exc
+        for name in filter(None, listed.decode(errors="replace").lower().split("\0")):
+            if name.split(".", 1)[0] in {
+                "include",
+                "includeif",
+                "filter",
+                "credential",
+                "alias",
+                "url",
+            }:
+                raise self.error("Git 配置含不受支持的执行或凭证设置")
+            if name.rsplit(".", 1)[-1] in {
+                "sshcommand",
+                "gitproxy",
+                "askpass",
+                "worktree",
+                "pager",
+                "editor",
+                "uploadpack",
+                "receivepack",
+                "proxy",
+            }:
+                raise self.error("Git 配置含不受支持的执行设置")
+
     def git(self, args, repo=None):
         """只读查看工作目录的 Git 状态：不带凭证、不联网，仓库自带的执行类配置一律拒绝。"""
         repo = repo or self.root
@@ -3319,49 +3377,12 @@ class Workspace:
                             "git metadata has a symlink: %s", link.relative_to(repo).as_posix()
                         )
                         raise self.error("Git 元数据包含不安全链接（是哪个见运行时日志）")
-            config_path = gitdir / "config"
-            if config_path.is_symlink():
-                raise self.error("Git 配置路径不安全")
-            # Existing repositories can contain local executable filters, includes or
-            # alternate SSH/proxy programs. Never run admin Git with such configuration.
-            config = configparser.RawConfigParser(strict=False)
-            # 不跟随链接、不在管道上等、有上限：读不了与读坏了一样当作配置无效。
-            raw = read_small(config_path, GIT_CONFIG_LIMIT)
-            if raw is None:
-                raise self.error("Git 配置无效")
-            try:
-                config.read_string(as_text(raw))
-            except (OSError, configparser.Error) as exc:
-                raise self.error("Git 配置无效") from exc
-            for section in config.sections():
-                base = section.lower().split(" ", 1)[0]
-                if base in {"include", "includeif", "filter", "credential", "alias", "url"}:
-                    raise self.error("Git 配置含不受支持的执行或凭证设置")
-                for key, _value in config.items(section):
-                    if key.lower() in {
-                        "sshcommand",
-                        "gitproxy",
-                        "askpass",
-                        "worktree",
-                        "pager",
-                        "editor",
-                        "uploadpack",
-                        "receivepack",
-                        "proxy",
-                    }:
-                        raise self.error("Git 配置含不受支持的执行设置")
+            # 主检出与每个链接 worktree 各自还可以有一份 config.worktree。
+            extra = [gitdir / "config.worktree", *gitdir.glob("worktrees/*/config.worktree")]
+            for path in [gitdir / "config", *(p for p in extra if os.path.lexists(p))]:
+                self.check_git_config(path)
             self.checked_repos.add(repo)
-        # Ignore inherited Git config, credential helpers and hooks, including repo config hooks.
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env.update(
-            {
-                "GIT_TERMINAL_PROMPT": "0",
-                "GIT_LITERAL_PATHSPECS": "1",
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_SSH_COMMAND": "ssh -oBatchMode=yes",
-            }
-        )
+        env = self.git_env()
         from .agent import run_command
 
         try:
