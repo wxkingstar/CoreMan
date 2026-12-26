@@ -192,6 +192,23 @@ describe('FeishuAppPanel', () => {
     wrapper.unmount()
   })
 
+  it('sends the welcome text only when it was filled in', async () => {
+    vi.mocked(feishuApps.overview).mockResolvedValue(overview())
+    vi.mocked(feishuApps.updateBot).mockResolvedValue({ ok: true, publish_required: true })
+    const wrapper = mountPanel()
+    await flushPromises()
+    // 平台读不到现有说明：留空表示不修改，由占位文字告诉用户，提交 null。
+    const welcome = wrapper.get(`input[placeholder="${i18n.global.t('feishuApp.getStartedPlaceholder')}"]`)
+    await wrapper.get('[data-test="bot-save"]').trigger('click')
+    await flushPromises()
+    expect(sentBot().get_started_desc).toBeNull()
+    await welcome.setValue(' 直接提问 ')
+    await wrapper.get('[data-test="bot-save"]').trigger('click')
+    await flushPromises()
+    expect(sentBot().get_started_desc).toBe('直接提问')
+    wrapper.unmount()
+  })
+
   it('lets the menu be turned off while a hidden row is incomplete', async () => {
     vi.mocked(feishuApps.overview).mockResolvedValue(withMenus([{ name: '' }]))
     vi.mocked(feishuApps.updateBot).mockResolvedValue({ ok: true, publish_required: true })
