@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
+
+from coreman.core.chat.commands import strip_mention as strip_mention
 
 
 def part_kind(part: dict[str, Any]) -> str:
@@ -35,10 +36,3 @@ def joined_text(parts: list[dict[str, Any]]) -> str:
         str(p.get("text") or p.get("transcript") or "") for p in parts if part_kind(p) == "text"
     ]
     return "\n".join(p for p in pieces if p)
-
-
-def strip_mention(text: str, bot_name: str) -> str:
-    """去掉群里 @机器人 留下的名字，后面的命令匹配才认得出 `@机器人 stop`。"""
-    if not bot_name:
-        return text
-    return re.sub(rf"@{re.escape(bot_name)}\s?", "", text)
