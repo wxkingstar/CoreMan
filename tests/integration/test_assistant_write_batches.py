@@ -47,6 +47,7 @@ from tests.integration.approval_helpers import (
     FakeFeishu,
     FakeTower,
     assistant_turn,
+    decided,
     install,
     message,
     queued,
@@ -1387,3 +1388,34 @@ async def test_revising_one_item_rebuilds_the_whole_rich_body_even_from_an_old_r
     reloaded = await db_session.get(AssistantApproval, rows[0].id)
     assert reloaded is not None and reloaded.args_enc is not None
     assert reloaded.args_enc["rich"].startswith('<font color="grey">回复 李四：')
+
+
+async def test_revising_one_item_while_the_approval_service_is_down_keeps_the_old_draft(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, feishu, fake, scope = await submitted(db_session, db_engine, monkeypatch)
+    ids = [row.id for row in rows]
+    before = [(row.args_enc, row.args_hash, row.request_hash) for row in rows]
+    fake.down = True
+    out = await service.revise(
+        db_session,
+        None,  # type: ignore[arg-type]
+        scope,
+        str(ids[1]),
+        {**second_reply(), "text": "改好的这一句。", "uuid": "u3"},
+        cfg=CFG,
+    )
+    await db_session.commit()
+    # 助理拿到的是能看懂的原因，单上还是原稿。
+    assert out["error"] == "approval_service_unavailable"
+    fake.down = False
+    kept = [await db_session.get(AssistantApproval, key, populate_existing=True) for key in ids]
+    await sealed.open_rows(db_session, [row for row in kept if row is not None])
+    assert [(row.args_enc, row.args_hash, row.request_hash) for row in kept if row] == before
+    # 审批系统恢复后所有者批准：照原稿两项都发出去。
+    assert kept[0] is not None
+    await decided(db_session, kept[0])
+    [job] = await queued(db_session, APPROVAL_EXECUTE_KIND)
+    status = await execute.run(make_session_factory(db_engine), None, kept[0].id, job, CFG)  # type: ignore[arg-type]
+    assert status == "settled"
+    assert [json.loads(body["content"])["text"] for _, _, body in feishu.writes] == [TEXT, SECOND]

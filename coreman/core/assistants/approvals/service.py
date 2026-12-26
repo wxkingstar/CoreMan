@@ -1410,6 +1410,8 @@ async def _revise_item(
     index = next(position for position, item in enumerate(rows, 1) if item.id == row.id)
     body = _body(group)
     first = staged.calls[0]
+    # 先取好：保存点回滚后这一行已过期，再读属性会触发同步加载而抛错。
+    item_id = str(row.id)
     try:
         async with session.begin_nested():
             row.args_enc = _stored_item(fresh, index, len(rows))
@@ -1439,7 +1441,7 @@ async def _revise_item(
             )
     except tower.TowerError as exc:
         await _discard(staged)
-        log.warning("assistant_approval_revise_failed", approval=str(row.id), code=exc.code)
+        log.warning("assistant_approval_revise_failed", approval=item_id, code=exc.code)
         return _tower_failure(exc)
     except attachments.Unavailable:
         await _discard(staged)
