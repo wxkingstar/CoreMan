@@ -338,8 +338,14 @@ async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> bool:
     经过，下一轮看得到。"""
     from coreman.core.work_tasks import execute, progress, results, waits
 
-    parent = await session.get(WorkTask, row.parent_id, with_for_update=True)
-    root = await session.get(WorkTask, row.root_id) if row.root_id else parent
+    # 前面没加锁读过它：锁住重读，人刚点了暂停、取消的以他为准。重读会丢掉没写回的改动，先写回。
+    await session.flush()
+    parent = await session.get(
+        WorkTask, row.parent_id, with_for_update=True, populate_existing=True
+    )
+    root = (
+        await session.get(WorkTask, row.root_id, populate_existing=True) if row.root_id else parent
+    )
     if parent is None or parent.assignee_bot_id is None or parent.status not in WORK_TASK_OPEN:
         return False
     paused = progress.is_paused(parent) or (root is not None and progress.is_paused(root))

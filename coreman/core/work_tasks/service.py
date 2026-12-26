@@ -187,8 +187,10 @@ def _open(row: WorkTask) -> None:
 
 async def active_user(session: AsyncSession, user_id: uuid.UUID) -> User:
     user = await session.get(User, user_id)
-    if user is None or user.status != "active":
-        raise WorkTaskError(422, "这位成员不存在或未启用")
+    if user is None:
+        raise WorkTaskError(422, f"找不到这位成员（{user_id}）")
+    if user.status != "active":
+        raise WorkTaskError(422, f"{name_of(user)}的账号没有启用")
     return user
 
 

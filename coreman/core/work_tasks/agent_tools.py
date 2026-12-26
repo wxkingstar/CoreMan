@@ -3039,6 +3039,11 @@ async def cancel_task(
 ) -> dict[str, Any]:
     child = await _own_child(session, row, me, args, card=True)
     reason = _text(args, "reason", LINE_MAX, "取消原因")
+    if progress.shipping(child):
+        # 平台可能刚做完（合并了、发布触发了）：锁住重读，做完的不再取消。
+        await session.refresh(child, with_for_update=True)
+        if child.status not in WORK_TASK_OPEN:
+            raise Invalid(f"{child.code} 已经结束了")
     asked = child.ask
     platform = ship.dropped(child) if progress.shipping(child) else ""
     from coreman.core.bus import tasks as bus
@@ -3148,11 +3153,13 @@ async def close_task(
         )
     from coreman.core.work_tasks import flow
 
-    platform = [
-        f"{child.code}：{ship.dropped(child)}"
-        for child in await cascade.open_descendants(session, row)
-        if progress.shipping(child)
-    ]
+    platform = []
+    for child in await cascade.open_descendants(session, row):
+        if progress.shipping(child):
+            # 平台可能刚做完一步：锁住重读，按最新的说（见 cascade.close_descendants）。
+            await session.refresh(child, with_for_update=True)
+            if progress.shipping(child):
+                platform.append(f"{child.code}：{ship.dropped(child)}")
     before_ask, before_status = row.ask, row.status
     row.status, row.ask, row.waiting_on, row.closed_at = "cancelled", None, None, task_now()
     add_event(

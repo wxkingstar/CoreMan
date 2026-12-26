@@ -557,14 +557,14 @@ def _texts(block: dict[str, Any]) -> str:
     return ""
 
 
-async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str:
-    """读新版群公告的纯文本（按块一行）；读不到返回空，不影响这一轮。"""
+async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str | None:
+    """读新版群公告的纯文本（按块一行）；真的没写返回空串，没读到返回 None。"""
     if not chat_id:
-        return ""
+        return None
     try:
         client = _client(bot, cipher)
     except WorkTaskError:
-        return ""
+        return None
     try:
         body = await client.call(
             "GET",
@@ -573,7 +573,7 @@ async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str:
         )
     except FeishuError as exc:
         log.warning("work_task_group_announcement_read_failed", code=exc.code)
-        return ""
+        return None
     finally:
         await client.aclose()
     items = (body.get("data") or {}).get("items") or []

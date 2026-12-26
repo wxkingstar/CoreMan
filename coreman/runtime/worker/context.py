@@ -102,7 +102,7 @@ class TaskContext:
     # 外部签发方的业务系统令牌；牵头任务的群公告，键是（员工，群）；调度回合里在群的员工与
     # 查不清的原因，键是（群，发起人）。
     issued_ahead: Prefetched | None = None
-    work_board: dict[tuple[uuid.UUID, str], str] = field(default_factory=dict)
+    work_board: dict[tuple[uuid.UUID, str], str | None] = field(default_factory=dict)
     dispatch_present: dict[tuple[str, uuid.UUID | None], tuple[list[Any], list[str]]] = field(
         default_factory=dict
     )
