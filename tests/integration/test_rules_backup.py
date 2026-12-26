@@ -196,6 +196,37 @@ def test_redact_replaces_tokens_and_secret_assignments() -> None:
     assert hits == 3
 
 
+# 分段拼出来：完整的样子会被代码托管平台当成真的令牌拦下。
+TOKENS = {
+    "github-classic": "ghp_" + "a" * 36,
+    "github-fine-grained": "github_pat_" + "a1B2_" * 9,
+    "gitlab": "glpat-" + "aB3-_" * 4,
+    "model-service": "sk-" + "proj-" + "aB3_" * 8,
+    "aws": "AKIA" + "Q3EXAMPLE7" + "ABCDEF",
+    "aliyun": "LTAI" + "5tExample012",
+    "slack": "xoxb-" + "123456789012-abcDEF",
+}
+
+
+@pytest.mark.parametrize("name", TOKENS)
+@pytest.mark.parametrize("shape", ["测试令牌是{}", "用{}调用", "{}这个是测试的"])
+def test_a_token_right_next_to_chinese_text_is_redacted(name: str, shape: str) -> None:
+    text, hits = rules_backup.redact(shape.format(TOKENS[name]))
+    assert text == shape.format(rules_backup.REDACTED) and hits == 1
+
+
+def test_an_assignment_right_after_chinese_text_is_redacted() -> None:
+    value = "k" * 20
+    assert rules_backup.redact(f"测试用password: {value}") == ("测试用password: [REDACTED]", 1)
+    # 名字后面跟着中文的写法照旧替换。
+    assert rules_backup.redact(f"token值: {value}") == ("token值: [REDACTED]", 1)
+
+
+def test_words_that_merely_contain_a_token_prefix_are_left_alone() -> None:
+    text = "见risk-assessment-for-the-whole-platform，编号XAKIA" + "Q3EXAMPLE7" + "ABCDEF"
+    assert rules_backup.redact(text) == (text, 0)
+
+
 def test_plan_only_touches_collected_bots() -> None:
     same = "# A\n"
     existing = {
@@ -289,6 +320,97 @@ async def test_architecture_doc_is_backed_up_even_for_own_repo_bots(
     assert changes["bots/repo/架构现状.md"] == draft
     assert not any(p.startswith(("bots/repo/AGENTS", "bots/locked/")) for p in changes)
     assert "`repo` | 员工 repo" in changes["INDEX.md"]
+
+
+def _entry(path: str, kind: str = "file") -> dict[str, Any]:
+    return {"name": path.rsplit("/", 1)[-1], "path": path, "type": kind, "size": 5}
+
+
+@pytest.mark.parametrize(
+    ("cut", "partial", "kept", "removed"),
+    [
+        # 列完目录之后文件又变大了，节点只给了前一半。
+        (set(), {"AGENTS.md"}, {"AGENTS.md"}, {"CLAUDE.md", "docs/gone.md", "架构现状.md"}),
+        (
+            set(),
+            {".coreman/架构现状.md"},
+            {"架构现状.md"},
+            {"CLAUDE.md", "docs/gone.md"},
+        ),
+        # 目录里条目太多，节点只列了前面一部分。
+        ({"docs"}, set(), {"docs/gone.md", "docs/sub/gone.md"}, {"CLAUDE.md", "架构现状.md"}),
+        ({"docs/sub"}, set(), {"docs/sub/gone.md"}, {"CLAUDE.md", "docs/gone.md"}),
+        ({".coreman"}, set(), {"架构现状.md"}, {"CLAUDE.md", "docs/gone.md"}),
+        # 根目录没列全：docs/ 列到了，里面删掉的照删；没看到的 CLAUDE.md 不能算删了。
+        ({""}, set(), {"CLAUDE.md"}, {"docs/gone.md", "架构现状.md"}),
+    ],
+)
+async def test_what_was_not_read_this_time_keeps_its_last_backup(
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    cut: set[str],
+    partial: set[str],
+    kept: set[str],
+    removed: set[str],
+) -> None:
+    listings = {
+        "": [_entry("AGENTS.md"), _entry(".coreman", "directory"), _entry("docs", "directory")],
+        ".coreman": [_entry(path) for path in partial if path.startswith(".coreman/")],
+        "docs": [_entry("docs/here.md"), _entry("docs/sub", "directory")],
+        "docs/sub": [_entry("docs/sub/here.md")],
+    }
+
+    async def call_agent(relay, cipher, operation, payload=None):
+        if operation == "ping":
+            return {"workspace_protocol": 1}
+        if payload["working_dir"] != "/w/alpha":
+            raise AgentError("Agent 连接失败（ConnectError）")
+        path = payload.get("path")
+        if operation == "workspace-git-status":
+            return {"initialized": False}
+        if operation == "workspace-list":
+            return {"entries": listings[path], "truncated": path in cut}
+        return {"content": "# 规则\n", "eof": path not in partial}
+
+    monkeypatch.setattr(rules_backup, "call_agent", call_agent)
+    await seed(db_engine)
+    backed_up = ["AGENTS.md", "CLAUDE.md", "架构现状.md", "docs/gone.md", "docs/sub/gone.md"]
+    github = FakeGitHub({f"bots/alpha/{path}": "old" for path in backed_up})
+    async with github.client() as http:
+        await rules_backup.run(
+            make_session_factory(db_engine), "acme/rules", "secret-token", NOW, http=http
+        )
+
+    (tree,) = github.trees
+    changes = {e["path"].removeprefix("bots/alpha/"): e for e in tree["tree"]}
+    assert not kept & set(changes)
+    assert all(changes[path]["sha"] is None for path in removed)
+    assert changes["docs/here.md"]["content"] == "# 规则\n"
+
+
+@pytest.mark.parametrize("missing", ["docs", ".coreman"])
+async def test_a_directory_beyond_a_cut_root_listing_keeps_its_last_backup(
+    db_engine: AsyncEngine, agent, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    listed = rules_backup.call_agent
+
+    async def call_agent(relay, cipher, operation, payload=None):
+        data = await listed(relay, cipher, operation, payload)
+        if operation == "workspace-list" and payload["path"] == "":
+            entries = [e for e in data["entries"] if e["name"] != missing]
+            return {**data, "entries": entries, "truncated": True}
+        return data
+
+    monkeypatch.setattr(rules_backup, "call_agent", call_agent)
+    await seed(db_engine)
+    path = "docs/refunds.md" if missing == "docs" else rules_backup.ARCH_DOC
+    github = FakeGitHub({f"bots/alpha/{path}": "old"})
+    async with github.client() as http:
+        await rules_backup.run(
+            make_session_factory(db_engine), "acme/rules", "secret-token", NOW, http=http
+        )
+    (tree,) = github.trees
+    assert f"bots/alpha/{path}" not in {entry["path"] for entry in tree["tree"]}
 
 
 async def test_dry_run_reads_but_does_not_commit(db_engine: AsyncEngine, agent) -> None:

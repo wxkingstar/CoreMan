@@ -45,6 +45,10 @@ def test_redacts_this_turn_credentials_and_jwt_shapes() -> None:
     assert out.count(PLACEHOLDER) == 2
 
 
+def test_a_jwt_right_after_chinese_text_is_redacted() -> None:
+    assert redact(f"令牌是{JWT}，别外传", frozenset()) == f"令牌是{PLACEHOLDER}，别外传"
+
+
 def test_longer_secret_wins_so_no_half_secret_survives() -> None:
     secrets = frozenset({"abcdefgh", "abcdefgh-ijklmnop"})
     assert redact("值 abcdefgh-ijklmnop 结束", secrets) == f"值 {PLACEHOLDER} 结束"

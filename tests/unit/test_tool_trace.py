@@ -194,6 +194,18 @@ def test_trace_masks_common_credential_shapes_that_straddle_the_cut(prefix: str)
     assert _VALUE[:6] not in entry["target"] and "***" in entry["target"]
 
 
+@pytest.mark.parametrize(
+    ("command", "shown"),
+    [
+        (f"连接串是postgres://app:{_VALUE}@db/x", "连接串是postgres://app:***@db/x"),
+        (f"先用mysql -p{_VALUE} shop", "先用mysql -p*** shop"),
+    ],
+)
+def test_trace_masks_credentials_right_after_chinese_text(command: str, shown: str) -> None:
+    (entry,) = _trace(("Bash", command, ""))
+    assert entry["target"] == shown
+
+
 def test_trace_leaves_look_alikes_without_a_secret_word_alone() -> None:
     command = "tool --pass-through KEY_NAME=x --keyword=abc https://api.example.com/?page=2"
     (entry,) = _trace(("Bash", command, ""))
