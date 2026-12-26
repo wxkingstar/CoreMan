@@ -294,8 +294,12 @@ class GatewayFeishuService(Service):
     async def reconcile(self) -> None:
         try:
             await self.lease_loop.round()
-        finally:
+        except Exception:
+            # 普通机器人那边出错，助理应用照样扫。被取消（停机）时不扫：那时再出错会盖掉取消，
+            # 扫描循环就停不下来，停机一直等着它。
             await self.app_lease_loop.round()
+            raise
+        await self.app_lease_loop.round()
 
     # ---- 租约钩子 ---------------------------------------------------------
 
