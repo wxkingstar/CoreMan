@@ -348,14 +348,3 @@ def test_file_with_a_long_name_comes_back(node, length):
     assert run("get", name) == 0
     assert (tmp / name).read_bytes() == b"0123"
     assert [p.name for p in tmp.iterdir()] == [name]
-
-
-@pytest.mark.parametrize("length", [240, 255])
-def test_file_with_a_long_name_comes_back(node, length):
-    run, _platform, workspace, tmp = node
-    name = "b" * length
-    (workspace / name).write_bytes(b"0123")
-    assert run("put", name) == 0
-    assert run("get", name) == 0
-    assert (tmp / name).read_bytes() == b"0123"
-    assert [p.name for p in tmp.iterdir()] == [name]

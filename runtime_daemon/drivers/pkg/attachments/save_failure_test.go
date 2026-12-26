@@ -26,9 +26,12 @@ func TestUnsavableAttachmentLeavesTheOthers(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir := filepath.Join(t.TempDir(), "files")
-			saved := ExtractAndSave(content, dir, "img", "file")
+			saved, lost := ExtractAndSave(content, dir, "img", "file")
 			if len(saved) != 2 || !saved[0].IsImage || saved[1].IsImage {
 				t.Fatalf("saved = %+v, want the image and the intact file", saved)
+			}
+			if lost == "" {
+				t.Fatal("nothing says an attachment was lost")
 			}
 			if data, err := os.ReadFile(saved[1].Path); err != nil || string(data) != "kept" {
 				t.Fatalf("intact file = %q, %v", data, err)
@@ -36,7 +39,7 @@ func TestUnsavableAttachmentLeavesTheOthers(t *testing.T) {
 			if onDisk, _ := os.ReadDir(dir); len(onDisk) != 2 {
 				t.Fatalf("%d file(s) on disk, want 2", len(onDisk))
 			}
-			if files := SaveFiles(content, dir, "file"); len(files) != 1 || files[0].Path != saved[1].Path {
+			if files, _ := SaveFiles(content, dir, "file"); len(files) != 1 || files[0].Path != saved[1].Path {
 				t.Fatalf("files only = %+v", files)
 			}
 		})

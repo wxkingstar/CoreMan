@@ -232,13 +232,13 @@ async def handle(
         partly = f"，前 {len(results)} 个会话已执行成功" if results and not ok else ""
         if service.uncertain(error):
             unknown = True
-            mark, outcome = "❓", f"结果未知，可能已经生效，请先核对{partly}"
+            icon, outcome = "❓", f"结果未知，可能已经生效，请先核对{partly}"
         elif error == "upstream_unavailable":
-            mark, outcome = "❌", f"没有发出{partly}"
+            icon, outcome = "❌", f"没有发出{partly}"
         else:
-            mark, outcome = ("✅", "成功") if ok else ("❌", f"失败{partly}")
+            icon, outcome = ("✅", "成功") if ok else ("❌", f"失败{partly}")
         lines.append(
-            f"{mark} {label}" + (f"（{outcome}）" if outcome not in ("成功", "失败") else "")
+            f"{icon} {label}" + (f"（{outcome}）" if outcome not in ("成功", "失败") else "")
         )
         shown = results if ok else {"done": results, "failure": failure}
         notes.append(

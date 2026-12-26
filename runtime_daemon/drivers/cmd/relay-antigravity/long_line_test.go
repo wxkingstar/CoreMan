@@ -4,22 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
 )
-
-// changeAgy edits the fake CLI of this test.
-func changeAgy(t *testing.T, old, new string) {
-	t.Helper()
-	if strings.Count(fakeAgy, old) != 1 {
-		t.Fatalf("the fake CLI does not have %q once", old)
-	}
-	if err := os.WriteFile(agyBinary, []byte(strings.Replace(fakeAgy, old, new, 1)), 0700); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestUnreadableLineFailsTheTurnWithTheReason(t *testing.T) {
 	newFake(t, "ok")
