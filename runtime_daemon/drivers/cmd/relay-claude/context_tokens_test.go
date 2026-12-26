@@ -15,6 +15,17 @@ import (
 	"clawrelay-api/pkg/sessions"
 )
 
+func envValue(env []string, key string) (string, bool) {
+	// Like execve, the last assignment for a key wins.
+	v, ok := "", false
+	for _, e := range env {
+		if strings.HasPrefix(e, key+"=") {
+			v, ok = strings.TrimPrefix(e, key+"="), true
+		}
+	}
+	return v, ok
+}
+
 func TestStreamReportsLastAssistantContextTokens(t *testing.T) {
 	rec := httptest.NewRecorder()
 	tr := newSSETranslator("chatcmpl-ctx", 1, "m", "", identityMeter{}, "")
@@ -100,7 +111,7 @@ echo '{"type":"result","subtype":"success","result":"final","usage":{"input_toke
 	}
 }
 
-func TestClaudeAutoCompactPctAndStaleEnv(t *testing.T) {
+func TestClaudeAutoCompactPctAndEnvPreservation(t *testing.T) {
 	for _, tc := range []struct {
 		max  int
 		want int
@@ -117,21 +128,32 @@ func TestClaudeAutoCompactPctAndStaleEnv(t *testing.T) {
 		}
 	}
 
-	// An old override inherited from the relay's own environment must not leak
-	// into a turn that sets no max_context_tokens.
+	// With no cap configured, an existing CLAUDE_AUTOCOMPACT_PCT_OVERRIDE in the
+	// relay's own environment must pass through cleanEnv and claudeContextEnv
+	// untouched.
 	t.Setenv("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "77")
-	if got, ok := envValue(cleanEnv(nil), "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"); ok {
-		t.Fatalf("stale CLAUDE_AUTOCOMPACT_PCT_OVERRIDE leaked: %q", got)
+	if got, ok := envValue(cleanEnv(nil), "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"); !ok || got != "77" {
+		t.Fatalf("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = %q ok=%v, want preserved 77", got, ok)
+	}
+	// No cap also preserves an override coming from request env_vars.
+	env := cleanEnv(claudeContextEnv(map[string]string{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "66", "OTHER": "1"}, 0))
+	if got, ok := envValue(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"); !ok || got != "66" {
+		t.Fatalf("request override = %q ok=%v, want preserved 66", got, ok)
+	}
+	if got, ok := envValue(env, "OTHER"); !ok || got != "1" {
+		t.Fatalf("OTHER = %q ok=%v, want preserved 1", got, ok)
 	}
 
-	// A cap below 200K maps onto the 200K base and survives cleanEnv.
-	env := cleanEnv(claudeContextEnv(map[string]string{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "77"}, 100000))
+	// A cap below 200K maps onto the 200K base and overrides the value.
+	env = cleanEnv(claudeContextEnv(map[string]string{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "77"}, 100000))
 	if got, ok := envValue(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"); !ok || got != "50" {
 		t.Fatalf("override = %q ok=%v, want 50", got, ok)
 	}
-	// No cap removes any stale value coming from request env_vars too.
-	if got, ok := envValue(cleanEnv(claudeContextEnv(map[string]string{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "77"}, 0)), "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"); ok {
-		t.Fatalf("stale request override leaked: %q", got)
+	// A cap at/above 200K sets no override and leaves the inherited value alone.
+	t.Setenv("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "77")
+	env = cleanEnv(claudeContextEnv(nil, 200000))
+	if got, ok := envValue(env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"); !ok || got != "77" {
+		t.Fatalf("inherited override = %q ok=%v, want preserved 77", got, ok)
 	}
 }
 
@@ -154,5 +176,55 @@ echo '{"type":"result","subtype":"success","result":"answer","usage":{"input_tok
 	}
 	if string(data) != "50" {
 		t.Fatalf("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = %q, want 50", data)
+	}
+}
+
+// Zero-impact: a turn that does not configure max_context_tokens (omitted or
+// 0) must hand the Claude CLI exactly the same environment and arguments as
+// before the context-limit feature existed, including any
+// CLAUDE_AUTOCOMPACT_PCT_OVERRIDE already present in the relay environment.
+func TestUnsetMaxContextTokensLeavesClaudeEnvArgsUnchanged(t *testing.T) {
+	writeFakeClaude(t, `cat >/dev/null
+{
+  printf 'ARGS'
+  for a in "$@"; do printf ' <%s>' "$a"; done
+  printf '\n'
+  env | LC_ALL=C sort | grep -v '^DUMPFILE='
+} > "$DUMPFILE"
+echo '{"type":"result","subtype":"success","result":"ok","usage":{"input_tokens":10,"output_tokens":2}}'
+`)
+	t.Setenv("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "77")
+	t.Setenv("CLAUDE_ZERO_IMPACT_PROBE", "keep-me")
+	sessionStore = sessions.New(t.TempDir())
+
+	run := func(extra string) string {
+		t.Helper()
+		dumpFile := filepath.Join(t.TempDir(), "dump.txt")
+		body := fmt.Sprintf(`{"model":"claude-opus-5-6","messages":[{"role":"user","content":"hi"}],"env_vars":{"DUMPFILE":%q}%s}`, dumpFile, extra)
+		rec := httptest.NewRecorder()
+		chatCompletionsHandler(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+		}
+		data, err := os.ReadFile(dumpFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	omitted := run("")
+	zero := run(`,"max_context_tokens":0`)
+	if omitted != zero {
+		t.Fatalf("max_context_tokens=0 changed the CLI invocation:\nomitted:\n%s\nzero:\n%s", omitted, zero)
+	}
+	if !strings.Contains(omitted, "\nCLAUDE_AUTOCOMPACT_PCT_OVERRIDE=77\n") {
+		t.Fatalf("inherited CLAUDE_AUTOCOMPACT_PCT_OVERRIDE was changed:\n%s", omitted)
+	}
+	if !strings.Contains(omitted, "\nCLAUDE_ZERO_IMPACT_PROBE=keep-me\n") {
+		t.Fatalf("inherited environment changed:\n%s", omitted)
+	}
+	if !strings.Contains(omitted, "<--model> <claude-opus-5-6>") {
+		t.Fatalf("CLI args missing expected model flag:\n%s", omitted)
 	}
 }

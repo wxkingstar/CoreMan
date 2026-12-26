@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.chat import sessions
-from coreman.core.db.models import Bot, ChatLog, ChatSession
+from coreman.core.db.models import BackgroundRun, Bot, ChatLog, ChatSession
 from coreman.core.db.session import make_session_factory
 from coreman.core.i18n.messages import msg
 from coreman.core.settings_store import SettingsStore
@@ -163,3 +163,106 @@ async def test_rollover_context_limit_ignores_stale_session(
     row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
     assert row is not None
     assert row.relay_session_id != old and row.inherited_from == old
+
+
+async def test_context_limit_does_not_roll_over_while_joined_turn_has_running_background_tasks(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """写进后台进程的一轮（live_joined）还有后台任务在跑：达到上限也不换新会话。"""
+    from tests.fakes.fake_relay import DONE, FINISH, USAGE, _chunk, _text
+    from tests.integration.test_background_runs import (
+        LiveRelay,
+        bg_task,
+        feishu_bot,
+        feishu_task,
+        run_chat,
+        runtime,
+    )
+
+    bot, _ = await feishu_bot(db_session)
+    await set_limit(db_engine, LIMIT)
+    first = LiveRelay(
+        chats=[
+            [
+                runtime({"background_tasks": [bg_task("a")]}),
+                runtime({"background": {"tasks": [bg_task("a")], "deadline": 4102444800}}),
+                _text("开工"),
+                FINISH,
+                _chunk(None, usage=USAGE),
+                DONE,
+            ]
+        ]
+    )
+    await run_chat(db_engine, await feishu_task(db_session, bot, "开工"), first)
+    before = await db_session.get(ChatSession, (bot.id, "oc_chat"), populate_existing=True)
+    assert before is not None
+    old_session = before.relay_session_id
+
+    joined = LiveRelay(
+        chats=[
+            [
+                runtime({"live_joined": {"tasks": [bg_task("a")]}}),
+                _text("还在跑"),
+                FINISH,
+                _chunk(None, usage={**USAGE, "x_context_tokens": 42000}),
+                DONE,
+            ]
+        ]
+    )
+    await run_chat(db_engine, await feishu_task(db_session, bot, "现在什么进展"), joined)
+    [body] = joined.bodies("/v1/chat/completions")
+    assert body["live_join"] is True and body["max_context_tokens"] == LIMIT
+
+    row = await db_session.get(ChatSession, (bot.id, "oc_chat"), populate_existing=True)
+    assert row is not None
+    assert row.relay_session_id == old_session
+    assert row.inherited_from is None and row.lineage == []
+    log = await latest_log(db_session, bot)
+    assert msg("context_limit_rollover_notice", "zh") not in (log.response_content or "")
+
+
+async def test_context_limit_does_not_roll_over_when_turn_enters_background_phase(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """主回合结束时带后台任务进入后台阶段：本轮达到上限也不滚动会话。"""
+    from tests.fakes.fake_relay import DONE, FINISH, USAGE, _chunk, _text
+    from tests.integration.test_background_runs import (
+        LiveRelay,
+        bg_task,
+        feishu_bot,
+        feishu_task,
+        run_chat,
+        runtime,
+    )
+
+    bot, relay = await feishu_bot(db_session)
+    await set_limit(db_engine, LIMIT)
+    script = [
+        runtime({"background_tasks": [bg_task("a")]}),
+        _text("已在后台开始 1 项"),
+        runtime(
+            {
+                "background": {
+                    "tasks": [bg_task("a")],
+                    "deadline": 4102444800,
+                }
+            }
+        ),
+        FINISH,
+        _chunk(None, usage={**USAGE, "x_context_tokens": 42000}),
+        DONE,
+    ]
+    live = LiveRelay(chats=[script])
+    t = await feishu_task(db_session, bot, "帮我跑个后台任务")
+    await run_chat(db_engine, t, live)
+
+    [body] = live.bodies("/v1/chat/completions")
+    assert body["max_context_tokens"] == LIMIT
+    row = await db_session.get(ChatSession, (bot.id, "oc_chat"), populate_existing=True)
+    assert row is not None and str(row.relay_session_id) == body["session_id"]
+    assert row.inherited_from is None and row.lineage == []
+    background = await db_session.scalar(select(BackgroundRun))
+    assert background is not None and background.state == "running"
+    assert str(background.relay_session_id) == body["session_id"]
+    log = await latest_log(db_session, bot)
+    assert msg("context_limit_rollover_notice", "zh") not in (log.response_content or "")

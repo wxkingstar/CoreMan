@@ -123,13 +123,8 @@ func TestEnsureCompactionHonorsMaxContextTokens(t *testing.T) {
 // check: 120k is far below 80% of the 475k window but over the 100k cap.
 func TestHandlerMaxContextTokensTriggersCompactionBeforeTurn(t *testing.T) {
 	withSessionState(t)
-	dir := fakeCodex(t, `/bin/cat >/dev/null
-echo '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":80000},"model_context_window":475000}}}' >> "$ROLLOUT"
-echo '{"type":"thread.started","thread_id":"t-handler-cap"}'
-echo '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}'
-echo '{"type":"turn.completed"}'
-`)
-	t.Setenv("ROLLOUT", writeContextRollout(t, "t-handler-cap", 120000, 475000))
+	dir := fakeCodex(t, appServerStub(resumeAs("t-handler-cap"), answerOn("t-handler-cap", "answer")))
+	writeContextRollout(t, "t-handler-cap", 120000, 475000)
 	if err := threads.Set("s-handler-cap", "t-handler-cap"); err != nil {
 		t.Fatal(err)
 	}
