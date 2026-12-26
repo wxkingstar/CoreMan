@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any
 
 import pytest
@@ -268,3 +269,127 @@ def test_subtitle_repeated_as_first_body_line_is_dropped() -> None:
     # 正文第一行不一样时副标题照常显示。
     kept = compile_reply(header + "其余正文\n\n**当前模型**：甲（高推理）")
     assert kept.cards[0]["body"]["elements"][0]["tag"] == "div"
+
+
+def _block(kind: str, data: Any) -> str:
+    return f"```card:{kind}\n{json.dumps(data, ensure_ascii=False)}\n```"
+
+
+def _row_numbers(value: Any) -> list[int]:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return [int(n) for n in re.findall(r"第(\d+)行", text)]
+
+
+_BIG_MD_TABLE = "| 名称 | 说明 |\n|---|---|\n" + "\n".join(
+    f"| 第{i}行 | {'字' * 80} |" for i in range(190)
+)
+_SMALL_CHART = {"chart": "bar", "x": ["华东"], "series": [{"name": "销量", "values": [31]}]}
+
+
+@pytest.mark.parametrize("title", [None, "明细"])
+def test_big_table_keeps_every_row_with_or_without_a_title(title: str | None) -> None:
+    rows = [[f"第{i}行", "字" * 80] for i in range(190)]
+    data = {"columns": ["名称", "说明"], "rows": rows, "title": title}
+    compiled = compile_reply(_block("table", data))
+    assert compiled.problems == []
+    assert _row_numbers(compiled.cards) == list(range(190))
+    # 某张卡被拒、改发文字时，每张各带自己那几行，也不能少。
+    assert [_row_numbers(t) for t in compiled.texts] == [_row_numbers(c) for c in compiled.cards]
+    shown = json.dumps(compiled.cards, ensure_ascii=False)
+    assert shown.count("**明细**") == (1 if title else 0)
+
+
+@pytest.mark.parametrize("rows", [50, 190])
+def test_sixth_table_keeps_every_row_under_a_header(rows: int) -> None:
+    small = {"columns": ["名称", "说明"], "rows": [["甲", "乙"]]}
+    big = {"columns": ["名称", "说明"], "rows": [[f"第{i}行", "字" * 80] for i in range(rows)]}
+    compiled = compile_reply("\n\n".join([_block("table", small)] * 5 + [_block("table", big)]))
+    assert compiled.problems == []
+    assert _row_numbers(compiled.cards) == list(range(rows))
+    # 太长而分成几段的 Markdown 表格，每段都要有表头，否则只显示成一行行竖线。
+    parts = [
+        e["content"]
+        for card in compiled.cards
+        for e in card["body"]["elements"]
+        if e["tag"] == "markdown"
+    ]
+    assert parts and all(p.startswith("| 名称 | 说明 |\n| --- | --- |\n| 第") for p in parts)
+
+
+def test_simple_card_keeps_every_table_row() -> None:
+    data = {"columns": ["名称"], "rows": [[f"第{i}行"] for i in range(50)]}
+    assert _row_numbers(simple_cards(_block("table", data))) == list(range(50))
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _block("columns", {"columns": [["| 渠道 | 销量 |\n|---|---|\n| 线上 | 6 |"], ["右栏"]]}),
+        "\n\n".join(
+            [_block("chart", _SMALL_CHART)] * 5
+            + [_block("columns", {"columns": [[{"type": "chart", **_SMALL_CHART}], ["右栏"]]})]
+        ),
+    ],
+    ids=["markdown_table", "sixth_chart"],
+)
+def test_table_inside_a_column_does_not_ruin_the_whole_card(reply: str) -> None:
+    compiled = compile_reply(reply)
+    assert compiled.problems == []
+    row = compiled.cards[0]["body"]["elements"][-1]
+    assert row["tag"] == "column_set"
+    shown = json.dumps(row, ensure_ascii=False)
+    assert "| 线上 | 6 |" in shown or "| 华东 | 31 |" in shown
+
+
+@pytest.mark.parametrize("kind", ["details", "columns"])
+def test_big_table_inside_a_block_is_split_to_fit(kind: str) -> None:
+    if kind == "details":
+        data: dict[str, Any] = {"title": "明细", "text": _BIG_MD_TABLE}
+    else:
+        data = {"columns": [[_BIG_MD_TABLE], ["右栏"]]}
+    compiled = compile_reply(_block(kind, data))
+    assert compiled.problems == []
+    assert _row_numbers(compiled.cards) == list(range(190))
+
+
+def test_fallback_text_of_a_split_table_is_readable() -> None:
+    columns = [
+        {"key": "n", "title": "名称|编号"},
+        {"key": "s", "type": "tag"},
+        {"key": "p", "type": "person"},
+        {"key": "m", "type": "money"},
+        "d",
+    ]
+    rows = [[f"第{i}行", "正常", "小明", 1234.5, "字" * 80] for i in range(190)]
+    data = {"columns": columns, "rows": rows}
+    compiled = compile_reply(_block("table", data), people={"小明": "ou_1"})
+    assert len(compiled.cards) > 1
+    for text in compiled.texts:
+        head, _, row, *_ = text.splitlines()
+        assert head == "| 名称\\|编号 | s | p | m | d |"
+        assert re.match(r"\| 第\d+行 \| 正常 \| 小明 \| \$1,234\.50 \| 字", row)
+
+
+def test_fallback_text_of_a_markdown_table_escapes_its_header() -> None:
+    rows = "\n".join(f"| 甲{i} | 一<br>二 |" for i in range(6))
+    compiled = compile_reply(f"| 名称\\|编号 | 说明 |\n|---|---|\n{rows}")
+    lines = compiled.texts[0].splitlines()
+    assert lines[0] == "| 名称\\|编号 | 说明 |"
+    assert lines[2:] == [f"| 甲{i} | 一 二 |" for i in range(6)]
+
+
+def test_split_native_table_shows_tags_as_text_in_fallback() -> None:
+    table = {
+        "tag": "table",
+        "columns": [
+            {"name": "n", "display_name": "名称", "data_type": "text"},
+            {"name": "s", "display_name": "状态", "data_type": "options"},
+        ],
+        "rows": [
+            {"n": f"第{i}行" + "字" * 80, "s": [{"text": "正常", "color": "green"}]}
+            for i in range(190)
+        ],
+    }
+    compiled = compile_reply(_block("raw", {"elements": [table]}))
+    assert len(compiled.cards) > 1
+    assert compiled.texts[0].splitlines()[2].endswith("字 | 正常 |")

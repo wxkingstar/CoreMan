@@ -5,7 +5,9 @@ from typing import Any
 
 import pytest
 
+from coreman.core.feishu_cards.compile import card_shell
 from coreman.core.feishu_cards.samples import SAMPLES
+from coreman.core.feishu_cards.sanitize import validate_card
 from coreman.core.feishu_cards.stream import STREAM_BUDGET, plan, stream_units
 
 INITIAL = [{"kind": "text", "ids": ["answer"], "text": "…", "digest": ""}]
@@ -135,3 +137,17 @@ def test_show_is_applied_to_displayed_text_but_layout_keeps_original() -> None:
     )
     assert steps.texts == [("answer", "原文!")]
     assert steps.layout[0]["text"] == "原文"
+
+
+@pytest.mark.parametrize("kind", ["refused", "invalid"])
+def test_long_chinese_fallback_text_still_fits_the_card(kind: str) -> None:
+    if kind == "refused":
+        data = {"title": "完整日志", "text": "第几步已经做完。\n" * 1_500}
+        middle = f"```card:details\n{json.dumps(data, ensure_ascii=False)}\n```"
+    else:
+        middle = "```card:kpi\n[1, " + "长" * 15_000 + "\n```"
+    units = stream_units("前文\n\n" + middle + "\n\n后文")
+    assert validate_card(card_shell(list(units[1].elements))) == []
+    steps = plan(INITIAL, units, anchor="thinking_panel", shown=2_000)
+    assert not steps.frozen
+    assert [r["kind"] for r in steps.layout] == ["text", "block", "text"]

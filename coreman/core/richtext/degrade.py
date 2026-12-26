@@ -56,8 +56,10 @@ _LEVEL_EMOJI = {"info": "ℹ️", "success": "✅", "warning": "⚠️", "danger
 _STATUS_EMOJI = {"done": "✅", "current": "🔵", "warning": "⚠️", "error": "❌", "pending": "⚪"}
 
 
-def to_markdown(text: str, *, final: bool = True) -> str:
+def to_markdown(text: str, *, final: bool = True, table_rows: int | None = MAX_TABLE_ROWS) -> str:
     """整条回复降级：块换成 Markdown，飞书行内标记去掉标签留文字。
+
+    `table_rows` 见 block_to_markdown。
 
     流式中途（final=False）没写完的块不输出，免得露出半截 JSON；
     解析失败的块按 invalid_to_markdown 处理，信息不丢。
@@ -67,7 +69,7 @@ def to_markdown(text: str, *, final: bool = True) -> str:
         if seg.kind == "markdown":
             parts.append(seg.text)
         elif seg.kind == "block" and seg.model is not None:
-            parts.append(block_to_markdown(seg.block or "", seg.model))
+            parts.append(block_to_markdown(seg.block or "", seg.model, table_rows=table_rows))
         elif seg.kind == "invalid" and seg.text:
             parts.append(invalid_to_markdown(seg.block, seg.text))
     return strip_feishu_inline("\n\n".join(p for p in parts if p.strip()))
@@ -111,8 +113,12 @@ def _loose_timeline(raw: str) -> str | None:
     return "\n".join(lines)
 
 
-def block_to_markdown(kind: str, model: BaseModel) -> str:
+def block_to_markdown(
+    kind: str, model: BaseModel, *, table_rows: int | None = MAX_TABLE_ROWS
+) -> str:
     """单个块降级成 Markdown；按模型类型分派，kind 只是调用处的标注。
+
+    `table_rows` 是 table 块最多列出的行数；飞书装不下会自己拆开，给 None 列出全部。
 
     这里不去掉飞书行内标记：飞书的简化卡片还认它们，要去掉的出口在外面调 strip_feishu_inline。
     """
@@ -124,7 +130,7 @@ def block_to_markdown(kind: str, model: BaseModel) -> str:
         case ChartBlock():
             return _chart(model)
         case TableBlock():
-            return _table(model)
+            return _table(model, table_rows)
         case CalloutBlock():
             return _callout(model)
         case ItemBlock():
@@ -253,13 +259,13 @@ def _chart_rows(block: ChartBlock) -> tuple[list[str], list[list[str]], list[boo
     return header, rows, [True, True] + ([True] if sizes else []) + ([False] if groups else [])
 
 
-def _table(block: TableBlock) -> str:
+def _table(block: TableBlock, limit: int | None) -> str:
     header = [c.title or c.key for c in block.columns]
     columns = [_column(c, [row.get(c.key) for row in block.rows]) for c in block.columns]
     rows = list(zip(*columns, strict=True))
     numeric = [c.type in NUMERIC_COLUMNS for c in block.columns]
     aligns = [c.align for c in block.columns]
-    table = _grid(header, rows, numeric, limit=MAX_TABLE_ROWS, aligns=aligns)
+    table = _grid(header, rows, numeric, limit=limit, aligns=aligns)
     return f"**{block.title}**\n\n{table}" if block.title else table
 
 
@@ -379,7 +385,7 @@ def _cell(value: Any, decimals: int | None, prefix: str | None) -> str:
     return str(value)
 
 
-def _escape_cell(text: str) -> str:
+def escape_cell(text: str) -> str:
     """表格单元格里的 | 会被当成分隔符、换行会断开这一行，都要处理。"""
     return re.sub(r"\s*\r?\n\s*", " ", text).replace("|", "\\|").strip()
 
@@ -389,7 +395,7 @@ def _grid(
     rows: Sequence[Sequence[str]],
     numeric: Sequence[bool],
     *,
-    limit: int,
+    limit: int | None,
     aligns: Sequence[str | None] | None = None,
 ) -> str:
     """GFM 表格；超过 limit 行只列前面的，后面空一行注明总行数（紧跟表格的文字会被当成一行）。"""
@@ -399,13 +405,13 @@ def _grid(
         align = align or ("right" if is_number else None)
         marks.append({"left": ":---", "center": ":---:", "right": "---:"}.get(align or "", "---"))
     lines = [
-        "| " + " | ".join(_escape_cell(h) for h in header) + " |",
+        "| " + " | ".join(escape_cell(h) for h in header) + " |",
         "| " + " | ".join(marks) + " |",
     ]
     for row in rows[:limit]:
-        lines.append("| " + " | ".join(_escape_cell(c) for c in row) + " |")
+        lines.append("| " + " | ".join(escape_cell(c) for c in row) + " |")
     table = "\n".join(lines)
-    return f"{table}\n\n…共 {len(rows)} 行" if len(rows) > limit else table
+    return f"{table}\n\n…共 {len(rows)} 行" if limit and len(rows) > limit else table
 
 
 def _one_line(text: str) -> str:

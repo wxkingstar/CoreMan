@@ -46,6 +46,7 @@ from coreman.core.logging import get_logger
 from coreman.core.richtext.blocks import Segment, split
 from coreman.core.richtext.degrade import (
     block_to_markdown,
+    escape_cell,
     invalid_to_markdown,
     strip_feishu_inline,
     to_markdown,
@@ -224,6 +225,8 @@ def _cost(text: str) -> int:
 
 log = get_logger(__name__)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# GFM 表格的分隔行：`| --- | ---: |`。
+_DELIMITER = re.compile(r"^ {0,3}\|?(\s*:?-+:?\s*\|)+(\s*:?-+:?\s*)?$")
 
 
 @dataclass
@@ -250,12 +253,30 @@ def _element_text(element: dict[str, Any]) -> str:
         cols = element.get("columns") or []
         names = [str(c.get("name")) for c in cols]
         rows = [
-            "| " + " | ".join(str(r.get(n, "")).replace("|", "\\|") for n in names) + " |"
+            "| " + " | ".join(escape_cell(_cell_text(r.get(n, ""))) for n in names) + " |"
             for r in element.get("rows") or []
         ]
-        header = "| " + " | ".join(str(c.get("display_name") or "") for c in cols) + " |"
-        return "\n".join([header, "|" + "---|" * len(cols), *rows])
+        titles = [escape_cell(str(c.get("display_name") or "")) for c in cols]
+        return "\n".join(["| " + " | ".join(titles) + " |", "|" + "---|" * len(cols), *rows])
     return ""
+
+
+def _cell_text(value: Any) -> str:
+    """表格组件一格的文字；标签列的值是 `[{"text": …, "color": …}]`，只取文字。"""
+    if isinstance(value, list):
+        return "、".join(_cell_text(v) for v in value)
+    return str(value.get("text") or "") if isinstance(value, dict) else str(value)
+
+
+def _nested_elements(text: str, ctx: RenderContext) -> list[dict[str, Any]]:
+    """放进容器（折叠面板、多栏）里的正文：飞书表格只能在卡片根节点，退回 Markdown 表格文字。"""
+    return [
+        e
+        if e.get("tag") != "table"
+        else {"tag": "markdown", "element_id": ctx.new_id("md"), "content": _element_text(e)}
+        for u in _markdown_units(text, ctx)
+        for e in u.elements
+    ]
 
 
 def _markdown_units(text: str, ctx: RenderContext) -> list[_Unit]:
@@ -328,6 +349,12 @@ def _split_block(block: str, limit: int) -> list[str]:
     lines = block.split("\n")
     opened = _FENCE.match(lines[0])
     if opened is None:
+        if len(lines) > 2 and "|" in lines[0] and _DELIMITER.match(lines[1]):
+            # 表格切开后每一片都带上表头，否则后面几片只显示成一行行竖线。
+            head = "\n".join(lines[:2])
+            room = limit - _cost(head) - 2
+            if room > limit // 2:
+                return [f"{head}\n{piece}" for piece in _pack_lines(lines[2:], room)]
         return _pack_lines(lines, limit)
     marker = opened.group(1)
     closing = marker[0] * len(marker)
@@ -371,9 +398,9 @@ def _hard_cut(line: str, limit: int) -> list[str]:
 
 
 def _degraded(kind: str, model: BaseModel, raw: str) -> str:
-    """块的 Markdown 降级；降级器自身出错时退回块原文，信息不丢。"""
+    """块的 Markdown 降级，表格列出全部行；降级器自身出错时退回块原文，信息不丢。"""
     try:
-        return block_to_markdown(kind, model)
+        return block_to_markdown(kind, model, table_rows=None)
     except Exception:  # noqa: BLE001 降级是兜底路径，不能再抛
         log.warning("feishu_card_degrade_failed", exc_info=True)
         return f"```json\n{raw}\n```"
@@ -487,13 +514,12 @@ class _Builder:
         out: list[dict[str, Any]] = []
         for child in children:
             if isinstance(child, MarkdownChild):
-                out.extend(e for u in _markdown_units(child.text, self.ctx) for e in u.elements)
+                out.extend(_nested_elements(child.text, self.ctx))
                 continue
             kind = kind_of(child)
             rendered = self.render(kind, child, half=True)
             if not rendered:
-                text = _degraded(kind, child, "")
-                rendered = [e for u in _markdown_units(text, self.ctx) for e in u.elements]
+                rendered = _nested_elements(_degraded(kind, child, ""), self.ctx)
             out.extend(rendered)
         return out
 
@@ -508,18 +534,7 @@ class _Builder:
         if isinstance(model, CalloutBlock):
             return render_callout(model, ctx)
         if isinstance(model, DetailsBlock):
-            # 面板里不能放表格：正文里的表格退回 Markdown 表格文字。
-            body = [
-                e
-                if e.get("tag") != "table"
-                else {
-                    "tag": "markdown",
-                    "element_id": ctx.new_id("md"),
-                    "content": _element_text(e),
-                }
-                for u in _markdown_units(model.text, ctx)
-                for e in u.elements
-            ]
+            body = _nested_elements(model.text, ctx)
             return render_details(model, ctx, body) if body else []
         renderers: dict[str, Any] = {
             "table": render_table,
@@ -542,37 +557,68 @@ def _fit(unit: _Unit, ctx: RenderContext) -> list[_Unit]:
     budget = MAX_CARD_BYTES - 2_000
     if _size(unit.elements) <= budget and count_elements(unit.elements) <= MAX_ELEMENTS:
         return [unit]
-    if len(unit.elements) == 1 and unit.elements[0].get("tag") == "table":
-        return _split_table(unit.elements[0], ctx, budget)
-    return _markdown_units(unit.text, ctx) if unit.text.strip() else []
+    if [e.get("tag") for e in unit.elements] in (["table"], ["markdown", "table"]):
+        return _split_table(unit, ctx, budget)
+    if not unit.text.strip():
+        return []
+    # 正文里的大表格又成了一个超限的 table 组件，接着按行拆；其余组件都不会超限。
+    return [
+        piece
+        for u in _markdown_units(unit.text, ctx)
+        for piece in (_split_table(u, ctx, budget) if u.elements[0]["tag"] == "table" else [u])
+    ]
 
 
-def _split_table(table: dict[str, Any], ctx: RenderContext, budget: int) -> list[_Unit]:
+def _split_table(unit: _Unit, ctx: RenderContext, budget: int) -> list[_Unit]:
+    """「（小标题 +）表格」按行拆开，小标题跟着第一张；每张的降级文本取原文本里对应的行。"""
+    *caption, table = unit.elements
+    all_rows = table.get("rows") or []
+    lines = unit.text.split("\n")
+    start = len(lines) - len(all_rows)
+    if start < 2 or not _DELIMITER.match(lines[start - 1]):
+        # 原生组件块（raw）的降级文本是作者另写的，对不上行。
+        lines = "\n\n".join(_element_text(e) for e in unit.elements).split("\n")
+        start = len(lines) - len(all_rows)
+    head, body = lines[start - 2 : start], lines[start:]
     shell = {k: v for k, v in table.items() if k != "rows"}
     base = _size(shell) + 16
     units: list[_Unit] = []
     rows: list[dict[str, Any]] = []
-    used = base
-    for row in table.get("rows") or []:
+    used = base + _size(caption)
+    done = 0
+
+    def flush() -> None:
+        nonlocal done
+        element = _table_element(shell, rows, ctx)
+        text = "\n".join([*head, *body[done : done + len(rows)]])
+        units.append(_Unit([element], text))
+        done += len(rows)
+
+    for row in all_rows:
         size = _size(row) + 1
         if rows and used + size > budget:
-            units.append(_table_unit(shell, rows, ctx))
+            flush()
             rows, used = [], base
         rows.append(row)
         used += size
     if rows:
-        units.append(_table_unit(shell, rows, ctx))
+        flush()
+    if units and caption:
+        units[0] = _Unit(
+            [*caption, *units[0].elements], "\n".join([*lines[: start - 2], units[0].text])
+        )
     return units
 
 
-def _table_unit(shell: dict[str, Any], rows: list[dict[str, Any]], ctx: RenderContext) -> _Unit:
-    element = {
+def _table_element(
+    shell: dict[str, Any], rows: list[dict[str, Any]], ctx: RenderContext
+) -> dict[str, Any]:
+    return {
         **shell,
         "element_id": ctx.new_id("tbl"),
         "page_size": min(10, max(1, len(rows))),
         "rows": rows,
     }
-    return _Unit([element], _element_text(element))
 
 
 def _pack(
@@ -708,9 +754,9 @@ def _card_text(card: dict[str, Any]) -> str:
 
 
 def plain_text(text: str) -> str:
-    """整条回复的 Markdown 降级；降级器出错时原样返回。"""
+    """整条回复的 Markdown 降级，表格列出全部行；降级器出错时原样返回。"""
     try:
-        return to_markdown(text, final=True)
+        return to_markdown(text, final=True, table_rows=None)
     except Exception:  # noqa: BLE001 兜底路径
         log.warning("feishu_card_plain_failed", exc_info=True)
         return text

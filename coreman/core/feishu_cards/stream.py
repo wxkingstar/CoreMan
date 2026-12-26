@@ -109,7 +109,7 @@ def _valid(elements: list[dict[str, Any]]) -> bool:
 
 def _fallback(kind: str, model: Any, raw: str) -> list[dict[str, Any]]:
     """块渲染不合法时的退路：一个 markdown 组件显示它的降级文本。"""
-    content = _degraded(kind, model, raw)[:TEXT_LIMIT] or "…"
+    content = _clip(_degraded(kind, model, raw)) or "…"
     return [{"tag": "markdown", "element_id": "f", "content": content}]
 
 
@@ -162,7 +162,7 @@ def stream_units(text: str) -> list[StreamUnit]:
             continue
         if seg.kind == "invalid":
             flush_half()
-            content = f"```json\n{seg.text}\n```"[:TEXT_LIMIT]
+            content = _clip(f"```json\n{seg.text}\n```")
             add_block([{"tag": "markdown", "element_id": "x", "content": content}])
             continue
         if (
