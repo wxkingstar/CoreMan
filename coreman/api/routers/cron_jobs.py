@@ -32,7 +32,7 @@ from coreman.core.db.models import (
     OutboxItem,
     User,
 )
-from coreman.core.notification_channels import validate_wecom_webhook
+from coreman.core.notification_channels import valid_email, validate_wecom_webhook
 from coreman.core.personal_schedules import MODE as PERSONAL_MODE
 from coreman.core.timeutils import aware_utc
 
@@ -179,8 +179,9 @@ async def _validate(
         raise ApiError(422, 422, str(exc)) from exc
     if body.enabled and body.expires_at is not None and body.expires_at <= now:
         raise ApiError(422, 422, "已过期的任务不能启用")
-    if any("@" not in email or any(c in email for c in "<>,; ") for email in body.notify_emails):
-        raise ApiError(422, 422, "邮件地址无效")
+    for email in body.notify_emails:
+        if not valid_email(email):
+            raise ApiError(422, 422, f"通知邮箱「{email}」不是有效的邮箱地址，请改正后再保存")
     if body.enabled:
         bot = await session.get(Bot, body.bot_id)
         if bot is None:

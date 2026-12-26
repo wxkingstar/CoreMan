@@ -15,7 +15,7 @@ from email.utils import formatdate, make_msgid
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from coreman.core.feishu_personal import sends, service
 from coreman.core.feishu_personal.toolbase import (
@@ -34,13 +34,24 @@ from coreman.core.feishu_personal.toolbase import (
     valid_times,
 )
 from coreman.core.feishu_personal.toolsets.files import UploadId, uploaded
+from coreman.core.notification_channels import valid_email
 
 ME = {"mailbox": "me"}
 # Feishu refuses a mail over 25 MB; base64 makes attachments about a third larger.
 MAX_EML = 25 * 1024 * 1024
 MAIL_ATTACHMENT_LIMIT = 18 * 1024 * 1024
+
+
+def _parsable(value: str) -> str:
+    if not valid_email(value):
+        raise ValueError("not a valid email address")
+    return value
+
+
 Address = Annotated[
-    str, StringConstraints(max_length=254, pattern=r"^[^@\s<>,;\"]+@[^@\s<>,;\"]+\.[^@\s<>,;\"]+$")
+    str,
+    StringConstraints(max_length=254, pattern=r"^[^@\s<>,;\"]+@[^@\s<>,;\"]+\.[^@\s<>,;\"]+$"),
+    AfterValidator(_parsable),
 ]
 Addresses = Annotated[list[Address], Field(max_length=50)]
 Keyword = Annotated[str, StringConstraints(strip_whitespace=True, max_length=50)]
