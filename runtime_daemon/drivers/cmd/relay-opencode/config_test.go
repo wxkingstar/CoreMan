@@ -32,8 +32,10 @@ func TestCoremanServersMountWithTokensFromEnv(t *testing.T) {
 		"COREMAN_WECOM_PERSONAL_TOKEN":  "wecom-secret",
 		"COREMAN_SYSTEMS_MCP_URL":       "https://example.test/systems",
 		"COREMAN_SYSTEMS_MCP_TOKEN":     "systems-secret",
-		"COREMAN_SYSTEM_MCPS":           `[{"key":"crm","url":"https://crm.example.test/mcp"},{"key":"erp","url":""}]`,
+		"COREMAN_SYSTEM_MCPS":           `[{"key":"crm","url":"https://crm.example.test/mcp"},{"key":"erp","url":""},{"key":"own","url":"http://localhost:8080/own/mcp","platform":true},{"key":"plain","url":"http://plain.example.test/mcp"}]`,
 		"BOT_TOKEN_CRM":                 "crm-secret",
+		"BOT_TOKEN_OWN":                 "own-secret",
+		"BOT_TOKEN_PLAIN":               "plain-secret",
 	}}
 	cfg, raw, _ := turnConfigOf(t, req)
 	for _, secret := range []string{"collab-secret", "feishu-secret", "wecom-secret", "systems-secret", "crm-secret"} {
@@ -46,6 +48,7 @@ func TestCoremanServersMountWithTokensFromEnv(t *testing.T) {
 		"coreman_feishu_personal": "Bearer {env:COREMAN_FEISHU_PERSONAL_TOKEN}",
 		"coreman_systems":         "Bearer {env:COREMAN_SYSTEMS_MCP_TOKEN}",
 		"system_crm":              "Bearer {env:BOT_TOKEN_CRM}",
+		"system_own":              "Bearer {env:BOT_TOKEN_OWN}",
 	}
 	for name, auth := range want {
 		server := cfg.MCP[name]
@@ -53,8 +56,9 @@ func TestCoremanServersMountWithTokensFromEnv(t *testing.T) {
 			t.Errorf("%s: %+v", name, server)
 		}
 	}
-	// WeCom personal tools belong to WeCom turns; a system without a token is off.
-	for _, name := range []string{"coreman_wecom_personal", "system_erp"} {
+	// WeCom personal tools belong to WeCom turns; a system without a token is off,
+	// and so is a business system on plain HTTP.
+	for _, name := range []string{"coreman_wecom_personal", "system_erp", "system_plain"} {
 		if server := cfg.MCP[name]; server.Enabled || server.URL != disabledURL {
 			t.Errorf("%s should be disabled: %+v", name, server)
 		}

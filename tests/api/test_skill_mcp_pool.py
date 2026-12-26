@@ -269,7 +269,11 @@ async def test_calls_rotate_away_from_a_limited_account(
     key = mcp_pool.mount_key(skill)
     assert key == "skill_figma"
     [mount] = json.loads(env[MCP_MOUNTS_ENV])
-    assert mount == {"key": key, "url": f"https://coreman.example/api/runtime/skill-mcp/{skill.id}"}
+    assert mount == {
+        "key": key,
+        "url": f"https://coreman.example/api/runtime/skill-mcp/{skill.id}",
+        "platform": True,
+    }
     token = env[token_env_var(key)]
 
     hello = await rpc(

@@ -32,7 +32,7 @@ coreman systems create lookup --name Lookup --delivery mcp --mcp-url https://mcp
 ## 每轮怎么挂载
 
 1. 平台按 AI 员工被授权的系统，为当前发言者签发令牌。令牌与其他系统一样放在 `BOT_TOKEN_<KEY>`，签发记录写进 `business_token_issues`。
-2. 本轮要挂的系统写进 `COREMAN_SYSTEM_MCPS`（`[{"key": ..., "url": ...}]`）。它和 `BOT_TOKEN_*` 都是保留变量，AI 员工自己的环境变量设不了。
+2. 本轮要挂的系统写进 `COREMAN_SYSTEM_MCPS`（`[{"key": ..., "url": ...}]`）。它和 `BOT_TOKEN_*` 都是保留变量，AI 员工自己的环境变量设不了。平台自己的任务工具和账号池技能也走这个变量，另带 `"platform": true`：业务系统的地址必须是 HTTPS，带这个标记的可以是 http（见[访问地址与 HTTPS](../operations.md#访问地址与-https)）。
 3. 驱动把每个系统挂成 `system_<key>`，令牌作为 `Authorization: Bearer` 发送：Claude 用 `--mcp-config` 并在请求头里写 `${BOT_TOKEN_<KEY>}`，Codex 用 `bearer_token_env_var`。令牌不出现在命令行参数里，驱动诊断日志会把 `BOT_TOKEN_*` 的值打码。
 
 不挂载的情况：

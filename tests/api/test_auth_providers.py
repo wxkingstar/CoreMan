@@ -25,3 +25,15 @@ async def test_providers_reports_password_switch(client, app):
     assert (await client.get("/api/auth/providers")).json()["data"]["password"] is True
     await app.state.settings_store.set("bootstrap_admin_enabled", False)
     assert (await client.get("/api/auth/providers")).json()["data"]["password"] is False
+
+
+async def test_providers_reports_public_plain_http_address(client, app, monkeypatch):
+    async def reported() -> bool:
+        data = (await client.get("/api/auth/providers")).json()["data"]
+        return data["public_http"]
+
+    assert await reported() is False
+    monkeypatch.setattr(app.state.settings, "public_base_url", "http://coreman.example.com")
+    assert await reported() is True
+    monkeypatch.setattr(app.state.settings, "public_base_url", "https://coreman.example.com")
+    assert await reported() is False

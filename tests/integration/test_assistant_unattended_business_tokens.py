@@ -107,6 +107,7 @@ async def test_owner_turn_uses_only_platform_mounts(
         {
             "key": work_task_tools.MOUNT_KEY,
             "url": "http://localhost/api/runtime/work-tasks/mcp",
+            "platform": True,
         },
     ]
     assert "SHOP_REGION" not in env

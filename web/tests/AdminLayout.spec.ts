@@ -106,6 +106,23 @@ describe('AdminLayout menu', () => {
     expect(standard.find('[data-test="quickstart-notice"]').exists()).toBe(false)
   })
 
+  it('tells only platform admins that a public http address turns the task tools off', async () => {
+    const notice = '[data-test="public-http-notice"]'
+    const answer = { wecom: false, feishu: false, deployment: 'standard' as const }
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ ...answer, public_http: true })
+    const admin = mountAs('platform_admin')
+    await flushPromises()
+    expect(admin.find(notice).text()).toContain('PUBLIC_BASE_URL')
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ ...answer, public_http: true })
+    const member = mountAs('member')
+    await flushPromises()
+    expect(member.find(notice).exists()).toBe(false)
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ ...answer, public_http: false })
+    const safe = mountAs('platform_admin')
+    await flushPromises()
+    expect(safe.find(notice).exists()).toBe(false)
+  })
+
   it('ignores a failed providers request', async () => {
     vi.mocked(authApi.providers).mockRejectedValueOnce(new Error('down'))
     const wrapper = mountAs('platform_admin')

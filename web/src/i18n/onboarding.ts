@@ -9,6 +9,7 @@ export const onboardingZh = {
   banner: '还没有完成首次上手引导。',
   bannerAction: '继续引导',
   quickstartNotice: '当前是快速体验版，仅供体验，不支持迁移到正式部署。正式使用请用 deploy/coreman 重新安装。',
+  publicHttpNotice: '平台的访问地址是公网 http，令牌会明文经过公网，所以 AI 员工的任务工具和账号池技能已停用。请给平台配置 HTTPS，并把 PUBLIC_BASE_URL（快速体验版是 COREMAN_PUBLIC_URL）改成 https 地址后重启服务；只在内网使用时，也可以改成内网 IP。',
   firstRunHint: '首次登录的账号密码：在部署目录运行 {command} 查看。',
   address: {
     title: '确认访问地址',
@@ -87,6 +88,7 @@ export const onboardingEn: typeof onboardingZh = {
   banner: 'First-run setup is not finished.',
   bannerAction: 'Continue setup',
   quickstartNotice: 'This is the quickstart deployment, for evaluation only. It cannot be migrated to a production deployment; reinstall with deploy/coreman for real use.',
+  publicHttpNotice: 'The platform address is public and uses http, so tokens would cross the internet in plain text. Task tools and pooled skills are therefore off for AI employees. Set up HTTPS, change PUBLIC_BASE_URL (COREMAN_PUBLIC_URL for the quickstart) to the https address and restart the services. For intranet-only use, an intranet IP address works too.',
   firstRunHint: 'First sign-in credentials: run {command} in the deployment directory.',
   address: {
     title: 'Confirm the address',
@@ -165,6 +167,7 @@ export const onboardingJa: typeof onboardingZh = {
   banner: '初回セットアップのガイドがまだ完了していません。',
   bannerAction: 'ガイドを続ける',
   quickstartNotice: 'これはクイックスタート版で、お試し専用です。本番環境へは移行できません。本番で使う場合は deploy/coreman で入れ直してください。',
+  publicHttpNotice: 'プラットフォームのアクセスアドレスが公開ネットワークの http のため、トークンが平文で流れるのを防ぐ目的で、AI スタッフのタスクツールとアカウントプールのスキルを停止しています。HTTPS を設定し、PUBLIC_BASE_URL（クイックスタート版は COREMAN_PUBLIC_URL）を https のアドレスに変更してサービスを再起動してください。社内ネットワークだけで使う場合は、社内 IP アドレスにしても使えます。',
   firstRunHint: '初回ログインのアカウントとパスワード：デプロイ用ディレクトリで {command} を実行して確認してください。',
   address: {
     title: 'アクセスアドレスの確認',

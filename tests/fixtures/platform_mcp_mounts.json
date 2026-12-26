@@ -1,0 +1,26 @@
+[
+  {
+    "source": "work_tools",
+    "base": "http://localhost:8080",
+    "url": "http://localhost:8080/api/runtime/work-tasks/mcp",
+    "platform": true
+  },
+  {
+    "source": "work_tools",
+    "base": "https://coreman.example.com",
+    "url": "https://coreman.example.com/api/runtime/work-tasks/mcp",
+    "platform": true
+  },
+  {
+    "source": "mcp_pool",
+    "base": "http://localhost:8080",
+    "url": "http://localhost:8080/api/runtime/skill-mcp/00000000-0000-0000-0000-000000000001",
+    "platform": true
+  },
+  {
+    "source": "mcp_pool",
+    "base": "https://coreman.example.com",
+    "url": "https://coreman.example.com/api/runtime/skill-mcp/00000000-0000-0000-0000-000000000001",
+    "platform": true
+  }
+]
