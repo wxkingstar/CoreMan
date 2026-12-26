@@ -205,3 +205,46 @@ async def test_giving_up_after_a_lost_answer_names_the_group_left_behind(
     code = name.split("｜")[1].split(" ")[0]
     assert f"可能有一个名字带 {code} 的群" in said and "解散" in said
     assert await db_session.scalar(select(WorkTask.id)) is None
+
+
+@pytest.mark.parametrize("code", [232019, 99991400, 429])
+async def test_a_rate_limited_card_can_be_clicked_again(
+    db_session, monkeypatch: pytest.MonkeyPatch, code: int
+):
+    fake = Feishu(FeishuError(code))
+    state, staff, click = await _propose(db_session, monkeypatch, fake)
+    selected = {"bots": [str(staff[0].id)], "people": []}
+    expires_at = state.expires_at
+
+    assert await click(selected=selected) == "work_task_group_limited"
+    assert await db_session.scalar(select(WorkTask.id)) is None
+    card = await _shown(db_session)
+    assert "飞书限流" in _flat(card) and "再点一次" in _flat(card)
+    form = next(e for e in card["body"]["elements"] if e["tag"] == "form")
+    assert form["elements"][1]["selected_values"] == [str(staff[0].id)]
+    await db_session.refresh(state)
+    assert state.status == "open" and state.expires_at == expires_at
+    # 这次没有建群：取消时不说可能留下了群。
+    assert group_create.leftover(state.state) == ""
+
+    assert await click(selected=selected) == "work_task_group_created"
+    row = await _only_task(db_session)
+    assert [g[0] for g in fake.groups.values()] == [row.chat_id]
+
+
+async def test_a_rate_limit_after_a_lost_answer_keeps_the_task_number(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    fake = Feishu(FeishuError(-1), FeishuError(232019))
+    state, _, click = await _propose(db_session, monkeypatch, fake)
+    await click()
+    await db_session.refresh(state)
+    tried, expires_at = state.state["tried"], state.expires_at
+    assert await click() == "work_task_group_limited"
+    await db_session.refresh(state)
+    assert state.state["tried"] == tried and state.expires_at == expires_at
+
+    assert await click() == "work_task_group_created"
+    row = await _only_task(db_session)
+    ((chat_id, name),) = fake.groups.values()
+    assert row.chat_id == chat_id and row.code == tried["code"] and f"{row.code} " in name

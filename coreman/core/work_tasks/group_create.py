@@ -52,6 +52,8 @@ NO_SCOPE = 99991672
 RETRY_WITHIN = timedelta(hours=9)
 # 飞书：这个群正在创建中。
 BEING_CREATED = 232068
+# 限流：建群接口自己的、开放平台通用的，和只有状态码的。
+RATE_LIMITED = {232019, 99991400, 429}
 GROUP_NAME_MAX = 60
 GOAL_LABELS = {"operation": "操作类（做完即结束）", "development": "开发类（上线才算结束）"}
 PENDING = {
@@ -489,9 +491,9 @@ def card(
 
 
 def retry_card(
-    state_id: uuid.UUID, state: dict[str, Any], selected: dict[str, Any], why: str
+    state_id: uuid.UUID, state: dict[str, Any], selected: dict[str, Any], notice: str
 ) -> dict[str, Any]:
-    """群可能已经建好、任务没建成：同一张确认卡留着，写明再点一次就接着做。"""
+    """任务没建成但可以再点：同一张确认卡留着，写明情况，勾选照这次提交的。"""
     picked = {item["id"] for part in chosen(state, selected) for item in part}
     return card(
         state["origin_task_id"],
@@ -501,7 +503,7 @@ def retry_card(
         state["people"],
         state.get("roles") or {},
         str(state.get("goal_kind") or ""),
-        notice=f"还没做完：{why}。请尽快再点一次「建群并开工」，会接着做，不会多建一个群。",
+        notice=notice,
         picked=picked,
         suffix=chat_create.GROUP_SUFFIX if "group" in state else "",
     )
@@ -557,6 +559,10 @@ class GroupUnsettled(WorkTaskError):
         self.tried = tried or {}
 
 
+class GroupLimited(WorkTaskError):
+    """飞书限流，这次没有建群：确认卡留着，稍后再点一次。"""
+
+
 ClientFactory = Callable[[str, str], FeishuClient]
 
 
@@ -607,7 +613,6 @@ def _reason(exc: FeishuError) -> str:
         NO_SCOPE: _scope_hint("创建群"),
         232024: "你不在我的可用范围内，请管理员把你加进来",
         232043: "飞书认不出你的身份（群主）",
-        232019: "飞书限流，稍后再点一次",
     }
     return hints.get(exc.code, f"飞书返回错误 {exc.code}")
 
@@ -698,7 +703,7 @@ async def open_group(
     """以调度员的应用身份建群（先只带群主），再分批拉人和 AI 员工。
 
     返回（群 id，没拉进来的说明）。建群本身失败抛 WorkTaskError，群可能已经建好的抛
-    GroupUnsettled；个别成员拉不进来只写进说明，一个人有问题不拖累整个群。
+    GroupUnsettled，被限流的抛 GroupLimited；个别成员拉不进来只写进说明，一个人有问题不拖累整个群。
     people / bots 是（飞书 user_id 或 app_id，名字）。
     """
     try:
@@ -719,6 +724,8 @@ async def open_group(
             # 没收到飞书的明确答复（超时、断线、网关出错、答复不完整）：群可能已经建好。
             if exc.code < 0 or 500 <= exc.code < 600 or exc.code == BEING_CREATED:
                 raise GroupUnsettled("飞书没有及时答复，群可能已经建好，任务还没建") from None
+            if exc.code in RATE_LIMITED:
+                raise GroupLimited(429, "飞书限流，这次没有建成") from None
             raise WorkTaskError(502, f"建群失败：{_reason(exc)}") from None
         chat_id = str((body.get("data") or {}).get("chat_id") or "")
         if not chat_id:

@@ -165,9 +165,18 @@ async def _create_group(
         if not exc.tried.get("chat_id"):
             limit = utcnow() + group_create.RETRY_WITHIN
             state.expires_at = min(state.expires_at or limit, limit)
-        card = group_create.retry_card(state.id, data, selected, exc.message)
+        notice = (
+            f"还没做完：{exc.message}。请尽快再点一次「建群并开工」，会接着做，不会多建一个群。"
+        )
+        card = group_create.retry_card(state.id, data, selected, notice)
         await _update(session, bot, inbound, card)
         return "work_task_group_unsettled"
+    except group_create.GroupLimited as exc:
+        # 限流过一会儿就好：卡不作废。之前若有没等到答复的一次，记下的编号和有效期照旧。
+        notice = f"{exc.message}。请过一会儿再点一次「建群并开工」。"
+        card = group_create.retry_card(state.id, data, selected, notice)
+        await _update(session, bot, inbound, card)
+        return "work_task_group_limited"
     except WorkTaskError as exc:
         # 建群失败（多半是名单或权限问题）：任务一起回滚，这张卡作废，改好后让调度员重新出卡。
         state.status = "cancelled"
