@@ -15,7 +15,7 @@ vi.mock('@/api/feishuApps', () => ({
   },
 }))
 
-import { feishuApps, type FeishuAppOverview } from '@/api/feishuApps'
+import { feishuApps, type FeishuAppOverview, type FeishuMenu } from '@/api/feishuApps'
 import FeishuAppPanel from '@/components/feishuApp/FeishuAppPanel.vue'
 import FeishuRegistrationDialog from '@/components/feishuApp/FeishuRegistrationDialog.vue'
 import { i18n } from '@/i18n'
@@ -42,6 +42,14 @@ function overview(over: Partial<FeishuAppOverview> = {}): FeishuAppOverview {
     ...over,
   }
 }
+
+function withMenus(menus: Partial<FeishuMenu>[]): FeishuAppOverview {
+  const value = overview()
+  value.versions.online!.bot!.menus = menus.map((menu, sort) => ({ menu_id: `m${sort}`, parent_menu_id: null, name: '文档', kind: 'link', pc_url: null, mobile_url: null, event_key: null, sort, ...menu }))
+  return value
+}
+
+const sentBot = () => vi.mocked(feishuApps.updateBot).mock.lastCall![1]
 
 function mountPanel() {
   return mount(FeishuAppPanel, { props: { botId: 'b1' }, global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
@@ -127,6 +135,31 @@ describe('FeishuAppPanel', () => {
     expect(review.text()).toContain(i18n.global.t('feishuApp.underReviewHint'))
     expect(review.get('[data-test="publish-submit"]').attributes('disabled')).toBeDefined()
     review.unmount()
+  })
+
+  it('keeps separately configured mobile links when saving menus', async () => {
+    vi.mocked(feishuApps.overview).mockResolvedValue(withMenus([
+      { pc_url: 'https://pc.example.com', mobile_url: 'https://m.example.com' },
+      { mobile_url: 'https://only-m.example.com' },
+      { pc_url: 'https://same.example.com', mobile_url: 'https://same.example.com' },
+    ]))
+    vi.mocked(feishuApps.updateBot).mockResolvedValue({ ok: true, publish_required: true })
+    const wrapper = mountPanel()
+    await flushPromises()
+    const links = wrapper.findAll('[data-test="menu-table"] input[placeholder="https://"]')
+    expect(links.map(input => (input.element as HTMLInputElement).value)).toEqual([
+      'https://pc.example.com', 'https://m.example.com', '', 'https://only-m.example.com', 'https://same.example.com',
+    ])
+    await links[4]!.setValue('https://new.example.com')
+    await wrapper.get('[data-test="bot-save"]').trigger('click')
+    await flushPromises()
+    expect(ElMessage.error).not.toHaveBeenCalled()
+    expect(sentBot().menus.map(menu => [menu.pc_url, menu.mobile_url])).toEqual([
+      ['https://pc.example.com', 'https://m.example.com'],
+      [null, 'https://only-m.example.com'],
+      ['https://new.example.com', 'https://new.example.com'],
+    ])
+    wrapper.unmount()
   })
 
   it('creates slash commands without requiring a release', async () => {

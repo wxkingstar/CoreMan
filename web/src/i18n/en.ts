@@ -310,6 +310,8 @@ const en = {
     menuParent: 'Parent menu',
     menuTopLevel: 'Top level',
     menuTarget: 'Link / event key',
+    menuPcLink: 'Desktop',
+    menuMobileLink: 'Mobile',
     menuEventKey: 'Event key',
     menuKindHints: { submenu: 'Add sub-items below and select this item as their parent', message: 'Sends a message to the bot when clicked; requires Feishu 7.22 or later' },
     menuAdd: 'Add menu item',

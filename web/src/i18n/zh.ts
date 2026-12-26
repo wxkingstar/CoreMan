@@ -319,6 +319,8 @@ export default {
     menuParent: '上级菜单',
     menuTopLevel: '一级菜单',
     menuTarget: '链接 / 事件标识',
+    menuPcLink: '电脑端',
+    menuMobileLink: '手机端',
     menuEventKey: '事件标识',
     menuKindHints: { submenu: '在下方添加子菜单并选择此项为上级', message: '点击后向机器人发送消息，需要飞书 7.22 及以上版本' },
     menuAdd: '添加菜单',

@@ -323,6 +323,8 @@ const ja = {
     menuParent: '親メニュー',
     menuTopLevel: '上位メニュー',
     menuTarget: 'リンク / イベントキー',
+    menuPcLink: 'PC',
+    menuMobileLink: 'モバイル',
     menuEventKey: 'イベントキー',
     menuKindHints: { submenu: '下にサブメニューを追加し、この項目を親に選択してください', message: 'クリックするとボットにメッセージを送信します。飛書 7.22 以降が必要です' },
     menuAdd: 'メニューを追加',
