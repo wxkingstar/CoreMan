@@ -1,10 +1,9 @@
-"""Task-scoped stateless MCP and backwards-compatible help transport."""
+"""Task-scoped stateless MCP."""
 
 import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api import mcp_rpc
@@ -17,12 +16,6 @@ router = APIRouter(tags=["bot-collaboration"])
 MAX_BODY = 16384
 
 
-class HelpIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    target_bot_key: str = Field(min_length=1, max_length=100)
-    question: str = Field(min_length=1, max_length=4000)
-
-
 def capability(request: Request) -> tuple[int, str]:
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer ") or len(auth) > 4096:
@@ -31,29 +24,6 @@ def capability(request: Request) -> tuple[int, str]:
         return service.read_capability(request.app.state.cipher, auth[7:])
     except (ValueError, KeyError, TypeError):
         raise ApiError(401, 401, "求助凭证无效或已过期") from None
-
-
-@router.post("/api/runtime/bot-help")
-async def request_help(
-    body: HelpIn, request: Request, session: AsyncSession = Depends(get_session)
-) -> dict[str, Any]:
-    task_id, actor = capability(request)
-    try:
-        result = await tools.invoke(
-            session,
-            cipher=request.app.state.cipher,
-            task_id=task_id,
-            actor=actor,
-            name="request_collaboration",
-            arguments={"collaborator_id": body.target_bot_key, "question": body.question.strip()},
-        )
-        # Commit failure meters/cancellation too. Raising before commit would reset the guard.
-        await session.commit()
-    except ValueError as exc:
-        raise ApiError(409, 409, str(exc)) from None
-    if "error" in result:
-        raise ApiError(409, 409, result["error"])
-    return {**result, "instruction": result["message"]}
 
 
 @router.post("/api/runtime/collaboration/mcp")

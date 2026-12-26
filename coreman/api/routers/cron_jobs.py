@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.api.deps import client_ip, current_user, get_session
+from coreman.api.deps import client_ip, current_user, get_session, via_bot_token
 from coreman.api.errors import ApiError, not_found
 from coreman.api.pagination import PageParams, paginate
 from coreman.api.security import verify_csrf
@@ -527,6 +527,7 @@ async def delete_job(
 @router.get("/{job_id}/runs")
 async def list_runs(
     job_id: uuid.UUID,
+    request: Request,
     actor: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
     page: PageParams = Depends(),
@@ -548,7 +549,8 @@ async def list_runs(
 
     def hidden(run: CronRun) -> bool:
         # 以创建者本人身份运行过：指令和结果可能含本人飞书资料，只给本人看。
-        return run.private and run.executed_by != actor.id
+        # 机器人令牌不算本人在场，与对话记录接口同一口径。
+        return run.private and (via_bot_token(request) or run.executed_by != actor.id)
 
     data["items"] = [
         {

@@ -54,3 +54,27 @@ async def test_live_status_requires_manager_and_usage_distinguishes_missing_valu
     usage = (await client.get(path + "/today-usage")).json()["data"]
     assert usage["total"] == 1 and usage["input_tokens"] == 10 and usage["output_tokens"] == 3
     assert usage["cost_usd"] is None and usage["cost_reported"] == 0 and usage["timezone"] == "UTC"
+
+
+async def test_today_usage_of_a_private_runtime_is_only_for_its_owner(client, db_session):
+    owner = await login_as(client, db_session, role="platform_admin")
+    relay = RelayServer(
+        name="mine",
+        host="192.0.2.9",
+        clawrelay_port=50009,
+        model_provider="claude",
+        visibility="private",
+        owner_id=owner.id,
+    )
+    db_session.add(relay)
+    await db_session.commit()
+    path = f"/api/admin/relay-servers/{relay.id}/today-usage"
+    own = await client.get(path)
+    assert own.status_code == 200 and own.json()["data"]["total"] == 0
+    for role in ("platform_admin", "ai_committee"):
+        await login_as(client, db_session, role=role)
+        response = await client.get(path)
+        assert response.status_code == 404 and "data" not in response.json()
+    relay.visibility = "admins"
+    await db_session.commit()
+    assert (await client.get(path)).status_code == 200
