@@ -1,0 +1,19 @@
+{
+ "login_errors": [
+  "/login?error=code_replayed",
+  "/login?error=feishu_error",
+  "/login?error=feishu_not_configured",
+  "/login?error=invalid_state",
+  "/login?error=not_member",
+  "/login?error=oidc_error",
+  "/login?error=oidc_not_configured",
+  "/login?error=user_disabled",
+  "/login?error=user_not_found",
+  "/login?error=wecom_error",
+  "/login?error=wecom_not_configured"
+ ],
+ "health_report": {
+  "complete": "event: start\ndata: {\"report_id\": \"report-1\"}\n\nevent: tool\ndata: {\"name\": \"Bash\"}\n\nevent: text\ndata: {\"text\": \"工作目录正常。\"}\n\nevent: usage\ndata: {\"input_tokens\": 12, \"output_tokens\": 34}\n\nevent: text\ndata: {\"text\": \"技能已安装。\"}\n\nevent: done\ndata: {\"report_id\": \"report-1\"}\n\n",
+  "interrupted": "event: start\ndata: {\"report_id\": \"report-1\"}\n\nevent: tool\ndata: {\"name\": \"Bash\"}\n\nevent: text\ndata: {\"text\": \"工作目录正常。\"}\n\nevent: usage\ndata: {\"input_tokens\": 12, \"output_tokens\": 34}\n\nevent: error\ndata: {\"message\": \"运行环境检查未完整完成或配置已变更，请稍后重试；上方内容仅为部分结果。\"}\n\n"
+ }
+}

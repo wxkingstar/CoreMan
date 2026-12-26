@@ -1,0 +1,5617 @@
+{
+ "admin.announcements.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/announcements",
+    "path": "/api/admin/announcements",
+    "body": {
+     "scope": "bot",
+     "bot_id": "00000000-0000-4000-8000-000000000001",
+     "relay_server_id": null,
+     "content": "维护",
+     "is_active": true,
+     "start_at": "2026-01-05T01:00:00Z",
+     "end_at": "2026-01-06T01:00:00Z"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/announcements",
+    "path": "/api/admin/announcements",
+    "body": {
+     "scope": "relay",
+     "bot_id": null,
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "content": "维护",
+     "is_active": true,
+     "start_at": null,
+     "end_at": null
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/announcements",
+    "path": "/api/admin/announcements",
+    "body": {
+     "scope": "global",
+     "content": "维护",
+     "is_active": true,
+     "start_at": null,
+     "end_at": null
+    }
+   }
+  ],
+  "optional": [
+   "bot_id",
+   "relay_server_id"
+  ],
+  "nullable": [
+   "bot_id",
+   "end_at",
+   "relay_server_id",
+   "start_at"
+  ],
+  "values": {
+   "scope": [
+    "bot",
+    "global",
+    "relay"
+   ]
+  }
+ },
+ "admin.announcements.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/announcements",
+    "path": "/api/admin/announcements"
+   }
+  ]
+ },
+ "admin.announcements.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/announcements/{}",
+    "path": "/api/admin/announcements/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "admin.announcements.toggle": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/announcements/{}/toggle",
+    "path": "/api/admin/announcements/00000000-0000-4000-8000-000000000009/toggle"
+   }
+  ]
+ },
+ "admin.announcements.update": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/announcements/{}",
+    "path": "/api/admin/announcements/00000000-0000-4000-8000-000000000009",
+    "body": {
+     "scope": "bot",
+     "bot_id": "00000000-0000-4000-8000-000000000001",
+     "relay_server_id": null,
+     "content": "维护",
+     "is_active": true,
+     "start_at": "2026-01-05T01:00:00Z",
+     "end_at": null
+    }
+   }
+  ],
+  "optional": [
+   "bot_id",
+   "relay_server_id"
+  ],
+  "nullable": [
+   "bot_id",
+   "end_at",
+   "relay_server_id",
+   "start_at"
+  ],
+  "values": {
+   "scope": [
+    "bot",
+    "global",
+    "relay"
+   ]
+  }
+ },
+ "admin.auditLogs.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/audit-logs",
+    "path": "/api/admin/audit-logs",
+    "query": "page=1&per_page=50&actor=demo&action=bot.&target_type=bot&target_id=00000000-0000-4000-8000-000000000001&since=2026-01-05T01:00:00Z&until=2026-01-05T01:00:00Z"
+   }
+  ]
+ },
+ "admin.auth.feishuQr": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/auth/feishu/qr",
+    "path": "/api/auth/feishu/qr",
+    "query": "redirect=%2Fwork-tasks%3Fa%3D1%26b%3D2"
+   }
+  ]
+ },
+ "admin.auth.providers": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/auth/providers",
+    "path": "/api/auth/providers"
+   }
+  ]
+ },
+ "admin.auth.wecomQr": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/auth/wecom/qr",
+    "path": "/api/auth/wecom/qr",
+    "query": "redirect=%2Fwork-tasks%3Fa%3D1%26b%3D2"
+   }
+  ]
+ },
+ "admin.bots.activeTasks": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/active-tasks",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/active-tasks"
+   }
+  ]
+ },
+ "admin.bots.addMember": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/members",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/members",
+    "body": {
+     "user_id": "00000000-0000-4000-8000-000000000002"
+    }
+   }
+  ]
+ },
+ "admin.bots.allowedUsers": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/allowed-users",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/allowed-users"
+   }
+  ]
+ },
+ "admin.bots.approvers": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/approvers",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/approvers"
+   }
+  ]
+ },
+ "admin.bots.cancelSwitch": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/switch-jobs/{}/cancel",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/switch-jobs/71/cancel"
+   }
+  ]
+ },
+ "admin.bots.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots",
+    "path": "/api/admin/bots",
+    "body": {
+     "bot_key": "demo-bot",
+     "platform": "feishu",
+     "enabled": true,
+     "name": "示例员工",
+     "description": "说明",
+     "avatar_url": "https://example.com/a.png",
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "model": "demo-model",
+     "working_dir": "/srv/demo",
+     "system_prompt": "提示词",
+     "verbosity_level": 3,
+     "effort_level": "high",
+     "sse_timeout_seconds": 1800,
+     "credentials": {
+      "app_id": "cli_demo",
+      "app_secret": "x"
+     },
+     "env_vars": {
+      "DEMO": "1"
+     },
+     "welcome_message": "你好",
+     "rich_cards": true,
+     "dev_mode": false,
+     "group_observe": "off",
+     "group_observe_scope": "",
+     "group_role": "member",
+     "unprompted_system_tokens": false,
+     "auto_switch": "on",
+     "model_pinned": false
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/bots",
+    "path": "/api/admin/bots",
+    "body": {
+     "bot_key": "demo-bot",
+     "platform": "feishu",
+     "enabled": true,
+     "name": "示例员工",
+     "description": "说明",
+     "avatar_url": "https://example.com/a.png",
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "model": "demo-model",
+     "working_dir": "/srv/demo",
+     "system_prompt": "提示词",
+     "verbosity_level": 3,
+     "effort_level": "high",
+     "sse_timeout_seconds": 1800,
+     "credentials": {},
+     "env_vars": {
+      "DEMO": "1"
+     },
+     "welcome_message": "你好",
+     "rich_cards": true,
+     "dev_mode": false,
+     "group_observe": "off",
+     "group_observe_scope": "",
+     "group_role": "member",
+     "unprompted_system_tokens": false,
+     "auto_switch": "on",
+     "model_pinned": false,
+     "feishu_registration_id": "00000000-0000-4000-8000-000000000009"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/bots",
+    "path": "/api/admin/bots",
+    "body": {
+     "bot_key": "demo-bot",
+     "platform": "wecom",
+     "enabled": true,
+     "name": "示例员工",
+     "description": "说明",
+     "avatar_url": "https://example.com/a.png",
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "model": "demo-model",
+     "working_dir": "/srv/demo",
+     "system_prompt": "提示词",
+     "verbosity_level": 3,
+     "effort_level": "high",
+     "sse_timeout_seconds": 1800,
+     "credentials": {},
+     "env_vars": {
+      "DEMO": "1"
+     },
+     "welcome_message": "你好",
+     "rich_cards": true,
+     "dev_mode": false,
+     "group_observe": "off",
+     "group_observe_scope": "",
+     "group_role": "member",
+     "unprompted_system_tokens": false,
+     "auto_switch": "on",
+     "model_pinned": false,
+     "wecom_provision_id": "00000000-0000-4000-8000-000000000009"
+    }
+   }
+  ],
+  "optional": [
+   "auto_switch",
+   "feishu_registration_id",
+   "group_observe",
+   "group_observe_scope",
+   "group_role",
+   "model_pinned",
+   "unprompted_system_tokens",
+   "wecom_provision_id"
+  ],
+  "nullable": [
+   "avatar_url",
+   "effort_level",
+   "feishu_registration_id",
+   "relay_server_id",
+   "team_id",
+   "wecom_provision_id",
+   "welcome_message"
+  ],
+  "values": {
+   "platform": [
+    "feishu",
+    "wecom"
+   ],
+   "effort_level": [
+    "high",
+    "low",
+    "max",
+    "medium",
+    "xhigh"
+   ],
+   "group_observe": [
+    "off",
+    "on",
+    "shadow"
+   ],
+   "group_role": [
+    "dispatcher",
+    "member"
+   ],
+   "auto_switch": [
+    "off",
+    "on",
+    "same_model",
+    "seat_only"
+   ]
+  }
+ },
+ "admin.bots.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001"
+   }
+  ]
+ },
+ "admin.bots.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots",
+    "path": "/api/admin/bots",
+    "query": "page=1&per_page=50&scope=team&keyword=%E7%A4%BA%E4%BE%8B&platform=feishu&enabled=true&runtime_node_id=00000000-0000-4000-8000-000000000005&provider=claude&model=demo-model"
+   }
+  ]
+ },
+ "admin.bots.members": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/members",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/members"
+   }
+  ]
+ },
+ "admin.bots.patch": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001",
+    "if_match": "\"7\"",
+    "body": {
+     "name": "示例员工",
+     "description": "说明",
+     "avatar_url": "https://example.com/a.png",
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "model": "demo-model",
+     "working_dir": "/srv/demo",
+     "system_prompt": "提示词",
+     "verbosity_level": 3,
+     "effort_level": "high",
+     "sse_timeout_seconds": 1800,
+     "credentials": {
+      "app_id": "cli_demo",
+      "app_secret": "x"
+     },
+     "env_vars": {
+      "DEMO": "1"
+     },
+     "welcome_message": "你好",
+     "rich_cards": true,
+     "dev_mode": false,
+     "group_observe": "off",
+     "group_observe_scope": "",
+     "group_role": "member",
+     "unprompted_system_tokens": false,
+     "auto_switch": "on",
+     "model_pinned": false
+    }
+   }
+  ],
+  "optional": [
+   "auto_switch",
+   "avatar_url",
+   "credentials",
+   "description",
+   "dev_mode",
+   "effort_level",
+   "env_vars",
+   "group_observe",
+   "group_observe_scope",
+   "group_role",
+   "model",
+   "model_pinned",
+   "name",
+   "relay_server_id",
+   "rich_cards",
+   "sse_timeout_seconds",
+   "system_prompt",
+   "team_id",
+   "unprompted_system_tokens",
+   "verbosity_level",
+   "welcome_message",
+   "working_dir"
+  ],
+  "nullable": [
+   "avatar_url",
+   "effort_level",
+   "relay_server_id",
+   "team_id",
+   "welcome_message"
+  ],
+  "values": {
+   "effort_level": [
+    "high",
+    "low",
+    "max",
+    "medium",
+    "xhigh"
+   ],
+   "group_observe": [
+    "off",
+    "on",
+    "shadow"
+   ],
+   "group_role": [
+    "dispatcher",
+    "member"
+   ],
+   "auto_switch": [
+    "off",
+    "on",
+    "same_model",
+    "seat_only"
+   ]
+  }
+ },
+ "admin.bots.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/bots/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001"
+   }
+  ]
+ },
+ "admin.bots.removeMember": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/bots/{}/members/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/members/00000000-0000-4000-8000-000000000002"
+   }
+  ]
+ },
+ "admin.bots.setAllowedUsers": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/bots/{}/allowed-users",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/allowed-users",
+    "body": {
+     "user_ids": [
+      "00000000-0000-4000-8000-000000000002"
+     ]
+    }
+   }
+  ]
+ },
+ "admin.bots.setApprovers": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/bots/{}/approvers",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/approvers",
+    "body": {
+     "user_ids": [
+      "00000000-0000-4000-8000-000000000002"
+     ]
+    }
+   }
+  ]
+ },
+ "admin.bots.startSwitch": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/switch-relay",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/switch-relay",
+    "query": "background=true",
+    "if_match": "\"7\"",
+    "body": {
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "model": "demo-model",
+     "workspace_mode": "copy",
+     "target_directory": "/srv/demo",
+     "allow_stored_memory": true
+    }
+   }
+  ],
+  "optional": [
+   "allow_stored_memory",
+   "model",
+   "target_directory",
+   "workspace_mode"
+  ],
+  "nullable": [
+   "model"
+  ],
+  "values": {
+   "workspace_mode": [
+    "copy",
+    "existing"
+   ]
+  }
+ },
+ "admin.bots.switchJob": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/switch-jobs/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/switch-jobs/71"
+   }
+  ]
+ },
+ "admin.bots.switchRelay": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/switch-relay",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/switch-relay",
+    "if_match": "\"7\"",
+    "body": {
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "model": "demo-model",
+     "workspace_mode": "copy",
+     "target_directory": "/srv/demo",
+     "allow_stored_memory": true
+    }
+   }
+  ],
+  "optional": [
+   "allow_stored_memory",
+   "model",
+   "target_directory",
+   "workspace_mode"
+  ],
+  "nullable": [
+   "model"
+  ],
+  "values": {
+   "workspace_mode": [
+    "copy",
+    "existing"
+   ]
+  }
+ },
+ "admin.bots.toggle": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/toggle",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/toggle"
+   }
+  ]
+ },
+ "admin.bots.usedModels": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/models",
+    "path": "/api/admin/bots/models"
+   }
+  ]
+ },
+ "admin.bots.validate": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots",
+    "path": "/api/admin/bots",
+    "query": "dry_run=true",
+    "body": {
+     "bot_key": "demo-bot",
+     "platform": "feishu",
+     "enabled": true,
+     "name": "示例员工",
+     "description": "说明",
+     "avatar_url": "https://example.com/a.png",
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "model": "demo-model",
+     "working_dir": "/srv/demo",
+     "system_prompt": "提示词",
+     "verbosity_level": 3,
+     "effort_level": "high",
+     "sse_timeout_seconds": 1800,
+     "credentials": {},
+     "env_vars": {
+      "DEMO": "1"
+     },
+     "welcome_message": "你好",
+     "rich_cards": true,
+     "dev_mode": false,
+     "group_observe": "off",
+     "group_observe_scope": "",
+     "group_role": "member",
+     "unprompted_system_tokens": false,
+     "auto_switch": "on",
+     "model_pinned": false,
+     "feishu_registration_id": "00000000-0000-4000-8000-000000000009"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/bots",
+    "path": "/api/admin/bots",
+    "query": "dry_run=true",
+    "body": {
+     "bot_key": "demo-bot",
+     "platform": "wecom",
+     "enabled": true,
+     "name": "示例员工",
+     "description": "说明",
+     "avatar_url": "https://example.com/a.png",
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "model": "demo-model",
+     "working_dir": "/srv/demo",
+     "system_prompt": "提示词",
+     "verbosity_level": 3,
+     "effort_level": "high",
+     "sse_timeout_seconds": 1800,
+     "credentials": {},
+     "env_vars": {
+      "DEMO": "1"
+     },
+     "welcome_message": "你好",
+     "rich_cards": true,
+     "dev_mode": false,
+     "group_observe": "off",
+     "group_observe_scope": "",
+     "group_role": "member",
+     "unprompted_system_tokens": false,
+     "auto_switch": "on",
+     "model_pinned": false,
+     "wecom_provision_id": "00000000-0000-4000-8000-000000000009"
+    }
+   }
+  ],
+  "optional": [
+   "auto_switch",
+   "feishu_registration_id",
+   "group_observe",
+   "group_observe_scope",
+   "group_role",
+   "model_pinned",
+   "unprompted_system_tokens",
+   "wecom_provision_id"
+  ],
+  "nullable": [
+   "avatar_url",
+   "effort_level",
+   "feishu_registration_id",
+   "relay_server_id",
+   "team_id",
+   "wecom_provision_id",
+   "welcome_message"
+  ],
+  "values": {
+   "platform": [
+    "feishu",
+    "wecom"
+   ],
+   "effort_level": [
+    "high",
+    "low",
+    "max",
+    "medium",
+    "xhigh"
+   ],
+   "group_observe": [
+    "off",
+    "on",
+    "shadow"
+   ],
+   "group_role": [
+    "dispatcher",
+    "member"
+   ],
+   "auto_switch": [
+    "off",
+    "on",
+    "same_model",
+    "seat_only"
+   ]
+  }
+ },
+ "admin.catalog.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/model-catalog",
+    "path": "/api/admin/model-catalog",
+    "body": {
+     "provider": "codex",
+     "model": "codex/demo-1.5",
+     "display_name": "示例",
+     "is_default": false,
+     "retired": false,
+     "supports_xhigh": true,
+     "supports_max": false,
+     "sort_order": 1,
+     "work_tier": "fast"
+    }
+   }
+  ],
+  "optional": [
+   "work_tier"
+  ],
+  "nullable": [
+   "display_name",
+   "work_tier"
+  ],
+  "values": {
+   "work_tier": [
+    "deep",
+    "fast",
+    "standard"
+   ]
+  }
+ },
+ "admin.catalog.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/model-catalog",
+    "path": "/api/admin/model-catalog"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/model-catalog",
+    "path": "/api/admin/model-catalog",
+    "query": "provider=codex"
+   }
+  ],
+  "optional": [
+   "provider"
+  ]
+ },
+ "admin.catalog.patch": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/model-catalog/{}/{}",
+    "path": "/api/admin/model-catalog/codex/codex%2Fdemo-1.5",
+    "body": {
+     "display_name": "示例",
+     "is_default": false,
+     "retired": true,
+     "supports_xhigh": true,
+     "supports_max": false,
+     "sort_order": 1,
+     "work_tier": "fast"
+    }
+   }
+  ],
+  "optional": [
+   "display_name",
+   "is_default",
+   "retired",
+   "sort_order",
+   "supports_max",
+   "supports_xhigh",
+   "work_tier"
+  ],
+  "nullable": [
+   "display_name",
+   "work_tier"
+  ],
+  "values": {
+   "work_tier": [
+    "deep",
+    "fast",
+    "standard"
+   ]
+  }
+ },
+ "admin.catalog.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/model-catalog/{}/{}",
+    "path": "/api/admin/model-catalog/codex/codex%2Fdemo-1.5"
+   }
+  ]
+ },
+ "admin.catalog.replace": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/model-catalog/replace",
+    "path": "/api/admin/model-catalog/replace",
+    "body": {
+     "provider": "codex",
+     "new": "demo-2",
+     "old": [
+      "demo-1"
+     ],
+     "display_name": "示例",
+     "supports_xhigh": true,
+     "supports_max": false,
+     "make_default": true,
+     "dry_run": true
+    }
+   }
+  ],
+  "optional": [
+   "display_name",
+   "dry_run",
+   "make_default",
+   "supports_max",
+   "supports_xhigh"
+  ],
+  "nullable": [
+   "display_name"
+  ]
+ },
+ "admin.chatLogs.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/chat-logs/{}",
+    "path": "/api/admin/chat-logs/71"
+   }
+  ]
+ },
+ "admin.chatLogs.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/chat-logs",
+    "path": "/api/admin/chat-logs",
+    "query": "page=1&per_page=50&bot_id=00000000-0000-4000-8000-000000000001&user=demo&status=error&chat_type=group&keyword=%E6%8A%A5%E9%94%99&token_id=tok&since=2026-01-05T01:00:00Z&until=2026-01-05T01:00:00Z&all_time=true"
+   }
+  ]
+ },
+ "admin.chatLogs.stats": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/chat-logs/stats",
+    "path": "/api/admin/chat-logs/stats",
+    "query": "bot_id=00000000-0000-4000-8000-000000000001&user=demo&status=error&chat_type=group&keyword=%E6%8A%A5%E9%94%99&token_id=tok&since=2026-01-05T01:00:00Z&until=2026-01-05T01:00:00Z&all_time=true"
+   }
+  ]
+ },
+ "admin.departments.tree": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/departments",
+    "path": "/api/admin/departments",
+    "query": "platform=wecom"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/departments",
+    "path": "/api/admin/departments",
+    "query": "platform=feishu"
+   }
+  ],
+  "optional": [
+   "platform"
+  ]
+ },
+ "admin.platformApps.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/platform-apps",
+    "path": "/api/admin/platform-apps",
+    "body": {
+     "platform": "feishu",
+     "name": "示例",
+     "capabilities": [
+      "login"
+     ],
+     "corp_id": "corp",
+     "app_id": "cli_demo",
+     "secret": "x",
+     "callback_token": "t",
+     "callback_aes_key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+     "extra": {},
+     "enabled": true
+    }
+   }
+  ],
+  "nullable": [
+   "app_id",
+   "callback_aes_key",
+   "callback_token",
+   "corp_id"
+  ],
+  "values": {
+   "platform": [
+    "feishu",
+    "wecom"
+   ]
+  }
+ },
+ "admin.platformApps.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/platform-apps",
+    "path": "/api/admin/platform-apps",
+    "query": "page=1&per_page=50&platform=feishu"
+   }
+  ]
+ },
+ "admin.platformApps.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/platform-apps/{}",
+    "path": "/api/admin/platform-apps/00000000-0000-4000-8000-000000000007"
+   }
+  ]
+ },
+ "admin.platformApps.runs": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/platform-apps/{}/sync-runs",
+    "path": "/api/admin/platform-apps/00000000-0000-4000-8000-000000000007/sync-runs"
+   }
+  ]
+ },
+ "admin.platformApps.sync": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/platform-apps/{}/sync",
+    "path": "/api/admin/platform-apps/00000000-0000-4000-8000-000000000007/sync"
+   }
+  ]
+ },
+ "admin.platformApps.test": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/platform-apps/{}/test",
+    "path": "/api/admin/platform-apps/00000000-0000-4000-8000-000000000007/test"
+   }
+  ]
+ },
+ "admin.platformApps.update": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/platform-apps/{}",
+    "path": "/api/admin/platform-apps/00000000-0000-4000-8000-000000000007",
+    "if_match": "\"7\"",
+    "body": {
+     "platform": "feishu",
+     "name": "示例",
+     "capabilities": [
+      "login"
+     ],
+     "corp_id": "corp",
+     "app_id": "cli_demo",
+     "secret": "x",
+     "callback_token": "t",
+     "callback_aes_key": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk",
+     "extra": {},
+     "enabled": true
+    }
+   }
+  ],
+  "nullable": [
+   "app_id",
+   "callback_aes_key",
+   "callback_token",
+   "corp_id"
+  ],
+  "values": {
+   "platform": [
+    "feishu",
+    "wecom"
+   ]
+  }
+ },
+ "admin.relays.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/relay-servers",
+    "path": "/api/admin/relay-servers",
+    "query": "is_active=true&per_page=200"
+   }
+  ]
+ },
+ "admin.relays.models": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/relay-servers/{}/models",
+    "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/models"
+   }
+  ]
+ },
+ "admin.relays.probe": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/relay-servers/{}/probe",
+    "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/probe"
+   }
+  ]
+ },
+ "admin.repoGates.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/repo-gates",
+    "path": "/api/admin/repo-gates"
+   }
+  ]
+ },
+ "admin.repoGates.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/repo-gates/{}",
+    "path": "/api/admin/repo-gates/demo-org/demo-repo"
+   }
+  ]
+ },
+ "admin.repoGates.save": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/repo-gates/{}",
+    "path": "/api/admin/repo-gates/demo-org/demo-repo",
+    "body": {
+     "kind": "internal",
+     "approvers": [
+      "00000000-0000-4000-8000-000000000002"
+     ],
+     "note": "说明",
+     "watch_live": true,
+     "releases": [
+      {
+       "env": "prod",
+       "workflow": "release.yml",
+       "inputs": {
+        "tag": "{tag}"
+       },
+       "migrate_inputs": {
+        "migrate": "true"
+       },
+       "verify": false
+      }
+     ]
+    }
+   }
+  ],
+  "optional": [
+   "releases[].migrate_inputs",
+   "releases[].verify"
+  ],
+  "values": {
+   "kind": [
+    "external",
+    "internal"
+   ]
+  }
+ },
+ "admin.runtime.cancelTask": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime/tasks/{}/cancel",
+    "path": "/api/admin/runtime/tasks/71/cancel",
+    "body": {}
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime/tasks/{}/cancel",
+    "path": "/api/admin/runtime/tasks/71/cancel",
+    "body": {
+     "reason": "卡住了"
+    }
+   }
+  ],
+  "optional": [
+   "reason"
+  ]
+ },
+ "admin.runtime.drain": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime/drain",
+    "path": "/api/admin/runtime/drain",
+    "body": {
+     "instance_id": "worker-1"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime/drain",
+    "path": "/api/admin/runtime/drain",
+    "body": {
+     "bot_key": "demo-bot"
+    }
+   }
+  ],
+  "optional": [
+   "bot_key",
+   "instance_id"
+  ]
+ },
+ "admin.runtime.instances": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/runtime/instances",
+    "path": "/api/admin/runtime/instances"
+   }
+  ]
+ },
+ "admin.runtime.leases": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/runtime/leases",
+    "path": "/api/admin/runtime/leases"
+   }
+  ]
+ },
+ "admin.runtime.outbox": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/runtime/outbox",
+    "path": "/api/admin/runtime/outbox",
+    "query": "status=failed&limit=200"
+   }
+  ]
+ },
+ "admin.runtime.queue": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/runtime/queue",
+    "path": "/api/admin/runtime/queue"
+   }
+  ]
+ },
+ "admin.runtime.retryOutbox": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime/outbox/{}/retry",
+    "path": "/api/admin/runtime/outbox/71/retry"
+   }
+  ]
+ },
+ "admin.runtime.tasks": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/runtime/tasks",
+    "path": "/api/admin/runtime/tasks",
+    "query": "status=active&limit=200"
+   }
+  ]
+ },
+ "admin.settings.defaults": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/settings/defaults",
+    "path": "/api/admin/settings/defaults"
+   }
+  ]
+ },
+ "admin.settings.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/settings",
+    "path": "/api/admin/settings"
+   }
+  ]
+ },
+ "admin.settings.update": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/settings",
+    "path": "/api/admin/settings",
+    "body": {
+     "prompt_org_context": "a",
+     "prompt_security_policy": "a",
+     "prompt_codex_contract": "a",
+     "prompt_runtime_mode": "a",
+     "prompt_cron_mode": "a",
+     "prompt_runtime_tail": "a",
+     "prompt_verbosity_1": "a",
+     "prompt_verbosity_2": "a",
+     "prompt_verbosity_3": "a",
+     "assistant_eligibility": {
+      "mode": "listed",
+      "department_ids": [
+       "00000000-0000-4000-8000-000000000009"
+      ],
+      "user_ids": [
+       "00000000-0000-4000-8000-000000000002"
+      ]
+     },
+     "assistant_backends": [
+      "claude",
+      "codex"
+     ],
+     "assistant_node_concurrency": 2,
+     "assistant_daily_turn_budget": 200,
+     "assistant_web_domains": [
+      "example.com"
+     ],
+     "bootstrap_admin_enabled": true,
+     "feishu_login_enabled": true,
+     "wecom_login_enabled": true,
+     "default_verbosity_level": 3,
+     "default_effort_level": "high",
+     "session_ttl_hours": 24,
+     "jwt_issuer": "demo",
+     "max_concurrent_tasks": 20,
+     "fast_lane_slots": 2,
+     "card_icon_url": "https://example.com/i.png",
+     "wecom_qr_provisioning_enabled": true,
+     "group_observe_threshold": 0.8,
+     "group_observe_quiet_seconds": 5,
+     "group_observe_max_wait_seconds": 30,
+     "group_observe_bot_streak_limit": 3,
+     "busy_confirm_minutes": 10,
+     "auto_switch_mode": "observe",
+     "work_task_tier_mode": "observe",
+     "work_task_notifier_bot_id": ""
+    }
+   }
+  ],
+  "optional": [
+   "assistant_backends",
+   "assistant_daily_turn_budget",
+   "assistant_eligibility",
+   "assistant_node_concurrency",
+   "assistant_web_domains",
+   "auto_switch_mode",
+   "bootstrap_admin_enabled",
+   "busy_confirm_minutes",
+   "card_icon_url",
+   "default_effort_level",
+   "default_verbosity_level",
+   "fast_lane_slots",
+   "feishu_login_enabled",
+   "group_observe_bot_streak_limit",
+   "group_observe_max_wait_seconds",
+   "group_observe_quiet_seconds",
+   "group_observe_threshold",
+   "jwt_issuer",
+   "max_concurrent_tasks",
+   "prompt_codex_contract",
+   "prompt_cron_mode",
+   "prompt_org_context",
+   "prompt_runtime_mode",
+   "prompt_runtime_tail",
+   "prompt_security_policy",
+   "prompt_verbosity_1",
+   "prompt_verbosity_2",
+   "prompt_verbosity_3",
+   "session_ttl_hours",
+   "wecom_login_enabled",
+   "wecom_qr_provisioning_enabled",
+   "work_task_notifier_bot_id",
+   "work_task_tier_mode"
+  ],
+  "nullable": [
+   "default_effort_level"
+  ],
+  "values": {
+   "assistant_eligibility.mode": [
+    "all",
+    "listed"
+   ],
+   "assistant_backends[]": [
+    "claude",
+    "codex"
+   ],
+   "default_effort_level": [
+    "high",
+    "low",
+    "max",
+    "medium",
+    "xhigh"
+   ],
+   "auto_switch_mode": [
+    "observe",
+    "off",
+    "on"
+   ],
+   "work_task_tier_mode": [
+    "observe",
+    "off",
+    "on"
+   ]
+  }
+ },
+ "admin.syncRuns.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/sync-runs/{}",
+    "path": "/api/admin/sync-runs/71"
+   }
+  ]
+ },
+ "admin.teams.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/teams",
+    "path": "/api/admin/teams",
+    "body": {
+     "slug": "demo",
+     "name_zh": "示例",
+     "name_ja": "サンプル",
+     "name_en": "Demo",
+     "sort_order": 1,
+     "enabled": true,
+     "is_default": false
+    }
+   }
+  ],
+  "nullable": [
+   "name_en",
+   "name_ja"
+  ]
+ },
+ "admin.teams.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/teams",
+    "path": "/api/admin/teams"
+   }
+  ]
+ },
+ "admin.teams.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/teams/{}",
+    "path": "/api/admin/teams/00000000-0000-4000-8000-000000000003"
+   }
+  ]
+ },
+ "admin.teams.replaceRules": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/teams/{}/rules",
+    "path": "/api/admin/teams/00000000-0000-4000-8000-000000000003/rules",
+    "body": [
+     {
+      "platform": "wecom",
+      "dept_path_contains": "研发",
+      "sort_order": 1
+     }
+    ]
+   }
+  ],
+  "nullable": [
+   "[].platform"
+  ],
+  "values": {
+   "[].platform": [
+    "feishu",
+    "wecom"
+   ]
+  }
+ },
+ "admin.teams.update": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/teams/{}",
+    "path": "/api/admin/teams/00000000-0000-4000-8000-000000000003",
+    "body": {
+     "slug": "demo",
+     "name_zh": "示例",
+     "name_ja": "サンプル",
+     "name_en": "Demo",
+     "sort_order": 1,
+     "enabled": true,
+     "is_default": false
+    }
+   }
+  ],
+  "nullable": [
+   "name_en",
+   "name_ja"
+  ]
+ },
+ "admin.users.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/users/{}",
+    "path": "/api/admin/users/00000000-0000-4000-8000-000000000002"
+   }
+  ]
+ },
+ "admin.users.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/users",
+    "path": "/api/admin/users",
+    "query": "page=2&per_page=50&keyword=%E5%BC%A0&team_id=00000000-0000-4000-8000-000000000003&role=member&status=active&unassigned=true"
+   }
+  ]
+ },
+ "admin.users.patch": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/users/{}",
+    "path": "/api/admin/users/00000000-0000-4000-8000-000000000002",
+    "body": {
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "role": "member",
+     "locale": "zh",
+     "bot_accessible": true,
+     "position": "产品",
+     "skills": "飞书",
+     "status": "active"
+    }
+   }
+  ],
+  "optional": [
+   "bot_accessible",
+   "locale",
+   "position",
+   "role",
+   "skills",
+   "status",
+   "team_id"
+  ],
+  "nullable": [
+   "position",
+   "skills",
+   "team_id"
+  ],
+  "values": {
+   "role": [
+    "ai_committee",
+    "member",
+    "platform_admin",
+    "team_lead"
+   ],
+   "locale": [
+    "en",
+    "ja",
+    "zh"
+   ],
+   "status": [
+    "active",
+    "disabled"
+   ]
+  }
+ },
+ "advice.adviceApi.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/advice",
+    "path": "/api/me/advice"
+   }
+  ]
+ },
+ "advice.adviceApi.request": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/advice",
+    "path": "/api/me/advice"
+   }
+  ]
+ },
+ "alerts.alerts.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/alert-settings",
+    "path": "/api/admin/alert-settings"
+   }
+  ]
+ },
+ "alerts.alerts.save": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/alert-settings",
+    "path": "/api/admin/alert-settings",
+    "if_match": "\"7\"",
+    "body": {
+     "channels": [
+      {
+       "platform_app_id": "00000000-0000-4000-8000-000000000007",
+       "user_id": "00000000-0000-4000-8000-000000000002"
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "apiAccess.apiTokens.bots": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/api-token-bots",
+    "path": "/api/me/api-token-bots"
+   }
+  ]
+ },
+ "apiAccess.apiTokens.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/api-tokens",
+    "path": "/api/me/api-tokens",
+    "body": {
+     "name": "脚本",
+     "bot_ids": [
+      "00000000-0000-4000-8000-000000000001"
+     ],
+     "days": 30
+    }
+   }
+  ]
+ },
+ "apiAccess.apiTokens.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/api-tokens",
+    "path": "/api/me/api-tokens"
+   }
+  ]
+ },
+ "apiAccess.apiTokens.revoke": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/me/api-tokens/{}",
+    "path": "/api/me/api-tokens/00000000-0000-4000-8000-000000000010"
+   }
+  ]
+ },
+ "apiAccess.botApiAccess.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/api-access",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/api-access"
+   }
+  ]
+ },
+ "apiAccess.botApiAccess.removeAlias": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/bots/{}/api-aliases/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/api-aliases/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "apiAccess.botApiAccess.set": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}/api-access",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/api-access",
+    "body": {
+     "enabled": true
+    }
+   }
+  ]
+ },
+ "apiAccess.oauthGrants.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/oauth-grants",
+    "path": "/api/me/oauth-grants"
+   }
+  ]
+ },
+ "apiAccess.oauthGrants.revoke": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/me/oauth-grants/{}",
+    "path": "/api/me/oauth-grants/00000000-0000-4000-8000-000000000010"
+   }
+  ]
+ },
+ "assistantsAdmin.assistantsAdmin.deprovision": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/assistants/{}/deprovision",
+    "path": "/api/admin/assistants/00000000-0000-4000-8000-000000000001/deprovision",
+    "body": {
+     "confirm": true
+    }
+   }
+  ]
+ },
+ "assistantsAdmin.assistantsAdmin.extensions": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/assistants/extensions",
+    "path": "/api/admin/assistants/extensions"
+   }
+  ]
+ },
+ "assistantsAdmin.assistantsAdmin.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/assistants",
+    "path": "/api/admin/assistants"
+   }
+  ]
+ },
+ "assistantsAdmin.assistantsAdmin.prepare": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/assistants/extensions/prepare",
+    "path": "/api/admin/assistants/extensions/prepare",
+    "body": {
+     "skill_id": "00000000-0000-4000-8000-000000000006",
+     "system_key": null,
+     "revision": 7,
+     "background": true,
+     "tools": [
+      {
+       "name": "demo_read",
+       "access": "read"
+      }
+     ],
+     "selected_env_groups": [
+      "demo"
+     ],
+     "data_source": "a"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/assistants/extensions/prepare",
+    "path": "/api/admin/assistants/extensions/prepare",
+    "body": {
+     "skill_id": "00000000-0000-4000-8000-000000000006",
+     "system_key": null,
+     "revision": 7,
+     "background": false,
+     "tools": []
+    }
+   }
+  ],
+  "optional": [
+   "data_source",
+   "selected_env_groups"
+  ],
+  "nullable": [
+   "data_source",
+   "skill_id",
+   "system_key"
+  ],
+  "values": {
+   "tools[].access": [
+    "read",
+    "write"
+   ]
+  }
+ },
+ "assistantsAdmin.assistantsAdmin.publish": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/assistants/extensions/{}",
+    "path": "/api/admin/assistants/extensions/00000000-0000-4000-8000-000000000009",
+    "body": {
+     "digest": "abababababababababababababababababababababababababababababababab"
+    }
+   },
+   {
+    "method": "PUT",
+    "route": "/api/admin/assistants/extensions/{}",
+    "path": "/api/admin/assistants/extensions/00000000-0000-4000-8000-000000000009",
+    "body": {
+     "digest": "abababababababababababababababababababababababababababababababab",
+     "entrypoints": [
+      "demo"
+     ],
+     "allow_shared": true
+    }
+   }
+  ],
+  "optional": [
+   "allow_shared",
+   "entrypoints"
+  ]
+ },
+ "assistantsAdmin.assistantsAdmin.revoke": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/assistants/extensions/{}",
+    "path": "/api/admin/assistants/extensions/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "autoSwitch.autoSwitch.gates": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/auto-switch-events/gates",
+    "path": "/api/admin/auto-switch-events/gates"
+   }
+  ]
+ },
+ "autoSwitch.autoSwitch.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/auto-switch-events",
+    "path": "/api/admin/auto-switch-events",
+    "query": "page=1&per_page=50&bot_id=00000000-0000-4000-8000-000000000001&outcome=switched&trigger=limit_hit&since=2026-01-05T01:00:00Z&until=2026-01-05T01:00:00Z"
+   }
+  ]
+ },
+ "autoSwitch.autoSwitch.pending": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/auto-switch-events/pending",
+    "path": "/api/admin/auto-switch-events/pending"
+   }
+  ]
+ },
+ "client.api.bootstrapLogin": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/auth/bootstrap",
+    "path": "/api/auth/bootstrap",
+    "body": {
+     "username": "admin",
+     "password": "demo-password"
+    }
+   }
+  ]
+ },
+ "client.api.logout": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/auth/logout",
+    "path": "/api/admin/auth/logout"
+   }
+  ]
+ },
+ "client.api.me": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/auth/me",
+    "path": "/api/admin/auth/me"
+   }
+  ]
+ },
+ "collaboration.collaboration.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/bot-help",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/bot-help"
+   }
+  ]
+ },
+ "collaboration.collaboration.set": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}/bot-help",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/bot-help",
+    "body": {
+     "enabled": true
+    }
+   }
+  ]
+ },
+ "collaboration.humanCollaboration.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/human-collaborators",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/human-collaborators",
+    "body": {
+     "user_id": "00000000-0000-4000-8000-000000000002",
+     "responsibility": "审核文案"
+    }
+   }
+  ]
+ },
+ "collaboration.humanCollaboration.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/human-collaborators",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/human-collaborators"
+   }
+  ]
+ },
+ "collaboration.humanCollaboration.options": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/human-collaborator-options",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/human-collaborator-options",
+    "query": "q=%E5%BC%A0"
+   }
+  ]
+ },
+ "collaboration.humanCollaboration.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/bots/{}/human-collaborators/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/human-collaborators/00000000-0000-4000-8000-000000000009",
+    "if_match": "\"7\""
+   }
+  ]
+ },
+ "collaboration.humanCollaboration.update": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}/human-collaborators/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/human-collaborators/00000000-0000-4000-8000-000000000009",
+    "if_match": "\"7\"",
+    "body": {
+     "enabled": false,
+     "responsibility": "审核文案"
+    }
+   }
+  ],
+  "optional": [
+   "enabled",
+   "responsibility"
+  ]
+ },
+ "cron.cron.cancel": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/cron-jobs/{}/cancel-run",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009/cancel-run",
+    "if_match": "\"7\""
+   }
+  ]
+ },
+ "cron.cron.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/cron-jobs",
+    "path": "/api/admin/cron-jobs",
+    "body": {
+     "schedule_kind": "once",
+     "run_at": "2026-01-05T01:00:00Z",
+     "bot_id": "00000000-0000-4000-8000-000000000001",
+     "name": "日报",
+     "cron_expression": "0 9 * * *",
+     "timezone": "Asia/Shanghai",
+     "prompt": "写日报",
+     "system_prompt": "简短",
+     "precheck_script": "exit 0",
+     "precheck_timeout_seconds": 30,
+     "enabled": true,
+     "expires_at": "2026-01-05T01:00:00Z",
+     "target_users": [
+      "00000000-0000-4000-8000-000000000002"
+     ],
+     "target_chats": [
+      "oc_demo"
+     ],
+     "notify_emails": [
+      "demo@example.com"
+     ],
+     "notify_webhook": true,
+     "notify_webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo"
+    }
+   }
+  ],
+  "optional": [
+   "notify_webhook_url",
+   "run_at",
+   "schedule_kind"
+  ],
+  "nullable": [
+   "expires_at",
+   "notify_webhook_url",
+   "precheck_script",
+   "run_at",
+   "system_prompt"
+  ],
+  "values": {
+   "schedule_kind": [
+    "once",
+    "recurring"
+   ]
+  }
+ },
+ "cron.cron.disable": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/cron-jobs/{}/disable",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009/disable",
+    "if_match": "\"7\""
+   }
+  ]
+ },
+ "cron.cron.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/cron-jobs",
+    "path": "/api/admin/cron-jobs",
+    "query": "page=1"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/cron-jobs",
+    "path": "/api/admin/cron-jobs",
+    "query": "page=2&bot_id=00000000-0000-4000-8000-000000000001"
+   }
+  ],
+  "optional": [
+   "bot_id",
+   "page"
+  ]
+ },
+ "cron.cron.notificationChats": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/cron-jobs/notification-chats",
+    "path": "/api/admin/cron-jobs/notification-chats",
+    "query": "bot_id=00000000-0000-4000-8000-000000000001&details=true"
+   }
+  ]
+ },
+ "cron.cron.notificationTests": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/cron-jobs/{}/notification-tests",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009/notification-tests"
+   }
+  ]
+ },
+ "cron.cron.precheck": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/cron-jobs/precheck/test",
+    "path": "/api/admin/cron-jobs/precheck/test",
+    "body": {
+     "script": "exit 0"
+    }
+   }
+  ]
+ },
+ "cron.cron.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/cron-jobs/{}",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009",
+    "if_match": "\"7\""
+   }
+  ]
+ },
+ "cron.cron.run": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/cron-jobs/{}/run",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009/run",
+    "if_match": "\"7\""
+   }
+  ]
+ },
+ "cron.cron.runs": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/cron-jobs/{}/runs",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009/runs",
+    "query": "page=1"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/cron-jobs/{}/runs",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009/runs",
+    "query": "page=2"
+   }
+  ],
+  "optional": [
+   "page"
+  ]
+ },
+ "cron.cron.testNotification": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/cron-jobs/{}/test-notification",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009/test-notification",
+    "if_match": "\"7\""
+   }
+  ]
+ },
+ "cron.cron.update": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/cron-jobs/{}",
+    "path": "/api/admin/cron-jobs/00000000-0000-4000-8000-000000000009",
+    "if_match": "\"7\"",
+    "body": {
+     "schedule_kind": "once",
+     "run_at": "2026-01-05T01:00:00Z",
+     "bot_id": "00000000-0000-4000-8000-000000000001",
+     "name": "日报",
+     "cron_expression": "0 9 * * *",
+     "timezone": "Asia/Shanghai",
+     "prompt": "写日报",
+     "system_prompt": "简短",
+     "precheck_script": "exit 0",
+     "precheck_timeout_seconds": 30,
+     "enabled": true,
+     "expires_at": "2026-01-05T01:00:00Z",
+     "target_users": [
+      "00000000-0000-4000-8000-000000000002"
+     ],
+     "target_chats": [
+      "oc_demo"
+     ],
+     "notify_emails": [
+      "demo@example.com"
+     ],
+     "notify_webhook": true,
+     "notify_webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo"
+    }
+   }
+  ],
+  "optional": [
+   "notify_webhook_url",
+   "run_at",
+   "schedule_kind"
+  ],
+  "nullable": [
+   "expires_at",
+   "notify_webhook_url",
+   "precheck_script",
+   "run_at",
+   "system_prompt"
+  ],
+  "values": {
+   "schedule_kind": [
+    "once",
+    "recurring"
+   ]
+  }
+ },
+ "cron.smtp.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/notification-settings",
+    "path": "/api/admin/notification-settings"
+   }
+  ]
+ },
+ "cron.smtp.save": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/notification-settings",
+    "path": "/api/admin/notification-settings",
+    "if_match": "\"7\"",
+    "body": {
+     "enabled": true,
+     "host": "smtp.example.com",
+     "port": 465,
+     "security": "tls",
+     "username": "demo",
+     "password": "x",
+     "sender": "demo@example.com"
+    }
+   }
+  ],
+  "optional": [
+   "password"
+  ],
+  "values": {
+   "security": [
+    "starttls",
+    "tls"
+   ]
+  }
+ },
+ "feishuApps.feishuApps.addDefaultCommands": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/feishu-app/slash-commands/defaults",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/slash-commands/defaults"
+   }
+  ]
+ },
+ "feishuApps.feishuApps.applyScopes": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/feishu-app/scopes/apply",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/scopes/apply"
+   }
+  ]
+ },
+ "feishuApps.feishuApps.cancelRegistration": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/feishu-app-registrations/{}",
+    "path": "/api/admin/feishu-app-registrations/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "feishuApps.feishuApps.createCommand": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/feishu-app/slash-commands",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/slash-commands",
+    "body": {
+     "command": "demo",
+     "description": "说明",
+     "icon_key": "home_outlined"
+    }
+   }
+  ],
+  "nullable": [
+   "icon_key"
+  ]
+ },
+ "feishuApps.feishuApps.deleteCommand": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/bots/{}/feishu-app/slash-commands/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/slash-commands/7100000001"
+   }
+  ]
+ },
+ "feishuApps.feishuApps.observePermission": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/feishu-app/observe-permission",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/observe-permission"
+   }
+  ]
+ },
+ "feishuApps.feishuApps.overview": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/feishu-app",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app"
+   }
+  ]
+ },
+ "feishuApps.feishuApps.publish": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/feishu-app/publish",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/publish",
+    "body": {
+     "version": "1.0.1",
+     "changelog": "更新",
+     "remark": "说明"
+    }
+   }
+  ]
+ },
+ "feishuApps.feishuApps.registration": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/feishu-app-registrations/{}",
+    "path": "/api/admin/feishu-app-registrations/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "feishuApps.feishuApps.startRegistration": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/feishu-app-registrations",
+    "path": "/api/admin/feishu-app-registrations",
+    "body": {
+     "purpose": "create",
+     "name": "示例",
+     "description": "说明",
+     "avatar_url": "https://example.com/a.png",
+     "reuse": true
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/feishu-app-registrations",
+    "path": "/api/admin/feishu-app-registrations",
+    "body": {
+     "purpose": "update",
+     "bot_id": "00000000-0000-4000-8000-000000000001",
+     "observe": true,
+     "visibility": true
+    }
+   }
+  ],
+  "optional": [
+   "avatar_url",
+   "bot_id",
+   "description",
+   "name",
+   "observe",
+   "reuse",
+   "visibility"
+  ],
+  "nullable": [
+   "avatar_url"
+  ],
+  "values": {
+   "purpose": [
+    "create",
+    "update"
+   ]
+  }
+ },
+ "feishuApps.feishuApps.updateBase": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}/feishu-app/base",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/base",
+    "body": {
+     "language": "zh_cn",
+     "name": "示例",
+     "description": "说明",
+     "help_use": "https://example.com/help"
+    }
+   }
+  ],
+  "nullable": [
+   "help_use"
+  ]
+ },
+ "feishuApps.feishuApps.updateBot": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}/feishu-app/bot",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/bot",
+    "body": {
+     "language": "zh_cn",
+     "get_started_desc": "你好",
+     "menu_enabled": true,
+     "menu_display_strategy": 1,
+     "menus": [
+      {
+       "menu_id": "m1",
+       "parent_menu_id": null,
+       "name": "帮助",
+       "kind": "link",
+       "pc_url": "https://example.com",
+       "mobile_url": "https://example.com",
+       "event_key": null,
+       "sort": 1
+      }
+     ]
+    }
+   }
+  ],
+  "nullable": [
+   "get_started_desc",
+   "menu_display_strategy",
+   "menu_enabled",
+   "menus[].event_key",
+   "menus[].mobile_url",
+   "menus[].parent_menu_id",
+   "menus[].pc_url"
+  ],
+  "values": {
+   "menu_display_strategy": [
+    1,
+    2,
+    3
+   ],
+   "menus[].kind": [
+    "event",
+    "link",
+    "message",
+    "submenu"
+   ]
+  }
+ },
+ "feishuApps.feishuApps.updateCommand": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}/feishu-app/slash-commands/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/slash-commands/7100000001",
+    "body": {
+     "description": "说明",
+     "icon_key": "home_outlined"
+    }
+   }
+  ],
+  "nullable": [
+   "icon_key"
+  ]
+ },
+ "feishuApps.feishuApps.updateVisibility": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}/feishu-app/visibility",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/visibility",
+    "body": {
+     "visible_to_all": false,
+     "add_user_ids": [
+      "00000000-0000-4000-8000-000000000002"
+     ],
+     "remove_user_ids": [
+      "00000000-0000-4000-8000-000000000008"
+     ],
+     "add_department_ids": [
+      "00000000-0000-4000-8000-000000000003"
+     ],
+     "remove_department_ids": [
+      "00000000-0000-4000-8000-000000000009"
+     ]
+    }
+   }
+  ],
+  "optional": [
+   "add_department_ids",
+   "add_user_ids",
+   "remove_department_ids",
+   "remove_user_ids",
+   "visible_to_all"
+  ]
+ },
+ "feishuApps.feishuApps.uploadAvatar": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/feishu-app/avatar",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/avatar",
+    "form": {
+     "avatar": "@demo.png"
+    }
+   }
+  ]
+ },
+ "feishuApps.feishuApps.visibility": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/feishu-app/visibility",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/visibility"
+   }
+  ]
+ },
+ "feishuAuthorizations.feishuAuthorizations.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/feishu-authorizations",
+    "path": "/api/me/feishu-authorizations"
+   }
+  ]
+ },
+ "feishuAuthorizations.feishuAuthorizations.revoke": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/me/feishu-authorizations/{}",
+    "path": "/api/me/feishu-authorizations/00000000-0000-4000-8000-000000000001"
+   }
+  ]
+ },
+ "groupObserve.groupObserve.decisions": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/group-observe/decisions",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/group-observe/decisions"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/group-observe/decisions",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/group-observe/decisions",
+    "query": "chat_id=oc_demo&would_speak=true&before_id=71&limit=30"
+   }
+  ],
+  "optional": [
+   "before_id",
+   "chat_id",
+   "limit",
+   "would_speak"
+  ]
+ },
+ "groupObserve.groupObserve.review": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/bots/{}/group-observe/decisions/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/group-observe/decisions/71",
+    "body": {
+     "review": "should"
+    }
+   }
+  ],
+  "nullable": [
+   "review"
+  ],
+  "values": {
+   "review": [
+    "should",
+    "should_not"
+   ]
+  }
+ },
+ "healthReport.healthReport": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/health-report",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/health-report"
+   }
+  ]
+ },
+ "infrastructure.batchAlert.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/batch-alert",
+    "path": "/api/admin/batch-alert"
+   }
+  ]
+ },
+ "infrastructure.batchAlert.save": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/batch-alert",
+    "path": "/api/admin/batch-alert",
+    "if_match": "\"7\"",
+    "body": {
+     "enabled": true,
+     "threshold": 100,
+     "timezone": "Asia/Shanghai",
+     "url": "https://example.com/hook",
+     "headers": [
+      {
+       "name": "X-Demo",
+       "value": "1"
+      }
+     ],
+     "template": "{\"text\": \"{{count}}\"}"
+    }
+   }
+  ],
+  "optional": [
+   "headers[].value",
+   "url"
+  ]
+ },
+ "infrastructure.batchAlert.test": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/batch-alert/test",
+    "path": "/api/admin/batch-alert/test",
+    "body": {
+     "enabled": true,
+     "threshold": 100,
+     "timezone": "Asia/Shanghai",
+     "url": "https://example.com/hook",
+     "headers": [
+      {
+       "name": "X-Demo",
+       "value": "1"
+      }
+     ],
+     "template": "{\"text\": \"{{count}}\"}"
+    }
+   }
+  ],
+  "optional": [
+   "headers[].value",
+   "url"
+  ]
+ },
+ "infrastructure.credentials.addGroupRoute": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/api-clients/{}/group-routes",
+    "path": "/api/admin/api-clients/demo-app/group-routes",
+    "body": {
+     "bot_id": "00000000-0000-4000-8000-000000000001",
+     "chat_id": "oc_demo",
+     "service_user_id": "00000000-0000-4000-8000-000000000002"
+    }
+   }
+  ],
+  "nullable": [
+   "chat_id"
+  ]
+ },
+ "infrastructure.credentials.clients": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/api-clients",
+    "path": "/api/admin/api-clients",
+    "query": "page=1"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/api-clients",
+    "path": "/api/admin/api-clients",
+    "query": "page=2"
+   }
+  ],
+  "optional": [
+   "page"
+  ]
+ },
+ "infrastructure.credentials.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/api-clients",
+    "path": "/api/admin/api-clients",
+    "body": {
+     "app_key": "demo-app",
+     "name": "示例",
+     "scopes": [
+      "org"
+     ],
+     "bot_ids": [
+      "00000000-0000-4000-8000-000000000001"
+     ],
+     "silent_writes": [
+      "demo.save"
+     ],
+     "task_creator_ids": [
+      "00000000-0000-4000-8000-000000000002"
+     ],
+     "enabled": true
+    }
+   }
+  ]
+ },
+ "infrastructure.credentials.groupRouteOptions": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/api-clients/group-route-options",
+    "path": "/api/admin/api-clients/group-route-options"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/api-clients/group-route-options",
+    "path": "/api/admin/api-clients/group-route-options",
+    "query": "bot_id=00000000-0000-4000-8000-000000000001"
+   }
+  ],
+  "optional": [
+   "bot_id"
+  ]
+ },
+ "infrastructure.credentials.groupRoutes": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/api-clients/{}/group-routes",
+    "path": "/api/admin/api-clients/demo-app/group-routes"
+   }
+  ]
+ },
+ "infrastructure.credentials.keys": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/jwt-keys",
+    "path": "/api/admin/jwt-keys"
+   }
+  ]
+ },
+ "infrastructure.credentials.removeGroupRoute": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/api-clients/{}/group-routes/{}",
+    "path": "/api/admin/api-clients/demo-app/group-routes/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "infrastructure.credentials.rotate": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/api-clients/{}/rotate-secret",
+    "path": "/api/admin/api-clients/demo-app/rotate-secret",
+    "if_match": "7",
+    "body": {}
+   }
+  ]
+ },
+ "infrastructure.credentials.rotateKey": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/jwt-keys/rotate",
+    "path": "/api/admin/jwt-keys/rotate"
+   }
+  ]
+ },
+ "infrastructure.credentials.silentWriteOptions": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/api-clients/silent-write-options",
+    "path": "/api/admin/api-clients/silent-write-options"
+   }
+  ]
+ },
+ "infrastructure.credentials.update": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/api-clients/{}",
+    "path": "/api/admin/api-clients/demo-app",
+    "if_match": "7",
+    "body": {
+     "name": "示例",
+     "scopes": [
+      "org"
+     ],
+     "bot_ids": [
+      "00000000-0000-4000-8000-000000000001"
+     ],
+     "silent_writes": [
+      "demo.save"
+     ],
+     "task_creator_ids": [
+      "00000000-0000-4000-8000-000000000002"
+     ],
+     "enabled": true
+    }
+   }
+  ]
+ },
+ "infrastructure.systemAccess.decide": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/system-access-requests/{}/decide",
+    "path": "/api/admin/system-access-requests/00000000-0000-4000-8000-000000000009/decide",
+    "body": {
+     "decision": "reject",
+     "note": ""
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/system-access-requests/{}/decide",
+    "path": "/api/admin/system-access-requests/00000000-0000-4000-8000-000000000009/decide",
+    "body": {
+     "decision": "approve",
+     "note": "可以"
+    }
+   }
+  ],
+  "optional": [
+   "note"
+  ],
+  "values": {
+   "decision": [
+    "approve",
+    "reject"
+   ]
+  }
+ },
+ "infrastructure.systemAccess.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/system-access-requests",
+    "path": "/api/admin/system-access-requests",
+    "query": "status=pending&page=1"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/system-access-requests",
+    "path": "/api/admin/system-access-requests",
+    "query": "status=all&page=2"
+   }
+  ],
+  "optional": [
+   "page"
+  ],
+  "values": {
+   "status": [
+    "all",
+    "pending"
+   ]
+  }
+ },
+ "infrastructure.systemBatches.items": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/system-batches/{}/items",
+    "path": "/api/admin/system-batches/00000000-0000-4000-8000-000000000009/items",
+    "query": "page=1&per_page=50"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/system-batches/{}/items",
+    "path": "/api/admin/system-batches/00000000-0000-4000-8000-000000000009/items",
+    "query": "page=2&per_page=20&status=failed"
+   }
+  ],
+  "optional": [
+   "page",
+   "per_page",
+   "status"
+  ],
+  "values": {
+   "status": [
+    "failed",
+    "ok",
+    "pending",
+    "skipped",
+    "unknown"
+   ]
+  }
+ },
+ "infrastructure.systemBatches.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/system-batches",
+    "path": "/api/admin/system-batches",
+    "query": "page=1&per_page=20"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/system-batches",
+    "path": "/api/admin/system-batches",
+    "query": "page=2&per_page=50"
+   }
+  ],
+  "optional": [
+   "page",
+   "per_page"
+  ]
+ },
+ "infrastructure.systemBatches.stop": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/system-batches/{}/stop",
+    "path": "/api/admin/system-batches/00000000-0000-4000-8000-000000000009/stop"
+   }
+  ]
+ },
+ "infrastructure.systems.catalog": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/systems/{}/catalog",
+    "path": "/api/admin/systems/demo/catalog"
+   }
+  ]
+ },
+ "infrastructure.systems.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/systems",
+    "path": "/api/admin/systems",
+    "body": {
+     "key": "demo",
+     "name": "示例系统",
+     "description": "说明",
+     "base_url": "https://demo.example.com",
+     "openapi_url": "https://demo.example.com/openapi.json",
+     "token_provider": "coreman",
+     "token_audience": "demo",
+     "access_test_url": "https://demo.example.com/me",
+     "token_delivery": "proxy",
+     "mcp_url": null,
+     "companion_skill_id": "00000000-0000-4000-8000-000000000006",
+     "managed_mcp_skill_id": null,
+     "enabled": true,
+     "sort_order": 1,
+     "default_for_all_bots": false,
+     "allowed_bot_ids": [
+      "00000000-0000-4000-8000-000000000001"
+     ],
+     "environment": "test",
+     "batch_write_max": 10,
+     "batch_destructive_max": 5,
+     "proxy_calls_per_turn": 20,
+     "batch_interval_ms": 100,
+     "own_approval": false,
+     "test_write_confirm": true
+    }
+   }
+  ],
+  "optional": [
+   "access_test_url",
+   "batch_destructive_max",
+   "batch_interval_ms",
+   "batch_write_max",
+   "companion_skill_id",
+   "environment",
+   "managed_mcp_skill_id",
+   "mcp_url",
+   "own_approval",
+   "proxy_calls_per_turn",
+   "test_write_confirm",
+   "token_audience",
+   "token_delivery",
+   "token_provider"
+  ],
+  "nullable": [
+   "access_test_url",
+   "allowed_bot_ids",
+   "base_url",
+   "companion_skill_id",
+   "description",
+   "managed_mcp_skill_id",
+   "mcp_url",
+   "openapi_url",
+   "token_audience"
+  ],
+  "values": {
+   "token_delivery": [
+    "env",
+    "mcp",
+    "proxy"
+   ],
+   "environment": [
+    "production",
+    "sand",
+    "test"
+   ]
+  }
+ },
+ "infrastructure.systems.grants": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/system-grants",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/system-grants"
+   }
+  ]
+ },
+ "infrastructure.systems.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/systems",
+    "path": "/api/admin/systems",
+    "query": "page=1"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/systems",
+    "path": "/api/admin/systems",
+    "query": "page=2&environment=test"
+   }
+  ],
+  "optional": [
+   "environment",
+   "page"
+  ],
+  "values": {
+   "environment": [
+    "production",
+    "sand",
+    "test"
+   ]
+  }
+ },
+ "infrastructure.systems.providers": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/token-providers",
+    "path": "/api/admin/token-providers"
+   }
+  ]
+ },
+ "infrastructure.systems.refreshCatalog": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/systems/{}/catalog/refresh",
+    "path": "/api/admin/systems/demo/catalog/refresh"
+   }
+  ]
+ },
+ "infrastructure.systems.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/systems/{}",
+    "path": "/api/admin/systems/demo",
+    "if_match": "7"
+   }
+  ]
+ },
+ "infrastructure.systems.saveGrants": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/bots/{}/system-grants",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/system-grants",
+    "if_match": "7",
+    "body": {
+     "system_keys": [
+      "demo",
+      "other"
+     ],
+     "write_keys": [
+      "demo"
+     ]
+    }
+   }
+  ]
+ },
+ "infrastructure.systems.update": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/systems/{}",
+    "path": "/api/admin/systems/demo",
+    "if_match": "7",
+    "body": {
+     "name": "示例系统",
+     "description": "说明",
+     "base_url": "https://demo.example.com",
+     "openapi_url": "https://demo.example.com/openapi.json",
+     "token_provider": "coreman",
+     "token_audience": "demo",
+     "access_test_url": "https://demo.example.com/me",
+     "token_delivery": "proxy",
+     "mcp_url": null,
+     "companion_skill_id": "00000000-0000-4000-8000-000000000006",
+     "managed_mcp_skill_id": null,
+     "enabled": true,
+     "sort_order": 1,
+     "default_for_all_bots": false,
+     "allowed_bot_ids": [
+      "00000000-0000-4000-8000-000000000001"
+     ],
+     "environment": "test",
+     "batch_write_max": 10,
+     "batch_destructive_max": 5,
+     "proxy_calls_per_turn": 20,
+     "batch_interval_ms": 100,
+     "own_approval": false,
+     "test_write_confirm": true
+    }
+   }
+  ],
+  "optional": [
+   "access_test_url",
+   "batch_destructive_max",
+   "batch_interval_ms",
+   "batch_write_max",
+   "companion_skill_id",
+   "environment",
+   "managed_mcp_skill_id",
+   "mcp_url",
+   "own_approval",
+   "proxy_calls_per_turn",
+   "test_write_confirm",
+   "token_audience",
+   "token_delivery",
+   "token_provider"
+  ],
+  "nullable": [
+   "access_test_url",
+   "allowed_bot_ids",
+   "base_url",
+   "companion_skill_id",
+   "description",
+   "managed_mcp_skill_id",
+   "mcp_url",
+   "openapi_url",
+   "token_audience"
+  ],
+  "values": {
+   "token_delivery": [
+    "env",
+    "mcp",
+    "proxy"
+   ],
+   "environment": [
+    "production",
+    "sand",
+    "test"
+   ]
+  }
+ },
+ "knowledge.knowledge.chats": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/chats",
+    "path": "/api/admin/knowledge/chats",
+    "query": "page=1&per_page=20&state=manual"
+   }
+  ]
+ },
+ "knowledge.knowledge.exclude": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/chats/exclude",
+    "path": "/api/admin/knowledge/chats/exclude",
+    "body": {
+     "platform": "feishu",
+     "chat_id": "oc_demo"
+    }
+   }
+  ]
+ },
+ "knowledge.knowledge.include": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/chats/include",
+    "path": "/api/admin/knowledge/chats/include",
+    "body": {
+     "platform": "feishu",
+     "chat_id": "oc_demo"
+    }
+   }
+  ]
+ },
+ "knowledge.knowledge.items": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/items",
+    "path": "/api/admin/knowledge/items",
+    "query": "page=1&per_page=20&source_kind=chat&kind=fact&status=pending&q=%E5%8F%91%E7%A5%A8"
+   }
+  ]
+ },
+ "knowledge.knowledge.overview": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge",
+    "path": "/api/admin/knowledge"
+   }
+  ]
+ },
+ "knowledge.knowledge.purge": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/items/purge",
+    "path": "/api/admin/knowledge/items/purge",
+    "body": {
+     "ids": [
+      71
+     ]
+    }
+   }
+  ]
+ },
+ "knowledge.knowledge.runs": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/runs",
+    "path": "/api/admin/knowledge/runs",
+    "query": "page=1&per_page=20"
+   }
+  ]
+ },
+ "knowledge.knowledge.save": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/knowledge/settings",
+    "path": "/api/admin/knowledge/settings",
+    "body": {
+     "bot_key": "demo-bot",
+     "enabled": true,
+     "hour": 3,
+     "timezone": "Asia/Shanghai",
+     "quota_7d": 80,
+     "quota_5h": 60,
+     "review": "daily",
+     "sensitive_keywords": [
+      "薪资"
+     ]
+    }
+   }
+  ],
+  "optional": [
+   "bot_key",
+   "enabled",
+   "hour",
+   "quota_5h",
+   "quota_7d",
+   "review",
+   "sensitive_keywords",
+   "timezone"
+  ],
+  "values": {
+   "review": [
+    "daily",
+    "off",
+    "weekly"
+   ]
+  }
+ },
+ "memories.memories.collect": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/memories/collect",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/memories/collect",
+    "body": {}
+   }
+  ]
+ },
+ "memories.memories.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/memories",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/memories",
+    "body": {
+     "file_name": "a.md",
+     "content": "正文",
+     "name": "名字",
+     "description": "说明",
+     "type": "user"
+    }
+   }
+  ],
+  "optional": [
+   "description",
+   "name",
+   "type"
+  ],
+  "nullable": [
+   "description",
+   "name",
+   "type"
+  ]
+ },
+ "memories.memories.deploy": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/memories/deploy",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/memories/deploy",
+    "body": {}
+   }
+  ]
+ },
+ "memories.memories.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/memories/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/memories/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "memories.memories.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/memories",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/memories",
+    "query": "include_deleted=true"
+   }
+  ]
+ },
+ "memories.memories.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/bots/{}/memories/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/memories/00000000-0000-4000-8000-000000000009",
+    "if_match": "7"
+   }
+  ]
+ },
+ "memories.memories.update": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/bots/{}/memories/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/memories/00000000-0000-4000-8000-000000000009",
+    "if_match": "7",
+    "body": {
+     "file_name": "a.md",
+     "content": "正文",
+     "name": "名字",
+     "description": "说明",
+     "type": "user"
+    }
+   }
+  ],
+  "optional": [
+   "description",
+   "name",
+   "type"
+  ],
+  "nullable": [
+   "description",
+   "name",
+   "type"
+  ]
+ },
+ "myAssistant.myAssistant.accessLog": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/access-log",
+    "path": "/api/me/assistant/access-log"
+   },
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/access-log",
+    "path": "/api/me/assistant/access-log",
+    "query": "before=71"
+   }
+  ],
+  "optional": [
+   "before"
+  ]
+ },
+ "myAssistant.myAssistant.addFollowup": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/followups",
+    "path": "/api/me/assistant/followups",
+    "body": {
+     "category": "decide",
+     "title": "定方案",
+     "notes": "备注",
+     "review_on": "2026-01-05",
+     "due_on": "2026-01-06"
+    }
+   }
+  ],
+  "optional": [
+   "due_on",
+   "notes",
+   "review_on"
+  ],
+  "nullable": [
+   "due_on",
+   "notes",
+   "review_on"
+  ],
+  "values": {
+   "category": [
+    "decide",
+    "promised",
+    "remind",
+    "waiting"
+   ]
+  }
+ },
+ "myAssistant.myAssistant.board": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/board",
+    "path": "/api/me/assistant/board"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.cancelJob": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/jobs/{}/cancel",
+    "path": "/api/me/assistant/jobs/00000000-0000-4000-8000-000000000009/cancel"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.changeMessageRange": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/message-range",
+    "path": "/api/me/assistant/message-range",
+    "body": {
+     "message_range": "group"
+    }
+   }
+  ],
+  "values": {
+   "message_range": [
+    "all",
+    "group",
+    "none",
+    "p2p"
+   ]
+  }
+ },
+ "myAssistant.myAssistant.chatChoices": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/settings/chats",
+    "path": "/api/me/assistant/settings/chats"
+   },
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/settings/chats",
+    "path": "/api/me/assistant/settings/chats",
+    "query": "query=%E9%A1%B9%E7%9B%AE"
+   }
+  ],
+  "optional": [
+   "query"
+  ]
+ },
+ "myAssistant.myAssistant.closeFollowup": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/followups/{}/close",
+    "path": "/api/me/assistant/followups/F-7/close",
+    "body": {
+     "reason": "talked"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/followups/{}/close",
+    "path": "/api/me/assistant/followups/F-7/close",
+    "body": {
+     "reason": "other",
+     "note": "不做了"
+    }
+   }
+  ],
+  "optional": [
+   "note"
+  ],
+  "values": {
+   "reason": [
+    "not_needed",
+    "other",
+    "others_done",
+    "resolved",
+    "talked"
+   ]
+  }
+ },
+ "myAssistant.myAssistant.declineGap": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/gaps/{}/decline",
+    "path": "/api/me/assistant/gaps/G-7/decline"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.deletePage": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/notes/delete",
+    "path": "/api/me/assistant/notes/delete",
+    "body": {
+     "path": "人/示例"
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.deprovision": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/deprovision",
+    "path": "/api/me/assistant/deprovision",
+    "body": {
+     "confirm": true
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.exportArchive": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/export",
+    "path": "/api/me/assistant/export"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.followups": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/followups",
+    "path": "/api/me/assistant/followups"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.grantGap": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/gaps/{}/grant",
+    "path": "/api/me/assistant/gaps/G-7/grant"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.importArchive": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/import",
+    "path": "/api/me/assistant/import",
+    "form": {
+     "archive": "@demo.zip",
+     "dry_run": "true",
+     "overwrite": "false"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/import",
+    "path": "/api/me/assistant/import",
+    "form": {
+     "archive": "@demo.zip",
+     "dry_run": "false",
+     "overwrite": "true",
+     "expect": "abababababababababababababababababababababababababababababababab"
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.jobs": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/jobs",
+    "path": "/api/me/assistant/jobs"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.notes": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/notes",
+    "path": "/api/me/assistant/notes"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.overview": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant",
+    "path": "/api/me/assistant"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.page": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/notes/read",
+    "path": "/api/me/assistant/notes/read",
+    "body": {
+     "path": "人/示例"
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.pageLinks": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/notes/links",
+    "path": "/api/me/assistant/notes/links",
+    "body": {
+     "path": "人/示例"
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.pause": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/pause",
+    "path": "/api/me/assistant/pause",
+    "body": {
+     "paused": true
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.purge": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/purge",
+    "path": "/api/me/assistant/purge",
+    "body": {
+     "confirm": true
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.recentApprovals": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/approvals/recent",
+    "path": "/api/me/assistant/approvals/recent"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.regenerateVoice": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/voice/regenerate",
+    "path": "/api/me/assistant/voice/regenerate"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.renamePage": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/notes/rename",
+    "path": "/api/me/assistant/notes/rename",
+    "body": {
+     "path": "人/示例",
+     "new_path": "人/新名字"
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.requestGap": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/gaps/{}/request",
+    "path": "/api/me/assistant/gaps/G-7/request",
+    "body": {
+     "reason": "要查订单"
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.rescheduleFollowup": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/followups/{}/snooze",
+    "path": "/api/me/assistant/followups/F-7/snooze",
+    "body": {
+     "until": "2026-01-07"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/followups/{}/snooze",
+    "path": "/api/me/assistant/followups/F-7/snooze",
+    "body": {
+     "until": "2026-01-07",
+     "note": "等结果"
+    }
+   }
+  ],
+  "optional": [
+   "note"
+  ]
+ },
+ "myAssistant.myAssistant.reset": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/reset",
+    "path": "/api/me/assistant/reset",
+    "body": {
+     "confirm": true
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.savePage": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/me/assistant/notes/page",
+    "path": "/api/me/assistant/notes/page",
+    "body": {
+     "path": "人/示例",
+     "body": "正文",
+     "summary": "摘要",
+     "title": "示例",
+     "pinned": true,
+     "version": 7
+    }
+   }
+  ],
+  "optional": [
+   "pinned",
+   "title"
+  ],
+  "nullable": [
+   "pinned",
+   "title"
+  ]
+ },
+ "myAssistant.myAssistant.saveSettings": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/me/assistant/settings",
+    "path": "/api/me/assistant/settings",
+    "body": {
+     "timezone": "Asia/Shanghai",
+     "always_on": false,
+     "work_start": "09:00",
+     "work_end": "18:00",
+     "workdays": [
+      1,
+      2
+     ],
+     "focus_chats": [
+      "oc_demo"
+     ],
+     "chat_scope": "listed",
+     "ignored_chats": [
+      "oc_a"
+     ],
+     "managed_chats": [
+      "oc_b"
+     ],
+     "digest_times": [
+      "09:00"
+     ],
+     "quiet_enabled": true,
+     "quiet_start": "22:00",
+     "quiet_end": "08:00",
+     "daily_turn_budget": 100
+    }
+   }
+  ],
+  "optional": [
+   "always_on",
+   "chat_scope",
+   "daily_turn_budget",
+   "digest_times",
+   "focus_chats",
+   "ignored_chats",
+   "managed_chats",
+   "quiet_enabled",
+   "quiet_end",
+   "quiet_start",
+   "timezone",
+   "work_end",
+   "work_start",
+   "workdays"
+  ],
+  "nullable": [
+   "daily_turn_budget"
+  ],
+  "values": {
+   "chat_scope": [
+    "all",
+    "listed"
+   ]
+  }
+ },
+ "myAssistant.myAssistant.setWatch": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/watch",
+    "path": "/api/me/assistant/watch",
+    "body": {
+     "enabled": true
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.settings": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/assistant/settings",
+    "path": "/api/me/assistant/settings"
+   }
+  ]
+ },
+ "myAssistant.myAssistant.shift": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/shift",
+    "path": "/api/me/assistant/shift",
+    "body": {
+     "state": "auto"
+    }
+   }
+  ],
+  "values": {
+   "state": [
+    "auto",
+    "off",
+    "on"
+   ]
+  }
+ },
+ "myAssistant.myAssistant.supplementFollowup": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/followups/{}/feedback",
+    "path": "/api/me/assistant/followups/F-7/feedback",
+    "body": {
+     "text": "补充说明"
+    }
+   }
+  ]
+ },
+ "myAssistant.myAssistant.updateFollowup": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/me/assistant/followups/{}",
+    "path": "/api/me/assistant/followups/F-7",
+    "body": {
+     "category": "waiting",
+     "title": "定方案",
+     "notes": "备注",
+     "review_on": "2026-01-05",
+     "due_on": "2026-01-06"
+    }
+   }
+  ],
+  "optional": [
+   "category",
+   "due_on",
+   "notes",
+   "review_on",
+   "title"
+  ],
+  "nullable": [
+   "due_on",
+   "notes",
+   "review_on"
+  ],
+  "values": {
+   "category": [
+    "decide",
+    "promised",
+    "remind",
+    "waiting"
+   ]
+  }
+ },
+ "myAssistant.myAssistant.withdrawGap": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/assistant/gaps/{}/withdraw",
+    "path": "/api/me/assistant/gaps/G-7/withdraw"
+   }
+  ]
+ },
+ "onboarding.onboarding.complete": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/onboarding/complete",
+    "path": "/api/admin/onboarding/complete"
+   }
+  ]
+ },
+ "onboarding.onboarding.status": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/onboarding",
+    "path": "/api/admin/onboarding"
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.bots": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/credential-bots",
+    "path": "/api/me/credential-bots"
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.cancel": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/credential-requests/{}/cancel",
+    "path": "/api/me/credential-requests/00000000-0000-4000-8000-000000000009/cancel",
+    "body": {}
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.confirm": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/credential-requests/{}/confirm",
+    "path": "/api/me/credential-requests/00000000-0000-4000-8000-000000000009/confirm",
+    "body": {
+     "nonce": "nonce-1"
+    }
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.items": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/credential-items",
+    "path": "/api/me/credential-items"
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.removeItem": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/me/credential-items/{}",
+    "path": "/api/me/credential-items/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.rename": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/me/credential-items/{}/label",
+    "path": "/api/me/credential-items/00000000-0000-4000-8000-000000000009/label",
+    "body": {
+     "label": "新名字"
+    }
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.request": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/credential-requests/{}",
+    "path": "/api/me/credential-requests/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.setBots": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/me/credential-items/{}/bots",
+    "path": "/api/me/credential-items/00000000-0000-4000-8000-000000000009/bots",
+    "body": {
+     "bot_ids": [
+      "00000000-0000-4000-8000-000000000001"
+     ]
+    }
+   }
+  ]
+ },
+ "personalCredentials.personalCredentials.submit": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/credential-requests/{}/submit",
+    "path": "/api/me/credential-requests/00000000-0000-4000-8000-000000000009/submit",
+    "body": {
+     "values": {
+      "DEMO_KEY": "x"
+     },
+     "use": {}
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/me/credential-requests/{}/submit",
+    "path": "/api/me/credential-requests/00000000-0000-4000-8000-000000000009/submit",
+    "body": {
+     "values": {
+      "DEMO_KEY": "x"
+     },
+     "use": {
+      "OTHER_KEY": "00000000-0000-4000-8000-000000000008"
+     }
+    }
+   }
+  ],
+  "optional": [
+   "use"
+  ]
+ },
+ "personalCredentials.personalCredentials.updateItem": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/me/credential-items/{}",
+    "path": "/api/me/credential-items/00000000-0000-4000-8000-000000000009",
+    "body": {
+     "value": "x"
+    }
+   }
+  ]
+ },
+ "runtimeNodes.runtimeBotUsage": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/relay-servers/bot-usage",
+    "path": "/api/admin/relay-servers/bot-usage",
+    "query": "relay_id=00000000-0000-4000-8000-000000000004&relay_id=00000000-0000-4000-8000-000000000008&days=7"
+   }
+  ]
+ },
+ "runtimeNodes.runtimeNodes.createLink": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/install-links",
+    "path": "/api/admin/runtime-nodes/install-links",
+    "body": {
+     "name": "节点",
+     "workspace_root": "/srv/demo",
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "visibility": "all",
+     "options": {
+      "control_proxy": "http://proxy.example.com:8080",
+      "environment": "auto",
+      "proxy": "",
+      "ca_pem": "",
+      "claude_path": "",
+      "codex_path": "",
+      "git_hosts": [
+       "example.com"
+      ],
+      "max_concurrent": 4
+     }
+    }
+   }
+  ],
+  "optional": [
+   "options.ca_pem",
+   "options.control_proxy",
+   "options.environment"
+  ],
+  "nullable": [
+   "team_id"
+  ],
+  "values": {
+   "visibility": [
+    "admins",
+    "all",
+    "private"
+   ]
+  }
+ },
+ "runtimeNodes.runtimeNodes.evacuate": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/evacuate",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/evacuate",
+    "query": "dry_run=true",
+    "body": {
+     "provider": "claude",
+     "cross_backend": true
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/evacuate",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/evacuate",
+    "body": {
+     "provider": "claude",
+     "cross_backend": true
+    }
+   }
+  ],
+  "nullable": [
+   "provider"
+  ]
+ },
+ "runtimeNodes.runtimeNodes.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/runtime-nodes",
+    "path": "/api/admin/runtime-nodes"
+   }
+  ]
+ },
+ "runtimeNodes.runtimeNodes.patch": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/runtime-nodes/{}",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005",
+    "body": {
+     "name": "节点",
+     "workspace_root": "/srv/demo",
+     "team_id": "00000000-0000-4000-8000-000000000003",
+     "visibility": "private",
+     "is_active": true,
+     "draining": false
+    }
+   }
+  ],
+  "optional": [
+   "draining",
+   "is_active",
+   "name",
+   "team_id",
+   "visibility",
+   "workspace_root"
+  ],
+  "nullable": [
+   "team_id"
+  ],
+  "values": {
+   "visibility": [
+    "admins",
+    "all",
+    "private"
+   ]
+  }
+ },
+ "runtimeNodes.runtimeNodes.refreshLogin": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/refresh-login",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/refresh-login",
+    "body": {}
+   }
+  ]
+ },
+ "runtimeNodes.runtimeNodes.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/runtime-nodes/{}",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005"
+   }
+  ]
+ },
+ "runtimeNodes.runtimeRebalance.apply": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-rebalance/apply",
+    "path": "/api/admin/runtime-rebalance/apply",
+    "body": {
+     "moves": [
+      {
+       "bot_id": "00000000-0000-4000-8000-000000000001",
+       "from_relay_id": "00000000-0000-4000-8000-000000000004",
+       "to_relay_id": "00000000-0000-4000-8000-000000000008",
+       "model": "demo-model"
+      }
+     ]
+    }
+   }
+  ],
+  "nullable": [
+   "moves[].model"
+  ]
+ },
+ "runtimeNodes.runtimeRebalance.plan": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/runtime-rebalance",
+    "path": "/api/admin/runtime-rebalance"
+   }
+  ]
+ },
+ "runtimeNodes.runtimeSeats.activate": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}/activate",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6/activate"
+   }
+  ]
+ },
+ "runtimeNodes.runtimeSeats.completeLogin": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}/login/complete",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6/login/complete",
+    "body": {
+     "session_id": "session-1",
+     "code": "1234"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}/login/complete",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6/login/complete",
+    "body": {
+     "method": "import_token",
+     "token": "x"
+    }
+   }
+  ],
+  "optional": [
+   "code"
+  ],
+  "values": {
+   "method": [
+    "import_token"
+   ]
+  }
+ },
+ "runtimeNodes.runtimeSeats.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats",
+    "body": {
+     "label": "备用"
+    }
+   }
+  ]
+ },
+ "runtimeNodes.runtimeSeats.pause": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}/pause",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6/pause"
+   }
+  ]
+ },
+ "runtimeNodes.runtimeSeats.probeQuota": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}/quota-probe",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6/quota-probe",
+    "body": {}
+   }
+  ]
+ },
+ "runtimeNodes.runtimeSeats.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6"
+   }
+  ]
+ },
+ "runtimeNodes.runtimeSeats.resume": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}/resume",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6/resume"
+   }
+  ]
+ },
+ "runtimeNodes.runtimeSeats.startLogin": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}/login",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6/login",
+    "body": {
+     "method": "oauth"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/runtime-nodes/{}/{}/seats/{}/login",
+    "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/claude/seats/a1b2c3d4e5f6/login",
+    "body": {
+     "method": "token"
+    }
+   }
+  ],
+  "optional": [
+   "method"
+  ],
+  "values": {
+   "method": [
+    "oauth",
+    "token"
+   ]
+  }
+ },
+ "selfReminders.selfReminders.cancel": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/self-reminders/{}/cancel",
+    "path": "/api/self-reminders/00000000-0000-4000-8000-000000000009/cancel"
+   }
+  ]
+ },
+ "selfReminders.selfReminders.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/self-reminders",
+    "path": "/api/self-reminders"
+   }
+  ]
+ },
+ "selfReminders.selfReminders.pause": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/self-reminders/{}/pause",
+    "path": "/api/self-reminders/00000000-0000-4000-8000-000000000009/pause"
+   }
+  ]
+ },
+ "selfReminders.selfReminders.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/self-reminders/{}",
+    "path": "/api/self-reminders/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "selfReminders.selfReminders.resume": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/self-reminders/{}/resume",
+    "path": "/api/self-reminders/00000000-0000-4000-8000-000000000009/resume"
+   }
+  ]
+ },
+ "skills.allSkills": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/skills",
+    "path": "/api/admin/skills",
+    "query": "page=1&per_page=200"
+   }
+  ]
+ },
+ "skills.skills.approvals": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/skill-approvals",
+    "path": "/api/admin/skill-approvals",
+    "query": "page=1&per_page=50"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/skill-approvals",
+    "path": "/api/admin/skill-approvals",
+    "query": "page=2&per_page=50"
+   }
+  ],
+  "optional": [
+   "page"
+  ]
+ },
+ "skills.skills.envExports": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skills/{}/env-exports",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/env-exports",
+    "body": {
+     "selected_env_groups": [
+      "demo"
+     ],
+     "data_source": "a"
+    }
+   }
+  ],
+  "nullable": [
+   "data_source"
+  ]
+ },
+ "skills.skills.install": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/skills/{}/install",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/skills/00000000-0000-4000-8000-000000000006/install",
+    "body": {
+     "selected_env_groups": [
+      "demo"
+     ],
+     "data_source": "a",
+     "user_env_vars": {
+      "DEMO_KEY": "x"
+     },
+     "requested_security_prompt": "只读",
+     "reinstall_code": true
+    }
+   }
+  ],
+  "nullable": [
+   "data_source",
+   "requested_security_prompt"
+  ]
+ },
+ "skills.skills.installed": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/skills",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/skills"
+   }
+  ]
+ },
+ "skills.skills.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/skills",
+    "path": "/api/admin/skills",
+    "query": "page=1&per_page=200"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/skills",
+    "path": "/api/admin/skills",
+    "query": "page=2&per_page=200"
+   }
+  ],
+  "optional": [
+   "page"
+  ]
+ },
+ "skills.skills.localInstall": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skills/{}/local-install",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/local-install"
+   }
+  ]
+ },
+ "skills.skills.mcpLoginComplete": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/skills/{}/mcp-login/complete",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/skills/00000000-0000-4000-8000-000000000006/mcp-login/complete",
+    "body": {
+     "session_id": "session-1",
+     "callback_url": "http://127.0.0.1:1/cb?code=1"
+    }
+   }
+  ]
+ },
+ "skills.skills.mcpLoginStart": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/skills/{}/mcp-login",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/skills/00000000-0000-4000-8000-000000000006/mcp-login",
+    "body": {}
+   }
+  ]
+ },
+ "skills.skills.mcpLogout": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/bots/{}/skills/{}/mcp-login",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/skills/00000000-0000-4000-8000-000000000006/mcp-login"
+   }
+  ]
+ },
+ "skills.skills.mcpPool": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/skills/{}/mcp-pool",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/mcp-pool"
+   }
+  ]
+ },
+ "skills.skills.mcpPoolAccount": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/skills/{}/mcp-pool/accounts/{}",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/mcp-pool/accounts/00000000-0000-4000-8000-000000000009",
+    "body": {
+     "label": "账号一",
+     "enabled": false
+    }
+   }
+  ],
+  "optional": [
+   "enabled",
+   "label"
+  ]
+ },
+ "skills.skills.mcpPoolLoginComplete": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skills/{}/mcp-pool/login/complete",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/mcp-pool/login/complete",
+    "body": {
+     "login_id": "00000000-0000-4000-8000-000000000009",
+     "callback_url": "http://127.0.0.1:1/cb?code=1",
+     "label": "账号一"
+    }
+   }
+  ]
+ },
+ "skills.skills.mcpPoolLoginStart": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skills/{}/mcp-pool/login",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/mcp-pool/login",
+    "body": {}
+   }
+  ]
+ },
+ "skills.skills.mcpPoolRemove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/skills/{}/mcp-pool/accounts/{}",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/mcp-pool/accounts/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "skills.skills.mcpPoolSet": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/skills/{}/mcp-pool",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/mcp-pool",
+    "body": {
+     "enabled": true
+    }
+   }
+  ]
+ },
+ "skills.skills.presetSave": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/env-presets/{}",
+    "path": "/api/admin/env-presets/demo-preset",
+    "if_match": "7",
+    "body": {
+     "group_key": "demo-preset",
+     "label": "示例",
+     "vars": {
+      "DEMO": "1"
+     },
+     "tags": [
+      "a"
+     ]
+    }
+   }
+  ]
+ },
+ "skills.skills.presets": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/env-presets",
+    "path": "/api/admin/env-presets"
+   }
+  ]
+ },
+ "skills.skills.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/skills/{}",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006",
+    "if_match": "7"
+   }
+  ]
+ },
+ "skills.skills.review": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skill-approvals/{}/review",
+    "path": "/api/admin/skill-approvals/00000000-0000-4000-8000-000000000009/review",
+    "if_match": "7",
+    "body": {
+     "decision": "approve",
+     "approved_databases": [
+      "demo"
+     ],
+     "approved_security_prompt": "只读",
+     "comment": "可以"
+    }
+   }
+  ],
+  "values": {
+   "decision": [
+    "approve",
+    "reject"
+   ]
+  }
+ },
+ "skills.skills.save": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skills",
+    "path": "/api/admin/skills",
+    "body": {
+     "mcp_sso": null,
+     "name": "demo-skill",
+     "source_id": "00000000-0000-4000-8000-000000000009",
+     "description": "说明",
+     "category": "demo",
+     "security_level": "internal",
+     "version": "1.0.0",
+     "env_groups": [
+      "demo"
+     ],
+     "selectable_env_groups": {
+      "demo": "示例"
+     },
+     "data_sources": {
+      "mysql": "MySQL"
+     },
+     "default_data_source": "mysql",
+     "doris_enabled_groups": [],
+     "user_env_vars": {
+      "DEMO_KEY": {
+       "label": "密钥",
+       "placeholder": "",
+       "required": true
+      }
+     },
+     "install_type": "git",
+     "external_repo_url": "https://example.com/demo.git",
+     "mcp_config": null,
+     "mcp_oauth": false,
+     "security_prompt_template": "{databases}",
+     "enabled": true
+    }
+   },
+   {
+    "method": "PUT",
+    "route": "/api/admin/skills/{}",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006",
+    "if_match": "7",
+    "body": {
+     "mcp_sso": null,
+     "name": "demo-skill",
+     "source_id": "00000000-0000-4000-8000-000000000009",
+     "description": "说明",
+     "category": "demo",
+     "security_level": "internal",
+     "version": "1.0.0",
+     "env_groups": [
+      "demo"
+     ],
+     "selectable_env_groups": {
+      "demo": "示例"
+     },
+     "data_sources": {
+      "mysql": "MySQL"
+     },
+     "default_data_source": "mysql",
+     "doris_enabled_groups": [],
+     "user_env_vars": {
+      "DEMO_KEY": {
+       "label": "密钥",
+       "placeholder": "",
+       "required": true
+      }
+     },
+     "install_type": "git",
+     "external_repo_url": "https://example.com/demo.git",
+     "mcp_config": null,
+     "mcp_oauth": false,
+     "security_prompt_template": "{databases}",
+     "enabled": true
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/skills",
+    "path": "/api/admin/skills",
+    "body": {
+     "mcp_sso": {
+      "url": "https://mcp.example.com",
+      "audience": "demo"
+     },
+     "name": "demo-skill",
+     "source_id": "00000000-0000-4000-8000-000000000009",
+     "description": "说明",
+     "category": "demo",
+     "security_level": "internal",
+     "version": "1.0.0",
+     "env_groups": [],
+     "selectable_env_groups": {},
+     "data_sources": null,
+     "default_data_source": null,
+     "doris_enabled_groups": [],
+     "user_env_vars": {},
+     "install_type": "mcp",
+     "external_repo_url": null,
+     "mcp_config": null,
+     "mcp_oauth": false,
+     "security_prompt_template": "{databases}",
+     "enabled": true
+    }
+   }
+  ],
+  "optional": [
+   "mcp_config",
+   "mcp_sso"
+  ],
+  "nullable": [
+   "category",
+   "data_sources",
+   "default_data_source",
+   "external_repo_url",
+   "mcp_config",
+   "mcp_sso",
+   "security_prompt_template",
+   "version"
+  ],
+  "values": {
+   "security_level": [
+    "internal",
+    "public"
+   ],
+   "install_type": [
+    "git",
+    "mcp"
+   ]
+  }
+ },
+ "skills.skills.setEnabled": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/skills/{}",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006",
+    "if_match": "7",
+    "body": {
+     "enabled": false
+    }
+   }
+  ]
+ },
+ "skills.skills.setGlobal": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/skills/{}/global",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/global",
+    "body": {
+     "is_global": true,
+     "keep_installed": false
+    }
+   }
+  ],
+  "optional": [
+   "keep_installed"
+  ]
+ },
+ "skills.skills.sourceSave": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skill-sources",
+    "path": "/api/admin/skill-sources",
+    "body": {
+     "key": "demo",
+     "label": "示例仓库",
+     "git_url": "https://example.com/demo.git",
+     "git_username": "demo",
+     "categories": {
+      "demo": "示例"
+     },
+     "sort_order": 1,
+     "access_token": "x",
+     "remove_access_token": false
+    }
+   },
+   {
+    "method": "PUT",
+    "route": "/api/admin/skill-sources/{}",
+    "path": "/api/admin/skill-sources/00000000-0000-4000-8000-000000000009",
+    "if_match": "7",
+    "body": {
+     "key": "demo",
+     "label": "示例仓库",
+     "git_url": "https://example.com/demo.git",
+     "git_username": "demo",
+     "categories": {
+      "demo": "示例"
+     },
+     "sort_order": 1,
+     "access_token": "x",
+     "remove_access_token": false
+    }
+   }
+  ],
+  "optional": [
+   "access_token",
+   "git_username",
+   "remove_access_token"
+  ],
+  "nullable": [
+   "git_url",
+   "git_username"
+  ]
+ },
+ "skills.skills.sourceSync": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skill-sources/{}/sync",
+    "path": "/api/admin/skill-sources/00000000-0000-4000-8000-000000000009/sync",
+    "if_match": "7",
+    "body": {}
+   }
+  ]
+ },
+ "skills.skills.sources": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/skill-sources",
+    "path": "/api/admin/skill-sources"
+   }
+  ]
+ },
+ "skills.skills.uninstall": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/bots/{}/skills/{}",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/skills/00000000-0000-4000-8000-000000000006",
+    "if_match": "7"
+   }
+  ]
+ },
+ "skills.skills.upgrade": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/skills/{}/upgrade",
+    "path": "/api/admin/skills/00000000-0000-4000-8000-000000000006/upgrade"
+   }
+  ]
+ },
+ "statistics.statistics.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/statistics",
+    "path": "/api/admin/statistics",
+    "query": "start=2026-01-01&end=2026-01-05&timezone=Asia%2FShanghai"
+   }
+  ],
+  "optional": [
+   "end",
+   "start"
+  ]
+ },
+ "statistics.statistics.prices": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/model-prices",
+    "path": "/api/admin/model-prices"
+   }
+  ]
+ },
+ "statistics.statistics.savePrice": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/model-prices",
+    "path": "/api/admin/model-prices",
+    "if_match": "7",
+    "body": {
+     "provider": "claude",
+     "model": "demo-model",
+     "effective_from": "2026-01-01",
+     "input_usd": "1.5",
+     "output_usd": 2,
+     "cache_read_usd": 0,
+     "cache_write_usd": 0
+    }
+   }
+  ]
+ },
+ "wecomBinding.wecomBinding.cancelScan": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/me/wecom-binding/scan",
+    "path": "/api/me/wecom-binding/scan"
+   }
+  ]
+ },
+ "wecomBinding.wecomBinding.check": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/wecom-binding/check",
+    "path": "/api/me/wecom-binding/check"
+   }
+  ]
+ },
+ "wecomBinding.wecomBinding.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/wecom-binding",
+    "path": "/api/me/wecom-binding"
+   }
+  ]
+ },
+ "wecomBinding.wecomBinding.pollScan": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/me/wecom-binding/scan",
+    "path": "/api/me/wecom-binding/scan"
+   }
+  ]
+ },
+ "wecomBinding.wecomBinding.renewed": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/wecom-binding/renewed",
+    "path": "/api/me/wecom-binding/renewed"
+   }
+  ]
+ },
+ "wecomBinding.wecomBinding.startScan": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/me/wecom-binding/scan",
+    "path": "/api/me/wecom-binding/scan"
+   }
+  ]
+ },
+ "wecomBinding.wecomBinding.unbind": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/me/wecom-binding",
+    "path": "/api/me/wecom-binding"
+   }
+  ]
+ },
+ "wecomBinding.wecomBinding.update": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/me/wecom-binding",
+    "path": "/api/me/wecom-binding",
+    "body": {
+     "authorization_level": "readonly",
+     "enabled": true
+    }
+   }
+  ],
+  "optional": [
+   "authorization_level",
+   "enabled"
+  ],
+  "values": {
+   "authorization_level": [
+    "all",
+    "all_except_send",
+    "readonly"
+   ]
+  }
+ },
+ "wecomBots.wecomBots.cancelProvision": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/wecom-bot-provisions/{}",
+    "path": "/api/admin/wecom-bot-provisions/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "wecomBots.wecomBots.provision": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/wecom-bot-provisions/{}",
+    "path": "/api/admin/wecom-bot-provisions/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "wecomBots.wecomBots.startProvision": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/wecom-bot-provisions",
+    "path": "/api/admin/wecom-bot-provisions",
+    "body": {
+     "reuse": true
+    }
+   }
+  ]
+ },
+ "workTasks.workTasks.answer": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/answer",
+    "path": "/api/admin/work-tasks/T-71/answer",
+    "body": {
+     "ask_id": "00000000-0000-4000-8000-000000000009",
+     "option": "items",
+     "text": "可以",
+     "picks": {
+      "a": "1"
+     },
+     "notes": {
+      "a": "备注"
+     },
+     "assignee": {
+      "type": "human",
+      "id": "00000000-0000-4000-8000-000000000002"
+     }
+    }
+   }
+  ],
+  "optional": [
+   "assignee",
+   "notes",
+   "picks",
+   "text"
+  ],
+  "values": {
+   "assignee.type": [
+    "bot",
+    "human"
+   ]
+  }
+ },
+ "workTasks.workTasks.assign": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/assign",
+    "path": "/api/admin/work-tasks/T-71/assign",
+    "body": {
+     "assignee": {
+      "type": "human",
+      "id": "00000000-0000-4000-8000-000000000002"
+     },
+     "note": "请看",
+     "review_required": false,
+     "start": false,
+     "mode": "whole",
+     "card": "T-72",
+     "children": "keep"
+    }
+   }
+  ],
+  "optional": [
+   "card",
+   "children",
+   "mode",
+   "note",
+   "review_required",
+   "start"
+  ],
+  "nullable": [
+   "review_required"
+  ],
+  "values": {
+   "assignee.type": [
+    "bot",
+    "human"
+   ],
+   "mode": [
+    "card",
+    "whole"
+   ],
+   "children": [
+    "keep",
+    "stop"
+   ]
+  }
+ },
+ "workTasks.workTasks.attachmentThumbUrl": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/{}/attachments/{}/thumbnail",
+    "path": "/api/admin/work-tasks/T-71/attachments/71/thumbnail"
+   }
+  ]
+ },
+ "workTasks.workTasks.attachmentUrl": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/{}/attachments/{}/download",
+    "path": "/api/admin/work-tasks/T-71/attachments/71/download"
+   }
+  ]
+ },
+ "workTasks.workTasks.attachments": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/{}/attachments",
+    "path": "/api/admin/work-tasks/T-71/attachments"
+   }
+  ]
+ },
+ "workTasks.workTasks.cancel": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/cancel",
+    "path": "/api/admin/work-tasks/T-71/cancel",
+    "body": {
+     "text": "不做了"
+    }
+   }
+  ]
+ },
+ "workTasks.workTasks.comment": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/comment",
+    "path": "/api/admin/work-tasks/T-71/comment",
+    "body": {
+     "text": "进展"
+    }
+   }
+  ]
+ },
+ "workTasks.workTasks.complete": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/complete",
+    "path": "/api/admin/work-tasks/T-71/complete",
+    "body": {
+     "text": "做完了"
+    }
+   }
+  ]
+ },
+ "workTasks.workTasks.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks",
+    "path": "/api/admin/work-tasks",
+    "body": {
+     "title": "标题",
+     "summary": "摘要",
+     "brief": "说明",
+     "assignee": {
+      "type": "bot",
+      "id": "00000000-0000-4000-8000-000000000001"
+     },
+     "reviewer_user_id": "00000000-0000-4000-8000-000000000002",
+     "review_required": true,
+     "priority": "high",
+     "due_at": "2026-01-05T01:00:00Z",
+     "start": true
+    }
+   }
+  ],
+  "optional": [
+   "assignee",
+   "brief",
+   "due_at",
+   "priority",
+   "review_required",
+   "reviewer_user_id",
+   "start",
+   "summary"
+  ],
+  "nullable": [
+   "assignee",
+   "due_at",
+   "review_required",
+   "reviewer_user_id"
+  ],
+  "values": {
+   "assignee.type": [
+    "bot",
+    "human"
+   ]
+  }
+ },
+ "workTasks.workTasks.deleteAttachment": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/work-tasks/{}/attachments/{}",
+    "path": "/api/admin/work-tasks/T-71/attachments/71"
+   }
+  ]
+ },
+ "workTasks.workTasks.events": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/{}/events",
+    "path": "/api/admin/work-tasks/T-71/events",
+    "query": "before=71&limit=50"
+   }
+  ]
+ },
+ "workTasks.workTasks.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/{}",
+    "path": "/api/admin/work-tasks/T-71"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/{}",
+    "path": "/api/admin/work-tasks/T-71",
+    "query": "after_event=71&events_limit=50"
+   }
+  ],
+  "optional": [
+   "after_event",
+   "events_limit"
+  ]
+ },
+ "workTasks.workTasks.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks",
+    "path": "/api/admin/work-tasks"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks",
+    "path": "/api/admin/work-tasks",
+    "query": "view=all&status=review&q=%E5%8F%91%E7%89%88&include_shadow=true&before_id=71&limit=50&records=true&unfinished=true"
+   }
+  ],
+  "optional": [
+   "before_id",
+   "include_shadow",
+   "limit",
+   "q",
+   "records",
+   "status",
+   "unfinished",
+   "view"
+  ],
+  "values": {
+   "view": [
+    "all",
+    "created",
+    "needs_me",
+    "watching"
+   ]
+  }
+ },
+ "workTasks.workTasks.markdown": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/{}",
+    "path": "/api/admin/work-tasks/T-71",
+    "query": "format=md"
+   }
+  ]
+ },
+ "workTasks.workTasks.reopen": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/reopen",
+    "path": "/api/admin/work-tasks/T-71/reopen",
+    "body": {
+     "text": "还有问题"
+    }
+   }
+  ]
+ },
+ "workTasks.workTasks.start": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/start",
+    "path": "/api/admin/work-tasks/T-71/start"
+   }
+  ]
+ },
+ "workTasks.workTasks.startFollowUps": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/start-follow-ups",
+    "path": "/api/admin/work-tasks/T-71/start-follow-ups"
+   }
+  ]
+ },
+ "workTasks.workTasks.stats": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/stats",
+    "path": "/api/admin/work-tasks/stats",
+    "query": "days=30"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/stats",
+    "path": "/api/admin/work-tasks/stats",
+    "query": "days=7"
+   }
+  ],
+  "optional": [
+   "days"
+  ]
+ },
+ "workTasks.workTasks.update": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/work-tasks/{}",
+    "path": "/api/admin/work-tasks/T-71",
+    "body": {
+     "title": "标题",
+     "summary": "摘要",
+     "brief": "说明",
+     "priority": "high",
+     "due_at": "2026-01-05T01:00:00Z",
+     "reviewer_user_id": "00000000-0000-4000-8000-000000000002",
+     "review_required": true
+    }
+   }
+  ],
+  "optional": [
+   "brief",
+   "due_at",
+   "priority",
+   "review_required",
+   "reviewer_user_id",
+   "summary",
+   "title"
+  ],
+  "nullable": [
+   "due_at",
+   "reviewer_user_id"
+  ]
+ },
+ "workTasks.workTasks.uploadAttachment": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/attachments",
+    "path": "/api/admin/work-tasks/T-71/attachments",
+    "form": {
+     "file": "@demo.png"
+    }
+   }
+  ]
+ },
+ "workTasks.workTasks.watch": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/watch",
+    "path": "/api/admin/work-tasks/T-71/watch",
+    "body": {
+     "on": true
+    }
+   }
+  ]
+ },
+ "workTasks.workTasks.writes": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/work-tasks/{}/writes",
+    "path": "/api/admin/work-tasks/T-71/writes"
+   }
+  ]
+ },
+ "workspace.workspace.archives": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace/archives",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/archives"
+   }
+  ]
+ },
+ "workspace.workspace.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace"
+   }
+  ]
+ },
+ "workspace.workspace.gitDiff": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace/git/diff",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/git/diff",
+    "query": "path=docs%2Fa.md"
+   }
+  ]
+ },
+ "workspace.workspace.gitStatus": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace/git/status",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/git/status"
+   }
+  ]
+ },
+ "workspace.workspace.initialize": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/workspace/initialize",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/initialize",
+    "body": {}
+   }
+  ]
+ },
+ "workspace.workspace.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace/files",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/files",
+    "query": "path="
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace/files",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/files",
+    "query": "path=docs"
+   }
+  ],
+  "optional": [
+   "path"
+  ]
+ },
+ "workspace.workspace.preview": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/bots/{}/workspace/switch-preview",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/switch-preview",
+    "body": {
+     "relay_server_id": "00000000-0000-4000-8000-000000000004",
+     "target_directory": "/srv/demo"
+    }
+   }
+  ]
+ },
+ "workspace.workspace.read": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace/file",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/file",
+    "query": "path=docs%2Fa.md&offset=0&length=262144"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace/file",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/file",
+    "query": "path=docs%2Fa.md&offset=1024&length=262144"
+   }
+  ],
+  "optional": [
+   "offset"
+  ]
+ },
+ "workspace.workspace.usage": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/bots/{}/workspace/usage",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/usage"
+   }
+  ]
+ },
+ "workspace.workspace.write": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/bots/{}/workspace/file",
+    "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/workspace/file",
+    "body": {
+     "path": "docs/a.md",
+     "content": "正文",
+     "expected_hash": "abababababababababababababababababababababababababababababababab"
+    }
+   }
+  ]
+ },
+ "workspace.workspaceFleet.confirm": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/workspace-copies/{}/confirm",
+    "path": "/api/admin/workspace-copies/00000000-0000-4000-8000-000000000009/confirm",
+    "body": {}
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/workspace-copies/{}/confirm",
+    "path": "/api/admin/workspace-copies/00000000-0000-4000-8000-000000000009/confirm",
+    "body": {
+     "left_at": "2026-01-05T01:00:00Z"
+    }
+   }
+  ],
+  "optional": [
+   "left_at"
+  ]
+ },
+ "workspace.workspaceFleet.copies": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/workspace-copies",
+    "path": "/api/admin/workspace-copies"
+   }
+  ]
+ },
+ "workspace.workspaceFleet.drop": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/workspace-copies/{}",
+    "path": "/api/admin/workspace-copies/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "workspace.workspaceFleet.usage": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/workspace-usage",
+    "path": "/api/admin/workspace-usage"
+   }
+  ]
+ }
+}
