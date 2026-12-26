@@ -922,6 +922,12 @@ async def view(session: AsyncSession, row: ApiTask) -> dict[str, Any]:
 
 async def cancel(session: AsyncSession, row: ApiTask) -> bool:
     """只对未结束的任务生效。"""
-    if row.task_id is None:
-        return False
-    return await tasks.request_cancel(session, row.task_id, "api_cancel")
+    while (task_id := row.task_id) is not None:
+        if await tasks.request_cancel(session, task_id, "api_cancel"):
+            return True
+        # 没停住：可能刚撞额度收尾，同时换成了另排的一轮（见 `quota.requeue`），接着停新的那一轮。
+        # 不先锁这一行：收尾是先锁任务再锁它，反过来会死锁。
+        await session.refresh(row, ["task_id"])
+        if row.task_id == task_id:
+            break
+    return False
