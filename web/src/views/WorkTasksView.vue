@@ -19,6 +19,8 @@ import { formatDateTime } from '@/utils/format'
 const { t, te } = useI18n()
 const route = useRoute(), router = useRouter()
 const PAGE = 50
+/** 接口一次最多给这么多行。 */
+const LIST_MAX = 200
 const VIEWS: (WorkTaskView | 'stats')[] = ['needs_me', 'created', 'watching', 'all', 'stats']
 const STATUSES = ['todo', 'in_progress', 'waiting', 'review', 'done', 'cancelled', 'shadow']
 const rows = ref<(WorkTask & { id: number })[]>([])
@@ -67,21 +69,31 @@ async function load(append = false, quiet = false): Promise<void> {
       if (request === generation) stats.value = data
       return
     }
+    const filters = {
+      view: view.value,
+      status: status.value || undefined,
+      q: query.value.trim() || undefined,
+      include_shadow: status.value === 'shadow',
+      records: records.value || undefined,
+    }
+    // 悄悄刷新时按已经加载的行数取，页面不会突然变短；一次最多取 200 行，不够就接着往后取。
+    const wanted = quiet ? Math.max(PAGE, rows.value.length) : PAGE
     const [data, started] = await Promise.all([
       workTasks.list({
-        view: view.value,
-        status: status.value || undefined,
-        q: query.value.trim() || undefined,
-        include_shadow: status.value === 'shadow',
-        records: records.value || undefined,
+        ...filters,
         before_id: append ? rows.value[rows.value.length - 1]?.id : undefined,
-        // 悄悄刷新时按已经加载的行数取，页面不会突然变短。
-        limit: quiet ? Math.min(200, Math.max(PAGE, rows.value.length)) : PAGE,
+        limit: Math.min(LIST_MAX, wanted),
       }),
       home.value && !append ? workTasks.list({ view: 'created', unfinished: true, limit: MINE_LIMIT }) : null,
     ])
+    const items = [...data.items]
+    for (let last = items.length; last === LIST_MAX && items.length < wanted && request === generation;) {
+      const next = await workTasks.list({ ...filters, before_id: items[items.length - 1].id, limit: Math.min(LIST_MAX, wanted - items.length) })
+      items.push(...next.items)
+      last = next.items.length
+    }
     if (request !== generation) return
-    rows.value = append ? [...rows.value, ...data.items] : data.items
+    rows.value = append ? [...rows.value, ...items] : items
     counts.value = data.counts
     needsMe.value = data.needs_me
     if (!quiet) more.value = data.items.length === PAGE
@@ -358,7 +370,7 @@ function show(row: WorkTask, _column?: unknown, event?: Event): void {
           v-loading="loading && section.key === 'main'"
           :data="section.rows"
           row-key="code"
-          :empty-text="home ? t('workTasks.nothingForMe') : t('workTasks.empty')"
+          :empty-text="loadError ? ' ' : home ? t('workTasks.nothingForMe') : t('workTasks.empty')"
           class="tasks-table"
           @row-click="show"
         >
