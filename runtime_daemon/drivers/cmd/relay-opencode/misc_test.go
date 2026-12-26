@@ -121,6 +121,42 @@ echo '{"type":"step_finish","sessionID":"ses_p","part":{"reason":"stop","tokens"
 	}
 }
 
+// The user gets a personal turn's failure text; the log only gets its kind.
+func TestPersonalFailureTextIsNotLogged(t *testing.T) {
+	personal := map[string]string{"COREMAN_CHAT_TYPE": "single", "COREMAN_PLATFORM": "feishu", "COREMAN_FEISHU_PERSONAL_URL": "https://example.test", "COREMAN_FEISHU_PERSONAL_TOKEN": "t"}
+	for _, c := range []struct {
+		message, want string
+		env           map[string]string
+	}{
+		{"cannot open mail: birthday plan", "[OPENCODE ERROR] session_id=s len=31 [private]", personal},
+		{"Go usage limit reached", "[OPENCODE ERROR] session_id=s quota_limited len=22 [private]", personal},
+		{"cannot open mail: birthday plan", "[OPENCODE ERROR] session_id=s cannot open mail: birthday plan", nil},
+	} {
+		for _, stream := range []bool{true, false} {
+			fakeOpencode(t, `/bin/cat >/dev/null
+echo '{"type":"error","sessionID":"ses_p","error":{"name":"APIError","data":{"message":"`+c.message+`"}}}'
+exit 1
+`)
+			withSessionState(t)
+			var buf bytes.Buffer
+			log.SetOutput(&buf)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			rec, req := httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil)
+			if stream {
+				handleStreamResponse(rec, req, opencodeInput{}, "r", 1, "m", false, "", c.env, "s", nil)
+			} else {
+				handleNonStreamResponse(rec, req, opencodeInput{}, "r", 1, "m", "", c.env, "s", nil)
+			}
+			if !strings.Contains(rec.Body.String(), c.message) {
+				t.Fatalf("the user must see the failure: %s", rec.Body.String())
+			}
+			if got := buf.String(); !strings.Contains(got, c.want+"\n") || (c.env != nil && strings.Contains(got, c.message)) {
+				t.Fatalf("stream=%v log:\n%s", stream, got)
+			}
+		}
+	}
+}
+
 func TestCarriedSessionImportedOnceBeforeResume(t *testing.T) {
 	dir := fakeOpencode(t, `echo "$@" >> "$(dirname "$0")/calls.txt"
 `)

@@ -414,7 +414,7 @@ loop:
 
 	failed := res.Err != ""
 	if failed {
-		log.Printf("[AGY ERROR] session_id=%s %s", req.SessionID, res.Err)
+		log.Printf("[AGY ERROR] session_id=%s %s", req.SessionID, openai.FailureForLog(res.Err, openai.PersonalPrivate(req.EnvVars)))
 		write(openai.ChatCompletionResponse{ID: chatID, Object: "chat.completion.chunk", Created: created, Model: model, XRelayError: !sink.wrote,
 			Choices: []openai.ChatCompletionChoice{{Index: 0, Delta: openai.NewChatMessage("assistant", "\n\n"+errorMarker+res.Err)}}})
 	} else if !sink.wrote {

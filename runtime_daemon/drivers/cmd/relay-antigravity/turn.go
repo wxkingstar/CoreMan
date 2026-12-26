@@ -215,7 +215,7 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 			return
 		}
 		if _, err := client.call(ctx, "session/set_config_option", map[string]any{"sessionId": conversation, "configId": id, "value": value}, configTimeout, observe); err != nil {
-			log.Printf("[AGY] %s=%q not applied: %v", id, value, err)
+			log.Printf("[AGY] %s=%q not applied: %s", id, value, openai.FailureForLog(err.Error(), openai.PersonalPrivate(spec.Env)))
 		}
 	}
 	if spec.Model != "" {

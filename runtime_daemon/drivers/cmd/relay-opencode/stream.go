@@ -26,6 +26,7 @@ const staleSessionNotice = "[opencode] 之前的会话记录已不存在，已�
 // turn accumulates one run's events for both response shapes.
 type turn struct {
 	sessionID  string // the client session
+	private    bool   // a personal turn: its failure text stays out of the log
 	opencode   string // the opencode session seen in events
 	messageID  string // the assistant message that supplied the latest text
 	tokens     turnTokens
@@ -87,7 +88,7 @@ func (t *turn) fail(message string) {
 	if t.errMsg == "" {
 		t.errMsg = message
 	}
-	log.Printf("[OPENCODE ERROR] session_id=%s %s", t.sessionID, message)
+	log.Printf("[OPENCODE ERROR] session_id=%s %s", t.sessionID, openai.FailureForLog(message, t.private))
 }
 
 // usage records the turn's tokens and returns them in OpenAI shape.
@@ -287,7 +288,7 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input opencode
 		openSSE()
 	}
 
-	t := &turn{sessionID: sessionID}
+	t := &turn{sessionID: sessionID, private: openai.PersonalPrivate(envVars)}
 	var apiErr string
 	var apiTimer <-chan time.Time
 	var firstLine string
@@ -534,7 +535,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 	current.Store(run.cmd)
 	defer proc.WatchDisconnect(r.Context(), current.Load, run.lines)()
 
-	t := &turn{sessionID: sessionID}
+	t := &turn{sessionID: sessionID, private: openai.PersonalPrivate(envVars)}
 	var text strings.Builder
 	for {
 		sawEvent, retry := false, false

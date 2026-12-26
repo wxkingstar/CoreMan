@@ -374,11 +374,11 @@ probe:
 				errMsg = string(ev.Error)
 			}
 			if ev.Type == "error" && isCodexRetryNotice(errMsg) {
-				log.Printf("[CODEX RETRY] %s", errMsg)
+				log.Printf("[CODEX RETRY] %s", openai.FailureForLog(errMsg, openai.PersonalPrivate(envVars)))
 				return
 			}
 			turnFailed = true
-			log.Printf("[CODEX ERROR] %s", errMsg)
+			log.Printf("[CODEX ERROR] %s", openai.FailureForLog(errMsg, openai.PersonalPrivate(envVars)))
 			// CODEX-3: some codex versions attach usage to the failure event.
 			// Record it when present so failed turns still get metered; most
 			// failures carry no usage and that's fine (best-effort). The
@@ -563,7 +563,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 					msg = string(ev.Error)
 				}
 				if ev.Type == "error" && isCodexRetryNotice(msg) {
-					log.Printf("[CODEX RETRY] %s", msg)
+					log.Printf("[CODEX RETRY] %s", openai.FailureForLog(msg, openai.PersonalPrivate(envVars)))
 					continue
 				}
 				errorMsg = msg

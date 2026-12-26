@@ -1,18 +1,21 @@
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from coreman.core.bots.secrets import ENV_AAD
 from coreman.core.bus import instances, tasks
+from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, ChatLog, CronRun, OutboxItem, Task, User, UserReached
 from coreman.core.db.session import make_session_factory
 from coreman.runtime.scheduler.cron import recover_runs, run_tick
 from coreman.runtime.worker.cron_handler import CronRunHandler
-from tests.fakes.fake_relay import FakeRelay
+from tests.fakes.fake_relay import SCENARIOS, FakeRelay, _text
 from tests.integration.test_cron_scheduler import job
-from tests.integration.worker_helpers import build_ctx
+from tests.integration.worker_helpers import MASTER, build_ctx
 
 
 async def claim(session: AsyncSession) -> Task:
@@ -1044,3 +1047,30 @@ async def test_skipped_run_writes_no_chat_log(
     run = await db_session.scalar(select(CronRun))
     assert run is not None and run.status == "skipped"
     assert await db_session.scalar(select(ChatLog)) is None
+
+
+async def test_text_before_a_question_is_filtered_like_any_other_reply(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask = SCENARIOS["ask_user"]()
+    frames = [_text("密钥是 sk-demo-998877665544"), *ask[1:]]
+    monkeypatch.setitem(SCENARIOS, "leaks_then_asks", lambda: frames)
+    now = datetime.now(UTC)
+    row = await job(db_session, now, target_chats=["test-group"])
+    bot = await db_session.get(Bot, row.bot_id)
+    assert bot is not None
+    bot.env_vars_enc = Cipher(MASTER).encrypt(
+        json.dumps({"MY_API_KEY": "sk-demo-998877665544"}), ENV_AAD
+    )
+    await db_session.commit()
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    relay = FakeRelay("leaks_then_asks")
+    ctx = build_ctx(db_engine, task, relay_client_factory=lambda _: relay.client())
+    await CronRunHandler().run(ctx)
+    run = await db_session.scalar(select(CronRun).execution_options(populate_existing=True))
+    log = await db_session.scalar(select(ChatLog))
+    assert run is not None and run.error_message == "interactive_answer_required"
+    assert log is not None and log.response_content is not None
+    for kept in (run.reply or "", log.response_content):
+        assert kept.startswith("密钥是 ") and "sk-demo-998877665544" not in kept
