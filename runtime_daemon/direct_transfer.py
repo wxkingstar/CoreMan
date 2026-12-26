@@ -27,6 +27,7 @@ KEY_NAME = "direct-key.pem"
 # 令牌只在一次换机里用：压缩包删掉时作废，忘了删的到期作废。
 TOKEN_TTL = 3600
 READ_SIZE = 1024 * 1024
+HANDSHAKE_TIMEOUT = 10
 FETCH_TIMEOUT = 30
 FETCH_ATTEMPTS = 3
 
@@ -50,6 +51,20 @@ def parse_address(raw: object) -> tuple[str, int] | None:
 
 def fingerprint(cert: Path) -> str:
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def finish_request(self, request, client_address) -> None:
+        """在这条连接自己的线程里握手，限时：没有动静的连接只影响它自己。"""
+        try:
+            request.settimeout(HANDSHAKE_TIMEOUT)
+            request.do_handshake()
+            request.settimeout(None)
+        except OSError:
+            return
+        super().finish_request(request, client_address)
 
 
 class DirectTransfer:
@@ -188,9 +203,11 @@ class DirectTransfer:
                         f.seek(start)
                         shutil.copyfileobj(f, self.wfile, READ_SIZE)
 
-            server = http.server.ThreadingHTTPServer(("", self.port), Handler)
-            server.daemon_threads = True
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server = Server(("", self.port), Handler)
+            # 不在接受连接的线程里握手，见 Server.finish_request。
+            server.socket = context.wrap_socket(
+                server.socket, server_side=True, do_handshake_on_connect=False
+            )
             threading.Thread(
                 target=server.serve_forever, daemon=True, name="coreman-direct-transfer"
             ).start()
