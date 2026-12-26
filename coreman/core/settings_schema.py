@@ -5,7 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictInt,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from coreman.core.db.models import ModelCatalog
 from coreman.core.prompting.defaults import PROMPT_DEFAULTS_BY_KEY
@@ -26,6 +33,9 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "default_verbosity_level": 4,
     "default_effort_level": None,
     "session_ttl_hours": 72,
+    # 全局「单会话上下文上限」（Token）：平台按驱动上报的 x_context_tokens 统一感知，达到上限后
+    # 在安全边界（本轮正常结束、无运行中后台任务）自动换新会话；None 表示不限制。
+    "max_context_tokens": None,
     "jwt_issuer": "coreman",
     # 全局并发闸门：worker 同时在跑的任务上限，其中 fast 车道独占的名额。
     "max_concurrent_tasks": 30,
@@ -113,6 +123,21 @@ class AssistantEligibility(BaseModel):
     user_ids: list[_UUID] = Field(default_factory=list, max_length=5000)
 
 
+MIN_CONTEXT_TOKENS = 16000
+MAX_CONTEXT_TOKENS = 2_000_000
+
+
+def normalized_context_limit(value: Any) -> int | None:
+    """把设置里读出的单会话上下文上限归一化：None、非整数或不大于 0 都表示不限制。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float) and value.is_integer() and value > 0:
+        return int(value)
+    return None
+
+
 def platform_default_model(catalog: Sequence[ModelCatalog]) -> str | None:
     """平台默认模型：按 claude → codex 取该 provider 的默认（未退役），目录为空时为 None。
 
@@ -132,6 +157,9 @@ class SettingsPatch(BaseModel):
     default_verbosity_level: int | None = Field(default=None, ge=1, le=4)
     default_effort_level: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     session_ttl_hours: int | None = Field(default=None, ge=1, le=720)
+    max_context_tokens: StrictInt | None = Field(
+        default=None, ge=MIN_CONTEXT_TOKENS, le=MAX_CONTEXT_TOKENS
+    )
     jwt_issuer: str | None = Field(default=None, pattern=r"^[a-z0-9._-]{1,50}$")
     max_concurrent_tasks: int | None = Field(default=None, ge=1, le=500)
     fast_lane_slots: int | None = Field(default=None, ge=0, le=50)

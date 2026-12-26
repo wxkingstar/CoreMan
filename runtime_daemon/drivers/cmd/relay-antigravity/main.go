@@ -197,7 +197,11 @@ func recordUsage(model string, u *turnUsage) *openai.UsageInfo {
 	}
 	stats.Record(model, u.Input, u.Output, u.CacheWrite, u.CacheRead, 0)
 	log.Printf("Token usage: model=%s input=%d output=%d cache_read=%d cache_write=%d (antigravity)", model, u.Input, u.Output, u.CacheRead, u.CacheWrite)
-	return openai.BuildUsageInfo(u.Input, u.Output, u.CacheRead, u.CacheWrite)
+	out := openai.BuildUsageInfo(u.Input, u.Output, u.CacheRead, u.CacheWrite)
+	if out != nil {
+		out.ContextTokens = u.Context
+	}
+	return out
 }
 
 func actualModelName(model string) string {

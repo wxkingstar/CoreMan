@@ -62,6 +62,9 @@ type turnResult struct {
 
 type turnUsage struct {
 	Input, Output, CacheRead, CacheWrite int
+	// Context is the ACP usage_update.used figure of the latest model call
+	// (the conversation's context occupancy), reported as x_context_tokens.
+	Context int
 }
 
 // acpUsage is the usage of one session/prompt. Verified on agy 1.5.19:
@@ -80,6 +83,8 @@ type sessionUpdate struct {
 	// One block for a message or thought chunk, a list for a finished tool call.
 	Content       json.RawMessage `json:"content"`
 	ToolCallID    string          `json:"toolCallId"`
+	Used          int             `json:"used"`
+	Size          int             `json:"size"`
 	Name          string          `json:"name"`
 	Title         string          `json:"title"`
 	Status        string          `json:"status"`
@@ -344,6 +349,13 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 						sink.ToolResult(u.ToolCallID, name, toolOutput(u))
 						tools[u.ToolCallID] = "" // reported
 					}
+				}
+			case "usage_update":
+				if u.Used > 0 {
+					if res.Usage == nil {
+						res.Usage = &turnUsage{}
+					}
+					res.Usage.Context = u.Used
 				}
 			case "config_option_update":
 				observe(msg)

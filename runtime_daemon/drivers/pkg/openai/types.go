@@ -203,6 +203,11 @@ type UsageInfo struct {
 	CompletionTokens    int                  `json:"completion_tokens"`
 	TotalTokens         int                  `json:"total_tokens"`
 	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	// ContextTokens rides on the final usage as x_context_tokens: the context
+	// occupancy of the turn's LAST model request (input + cache read + cache
+	// creation), never the sum of every step/tool call in the turn. The
+	// platform uses it as the hard backstop for rolling a session over.
+	ContextTokens int `json:"x_context_tokens,omitempty"`
 }
 
 type ModelListResponse struct {

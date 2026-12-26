@@ -459,6 +459,9 @@ processLines:
 	if turnCompleted && !turnFailed {
 		actualModel = turn.model(turnThread(), rollout)
 	}
+	if streamUsage != nil {
+		streamUsage.ContextTokens, _ = rolloutContextUse(rolloutPath(turnThread()))
+	}
 	finishChunk(reason, actualModel)
 
 	if includeUsage && streamUsage != nil {
@@ -631,6 +634,9 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 	thread := threadIDSeen
 	if thread == "" {
 		thread = resumedThread(input)
+	}
+	if usage != nil {
+		usage.ContextTokens, _ = rolloutContextUse(rolloutPath(thread))
 	}
 	actualModel := turn.model(thread, readRolloutTail(thread))
 	ensureCompaction(threadIDSeen, workingDir, model, input.SystemPrompt)

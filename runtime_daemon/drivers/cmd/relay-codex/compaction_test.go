@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"clawrelay-api/pkg/openai"
 )
 
 // writeContextRollout puts a rollout for threadID under a fresh CODEX_HOME whose last
@@ -79,6 +81,63 @@ func TestEnsureCompactionOnlyAboveThreshold(t *testing.T) {
 	<-job.done
 	if *calls != 1 {
 		t.Fatal(*calls)
+	}
+}
+
+func findUsageInSSE(t *testing.T, body string) *openai.UsageInfo {
+	t.Helper()
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasPrefix(line, "data: {") {
+			continue
+		}
+		var chunk openai.ChatCompletionResponse
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk); err != nil {
+			t.Fatalf("bad SSE chunk %q: %v", line, err)
+		}
+		if chunk.Usage != nil {
+			return chunk.Usage
+		}
+	}
+	return nil
+}
+
+func TestCodexReportsLastRequestContextTokens(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			withSessionState(t)
+			threadID := "t-ctx-stream"
+			if !stream {
+				threadID = "t-ctx-nonstream"
+			}
+			fakeCodex(t, `/bin/cat >/dev/null
+echo '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":12345},"model_context_window":200000}}}' >> "$ROLLOUT"
+echo '{"type":"thread.started","thread_id":"`+threadID+`"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":5}}'
+`)
+			t.Setenv("ROLLOUT", writeContextRollout(t, threadID, 1000, 200000))
+			rec := httptest.NewRecorder()
+			input := codexInput{Args: []string{"exec", "--json", "-"}}
+			if stream {
+				handleStreamResponse(rec, httptest.NewRequest("POST", "/", nil), input, "r", 1, "codex/gpt-6.2-sol", true, "", nil, "s-ctx", nil)
+				usage := findUsageInSSE(t, rec.Body.String())
+				if usage == nil || usage.ContextTokens != 12345 {
+					t.Fatalf("usage = %+v, want x_context_tokens 12345; body:\n%s", usage, rec.Body.String())
+				}
+				if !strings.Contains(rec.Body.String(), `"x_context_tokens":12345`) {
+					t.Fatalf("usage chunk missing x_context_tokens: %s", rec.Body.String())
+				}
+				return
+			}
+			handleNonStreamResponse(rec, httptest.NewRequest("POST", "/", nil), input, "r", 1, "codex/gpt-6.2-sol", "", nil, "s-ctx-ns", nil)
+			var resp openai.ChatCompletionResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("bad non-stream response: %v (%s)", err, rec.Body.String())
+			}
+			if resp.Usage == nil || resp.Usage.ContextTokens != 12345 {
+				t.Fatalf("usage = %+v, want x_context_tokens 12345", resp.Usage)
+			}
+		})
 	}
 }
 

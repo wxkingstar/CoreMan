@@ -109,12 +109,18 @@ class AskUserQuestionEvent:
 
 @dataclass(frozen=True)
 class UsageEvent:
-    """一次用量统计；input_tokens 已扣除缓存部分。"""
+    """一次用量统计；input_tokens 已扣除缓存部分。
+
+    `context_tokens` 取自驱动上报的 `usage.x_context_tokens`：本轮最后一次模型调用的实际单次
+    上下文占用（多步工具调用累加的 input_tokens 不是上下文大小）。旧驱动不上报或上报非正数时
+    为 None，不能拿 input_tokens 顶替。
+    """
 
     input_tokens: int
     output_tokens: int
     cache_read_tokens: int
     cache_creation_tokens: int
+    context_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -448,11 +454,18 @@ class SseParser:
         cached = int(details.get("cached_tokens") or 0)
         creation = int(details.get("cache_creation_tokens") or 0)
         prompt = int(usage.get("prompt_tokens") or 0)
+        context = usage.get("x_context_tokens")
+        context_tokens = (
+            context
+            if isinstance(context, int) and not isinstance(context, bool) and context > 0
+            else None
+        )
         return UsageEvent(
             max(prompt - cached - creation, 0),
             int(usage.get("completion_tokens") or 0),
             cached,
             creation,
+            context_tokens,
         )
 
 
