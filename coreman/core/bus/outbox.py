@@ -282,7 +282,7 @@ async def defer(session: AsyncSession, item_id: int, seconds: float) -> None:
     """
     await session.execute(
         update(OutboxItem)
-        .where(OutboxItem.id == item_id, OutboxItem.status.in_(("pending", "sending")))
+        .where(OutboxItem.id == item_id, OutboxItem.status == "sending")
         .values(status="pending", not_before=func.now() + timedelta(seconds=max(seconds, 0.0)))
     )
 
@@ -313,7 +313,12 @@ async def rate_limited(
         return "failed"
     item.payload = {**item.payload, LIMITED_SINCE: since}
     await session.flush()
-    await defer(session, item.id, wait)
+    if item.status == "pending":
+        # 通知发送不经认领，条目一直是 pending：直接推迟。
+        item.not_before = datetime.now(UTC) + timedelta(seconds=wait)
+        await session.flush()
+    else:
+        await defer(session, item.id, wait)
     log.info("outbox_rate_limited", outbox_id=item.id, wait_s=round(wait, 2))
     return "pending"
 
