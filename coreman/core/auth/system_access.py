@@ -119,6 +119,8 @@ async def granted_systems(session: AsyncSession, bot_id: uuid.UUID) -> list[Busi
                     ),
                 )
                 .order_by(BusinessSystem.sort_order, BusinessSystem.key)
+                # 同一个会话里再查一次就是要核对有没有变，不能拿回先前取过的旧属性。
+                .execution_options(populate_existing=True)
             )
         ).scalars()
     )

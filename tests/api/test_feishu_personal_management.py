@@ -99,3 +99,19 @@ async def test_mcp_rejects_browser_and_tool_notifications(client, app, db_sessio
     ):
         response = await client.post(MCP_URL, headers=auth, content=body)
         assert "error" in response.json()
+
+
+async def test_the_list_survives_an_unreadable_token(client, app, db_session):
+    bot, owner, _ = await setup(db_session, app)
+    row = await grant(db_session, app, bot, owner)
+    row.token_enc = app.state.cipher.encrypt("{}", "someone-else")
+    await db_session.commit()
+    await login_existing(client, db_session, owner)
+    response = await client.get(URL)
+    assert response.status_code == 200
+    (item,) = response.json()["data"]["items"]
+    # 令牌读不出来就用不了：显示要重新授权，撤销照常可用。
+    assert item["status"] == "expired" and item["refresh_available"] is False
+    assert (await client.delete(f"{URL}/{bot.id}")).status_code == 200
+    await db_session.refresh(row)
+    assert row.status == "revoked" and row.token_enc is None

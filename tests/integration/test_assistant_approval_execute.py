@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import respx
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from coreman.core.assistants import approvals, keys
 from coreman.core.assistants.approvals import execute, service, tower
 from coreman.core.assistants.kinds import APPROVAL_EXECUTE_KIND, APPROVAL_RESULT_KIND
+from coreman.core.assistants.session import SealedSession
 from coreman.core.bus import tasks
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import AssistantApproval, Task
+from coreman.core.db.models import AssistantApproval, FeishuPersonalGrant, Task
 from coreman.core.db.session import make_session_factory
 from coreman.core.feishu_personal import endpoints
 from coreman.core.feishu_personal import service as personal
@@ -316,6 +319,93 @@ async def test_tower_outage_changes_nothing_and_can_be_retried(
     assert row.status == "approved" and row.execute_started_at is None and feishu.writes == []
     fake.down = False
     assert await run(db_engine, row, task) == "executed" and len(feishu.writes) == 1
+
+
+async def refreshes_on_first_use(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, bot_id: uuid.UUID
+) -> tuple[FeishuPersonalGrant, FakeFeishu]:
+    """所有者的访问令牌已到期：走真的授权与刷新，业务接口仍由替身应答。"""
+    grant = await session.scalar(
+        select(FeishuPersonalGrant).where(FeishuPersonalGrant.bot_id == bot_id)
+    )
+    assert grant is not None
+    old = {"access_token": "old-access", "refresh_token": "old-refresh"}
+    personal.save_tokens(Cipher(MASTER), grant, old, "app-secret")
+    grant.expires_at = utcnow() - timedelta(seconds=1)
+    await session.commit()
+    monkeypatch.setattr(personal, "app_credentials", lambda *_: (grant.app_id, "app-secret"))
+
+    async def http(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+        assert url == personal.TOKEN_URL
+        assert kwargs["data"]["refresh_token"] == "old-refresh"
+        return {"access_token": "new-access", "refresh_token": "new-refresh"}
+
+    monkeypatch.setattr(personal, "_http", http)
+    fake = personal.api_request
+    assert isinstance(fake, FakeFeishu)
+
+    async def request(
+        session: Any, cipher: Any, scope: Any, method: str, path: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        await personal._tokens(session, cipher, scope, None)
+        return await fake(session, cipher, scope, method, path, **kwargs)
+
+    monkeypatch.setattr(personal, "api_request", request)
+    return grant, fake
+
+
+async def refresh_token_of(session: AsyncSession, grant: FeishuPersonalGrant) -> str:
+    await session.refresh(grant)
+    assert grant.token_enc
+    aad = personal._aad(grant, "token_enc")
+    return str(json.loads(Cipher(MASTER).decrypt(grant.token_enc, aad))["refresh_token"])
+
+
+async def test_rolling_back_the_recheck_keeps_the_refreshed_token(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """复查会话时换了令牌，接着审批系统连不上、整段回滚：新令牌留下，重跑照样能执行。"""
+    row, task, _, fake = await approved(db_session, monkeypatch)
+    grant, feishu = await refreshes_on_first_use(db_session, monkeypatch, row.bot_id)
+    fake.down = True
+    with pytest.raises(execute.Retry):
+        await run(db_engine, row, task)
+    assert await refresh_token_of(db_session, grant) == "new-refresh"
+    fake.down = False
+    assert await run(db_engine, row, task) == "executed" and len(feishu.writes) == 1
+
+
+async def test_a_failed_commit_after_executing_keeps_the_refreshed_token(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """执行时换了令牌，这段事务最后没提交成（回滚）：新令牌留下。"""
+    row, task, _, _ = await approved(db_session, monkeypatch)
+    grant, feishu = await refreshes_on_first_use(db_session, monkeypatch, row.bot_id)
+
+    class Broken(SealedSession):
+        async def commit(self) -> None:
+            raise RuntimeError("synthetic")
+
+    main = async_sessionmaker(db_engine, class_=Broken, expire_on_commit=False)
+    monkeypatch.setattr(
+        personal,
+        "async_sessionmaker",
+        lambda bind, **_: make_session_factory(bind),
+        raising=False,
+    )
+    monkeypatch.setattr(execute, "_remember_sent", AsyncMock())
+    results, failure = await execute.perform(
+        main,
+        Cipher(MASTER),
+        row.bot_id,
+        task,
+        row.tool,
+        execute.calls_of(row),
+        {},
+        None,
+    )
+    assert failure is None and len(results) == 1 and len(feishu.writes) == 1
+    assert await refresh_token_of(db_session, grant) == "new-refresh"
 
 
 async def test_giving_up_tells_the_assistant(

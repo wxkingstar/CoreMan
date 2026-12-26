@@ -605,3 +605,89 @@ async def test_upgrade_click_with_a_real_gap_still_replaces_the_token(app, db_se
             db_session, SimpleNamespace(cipher=app.state.cipher), bot, _click(), action
         )
     assert done == "personal_authorization_pending" and route.call_count == 1
+
+
+def owner_click(number=1):
+    return SimpleNamespace(
+        id=number,
+        chat_id="oc_private",
+        reply_context={"message_id": "om_card"},
+        sender_platform_user_id="human",
+        sender_open_id="ou_human",
+        payload={"raw": {"header": {"tenant_key": "tenant-test"}}},
+    )
+
+
+async def press_upgrade(app, session, bot, wait):
+    action = {"level": str(wait.id), "event_key": inflow.UPGRADE_EVENT}
+    ctx = SimpleNamespace(cipher=app.state.cipher)
+    out = await inflow.handle_upgrade(session, ctx, bot, owner_click(), action)
+    await session.commit()
+    return out
+
+
+async def test_a_failed_upgrade_click_keeps_the_grant_and_a_new_card_can_be_asked_for(
+    client, app, db_session, monkeypatch
+):
+    _stub_scopes(monkeypatch)
+    bot, user, task = await setup(db_session, app)
+    await grant(db_session, app, bot, user, authorization_level="messages_readonly")
+    scope = await private_scope(db_session, task, user)
+    await inflow.request(db_session, app.state.cipher, scope)
+    # 另一个聊天也在等同一张卡。
+    await inflow.request(db_session, app.state.cipher, replace(scope, chat_id="oc_other"))
+    await db_session.commit()
+    wait = await db_session.scalar(
+        select(FeishuAuthWait).where(FeishuAuthWait.chat_id == "oc_private")
+    )
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post(DEVICE).respond(500)
+        revoked = mock.post("https://accounts.feishu.cn/oauth/v1/revoke").respond(200, json={})
+        out = await press_upgrade(app, db_session, bot, wait)
+    assert out == "personal_authorization_unavailable"
+    row = await db_session.get(FeishuPersonalGrant, (bot.id, user.id), populate_existing=True)
+    # 没拿到新链接，旧授权照常可用。
+    assert not revoked.called and row.status == "connected" and row.token_enc
+    assert row.authorization_level == "messages_readonly"
+    # 飞书恢复了，本人再说一次要做的事：收到一张点得动的新卡。
+    auth = await headers(app, task, user)
+    out = value(await client.post(URL, headers=auth, json=rpc("feishu_authorize")))
+    assert out["status"] == "upgrade_offered"
+    query = select(OutboxItem).where(OutboxItem.kind == "send").order_by(OutboxItem.id)
+    cards = [item.payload["card"] for item in await db_session.scalars(query)]
+    assert len(cards) == 2
+    level = cards[1]["body"]["elements"][1]["behaviors"][0]["value"]["level"]
+    fresh = await db_session.scalar(
+        select(FeishuAuthWait).where(
+            FeishuAuthWait.chat_id == "oc_private", FeishuAuthWait.status == "offered"
+        )
+    )
+    assert level == str(fresh.id) != str(wait.id)
+    with respx.mock as mock:
+        device(mock)
+        _revoke(mock)
+        out = await press_upgrade(app, db_session, bot, fresh)
+    assert out == "personal_authorization_pending"
+
+
+async def test_the_upgrade_names_the_level_it_asks_for(app, db_session, monkeypatch):
+    async def scopes(*args, **kwargs):
+        return ["docx:document", "im:message", "im:message.send_as_user", "offline_access"]
+
+    monkeypatch.setattr(inflow.permissions, "app_user_scopes", scopes)
+    bot, user, task = await setup(db_session, app)
+    await grant(db_session, app, bot, user, authorization_level="messages_readonly")
+    scope = await private_scope(db_session, task, user)
+    # 卡片按「不代发」发出之后，同一个聊天又要代发消息。
+    await inflow.request(db_session, app.state.cipher, scope, need="general")
+    await inflow.request(db_session, app.state.cipher, scope, need="send_messages")
+    await db_session.commit()
+    wait = (await db_session.scalars(select(FeishuAuthWait))).one()
+    with respx.mock as mock:
+        device(mock)
+        _revoke(mock)
+        await press_upgrade(app, db_session, bot, wait)
+    row = await db_session.get(FeishuPersonalGrant, (bot.id, user.id))
+    assert row.authorization_level == "all"
+    updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
+    assert "全部权限（可代发消息）" in str(updated.payload["card"])

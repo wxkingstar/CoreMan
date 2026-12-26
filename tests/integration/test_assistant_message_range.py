@@ -15,7 +15,7 @@ from coreman.core.assistants import message_range
 from coreman.core.db.models import FeishuPersonalGrant, OutboxItem
 from coreman.core.db.session import make_session_factory
 from coreman.core.feishu_open import webpage
-from coreman.core.feishu_personal import permissions, revocation
+from coreman.core.feishu_personal import permissions, ratelimit, revocation
 from coreman.core.feishu_personal import service as personal
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker import assistant_range
@@ -270,3 +270,26 @@ async def test_a_failed_scope_lookup_tells_the_owner_and_keeps_the_grant(
     assert sent is not None and sent.kind == "card_update"
     await db_session.refresh(sent)  # 库里是密文，单独读这一条才解开
     assert sent.payload["card"]["body"]["elements"][0]["content"] == assistant_range.FAILED
+
+
+async def test_a_busy_link_request_keeps_the_working_grant(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    who = await assistant(db_session)
+    _, revoked = authorizing(monkeypatch, who)
+    inner = personal._http
+
+    async def http(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+        if url.endswith("/oauth/v1/device_authorization"):
+            raise ratelimit.RateLimited(30)
+        return await inner(method, url, **kwargs)
+
+    monkeypatch.setattr(personal, "_http", http)
+    before = (await grant_row(db_session, who)).message_range
+    with pytest.raises(ratelimit.RateLimited):
+        async with db_session.begin_nested():
+            await message_range.change(db_session, CIPHER, who.bot, "group")
+    grant = await grant_row(db_session, who)
+    # 没拿到新链接：旧令牌没在飞书那边撤销，页面显示的「已连接」是真的。
+    assert revoked == []
+    assert (grant.message_range, grant.status) == (before, "connected")

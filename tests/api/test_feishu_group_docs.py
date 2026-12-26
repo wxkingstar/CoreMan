@@ -1048,3 +1048,50 @@ async def test_asker_without_dashboard_permission_is_asked_to_authorize(
         )
     assert not listed.called
     assert out["status"] == "upgrade_offered", out
+
+
+WIKI = "https://example.feishu.cn/wiki/WikiNode1234"
+
+
+@pytest.mark.parametrize(
+    ("node", "extra"),
+    [("sheet", "sheets:spreadsheet:readonly"), ("bitable", "bitable:app:readonly")],
+)
+async def test_a_wiki_table_without_its_permission_is_asked_to_authorize(
+    client, app, db_session, monkeypatch, node, extra
+):
+    bot, user, task = await group(db_session, app, text=f"看看 {WIKI}")
+    # 授权里有文档和知识库，没有这个节点实际用到的表格权限：不是他打不开。
+    have = ["docx:document:readonly", "wiki:wiki:readonly", "offline_access"]
+    await grant(
+        db_session,
+        app,
+        bot,
+        user,
+        authorization_level="all",
+        scopes=have,
+        requested_scopes=have,
+    )
+
+    async def offered(*args, **kwargs):
+        return [*have, extra]
+
+    monkeypatch.setattr(service.permissions, "app_user_scopes", offered)
+    with respx.mock as mock:
+        tenant(mock)
+        for path in ("members", "public"):
+            mock.get(f"{OPEN}/drive/v1/permissions/WikiNode1234/{path}").mock(
+                return_value=httpx.Response(403, json={"code": 1063002, "msg": "denied"})
+            )
+        mock.get(f"{OPEN}/wiki/v2/spaces/get_node").mock(
+            return_value=httpx.Response(
+                200,
+                json={"code": 0, "data": {"node": {"obj_type": node, "obj_token": "Table12345"}}},
+            )
+        )
+        out = value(
+            await client.post(
+                URL, headers=await headers(app, task), json=rpc("feishu_doc_read", {"url": WIKI})
+            )
+        )
+    assert out.get("status") == "upgrade_offered", out

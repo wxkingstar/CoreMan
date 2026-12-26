@@ -301,7 +301,7 @@ async def authorizations(
         "data": {
             "items": [
                 {
-                    **service._state(grant, request.app.state.cipher),
+                    **(state := service._state(grant, request.app.state.cipher)),
                     "bot_id": str(grant.bot_id),
                     "bot_name": name,
                     "status": (
@@ -309,7 +309,7 @@ async def authorizations(
                         if grant.status in ("pending", "selecting")
                         and grant.pending_expires_at
                         and grant.pending_expires_at <= datetime.now(UTC)
-                        else grant.status
+                        else state["status"]
                     ),
                     "scopes": list(grant.scopes or []),
                     "authorization_level": grant.authorization_level,
