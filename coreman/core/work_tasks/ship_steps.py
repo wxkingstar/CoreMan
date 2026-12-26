@@ -844,6 +844,13 @@ async def _mine(gh: Person, runs: str, logins: list[str]) -> list[dict[str, Any]
     ]
 
 
+def unknown(env: str) -> Failed:
+    return Failed(
+        f"平台触发 {env} 的发布时中断了，结果不明：到仓库的 Actions 页面确认，没发成再重新问",
+        {"interrupted": True},
+    )
+
+
 async def dispatch(
     gh: Person,
     card: dict[str, Any],
@@ -855,12 +862,19 @@ async def dispatch(
 ) -> Result:
     """用他的令牌触发登记的发布流程，拿到运行编号写进 `memo["run"]`（之后由 `track` 跟）。
 
-    触发之前先落库（`since`），断了再来时先找他名下有没有新的运行，不会重复发布。`check`：确定还没
+    触发之前先落库（`sending`，值是这次认领的时间），同一次认领里再进来才真的触发。断了再来时
+    时间对不上：当成不知道触发没触发，先找他名下有没有新的运行，不会重复发布。`check`：确定还没
     触发、马上要触发时再核对一次，不能发的返回原因，要再等等的过一会儿再来。
     """
     repo, env, workflow = repo_path(card), str(card["env"]), str(card["workflow"])
     runs = f"{repo}/actions/workflows/{workflow}/runs"
     text = f"平台正在把 {card['repo']} 发布到 {env}"
+    sending = memo.pop("sending", None)
+    if sending == at.isoformat():
+        return await _send(gh, card, memo, at, text)
+    if sending:
+        # 断在触发前后：从现在起找一会儿，刚触发的运行可能还没列出来。
+        memo["tried"] = at.isoformat()
     if "since" not in memo:
         target = await wanted(gh, card, sha)
         # 要换掉的版本本来就包含这次合并的（见 `swapped`）、记录不准他也同意发的，不能当成不用发。
@@ -883,10 +897,12 @@ async def dispatch(
             seen=[run.get("id") for run in before],
             since=at.isoformat(),
         )
-        return Later(0, text)
     seen = list(memo.get("seen") or [])
     fresh = [run for run in await _mine(gh, runs, memo["logins"]) if run.get("id") not in seen]
     tried = parse_time(memo.get("tried"))
+    if len(fresh) > 1 and tried is not None and card.get("shared"):
+        # 这期间他自己也触发过：分不清哪一次是平台发的、发的是哪个环境。
+        return unknown(env)
     if fresh and (tried is not None or not card.get("shared")):
         return _follow(memo, at, fresh[0], text)
     if fresh:
@@ -905,6 +921,15 @@ async def dispatch(
     if check and (stopped := await check()):
         return stopped
     memo["sends"] = int(memo.get("sends") or 0) + 1
+    memo["sending"] = at.isoformat()
+    return Later(0, text)
+
+
+async def _send(
+    gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime, text: str
+) -> Result:
+    """真的去触发：`sending` 已经落库了。"""
+    repo, env, workflow = repo_path(card), str(card["env"]), str(card["workflow"])
     body = {"ref": memo["branch"], "inputs": _inputs(card), "return_run_details": True}
     try:
         status, reply = await gh.call(
@@ -930,7 +955,7 @@ async def rerun(
 ) -> Later | None:
     """等着重发时，有人在 GitHub 上把没成的那次重跑了：接着跟它，不另发一次。"""
     last = memo.get("last")
-    if not last or memo.get("tried"):
+    if not last or memo.get("tried") or memo.get("sending"):
         return None
     try:
         run = await gh.get(f"{repo_path(card)}/actions/runs/{last['id']}")

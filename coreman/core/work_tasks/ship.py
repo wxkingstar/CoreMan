@@ -1249,7 +1249,9 @@ def _add_verify(waiting: dict[str, Any]) -> None:
     steps, memo = waiting["steps"], waiting.get("memo") or {}
     if waiting.get("retested") or any(step["do"] == "verify" for step in steps):
         return
-    sent = steps[0]["do"] == "release" and any(memo.get(k) for k in ("run", "tried", "mcp", "last"))
+    sent = steps[0]["do"] == "release" and any(
+        memo.get(k) for k in ("run", "tried", "sending", "mcp", "last")
+    )
     first = next(
         (
             at
@@ -1444,6 +1446,8 @@ async def _load(
             # 刚记下要触发、还没去调就暂停了：没有触发过，继续后不能当成断在半路。
             fresh.discard("mcp")
             waiting["memo"].pop("mcp")
+        if waiting["memo"].get("sending") == at.isoformat():
+            waiting["memo"].pop("sending")
         return job, _paused(waiting)
     if "paused" in waiting:
         waiting["human_text"] = waiting.pop("paused")
@@ -1451,14 +1455,14 @@ async def _load(
             waiting["memo"] = {}
         for key in (*WAITS, *(["since"] if job.do in ("build", "verify") else [])):
             job.memo.pop(key, None)
-        if job.do == "release" and not (job.memo.get("run") or job.memo.get("tried")):
+        if job.do == "release" and not (job.memo.get("run") or _unsure(job.memo)):
             # 还没触发：停了多久都可能，这期间主干会有别的改动，重新核对一次会带上什么。已经发出去、
             # 不知道收没收到的不清：找到了要按发之前核对的写结果，确实没有、再触发时会重新核对。
             for key in ("checked", "extra", "unsure"):
                 job.memo.pop(key, None)
     if user is None or user.status != "active":
         return job, Failed(f"{who}已停用，平台没法以他的身份{WORDS[job.action]}")
-    if waiting.get("state") == "token":
+    if waiting.get("state") == "token" and not _unsure(job.memo):
         return job, await _filled(session, job, found)
     return job, None
 
@@ -1734,7 +1738,7 @@ async def _release_step(job: _Job) -> Outcome:
             )
     if again := await ship_steps.rerun(job.gh, card, memo, job.at):
         return again
-    if "replaces" in card and not (memo.get("tried") or memo.get("mcp")):
+    if "replaces" in card and not (_unsure(memo) or memo.get("mcp")):
         if moved := await ship_steps.swapped(job.gh, card, job.sha):
             return moved
     if card.get("workflow") and job.gh.armed and not memo.get("mcp"):
@@ -1744,8 +1748,9 @@ async def _release_step(job: _Job) -> Outcome:
             )
         except Refused as exc:
             log.info("work_task_ship_refused", do="release", status=exc.status)
-            if memo.get("tried"):
-                return _unknown(env)
+    if _unsure(memo):
+        # 用他的令牌触发过、不知道成没成，现在他的令牌用不了：不能换一条路再发一次。
+        return ship_steps.unknown(env)
     if job.cfg.tool("release"):
         if not memo.get("mcp") and (stopped := await _check(job)):
             return stopped
@@ -1762,6 +1767,11 @@ async def _release_step(job: _Job) -> Outcome:
         return await _mcp_release(job)
     # 没登记发布步骤的仓库，他的令牌也发不了。
     return _no_token(job) if card.get("workflow") else Failed("平台没配发布，没有发布")
+
+
+def _unsure(memo: dict[str, Any]) -> bool:
+    """用他的令牌触发了发布、或正要触发时断了：不知道 GitHub 收没收到。"""
+    return bool(memo.get("tried") or memo.get("sending"))
 
 
 def _build_line(job: _Job) -> str:
@@ -1885,13 +1895,6 @@ def _no_token(job: _Job, why: str = "") -> NeedToken | Failed:
         )
     denied = {"tool": why, "denied": job.who} if _denied(why) else {}
     return Failed(f"没有{word}：{clip(why, 500)}", denied)
-
-
-def _unknown(env: str) -> Failed:
-    return Failed(
-        f"平台触发 {env} 的发布时中断了，结果不明：到仓库的 Actions 页面确认，没发成再重新问",
-        {"interrupted": True},
-    )
 
 
 def render(template: str, values: dict[str, str]) -> dict[str, Any]:
@@ -2091,7 +2094,7 @@ async def _mcp_release(job: _Job) -> Outcome:
     card, memo, env = job.card, job.memo, str(job.card.get("env") or "")
     if "mcp" not in job.fresh:
         if memo.get("mcp"):
-            return _unknown(env)
+            return ship_steps.unknown(env)
         memo["mcp"] = "sending"
         job.fresh.add("mcp")
         return Later(0)
@@ -2683,7 +2686,9 @@ def unstoppable(raw: dict[str, Any], at: datetime) -> str:
             f"（{url}）" if url else ""
         )
     claimed = parse_time(waiting.get("claimed_at"))
-    doing = (claimed is not None and at - claimed < STALE) or bool(memo.get("submitted"))
+    doing = (claimed is not None and at - claimed < STALE) or bool(
+        memo.get("submitted") or memo.get("sending")
+    )
     if step["do"] in ("merge", "release") and doing:
         return f"{_of(step)}平台正在{WORDS[_action(step['do'])]}，这一步可能停不下来"
     return ""
@@ -2778,7 +2783,7 @@ def dropped(row: WorkTask, *, brief: bool = False) -> str:
     waiting = _state(row.waiting_on)
     steps, memo = waiting["steps"], waiting["memo"]
     lines = [] if brief else list(waiting.get("lines") or [])
-    if steps[0]["do"] == "release" and (memo.get("run") or memo.get("tried") or memo.get("mcp")):
+    if steps[0]["do"] == "release" and (memo.get("run") or _unsure(memo) or memo.get("mcp")):
         env, url = steps[0]["card"].get("env"), memo.get("run_url")
         name = f"{steps[0]['name']} " if steps[0].get("name") else ""
         lines.append(

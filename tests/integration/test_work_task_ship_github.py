@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     CredentialRequest,
     GithubWebhookEvent,
     OutboxItem,
+    PersonalCredential,
     RepoGate,
     Task,
     User,
@@ -1016,6 +1017,85 @@ async def test_release_is_sent_once_when_the_reply_is_lost(
     case.github.finish(42)
     await case.tick(10)
     assert case.row.delivery["stage"] == "released"
+
+
+class Killed(BaseException):
+    """进程被杀：后面的代码都没机会跑。"""
+
+
+async def test_release_is_sent_once_when_the_process_dies_after_triggering(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """两个环境共用一个发布流程，GitHub 收到了触发、平台还没存库就被杀：恢复后跟着那次，不再发。"""
+    shared = {"workflow": "promote.yml", "inputs": {"env": "{env}"}}
+    case = await _case(db_session, monkeypatch, [{**SAND, **shared}, {**PROD, **shared}])
+    case.github.pushes = [_push()]
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    started = case.github.start
+
+    def dying(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        started(*args, **kwargs)
+        raise Killed
+
+    monkeypatch.setattr(case.github, "start", dying)
+    with pytest.raises(Killed):
+        await case.tick()
+    monkeypatch.setattr(case.github, "start", started)
+    await case.tick(301)
+    await db_session.refresh(question)
+    assert question.waiting_on["memo"]["run"] == 42
+    case.github.finish(42)
+    await case.tick(10)
+    assert (
+        len(case.github.sent("/dispatches")) == 1
+        and "已以bob的身份发布到 sand" in await case.note()
+    )
+
+
+@pytest.mark.parametrize("service", [True, False], ids=["release service", "token form"])
+async def test_token_removed_after_a_lost_reply_does_not_release_again(
+    db_session, monkeypatch: pytest.MonkeyPatch, service: bool
+):
+    """触发后没收到答复，他又删了令牌：不经发布服务再发，也不请他重新填令牌再发，交给人确认。"""
+    reply = mcp_client.ToolResult(True, "ok") if service else None
+    case = await _case(db_session, monkeypatch, [SAND], reply=reply)
+    case.github.lose_reply = True
+    question = await case.approve(RELEASE_SAND, "release_ok")
+    await case.tick()
+    assert len(case.github.runs) == 1
+    await db_session.execute(delete(PersonalCredential))
+    await db_session.commit()
+    for _ in range(3):
+        await case.tick(200)
+    assert case.gateway.calls == [] and len(case.github.sent("/dispatches")) == 1
+    assert question.status == "done" and "结果不明" in await case.note()
+    assert await db_session.scalar(select(CredentialRequest)) is None
+
+
+async def test_pausing_just_before_triggering_does_not_lose_the_release(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """刚记下「要触发」、还没去触发时暂停了：没有触发过，继续后马上照常发一次。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.approve(RELEASE_SAND, "release_ok")
+    save = ship._save
+
+    async def pausing(session: Any, row: WorkTask, job: Any, *args: Any, **kwargs: Any) -> bool:
+        again = await save(session, row, job, *args, **kwargs)
+        if job.memo.get("sending"):
+            case.row.status = "waiting"
+            case.row.waiting_on = {"kind": "paused", "human_text": "alice暂停了"}
+        return again
+
+    monkeypatch.setattr(ship, "_save", pausing)
+    await case.tick()
+    assert "任务暂停了" in question.waiting_on["human_text"]
+    assert case.github.runs == {} and "已经触发" not in ship.dropped(question)
+
+    monkeypatch.setattr(ship, "_save", save)
+    await _pause(case, False)
+    await case.tick(20)
+    assert question.waiting_on["memo"]["run"] == 42 and len(case.github.runs) == 1
 
 
 async def test_github_outage_only_delays_the_work(db_session, monkeypatch: pytest.MonkeyPatch):
