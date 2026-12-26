@@ -590,20 +590,18 @@ func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]
 	var waitErrVal error
 	go func() {
 		defer close(lines)
-		s := bufio.NewScanner(stdoutPipe)
-		s.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-		for s.Scan() {
+		outputErr := proc.ReadLines(stdoutPipe, interrupt, func() { proc.KillGroup(cmd) }, func(line []byte) {
 			if srv != nil {
-				srv.forward(s.Text(), lines)
+				srv.forward(string(line), lines)
 			} else {
-				lines <- s.Text()
+				lines <- string(line)
 			}
-		}
-		if err := s.Err(); err != nil {
-			log.Printf("WARNING: opencode stdout scan aborted: %v (remaining output lost)", err)
-		}
+		})
 		stderrDone.Wait()
 		err := proc.Wait(cmd)
+		if outputErr != nil {
+			err = fmt.Errorf("opencode was stopped: %w", outputErr)
+		}
 		if err != nil {
 			log.Printf("opencode command error: %v", err)
 		}

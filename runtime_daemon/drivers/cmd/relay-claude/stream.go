@@ -322,7 +322,7 @@ processLines:
 	t.flushAggLog()
 	// Process exited without a result event (crash / scanner truncation): give
 	// the client a terminal finish chunk before [DONE] (A2).
-	t.EmitFinishIfNoResult(w, flusher)
+	t.EmitFinishIfNoResult(w, flusher, handle.current())
 	sessionStore.LogDone(sessionID, t.StreamUsage())
 
 	fmt.Fprintf(w, "data: [DONE]\n\n")
@@ -591,7 +591,7 @@ processLines:
 	}
 
 	if !sawResult {
-		emitStreamError(w, flusher, chatID, created, model, "incomplete_result: Claude exited without result")
+		emitStreamError(w, flusher, chatID, created, model, "incomplete_result: Claude exited without result"+handle.current().outputNote())
 		return
 	}
 	if remaining, _ := filter.Finish(); remaining != "" && !strings.HasPrefix(remaining, "<tool_call") {

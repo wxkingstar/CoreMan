@@ -43,6 +43,9 @@ type claudeProc struct {
 	exitedOpen bool
 	exitErr    error
 	exited     chan struct{}
+	// outputErr: why the rest of the output was given up; set before the
+	// lines end.
+	outputErr error
 }
 
 // resultDecision is what one result line means for the process.
@@ -239,6 +242,14 @@ func (p *claudeProc) markExited(err error) {
 	p.exitErr = err
 	p.mu.Unlock()
 	close(p.exited)
+}
+
+// outputNote adds to a failure why the output ended early, if it did.
+func (p *claudeProc) outputNote() string {
+	if p == nil || p.outputErr == nil {
+		return ""
+	}
+	return ": " + p.outputErr.Error()
 }
 
 // lineHead reads a stream-json line's type and subtype.

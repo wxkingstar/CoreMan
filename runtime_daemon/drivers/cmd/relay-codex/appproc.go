@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -56,6 +55,7 @@ type appProc struct {
 	exited  chan struct{} // closed when stdout ended
 	reaped  chan struct{} // closed when the child was waited for
 	waitErr error         // written once, before close(reaped)
+	readErr error         // why reading stdout was given up; before close(exited)
 }
 
 // startAppProc starts and initializes a child for run.
@@ -101,6 +101,9 @@ func startAppProc(run *appRun, workingDir, tempDir string, vars map[string]strin
 		<-p.exited
 		stderrDone.Wait()
 		p.waitErr = proc.Wait(cmd)
+		if p.readErr != nil {
+			p.waitErr = fmt.Errorf("codex was stopped: %w", p.readErr)
+		}
 		if p.waitErr != nil {
 			log.Printf("codex command error: %v", p.waitErr)
 		}
@@ -215,13 +218,10 @@ func (p *appProc) call(ctx context.Context, method string, params any) (json.Raw
 // read dispatches everything app-server says until its stdout ends.
 func (p *appProc) read(stdout io.Reader) {
 	defer close(p.exited)
-	s := bufio.NewScanner(stdout)
-	// Generated images travel inline as base64.
-	s.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
-	for s.Scan() {
+	p.readErr = proc.ReadLines(stdout, p.closeStdin, func() { proc.KillGroup(p.cmd) }, func(line []byte) {
 		var msg appMessage
-		if json.Unmarshal(s.Bytes(), &msg) != nil {
-			continue
+		if json.Unmarshal(line, &msg) != nil {
+			return
 		}
 		switch {
 		case msg.Method == "":
@@ -237,11 +237,7 @@ func (p *appProc) read(stdout io.Reader) {
 		default:
 			p.notify(msg)
 		}
-	}
-	if err := s.Err(); err != nil {
-		log.Printf("WARNING: codex app-server stdout scan aborted: %v (remaining output lost)", err)
-		io.Copy(io.Discard, stdout) //nolint:errcheck // keep the child from blocking on a full pipe
-	}
+	})
 }
 
 // refuse answers a request app-server makes of its client. Nobody is there to

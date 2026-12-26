@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -53,15 +52,14 @@ func startAppServer(ctx context.Context, workingDir string) (*appServer, error) 
 	}
 	go func() {
 		defer close(srv.messages)
-		s := bufio.NewScanner(stdout)
-		s.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
-		for s.Scan() {
+		if err := proc.ReadLines(stdout, func() { stdin.Close() }, func() { proc.KillGroup(cmd) }, func(line []byte) {
 			var msg rpcMessage
-			if json.Unmarshal(s.Bytes(), &msg) == nil {
+			if json.Unmarshal(line, &msg) == nil {
 				srv.messages <- msg
 			}
+		}); err != nil {
+			srv.stderr.add(err.Error())
 		}
-		io.Copy(io.Discard, stdout) //nolint:errcheck // keep the child from blocking on a full pipe
 	}()
 	if _, err := srv.call("initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "coreman-relay-codex", "version": version},

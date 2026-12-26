@@ -504,19 +504,14 @@ func launchCodex(input codexInput, workingDir string, envExtra map[string]string
 	var waitErrVal error // written once, before close(waitDone)
 	go func() {
 		defer close(lines) // deferred LAST → lines closes only after cmd.Wait()
-		s := bufio.NewScanner(stdoutPipe)
-		// 8MB max token: codex can emit very large single-line JSONL events
-		// (aggregated command output, big agent messages). The previous 1MB cap
-		// made the scanner abort silently mid-stream on oversized lines.
-		s.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-		for s.Scan() {
-			lines <- s.Text()
-		}
-		if err := s.Err(); err != nil {
-			log.Printf("WARNING: codex stdout scan aborted: %v (remaining output lost)", err)
-		}
+		outputErr := proc.ReadLines(stdoutPipe, func() { proc.InterruptGroup(cmd) }, func() { proc.KillGroup(cmd) }, func(line []byte) {
+			lines <- string(line)
+		})
 		stderrDone.Wait()
 		err := proc.Wait(cmd)
+		if outputErr != nil {
+			err = fmt.Errorf("codex was stopped: %w", outputErr)
+		}
 		if err != nil {
 			log.Printf("codex command error: %v", err)
 		}

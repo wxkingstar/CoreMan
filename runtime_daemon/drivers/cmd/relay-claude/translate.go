@@ -117,12 +117,13 @@ func (t *sseTranslator) StreamUsage() *openai.UsageInfo { return t.streamUsage }
 // mid-turn, stdout truncated by a scanner error, worker died) — otherwise the
 // downstream OpenAI client gets [DONE] with no terminal chunk and may treat
 // the response as aborted. No-op after a normal turn: the result branch of
-// feed already emitted the finish chunk (sawResult=true).
-func (t *sseTranslator) EmitFinishIfNoResult(w http.ResponseWriter, flusher http.Flusher) {
+// feed already emitted the finish chunk (sawResult=true). p is the process the
+// stream came from.
+func (t *sseTranslator) EmitFinishIfNoResult(w http.ResponseWriter, flusher http.Flusher, p *claudeProc) {
 	if t.sawResult {
 		return
 	}
-	emitStreamError(w, flusher, t.chatID, t.created, t.model, "incomplete_result: Claude exited without a result event")
+	emitStreamError(w, flusher, t.chatID, t.created, t.model, "incomplete_result: Claude exited without a result event"+p.outputNote())
 }
 
 func (t *sseTranslator) flushAggLog() {

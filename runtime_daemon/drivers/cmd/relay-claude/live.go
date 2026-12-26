@@ -503,7 +503,7 @@ func (s *liveSession) finish() {
 	if chat != nil {
 		if !chat.finished {
 			chat.t.flushAggLog()
-			chat.t.EmitFinishIfNoResult(chat.w, chat.w)
+			chat.t.EmitFinishIfNoResult(chat.w, chat.w, s.p)
 			sessionStore.LogDone(s.id, chat.t.StreamUsage())
 			chat.send([]byte("data: [DONE]\n\n"))
 		}
