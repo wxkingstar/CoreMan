@@ -128,6 +128,11 @@ jobs:
           # cache there only adds a slow download.
           enable-cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-glob: uv.lock
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        # tests/api/test_runtime_daemon_e2e.py builds the real drivers.
+        with:
+          go-version-file: runtime_daemon/drivers/go.mod
+          cache-dependency-path: runtime_daemon/drivers/go.sum
       - name: Install dependencies
         run: uv sync --frozen --all-groups
       - name: Tune the throwaway test database
@@ -146,6 +151,7 @@ jobs:
         # Everything else runs once a day in full-tests.yml.
         env:
           TEST_DATABASE_URL: postgresql+asyncpg://coreman:coreman@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/coreman_test
+          REQUIRE_NODE_CHAIN: "1"
         run: >-
           uv run python scripts/main-flow.py pytest -q -n auto --dist worksteal --durations=15
 

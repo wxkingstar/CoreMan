@@ -281,11 +281,12 @@ def test_runners_register_with_the_labels_ci_jobs_ask_for(pool: Pool) -> None:
     """标签少一个，GitHub 就不会把任务派过来：runner 在线，CI 却一直排队。"""
     r = pool.run("run", CI_RUNNER_SLOTS="1")
     assert r.returncode == 0, r.stderr
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    wanted = re.search(r"fromJSON\('(\[[^']+\])'\)", workflow["jobs"]["python"]["runs-on"])
-    assert wanted
     (registered,) = pool.state["registered"]
-    assert set(json.loads(wanted.group(1))) <= set(registered)
+    for name, job in (("ci.yml", "main-flow"), ("full-tests.yml", "python")):
+        workflow = yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+        wanted = re.search(r"fromJSON\('(\[[^']+\])'\)", workflow["jobs"][job]["runs-on"])
+        assert wanted, name
+        assert set(json.loads(wanted.group(1))) <= set(registered)
 
 
 def test_slot_without_registration_is_retried_next_round(pool: Pool) -> None:

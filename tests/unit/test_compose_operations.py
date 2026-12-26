@@ -120,11 +120,15 @@ POSTGRES_UPGRADE = (
 
 
 def test_postgres_major_version_only_changes_with_a_data_migration() -> None:
-    ci = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    ci, full = (
+        yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))["jobs"]
+        for name in ("ci.yml", "full-tests.yml")
+    )
     images = {
         "正式部署": _services(PRODUCTION)["postgres"]["image"],
         "快速体验版": _services(QUICKSTART)["postgres"]["image"],
-        "CI": ci["jobs"]["python"]["services"]["postgres"]["image"],
+        "合并前的主流程": ci["main-flow"]["services"]["postgres"]["image"],
+        "每天的全量": full["python"]["services"]["postgres"]["image"],
     }
     majors = {where: re.split(r"[:.-]", image)[1] for where, image in images.items()}
     assert majors == dict.fromkeys(images, "16"), POSTGRES_UPGRADE
