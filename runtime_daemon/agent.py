@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -123,6 +124,12 @@ def git_askpass(directory: Path, token: str, username: str = "oauth2") -> dict[s
     }
 
 
+def signal_group(proc: subprocess.Popen, number: int) -> None:
+    """给子进程的进程组发信号；它恰好刚退出时不算错（只剩僵尸的进程组，macOS 报没有权限）。"""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, number)
+
+
 def run_command(
     command: list[str],
     cwd: Path | None = None,
@@ -166,11 +173,11 @@ def run_command(
                 except subprocess.TimeoutExpired:
                     continue
         except subprocess.TimeoutExpired as exc:
-            os.killpg(proc.pid, signal.SIGTERM)
+            signal_group(proc, signal.SIGTERM)
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                signal_group(proc, signal.SIGKILL)
                 proc.wait(timeout=3)
             raise OperationError("操作超时，子进程已停止") from exc
         if rc:
@@ -1556,8 +1563,8 @@ class Agent:
             for message in messages:
                 proc.stdin.write((json.dumps(message) + "\n").encode())
             proc.stdin.flush()
-            deadline, buf = time.monotonic() + 15, b""
-            while time.monotonic() < deadline and result is None:
+            deadline, buf, answered = time.monotonic() + 15, b"", False
+            while time.monotonic() < deadline and not answered:
                 ready, _, _ = select.select(
                     [proc.stdout], [], [], max(0, deadline - time.monotonic())
                 )
@@ -1576,15 +1583,16 @@ class Agent:
                     except ValueError:
                         continue
                     if message.get("id") == 3:
-                        result = message.get("result")
+                        # 回的是错误时没有 result：同样是答完了，不再等。
+                        answered, result = True, message.get("result")
                         break
         finally:
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGTERM)
+                signal_group(proc, signal.SIGTERM)
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                signal_group(proc, signal.SIGKILL)
                 proc.wait(timeout=3)
             proc.stdin.close()
             proc.stdout.close()

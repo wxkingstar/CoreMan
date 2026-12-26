@@ -1478,13 +1478,13 @@ class Daemon:
         bin_dir.mkdir(exist_ok=True)
         for provider in PROVIDERS:
             custom = self.config.get(provider + "_path")
+            link = bin_dir / cli_binary(provider)
+            if link.is_symlink():
+                link.unlink()  # 上次启动建的：路径可能已改掉或清空
             if custom:
                 executable = Path(custom)
                 if not executable.is_file() or not os.access(executable, os.X_OK):
                     raise ValueError(f"{provider} CLI 路径不可执行")
-                link = bin_dir / cli_binary(provider)
-                if link.is_symlink():
-                    link.unlink()
                 link.symlink_to(executable)
         os.environ["PATH"] = str(bin_dir) + os.pathsep + configured_path
         release = Path(self.config.get("release", str(Path(__file__).resolve().parents[1])))
@@ -2448,6 +2448,8 @@ class Daemon:
             any(not task.done() for task in self.tasks.values())
             or self.late_polls
             or self.occupied_slots()
+            # 这一次没读到会话表：刚结束的一轮留没留下后台任务还不知道，等读到再说。
+            or any(self.live_table.holds(gen) for gen in self.live_gens())
             or self.state_mirror.busy()
             or (self.direct is not None and self.direct.busy())
             or not self.switch_requested()
@@ -2857,6 +2859,8 @@ class Daemon:
                 await self.stop_work()
                 # 它可能已经领到调用：等它返回，按关停交还（见 accept_poll）。
                 await asyncio.gather(*self.late_polls, return_exceptions=True)
+                # 它返回时又记了一次在线。
+                self.write_state(False, force=True)
                 if self.dev_preview is not None:
                     self.dev_preview.stop()
                 self.log_rotator.stop()

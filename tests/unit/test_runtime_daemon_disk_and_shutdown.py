@@ -5,15 +5,22 @@ import fcntl
 import json
 import logging
 import os
+import shutil
 import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
 
 import httpx
 import pytest
 
 import runtime_daemon.daemon as module
 from runtime_daemon import lifecycle
+from runtime_daemon.daemon import Daemon
 from tests.unit.runtime_daemon_support import make_daemon
-from tests.unit.test_runtime_daemon_live import daemon, sleeping_process
+from tests.unit.test_runtime_daemon_live import FakeDrivers, daemon, session, sleeping_process
 
 __all__ = ["daemon"]
 
@@ -182,6 +189,8 @@ async def test_a_full_node_reports_its_conversations_before_the_long_poll_return
         answered.set()
         await asyncio.wait_for(running, 10)
     assert returned == ["call-1", "late"] and not node.tasks
+    # 长轮询最后才返回，本机记录仍要是离线。
+    assert json.loads((tmp_path / "state.json").read_text())["online"] is False
 
 
 # ---- 并发上限 ----
@@ -216,3 +225,102 @@ async def test_a_node_reports_only_models_an_older_platform_accepts(tmp_path, mo
     monkeypatch.setattr(node, "socket_path", lambda *_args: tmp_path / "none.sock")
     await node.discover()
     assert node.capabilities["claude"]["models"] == [f"m-{n}" for n in range(100)]
+
+
+# ---- 让位与自定义 CLI 路径 ----
+
+
+async def test_leave_waits_until_the_session_table_was_read_after_the_last_turn(
+    daemon, monkeypatch
+):
+    drivers = FakeDrivers(monkeypatch, {"claude.sock": []})
+    daemon.drivers["claude"] = sleeping_process()
+    await daemon.refresh_live(force=True)
+    # 随后一轮对话结束，会话进入后台阶段，但下一次读表恰好没读到。
+    daemon.live_table.call_ended[0] = time.monotonic()
+    drivers.lists["claude.sock"] = httpx.ConnectError("busy")
+    with (daemon.data_dir / lifecycle.SWITCH_LOCK).open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        assert not await daemon.leave_for_switch()
+        drivers.lists["claude.sock"] = [session("s-1")]
+        assert not await daemon.leave_for_switch()
+        drivers.lists["claude.sock"] = []
+        assert await daemon.leave_for_switch()
+
+
+def test_clearing_a_custom_cli_path_goes_back_to_the_system_one(tmp_path, monkeypatch):
+    sockets = Path(tempfile.mkdtemp(prefix="cm-", dir="/tmp"))
+    monkeypatch.setattr(module, "choose_socket_dir", lambda data_dir, node_id: sockets / "run")
+    system, custom = tmp_path / "system/claude", tmp_path / "custom/claude"
+    for path in (system, custom):
+        path.parent.mkdir()
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+    config_path = make_daemon(tmp_path / "data", path=str(system.parent)).config_path
+    config = json.loads(config_path.read_text())
+    found = []
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    try:
+        for claude_path in (str(custom), ""):
+            config_path.write_text(json.dumps({**config, "claude_path": claude_path}))
+            node = Daemon(config_path)
+            node.prepare()
+            node.log_rotator.stop()
+            node.lock_file.close()
+            found.append(Path(shutil.which("claude", path=os.environ["PATH"])).resolve())
+    finally:
+        shutil.rmtree(sockets, ignore_errors=True)
+    assert found == [custom.resolve(), system.resolve()]
+
+
+# ---- 读 Codex 额度 ----
+
+FAKE_CODEX = """#!{python}
+import json, os, sys, time
+for line in sys.stdin:
+    if json.loads(line).get("id") == 3:
+        break
+if {answers}:
+    print(json.dumps({{"id": 3, "error": {{"code": -32600}}}}), flush=True)
+    sys.stdin.read()
+    time.sleep(60)
+"""
+
+
+@pytest.fixture
+def codex(tmp_path, monkeypatch, daemon):
+    def install(answers):
+        script = tmp_path / "bin" / "codex"
+        script.parent.mkdir()
+        script.write_text(FAKE_CODEX.format(python=sys.executable, answers=answers))
+        script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
+        return daemon.agents["codex"]
+
+    return install
+
+
+def test_codex_error_answer_fails_at_once(codex):
+    agent = codex(answers=True)
+    started = time.monotonic()
+    with pytest.raises(module.OperationError, match="Codex 未返回额度数据"):
+        agent.codex_limits()
+    assert time.monotonic() - started < 10
+
+
+def test_codex_that_just_exited_is_an_unanswered_read(codex, monkeypatch):
+    agent = codex(answers=False)
+    poll = subprocess.Popen.poll
+
+    def before_reaping(self):
+        """刚好在它退出的那一刻问：还没收尸，说还在跑。"""
+        monkeypatch.setattr(subprocess.Popen, "poll", poll)
+        return None
+
+    def zombie(pid, number):
+        raise PermissionError(1, "Operation not permitted")  # macOS 对只剩僵尸的进程组这样报
+
+    monkeypatch.setattr(subprocess.Popen, "poll", before_reaping)
+    monkeypatch.setattr(os, "killpg", zombie)
+    with pytest.raises(module.OperationError, match="Codex 未返回额度数据"):
+        agent.codex_limits()
