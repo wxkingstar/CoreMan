@@ -21,13 +21,23 @@ import WorkTaskText from '@/components/workTasks/WorkTaskText.vue'
 import { confirmClose } from '@/components/workTasks/confirmClose'
 import WorkTaskWrites from '@/components/workTasks/WorkTaskWrites.vue'
 import { eventTag, splitLead, type EventTagType } from '@/components/workTasks/eventTag'
-import { workTasks, type AssigneeIn, type HandoverIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent } from '@/api/workTasks'
+import { workTasks, type AssigneeIn, type HandoverIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent, type WorkTaskRun } from '@/api/workTasks'
 import { usePageMemory } from '@/composables/usePageMemory'
 import { useAuthStore } from '@/stores/auth'
 import { errorMessage } from '@/utils/errors'
 import { formatClock, formatDateTime, localizeUtcStamps } from '@/utils/format'
 
 const { t, te } = useI18n()
+
+/** 这一轮用的模型；和按档位算的不一样时，写上应该用的和原因。 */
+function runModel(run: WorkTaskRun): string {
+  const used = [run.model, run.effort].filter(Boolean).join(' ')
+  const planned = [run.planned_model, run.planned_effort].filter(Boolean).join(' ')
+  const note = run.model_note ? t(`workTasks.modelNotes.${run.model_note}`, run.model_note) : ''
+  if (!planned || planned === used) return [used, note].filter(Boolean).join(' · ')
+  return `${used} · ${t('workTasks.tierPlanned')} ${planned}（${note}）`
+}
+
 const route = useRoute(), router = useRouter()
 const auth = useAuthStore()
 const code = computed(() => String(route.params.code ?? ''))
@@ -949,6 +959,12 @@ function commentKey(e: KeyboardEvent): void {
             :title="t('workTasks.runs', { n: detail.agent.runs.length })"
             name="runs"
           >
+            <div
+              v-if="detail.agent.tier"
+              class="muted"
+            >
+              {{ t('workTasks.tier') }}{{ t(`workTasks.tiers.${detail.agent.tier}`) }}{{ detail.agent.tier_reason ? ` · ${detail.agent.tier_reason}` : '' }}
+            </div>
             <ol class="runs">
               <li
                 v-for="run in detail.agent.runs"
@@ -962,6 +978,12 @@ function commentKey(e: KeyboardEvent): void {
                   class="muted"
                 >
                   {{ run.outcome }}
+                </div>
+                <div
+                  v-if="run.model"
+                  class="muted"
+                >
+                  {{ runModel(run) }}
                 </div>
                 <div class="muted">
                   {{ run.session_key }} · #{{ run.chat_task_id }}

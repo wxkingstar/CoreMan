@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
@@ -37,6 +37,7 @@ class CatalogIn(BaseModel):
     supports_xhigh: bool = False
     supports_max: bool = False
     sort_order: int = 0
+    work_tier: Literal["fast", "standard", "deep"] | None = None
 
 
 class CatalogPatch(BaseModel):
@@ -46,6 +47,8 @@ class CatalogPatch(BaseModel):
     supports_xhigh: bool | None = None
     supports_max: bool | None = None
     sort_order: int | None = None
+    # 可以清空（None）：不再用作派活的档位。
+    work_tier: Literal["fast", "standard", "deep"] | None = None
 
     def changes(self) -> dict[str, Any]:
         """只取请求体里真正出现过的字段：None 是合法取值（display_name 可以清空），
@@ -76,6 +79,7 @@ def catalog_out(row: ModelCatalog) -> dict[str, Any]:
         "supports_xhigh": row.supports_xhigh,
         "supports_max": row.supports_max,
         "sort_order": row.sort_order,
+        "work_tier": row.work_tier,
         "backend": backend_of(row.model),
     }
 

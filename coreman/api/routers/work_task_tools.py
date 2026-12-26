@@ -16,7 +16,7 @@ from coreman.api.errors import ApiError
 from coreman.api.routers.objects import serve
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
-from coreman.core.chat.dispatch import DISCUSSION
+from coreman.core.chat.dispatch import DISCUSSION, is_lead
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
@@ -32,6 +32,7 @@ from coreman.core.work_tasks import (
     group_create,
     group_manage,
     retest,
+    tiers,
     tools,
     watch,
 )
@@ -98,6 +99,12 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     current = await _current(session, task, bot, lock=locking)
     # 私聊的对话回合：find_assignees、create_task 是提议建任务的那两个（与做任务的同名）。
     private = capability.private and current is None
+    # 牵头的调度员派活时能选模型档位（见 core/work_tasks/tiers.py）。
+    tiered = (
+        current is not None
+        and is_lead(current)
+        and await tiers.mode(request.app.state.settings_store) != "off"
+    )
     hello = mcp_rpc.hello(rid, method, params, "coreman-tasks")
     if hello is not None:
         return hello
@@ -118,6 +125,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 ci=_webhook_on(request),
                 verify=await retest.assigned(session, current),
                 watching=bool(watch.of(current)),
+                tiered=tiered,
             )
             if current
             else []
@@ -145,6 +153,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                     cipher=request.app.state.cipher,
                     # 发布卡发出前以被问的人的身份查发布范围，要签发业务系统令牌。
                     issuance=await _issuance(request) if name == "ask_human" else None,
+                    tiered=tiered,
                 )
                 if current is not None
                 else {"error": "not_in_task", "stop": True, "message": "这一轮不在做任务"}

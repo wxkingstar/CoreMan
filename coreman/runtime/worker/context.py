@@ -92,6 +92,8 @@ class TaskContext:
     dispatch_referenced: set[str] = field(default_factory=set)
     # 调度回合处理的这一批消息都是谁发的（认不出的是 None），见 `dispatch.record` 的 speakers。
     dispatch_speakers: list[Any] = field(default_factory=list)
+    # 任务会话这一轮用的模型（见 core/work_tasks/tiers.py）：开始时写进运行记录、锁在任务上。
+    work_choice: Any = None
     # 只改绑定之后接手会话原生记录的结果：（relay 会话，原实例，接到的实例，接没接到）。
     # `rebound_tried` 为真表示这一轮已经过了「先接过来再重开一次」的机会，之后不再重开。
     rebound_result: tuple[uuid.UUID, uuid.UUID, uuid.UUID, bool] | None = None

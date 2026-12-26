@@ -115,7 +115,10 @@ class ModelCatalog(TimestampMixin, Base):
     """provider 下的可用模型；替代代码常量 MODEL_PROVIDERS / RETIRED_MODELS。"""
 
     __tablename__ = "model_catalog"
-    __table_args__ = (PrimaryKeyConstraint("provider", "model"),)
+    __table_args__ = (
+        PrimaryKeyConstraint("provider", "model"),
+        CheckConstraint("work_tier IN ('fast','standard','deep')", name="work_tier"),
+    )
     provider: Mapped[str] = mapped_column(Text)
     model: Mapped[str] = mapped_column(Text)
     display_name: Mapped[str | None] = mapped_column(Text)
@@ -124,6 +127,8 @@ class ModelCatalog(TimestampMixin, Base):
     supports_xhigh: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     supports_max: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     sort_order: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    # 调度员派活时选的档位用这个模型（见 core/work_tasks/tiers.py）；空 = 不参与。
+    work_tier: Mapped[str | None] = mapped_column(Text)
 
 
 class RuntimeAccount(Base):

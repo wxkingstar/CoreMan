@@ -499,8 +499,10 @@ async def test_the_card_follows_the_work_while_it_stays_waiting(db_session):
     )
     assert "还没做完。重试了几次都没成" in (await _updates(db_session, row))[-1]
     (queued,) = await _queued(db_session, row)
-    ctx = SimpleNamespace(task=SimpleNamespace(id=queued.id, payload={}), public_base_url=BASE)
-    intake = SimpleNamespace(session_key=f"work:{row.code}", bot=lead)
+    ctx = SimpleNamespace(
+        work_choice=None, task=SimpleNamespace(id=queued.id, payload={}), public_base_url=BASE
+    )
+    intake = SimpleNamespace(model=None, session_key=f"work:{row.code}", bot=lead)
     await work.mark_started(db_session, ctx, intake)
     await db_session.flush()
     assert "alice同意了" in (last := (await _updates(db_session, row))[-1]) and "正在做" in last
@@ -529,8 +531,10 @@ async def _chat_turn(db_session, row, bot):
     )
     db_session.add(turn)
     await db_session.flush()
-    ctx = SimpleNamespace(task=SimpleNamespace(id=turn.id, payload={}), public_base_url=BASE)
-    intake = SimpleNamespace(session_key=f"work:{row.code}", bot=bot)
+    ctx = SimpleNamespace(
+        work_choice=None, task=SimpleNamespace(id=turn.id, payload={}), public_base_url=BASE
+    )
+    intake = SimpleNamespace(model=None, session_key=f"work:{row.code}", bot=bot)
     await work.mark_started(db_session, ctx, intake)
     await db_session.commit()
     return turn
@@ -699,9 +703,12 @@ async def test_agreeing_while_someone_elses_turn_is_queued(db_session):
     texts = []
     for queued, person in zip(await _queued(db_session, row), (bob, alice), strict=True):
         ctx = SimpleNamespace(
-            task=SimpleNamespace(id=queued.id, payload=dict(queued.payload)), public_base_url=BASE
+            work_choice=None,
+            task=SimpleNamespace(id=queued.id, payload=dict(queued.payload)),
+            public_base_url=BASE,
         )
         intake = SimpleNamespace(
+            model=None,
             session_key=f"work:{row.code}",
             bot=lead,
             chat_type="group",

@@ -42,6 +42,20 @@ describe('CatalogPanel', () => {
     expect(catalog.patch).toHaveBeenCalledWith('codex', 'codex/gpt-5.5', { supports_max: true })
   })
 
+  it('marks which tier uses a model and clears it', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'a', display_name: 'A', role: 'platform_admin', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
+    const wrapper = mount(CatalogPanel, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const select = wrapper.findAllComponents({ name: 'ElSelect' })
+      .find(c => c.attributes('data-test') === 'tier-codex/gpt-5.5' || c.props('modelValue') === '')!
+    select.vm.$emit('change', 'deep')
+    await flushPromises()
+    expect(catalog.patch).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), { work_tier: 'deep' })
+    select.vm.$emit('change', undefined)
+    await flushPromises()
+    expect(catalog.patch).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), { work_tier: null })
+  })
+
   it('previews a replacement before applying it', async () => {
     useAuthStore().user = { id: 'me', login_name: 'a', display_name: 'A', role: 'platform_admin', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
     const wrapper = mount(CatalogPanel, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })

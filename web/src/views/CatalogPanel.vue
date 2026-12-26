@@ -4,7 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { catalog } from '@/api/admin'
-import type { CatalogIn, CatalogOut, CatalogPatch, CatalogReplacePlan } from '@/api/types'
+import type { CatalogIn, CatalogOut, CatalogPatch, CatalogReplacePlan, WorkTier } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
@@ -60,6 +60,12 @@ function onMax(row: CatalogOut, value: boolean | string | number) {
   patch(row, { supports_max: Boolean(value) })
 }
 
+const WORK_TIERS: WorkTier[] = ['fast', 'standard', 'deep']
+
+function onTier(row: CatalogOut, value: WorkTier | '' | undefined) {
+  patch(row, { work_tier: value || null })
+}
+
 function onSortOrder(row: CatalogOut, value: number | undefined) {
   if (value === undefined || value === row.sort_order) return
   patch(row, { sort_order: value })
@@ -91,7 +97,7 @@ async function remove(row: CatalogOut) {
 }
 
 function emptyForm(): CatalogIn {
-  return { provider: '', model: '', display_name: null, is_default: false, retired: false, supports_xhigh: false, supports_max: false, sort_order: 0 }
+  return { provider: '', model: '', display_name: null, is_default: false, retired: false, supports_xhigh: false, supports_max: false, sort_order: 0, work_tier: null }
 }
 
 const dialogVisible = ref(false)
@@ -292,6 +298,29 @@ onMounted(load)
               :disabled="!canManage"
               @change="onMax(row, $event)"
             />
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('catalog.workTier')"
+          width="130"
+        >
+          <template #default="{ row }: { row: CatalogOut }">
+            <el-select
+              :data-test="'tier-' + row.model"
+              :model-value="row.work_tier ?? ''"
+              size="small"
+              clearable
+              :placeholder="t('catalog.workTierNone')"
+              :disabled="!canManage"
+              @change="onTier(row, $event)"
+            >
+              <el-option
+                v-for="tier in WORK_TIERS"
+                :key="tier"
+                :label="t(`workTasks.tiers.${tier}`)"
+                :value="tier"
+              />
+            </el-select>
           </template>
         </el-table-column>
         <el-table-column

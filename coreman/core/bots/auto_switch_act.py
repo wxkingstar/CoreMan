@@ -128,6 +128,12 @@ async def _current(
     return relay, origin, of_account(row, relay.model_provider, now, relay=relay)
 
 
+async def account_spent(session: AsyncSession, relay_id: uuid.UUID, now: datetime) -> bool:
+    """实例当前席位的账号真的用完了（不把刚撞限当依据）。"""
+    _, _, room = await _current(session, relay_id, now)
+    return room.state == "exhausted"
+
+
 async def _paused(session: AsyncSession, relay: RelayServer | None) -> bool:
     """这个实例的当前席位被管理员暂停了服务。"""
     if relay is None or relay.runtime_node_id is None:

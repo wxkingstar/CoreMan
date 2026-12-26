@@ -68,6 +68,8 @@ class WorkTask(Base):
             "goal_kind IS NULL OR goal_kind IN ('operation','development')", name="goal_kind"
         ),
         CheckConstraint("assignee_bot_id IS NULL OR assignee_user_id IS NULL", name="one_assignee"),
+        CheckConstraint("tier IN ('fast','standard','deep')", name="tier"),
+        CheckConstraint("run_tier IN ('fast','standard','deep')", name="run_tier"),
         UniqueConstraint("code", name="uq_work_tasks_code"),
         Index("work_tasks_chat_idx", "chat_id", "created_at"),
         Index("work_tasks_created_idx", "created_at"),
@@ -177,6 +179,14 @@ class WorkTask(Base):
     # 业务系统用签名接口建的（source=system）：哪个调用方、它给的幂等编号。
     client_key: Mapped[str | None] = mapped_column(Text)
     client_request_id: Mapped[str | None] = mapped_column(Text)
+    # 调度员派活时选的模型档位与理由；空表示照员工自己的配置（见 core/work_tasks/tiers.py）。
+    tier: Mapped[str | None] = mapped_column(Text)
+    tier_reason: Mapped[str | None] = mapped_column(Text)
+    # 锁定值：第一次按档位开轮时写入，之后各轮沿用。`run_tier` 是锁定模型时用的档位。
+    run_tier: Mapped[str | None] = mapped_column(Text)
+    run_provider: Mapped[str | None] = mapped_column(Text)
+    run_model: Mapped[str | None] = mapped_column(Text)
+    run_effort: Mapped[str | None] = mapped_column(Text)
     due_reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     overdue_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
@@ -220,6 +230,7 @@ class WorkTaskRun(Base):
             "status IN ('running','done','confirm','failed','cancelled','waiting')",
             name="status",
         ),
+        CheckConstraint("tier IN ('fast','standard','deep')", name="tier"),
         UniqueConstraint("chat_task_id", name="uq_work_task_runs_chat_task_id"),
         Index("work_task_runs_task_idx", "work_task_id", "started_at"),
     )
@@ -240,6 +251,14 @@ class WorkTaskRun(Base):
     triggered_by: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     status: Mapped[str] = mapped_column(Text, server_default=text("'running'"))
     outcome: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    # 这一轮实际用的模型与思考强度；`tier` 起的几列只有带档位的任务才有，`planned_*` 是按档位
+    # 应该用的（只记录时与实际不同），`model_note` 是与档位不一致的原因。
+    model: Mapped[str | None] = mapped_column(Text)
+    effort: Mapped[str | None] = mapped_column(Text)
+    tier: Mapped[str | None] = mapped_column(Text)
+    planned_model: Mapped[str | None] = mapped_column(Text)
+    planned_effort: Mapped[str | None] = mapped_column(Text)
+    model_note: Mapped[str | None] = mapped_column(Text)
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")
     )

@@ -84,9 +84,12 @@ async def _said(db_session, row: WorkTask, bot, person, text: str, **payload: An
     )
     db_session.add(turn)
     await db_session.flush()
-    ctx = SimpleNamespace(task=turn, public_base_url=BASE, cipher=None, work_board={})
+    ctx = SimpleNamespace(
+        work_choice=None, task=turn, public_base_url=BASE, cipher=None, work_board={}
+    )
     ctx.work_board = {(bot.id, row.chat_id or ""): "公告"}
     intake = SimpleNamespace(
+        model=None,
         session_key=f"work:{row.code}",
         bot=bot,
         inbound=event,
@@ -214,9 +217,10 @@ async def test_talking_to_the_employee_keeps_the_pause(
     assert await _click(db_session, lead, cipher, row, "alice", "resume") == "work_task_resumed"
     (woke,) = await _turns(db_session, row)
     event = await db_session.get(InboundEvent, woke.inbound_event_id)
-    ctx = SimpleNamespace(task=woke, public_base_url=BASE, cipher=None)
+    ctx = SimpleNamespace(work_choice=None, task=woke, public_base_url=BASE, cipher=None)
     ctx.work_board = {(worker.id, row.chat_id): "公告"}
     intake = SimpleNamespace(
+        model=None,
         session_key=f"work:{row.code}",
         bot=worker,
         inbound=event,
@@ -299,10 +303,15 @@ async def test_the_same_message_is_kept_once(db_session, monkeypatch: pytest.Mon
     db_session.add(again)
     await db_session.flush()
     event = await db_session.get(InboundEvent, mine.inbound_event_id)
-    ctx = SimpleNamespace(task=again, public_base_url=BASE)
+    ctx = SimpleNamespace(work_choice=None, task=again, public_base_url=BASE)
     speaker = SimpleNamespace(user_id=alice.id, display_name="alice")
     intake = SimpleNamespace(
-        session_key=f"work:{row.code}", bot=lead, inbound=event, text="改掉旧文案", speaker=speaker
+        model=None,
+        session_key=f"work:{row.code}",
+        bot=lead,
+        inbound=event,
+        text="改掉旧文案",
+        speaker=speaker,
     )
     await work.mark_started(db_session, ctx, intake)
     await db_session.commit()

@@ -1200,13 +1200,14 @@ async def test_overdue_or_a_mention_does_not_let_a_paused_merge_through(
         case.db.add(turn)
         await case.db.flush()
         intake = SimpleNamespace(
+            model=None,
             session_key=turn.session_key,
             bot=case.lead,
             inbound=SimpleNamespace(id=0),
             text="进展如何",
             speaker=SimpleNamespace(user_id=case.alice.id, display_name="alice"),
         )
-        ctx = SimpleNamespace(task=turn, public_base_url=BASE)
+        ctx = SimpleNamespace(work_choice=None, task=turn, public_base_url=BASE)
         await work.mark_started(case.db, ctx, intake)
         await case.db.commit()
     await case.tick()

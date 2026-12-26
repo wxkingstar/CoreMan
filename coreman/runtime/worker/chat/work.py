@@ -71,6 +71,7 @@ from coreman.core.work_tasks import (
     service,
     ship,
     stop,
+    tiers,
     trial_env,
     turns,
     unsettled,
@@ -1131,6 +1132,9 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
     trigger = str(
         payload.get("work_trigger") or ("followup" if "work_task_id" not in payload else "")
     )
+    choice: tiers.Choice | None = ctx.work_choice
+    if choice is not None:
+        tiers.settle(row, choice)
     existing = await session.scalar(
         select(WorkTaskRun).where(WorkTaskRun.chat_task_id == ctx.task.id)
     )
@@ -1144,6 +1148,12 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
                 session_key=intake.session_key,
                 trigger=trigger or "dispatch",
                 triggered_by=dict(payload.get("work_triggered_by") or {}),
+                model=intake.model,
+                effort=choice.effort if choice else None,
+                tier=choice.tier if choice else None,
+                planned_model=choice.planned_model if choice else None,
+                planned_effort=choice.planned_effort if choice else None,
+                model_note=choice.note if choice else None,
             )
         )
     session.add(

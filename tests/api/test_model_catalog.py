@@ -257,3 +257,27 @@ async def test_replace_rejects_bad_requests(
     assert missing.status_code == 404 and "codex/nope" in missing.text
     same = await client.post(url, json={**body, "new": "codex/gpt-6.1-sol"})
     assert same.status_code == 422
+
+
+async def test_replace_hands_the_work_tier_over(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """派活档位跟着换代走；几个旧模型的档位不同就不接，由管理员自己标。"""
+    from coreman.core.db.models import ModelCatalog
+
+    await login_as(client, db_session, role="ai_committee")
+    for model, tier in (("claude-a-1", "standard"), ("claude-b-1", "deep")):
+        db_session.add(ModelCatalog(provider="claude", model=model, work_tier=tier))
+    await db_session.commit()
+    url = "/api/admin/model-catalog/replace"
+    body = {"provider": "claude", "new": "claude-c-1", "old": ["claude-a-1", "claude-b-1"]}
+    mixed = (await client.post(url, json={**body, "dry_run": True})).json()["data"]
+    assert mixed["work_tier"] is None and mixed["tiers_dropped"] == ["deep", "standard"]
+    done = await client.post(url, json={**body, "new": "claude-a-2", "old": ["claude-a-1"]})
+    assert done.json()["data"]["work_tier"] == "standard"
+    new = await db_session.get(ModelCatalog, ("claude", "claude-a-2"))
+    assert new is not None and new.work_tier == "standard"
+    cleared = await client.patch(
+        "/api/admin/model-catalog/claude/claude-a-2", json={"work_tier": None}
+    )
+    assert cleared.json()["data"]["work_tier"] is None

@@ -290,6 +290,7 @@ async def test_a_result_it_read_while_paused_is_still_handed_over(db_session, mo
     await s.db.commit()
     (turn,) = await _turns(s.db, s.row)
     intake = SimpleNamespace(
+        model=None,
         session_key=session_key,
         bot=s.lead,
         speaker=SimpleNamespace(user_id=s.alice.id, display_name="alice"),
@@ -297,7 +298,9 @@ async def test_a_result_it_read_while_paused_is_still_handed_over(db_session, mo
         text="进展怎么样了",
         inbound=event,
     )
-    ctx = SimpleNamespace(task=turn, public_base_url=BASE, work_board={}, cipher=s.cipher)
+    ctx = SimpleNamespace(
+        work_choice=None, task=turn, public_base_url=BASE, work_board={}, cipher=s.cipher
+    )
     await work.note(s.db, ctx, intake)
     await work.mark_started(s.db, ctx, intake)
     turn.status = "running"

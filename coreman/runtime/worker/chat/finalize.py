@@ -1167,7 +1167,7 @@ class FinalizeStage(ChatStageBase):
             "relay_session_id": str(pre.info.relay_session_id),
             "stream_id": ctx.stream_id,
             "relay_server_id": str(pre.relay.id),
-            "model": intake.bot.model,
+            "model": pre.request.model,
             "working_dir": intake.bot.working_dir,
             "backend": pre.request.backend,
             "chat_type": intake.chat_type,
@@ -1177,7 +1177,7 @@ class FinalizeStage(ChatStageBase):
             "platform_user_id": intake.speaker.platform_user_id,
             "sse_timeout_seconds": intake.bot.sse_timeout_seconds,
             "verbosity_level": intake.bot.verbosity_level,
-            "effort_level": intake.bot.effort_level,
+            "effort_level": pre.request.effort,
         }
         state = {
             "questions": questions,

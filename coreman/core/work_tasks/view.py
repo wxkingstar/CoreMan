@@ -637,6 +637,8 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
             "digest": row.digest,
             "report": row.report,
             "waiting_on": row.waiting_on,
+            "tier": row.tier,
+            "tier_reason": row.tier_reason,
             "runs": [
                 {
                     "id": r.id,
@@ -647,6 +649,12 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
                     "outcome": r.outcome,
                     "session_key": r.session_key,
                     "chat_task_id": r.chat_task_id,
+                    "model": r.model,
+                    "effort": r.effort,
+                    "tier": r.tier,
+                    "planned_model": r.planned_model,
+                    "planned_effort": r.planned_effort,
+                    "model_note": r.model_note,
                     "started_at": r.started_at,
                     "ended_at": r.ended_at,
                 }

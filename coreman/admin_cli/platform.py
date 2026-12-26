@@ -260,6 +260,9 @@ async def smtp_set(c: AdminClient, args: argparse.Namespace) -> int:
 # ---- 模型目录与价格 ----
 
 
+WORK_TIERS = ("fast", "standard", "deep")
+
+
 def register_models(sub: Any) -> None:
     ops = group(sub, "models", "模型目录与模型价格")
     p = leaf(ops, "list", "列出模型目录", models_list)
@@ -273,6 +276,7 @@ def register_models(sub: Any) -> None:
     p.add_argument("--xhigh", action="store_true", help="支持 xhigh 推理强度")
     p.add_argument("--max", action="store_true", help="支持 max 推理强度")
     p.add_argument("--sort", type=int, default=0, help="排序，大的在前")
+    p.add_argument("--tier", choices=WORK_TIERS, help="调度员派活时哪一档用它")
     p = leaf(ops, "set", "修改目录里的模型（只改给出的字段）", models_set)
     p.add_argument("provider")
     p.add_argument("model")
@@ -282,6 +286,9 @@ def register_models(sub: Any) -> None:
     p.add_argument("--xhigh", type=on_off, metavar="on|off")
     p.add_argument("--max", type=on_off, metavar="on|off")
     p.add_argument("--sort", type=int)
+    p.add_argument(
+        "--tier", choices=(*WORK_TIERS, "none"), help="调度员派活时哪一档用它；none 清除"
+    )
     p = leaf(ops, "delete", "从目录删除模型（仍有 AI 员工在用时会被拒绝）", models_delete)
     p.add_argument("provider")
     p.add_argument("model")
@@ -338,6 +345,7 @@ async def models_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("xhigh", "supports_xhigh"),
                 ("max", "supports_max"),
                 ("排序", "sort_order"),
+                ("派活档位", "work_tier"),
                 ("后端", "backend"),
             ],
         )
@@ -351,6 +359,7 @@ CATALOG_OPTIONS = {
     "xhigh": "supports_xhigh",
     "max": "supports_max",
     "sort": "sort_order",
+    "tier": "work_tier",
 }
 
 
@@ -368,6 +377,8 @@ async def models_set(c: AdminClient, args: argparse.Namespace) -> int:
     updates = changed(args, CATALOG_OPTIONS)
     if updates.get("display_name") == "":
         updates["display_name"] = None
+    if updates.get("work_tier") == "none":
+        updates["work_tier"] = None
     if not updates:
         raise CliError("没有要修改的字段，见 --help")
     data = await c.request("PATCH", f"{CATALOG}/{args.provider}/{args.model}", body=updates)
@@ -398,6 +409,10 @@ def report_replace(plan: dict[str, Any], *, applied: bool) -> None:
         if bot["effort_level"] != bot["new_effort_level"]:
             effort = f"，思考档位 {bot['effort_level']} → {bot['new_effort_level']}"
         print(f"  {bot['name']}：{bot['model']}{effort}")
+    if plan.get("tiers_dropped"):
+        print(
+            f"派活档位：旧模型分属 {'、'.join(plan['tiers_dropped'])}，新模型没有接过来，请自己标"
+        )
     print(f"白名单运行时：{len(plan['relays'])} 个")
     for relay in plan["relays"]:
         print(f"  {relay['name']}：{', '.join(relay['after'])}")
@@ -1459,6 +1474,9 @@ def register_tasks(sub: Any) -> None:
     p = leaf(ops, "signals", "叫醒快慢、没人管的事、判断模型新旧问法的差别", tasks_signals)
     p.add_argument("--days", type=int, default=1, help="看最近几天（1-30）")
 
+    p = leaf(ops, "tiers", "派活时选的模型档位：各档成本、返工，和逐件的选择与理由", tasks_tiers)
+    p.add_argument("--days", type=int, default=7, help="看最近几天派的（1-90）")
+
 
 ASSIGNEE_HELP = (
     "AI 员工（标识、名称或 id）或成员（登录名、邮箱或姓名）；两边都匹配时写 bot:标识 或 user:登录名"
@@ -1685,11 +1703,14 @@ def print_task(data: dict[str, Any]) -> None:
                 ("AI 员工", lambda r: actor_name(r["bot"])),
                 ("触发", "trigger"),
                 ("状态", "status"),
+                ("模型", run_model),
                 ("结果", "outcome"),
                 ("开始", "started_at"),
                 ("结束", "ended_at"),
             ],
         )
+    if agent.get("tier"):
+        print(f"\n模型档位：{agent['tier']}（{agent.get('tier_reason') or '没写理由'}）")
     for title, key in (
         ("交接说明（brief）", "brief"),
         ("记要（digest）", "digest"),
@@ -1962,6 +1983,49 @@ def _lasted(seconds: float | None) -> str:
 
 def _percent(rate: float | None) -> str:
     return "-" if rate is None else f"{rate:.1%}"
+
+
+def run_model(run: dict[str, Any]) -> str:
+    """这一轮用的模型；和按档位算的不一样时把应该用的也写上。"""
+    used = " ".join(x for x in (run.get("model"), run.get("effort")) if x)
+    planned = " ".join(x for x in (run.get("planned_model"), run.get("planned_effort")) if x)
+    return f"{used}（{run.get('model_note')}：{planned}）" if planned not in ("", used) else used
+
+
+async def tasks_tiers(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{TASKS}/tiers", days=args.days)
+    if args.json:
+        output.dump(data)
+        return 0
+    print(f"最近 {data['days']} 天派的，当前设置 {data['mode']}：")
+    output.table(
+        data["tiers"],
+        [
+            ("档位", "tier"),
+            ("件数", "tasks"),
+            ("轮数", "runs"),
+            ("成本（美元）", "cost_usd"),
+            ("缓存读", "cache_read_tokens"),
+            ("缓存写", "cache_creation_tokens"),
+            ("升过档", "raised"),
+            ("叫起重做", "restarted"),
+            ("取消", "cancelled"),
+        ],
+    )
+    print("\n逐件：")
+    output.table(
+        data["tasks"],
+        [
+            ("编号", "code"),
+            ("标题", "title"),
+            ("AI 员工", "bot"),
+            ("档位", "tier"),
+            ("理由", "reason"),
+            ("用的模型", "models"),
+            ("应该用", "planned"),
+        ],
+    )
+    return 0
 
 
 async def tasks_signals(c: AdminClient, args: argparse.Namespace) -> int:

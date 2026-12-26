@@ -1121,9 +1121,11 @@ async def test_opening_a_turn_and_handing_back_a_subtask_do_not_deadlock(
             bot = await opening.lock_bot(session, ids[2])
             locked.set()
             await asyncio.sleep(0.5)
-            ctx = SimpleNamespace(task=await session.get(Task, ids[3]), public_base_url="")
+            ctx = SimpleNamespace(
+                work_choice=None, task=await session.get(Task, ids[3]), public_base_url=""
+            )
             intake = SimpleNamespace(
-                bot=bot, session_key=key, speaker=SimpleNamespace(user_id=None)
+                model=None, bot=bot, session_key=key, speaker=SimpleNamespace(user_id=None)
             )
             await work.mark_started(session, ctx, intake)
             await session.commit()
