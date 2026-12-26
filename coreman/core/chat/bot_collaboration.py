@@ -170,7 +170,10 @@ async def request_help(
     snapshot = await session.get(Task, task_id)
     if snapshot is None:
         raise ValueError("task cannot delegate")
-    await session.scalar(select(Bot).where(Bot.id == snapshot.bot_id).with_for_update())
+    # 不拦外键检查（`key_share`）：看护先锁求助、再给这位员工写出站消息，拦住就两边互等。
+    await session.scalar(
+        select(Bot).where(Bot.id == snapshot.bot_id).with_for_update(key_share=True)
+    )
     # Keep ledger -> task lock order consistent with close/finalization.
     await session.scalar(
         select(BotCollaboration).where(BotCollaboration.source_task_id == task_id).with_for_update()
@@ -531,9 +534,11 @@ async def admit_human(
 ) -> HumanAdmission | None:
     """An authorized human turn replaces pending work in the shared group conversation.
 
-    Bot lock serializes admission with registration/opening. Ledger locks precede task locks,
-    matching completion and reconciliation. No actor change or per-user session partition.
-    Only the conversation the turn belongs to is affected: a Feishu topic is its own session.
+    Bot lock serializes admission with registration/opening; it leaves foreign-key checks alone
+    (`key_share`), because reconciliation inserts rows for this bot while holding ledger locks.
+    Ledger locks precede task locks, matching completion and reconciliation.
+    No actor change or per-user session partition. Only the conversation the turn
+    belongs to is affected: a Feishu topic is its own session.
     """
     key = session_key or chat_id
     # 只在这个群有进行中的协作时接管：没有协作的群照普通群聊排队，不打断别人交代的事。
@@ -549,7 +554,7 @@ async def admit_human(
         .limit(1)
     ):
         return None
-    bot = await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
+    bot = await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update(key_share=True))
     speaker = await resolve_speaker(session, platform="feishu", platform_user_id=pid)
     allowed = set(
         await session.scalars(select(BotAllowedUser.user_id).where(BotAllowedUser.bot_id == bot_id))

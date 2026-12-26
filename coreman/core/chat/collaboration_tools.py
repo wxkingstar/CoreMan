@@ -238,7 +238,10 @@ async def invoke(
     snapshot = await session.get(Task, task_id)
     if snapshot is None:
         raise ValueError("task cannot delegate")
-    await session.scalar(select(Bot).where(Bot.id == snapshot.bot_id).with_for_update())
+    # 不拦外键检查（`key_share`）：看护先锁求助、再给这位员工写出站消息，拦住就两边互等。
+    await session.scalar(
+        select(Bot).where(Bot.id == snapshot.bot_id).with_for_update(key_share=True)
+    )
     await session.scalar(
         select(BotCollaboration).where(BotCollaboration.source_task_id == task_id).with_for_update()
     )
