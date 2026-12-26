@@ -303,7 +303,7 @@ const en = {
     getStartedPlaceholder: 'Shown on the bot profile; leave blank to keep it unchanged',
     menuEnabled: 'Bot menu',
     menuStrategies: { 1: 'Switchable menu (menu shown by default)', 2: 'Switchable menu (input shown by default)', 3: 'Floating menu' },
-    menuHint: 'Menus appear only in private chats. Switchable menus allow up to 3 top-level items with 5 sub-items each; floating menus allow up to 5 top-level items with 10 sub-items each.',
+    menuHint: 'Menus appear only in private chats. Switchable menus allow up to 3 top-level items with 5 sub-items each; floating menus allow up to 5 top-level items with 10 sub-items each. This page opens with the menu of the live (or under-review) version; changes saved but not yet published are not shown, and saving again replaces them with what is shown here.',
     menuName: 'Name',
     menuKind: 'Type',
     menuKinds: { link: 'Open link', submenu: 'Expand submenu', message: 'Send message', event: 'Push event' },

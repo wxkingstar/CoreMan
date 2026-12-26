@@ -19,10 +19,17 @@ const form = reactive<{ get_started_desc: string; menu_enabled: boolean; menu_di
 })
 const saving = ref(false)
 let seq = 0
+/** 上次据以填表的版本内容：读到的还是同一份就不重填。 */
+let loaded: string | null = null
 
 watch(() => props.overview, (value) => {
   // 审核中的版本比线上版本新：优先展示它，避免覆盖别人刚提交的菜单。
   const bot = value.versions.under_review?.bot ?? value.versions.online?.bot
+  // 平台只读得到线上和审核中的版本，保存后没发布的菜单不在里面：版本内容没变（或这次没读到）时保留表格，
+  // 否则刚保存的菜单会消失，再保存一次就把它冲掉。
+  const content = JSON.stringify(bot ?? null)
+  if (loaded !== null && (!bot || content === loaded)) return
+  loaded = content
   form.menu_enabled = bot?.menu_enabled ?? false
   form.menu_display_strategy = ([1, 2, 3] as const).find(s => s === bot?.menu_display_strategy) ?? 1
   form.menus = (bot?.menus ?? []).map(menu => ({ ...menu, separate_mobile: !!menu.mobile_url && menu.mobile_url !== menu.pc_url }))
@@ -55,7 +62,8 @@ function linkInvalid(menu: MenuRow): boolean {
 }
 
 function invalid(): string | null {
-  if (form.menu_enabled && !form.menus.length) return t('feishuApp.menuEmpty')
+  if (!form.menu_enabled) return null
+  if (!form.menus.length) return t('feishuApp.menuEmpty')
   for (const menu of form.menus) {
     if (!menu.name.trim()) return t('feishuApp.menuNameRequired')
     if (menu.kind === 'link' && linkInvalid(menu)) return t('feishuApp.menuLinkRequired')
@@ -77,7 +85,8 @@ async function save(): Promise<void> {
       get_started_desc: form.get_started_desc.trim() || null,
       menu_enabled: form.menu_enabled,
       menu_display_strategy: form.menu_display_strategy,
-      menus: form.menus.map(({ separate_mobile: separate, ...menu }, index) => ({
+      // 关闭菜单时后端一律清空，表格里没填完的行不必提交。
+      menus: !form.menu_enabled ? [] : form.menus.map(({ separate_mobile: separate, ...menu }, index) => ({
         ...menu,
         name: menu.name.trim(),
         sort: index,
