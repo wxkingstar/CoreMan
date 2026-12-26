@@ -83,15 +83,35 @@ function fallbackMessage(err: AxiosError, status: number): string {
   return err.message
 }
 
+type Failure = { code?: number; message?: string; errors?: unknown }
+
+function toApiError(e: unknown, data?: Failure | null): ApiError {
+  const err = e as AxiosError
+  const status = err.response?.status ?? 0
+  return new ApiError(status, data?.code ?? status, data?.message ?? fallbackMessage(err, status), fieldErrorsOf(data?.errors))
+}
+
 export async function call<T>(promise: Promise<AxiosResponse<Envelope<T>>>): Promise<T> {
   try {
     const res = await promise
     return res.data.data
   } catch (e) {
-    const err = e as AxiosError<{ code?: number; message?: string; errors?: unknown }>
-    const status = err.response?.status ?? 0
-    const data = err.response?.data
-    throw new ApiError(status, data?.code ?? status, data?.message ?? fallbackMessage(err, status), fieldErrorsOf(data?.errors))
+    throw toApiError(e, (e as AxiosError<Failure>).response?.data)
+  }
+}
+
+/**
+ * 成功时返回文件或纯文本、不带信封的接口。失败时后端照样返回带说明的 JSON，
+ * 只是按请求的 responseType 成了 Blob 或字符串，要自己解开；解不开的（网关的报错页）按没有说明处理。
+ */
+export async function callRaw<T extends Blob | string>(promise: Promise<AxiosResponse<T>>): Promise<T> {
+  try {
+    return (await promise).data
+  } catch (e) {
+    const raw = (e as AxiosError<Blob | string>).response?.data
+    let data: Failure | null = null
+    try { data = JSON.parse(raw instanceof Blob ? await raw.text() : raw ?? '') as Failure } catch { /* 不是 JSON */ }
+    throw toApiError(e, data)
   }
 }
 

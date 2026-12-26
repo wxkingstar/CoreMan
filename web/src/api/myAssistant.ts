@@ -1,4 +1,4 @@
-import { ApiError, call, http } from '@/api/client'
+import { call, callRaw, http } from '@/api/client'
 
 /** 「我的助理」页的接口：只对所有者本人，助理由登录人推出，路径里没有助理编号。 */
 
@@ -333,16 +333,7 @@ export const myAssistant = {
     if (options.expect) form.append('expect', options.expect)
     return call<ImportPlan>(http.post(`${root}/import`, form, { timeout: TRANSFER_TIMEOUT }))
   },
-  /** 下载的是二进制：失败时响应体不是 JSON 信封，只带状态码。 */
-  exportArchive: async (): Promise<Blob> => {
-    try {
-      return (await http.get<Blob>(`${root}/export`, { responseType: 'blob', timeout: TRANSFER_TIMEOUT })).data
-    } catch (e) {
-      const err = e as { response?: { status?: number }; message?: string }
-      const status = err.response?.status ?? 0
-      throw new ApiError(status, status, err.message ?? '')
-    }
-  },
+  exportArchive: () => callRaw(http.get<Blob>(`${root}/export`, { responseType: 'blob', timeout: TRANSFER_TIMEOUT })),
 }
 
 /** 「从现在开始」各清了多少。 */
