@@ -49,7 +49,7 @@ from coreman.core.relay.client import (
 )
 from coreman.core.relay.labels import load_nodes, relay_label, signed_in
 from coreman.core.relay.observations import HealthObservation, provider_failure, save_health
-from coreman.core.relay.quota import parse_quota, save_quota
+from coreman.core.relay.quota import Quota, parse_quota, save_quota
 from coreman.core.runtime_nodes.transport import RuntimeQueueTimeout
 from coreman.core.wecom.cards import (
     choice_card,
@@ -128,7 +128,12 @@ class FinalizeStage(ChatStageBase):
         return text + note
 
     async def _queue_for_quota(
-        self, session: AsyncSession, ctx: TaskContext, pre: Prepared, verdict: Verdict
+        self,
+        session: AsyncSession,
+        ctx: TaskContext,
+        pre: Prepared,
+        verdict: Verdict,
+        quota_seen: Quota | None,
     ) -> Verdict:
         """业务系统发起的任务撞了额度：同一会话里另排一轮，到额度重置时用原内容重跑。"""
         if not verdict.final_text or not is_rate_limited(verdict.final_text):
@@ -140,6 +145,9 @@ class FinalizeStage(ChatStageBase):
         row = await session.get(ApiTask, uuid.UUID(str(raw)), with_for_update=True) if raw else None
         if row is None or row.task_id != ctx.task.id:
             return verdict
+        if quota_seen is not None:
+            # 这一轮自己带回来的重置时间先存下，才算得出真正的恢复时间。后面照常再存一次，内容相同。
+            await save_quota(session, pre.relay.id, quota_seen)
         now = datetime.now(UTC)
         relay = await session.get(RelayServer, pre.relay.id, populate_existing=True)
         at = await quota.requeue(session, ctx.task, row, relay, now)
@@ -535,8 +543,12 @@ class FinalizeStage(ChatStageBase):
                 only_active=True,
                 bot_id=ctx.task.bot_id,
             )
+            # 个人助理在沙箱里的一轮：流里的额度、运行时、报错帧都可能是沙箱里的进程伪造的，不拿来改
+            # 实例的额度与健康记录（这一轮自己的用量照常记进它的对话记录）。
+            sandboxed = pre.request.sandbox
+            quota = None if sandboxed else _quota_of(out)
             if owned and ctx.task.payload.get("api_client"):
-                verdict = await self._queue_for_quota(session, ctx, pre, verdict)
+                verdict = await self._queue_for_quota(session, ctx, pre, verdict, quota)
             # 流里收到了 background 帧、请求也没被我们断开：进程已经在后台阶段，不论这一轮怎么
             # 收尾都要记下来，否则进程没人看着、本人下一条消息也会被写进一个平台不知道的进程。
             run = (
@@ -623,24 +635,9 @@ class FinalizeStage(ChatStageBase):
                     content=pre.content,
                 )
             )
-            # 个人助理在沙箱里的一轮：流里的额度、运行时、报错帧都可能是沙箱里的进程伪造的，不拿来改
-            # 实例的额度与健康记录（这一轮自己的用量照常记进它的对话记录）。
-            sandboxed = pre.request.sandbox
-            rate_limits = None if sandboxed else out.rate_limits
             # 额度来自本轮实际请求，比 Agent 定时上报新；写在这里，下面的额度预警读到的就是它。
-            quota = parse_quota(rate_limits) if rate_limits else None
-            if rate_limits and quota is None:
-                from coreman.core.relay.quota import Quota
-
-                quota = Quota(
-                    read_status="error",
-                    error_code="invalid_provider_quota",
-                    seat_id=out.runtime_seat_id,
-                )
             if owned and quota is not None:
-                await save_quota(
-                    session, pre.relay.id, quota.model_copy(update={"source": "conversation"})
-                )
+                await save_quota(session, pre.relay.id, quota)
             model_overridden = pre.intake.model != pre.intake.bot.model
             if owned and not sandboxed and verdict.error_code == RATE_LIMITED_CODE:
                 # 撞限也是一次观测：给这一轮所用席位的账号记下「已用完」。放在保存额度之后，
@@ -694,7 +691,7 @@ class FinalizeStage(ChatStageBase):
                 )
             ):
                 status, code, detail = provider_failure(
-                    str(out.error or verdict.error_message or "")
+                    str(out.relay_error_text or out.error or verdict.error_message or "")
                 )
                 # 单轮指定非默认模型触发的模型级失败/限额不把 Runtime 写 down，
                 # 避免连坐同节点其他员工；账号受限与认证失败照常写入。
@@ -1327,6 +1324,16 @@ class FinalizeStage(ChatStageBase):
         await pre.supervisor.push(text, dedupe_key=f"{ctx.task.id}:send:final")
         # 卡片排在终稿之后：先正文后选项卡，顺序反了用户会对着一张没头没尾的卡片发愣。
         await self._queue_card(ctx, pre, card)
+
+
+def _quota_of(out: Outcome) -> Quota | None:
+    """这一轮的流里带回来的额度；带了却认不出内容的，记成读取出错。"""
+    if not out.rate_limits:
+        return None
+    quota = parse_quota(out.rate_limits) or Quota(
+        read_status="error", error_code="invalid_provider_quota", seat_id=out.runtime_seat_id
+    )
+    return quota.model_copy(update={"source": "conversation"})
 
 
 def _question(text: str) -> str:
