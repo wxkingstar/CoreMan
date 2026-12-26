@@ -26,6 +26,12 @@ TODAY = date(2026, 11, 28)
         ("预算 $500", "金额"),
         ("订单 202611280001 已发货", "长数字"),
         ("api_key: abcdefghijklmnop1234", "密钥"),
+        # 前后紧挨着中文，中间没有空格。
+        ("测试用password: abcdefghijklmnop1234", "密钥"),
+        ("令牌是" + "glpat-" + "aB3-_" * 4, "密钥"),
+        ("服务在localhost上", "网络地址"),
+        ("每单500USD左右", "金额"),
+        ("订单202611280001已发货", "长数字"),
     ],
 )
 def test_filter_rules_hit(text: str, rule: str) -> None:

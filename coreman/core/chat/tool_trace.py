@@ -51,6 +51,7 @@ _QUERY_NAMES = (
 _FLAGS = "password|passwd|pass|token|api-key|apikey|secret|client-secret|access-key"
 # 出站闸门只认本轮的凭据字面值；轨迹还会进对话记录、交给外部模型，所以再按常见写法
 # 把凭据部分换成 ***。每条 (正则, 替换)；输入已限制在 RAW_CHARS 以内。
+# 以字母开头的写法前面不用 `\b`：它把汉字也算作单词字符，紧挨着中文时会匹配不上。
 _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 认证头：Authorization / Proxy-Authorization（可带一个认证方案词）。
     (
@@ -62,7 +63,10 @@ _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 命令行参数：--flag=值、--flag 值。
     (re.compile(rf"(--(?:{_FLAGS}))(?:=|\s+)[^\s'\"]+", re.I), r"\1=***"),
     # mysql / mysqldump 的 -p口令（紧跟在 -p 后）。
-    (re.compile(r"(\bmysql(?:dump)?\s(?:[^|;&]*?\s)?-p)[^\s'\"-][^\s'\"]*"), r"\1***"),
+    (
+        re.compile(r"((?<![A-Za-z0-9_])mysql(?:dump)?\s(?:[^|;&]*?\s)?-p)[^\s'\"-][^\s'\"]*"),
+        r"\1***",
+    ),
     # 环境变量赋值：名字里带口令类的词。
     (
         re.compile(rf"(\b\w*(?:{_ENV_WORDS})\w*=)(?:\"[^\"]*\"|'[^']*'|\S+)", re.I),
@@ -71,7 +75,10 @@ _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
     # 网址查询参数。
     (re.compile(rf"([?&](?:{_QUERY_NAMES})=)[^&\s'\"#]+", re.I), r"\1***"),
     # 网址里的 user:password@。
-    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@", re.I), r"\1***@"),
+    (
+        re.compile(r"((?<![A-Za-z0-9_])[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@", re.I),
+        r"\1***@",
+    ),
     # 私钥：从起始行到结尾。
     (re.compile(r"-----BEGIN.*", re.S), "***"),
 )
