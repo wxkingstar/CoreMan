@@ -86,7 +86,7 @@ async def _states(db_session) -> int:
     [
         ("employee disabled", "「员工e0」已停用"),
         ("employee not for him", "不在「员工e0」的可用名单里"),
-        ("colleague left", "不存在或未启用"),
+        ("colleague left", "bob的账号没有启用"),
     ],
 )
 async def test_an_assignee_who_cannot_take_it_is_replaced_before_any_card(

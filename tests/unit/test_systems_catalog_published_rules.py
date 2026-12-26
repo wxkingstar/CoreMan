@@ -292,6 +292,7 @@ SHAPES: dict[str, tuple[list[Any], Callable[[Any], dict[str, Any]]]] = {
     "contract-root-x-agent": (root_samples(), lambda value: document(**{"x-agent": value})),
     "contract-tag-extensions": (tag_samples(), lambda value: document(tags=[value])),
     "contract-tag-groups": (group_samples(), lambda value: document(**{"x-tagGroups": value})),
+    "contract-success-schema": ([{}, True, {"type": "string"}, {"type": "object"}], with_schema),
     "contract-success-not-free-form": (
         [
             {"type": "object"},

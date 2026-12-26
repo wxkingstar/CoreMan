@@ -41,7 +41,7 @@ class Service(Upstream):
         if str(request.url) == RESOURCE:
             servers = {"authorization_servers": ["https://auth.example.com"]}
             return httpx.Response(200, json=servers)
-        if str(request.url).endswith("/tenant"):
+        if "/tenant" in str(request.url):
             return httpx.Response(404)
         if str(request.url) == REMOTE["url"]:
             if self.down:

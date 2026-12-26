@@ -27,7 +27,7 @@ from tests.api.route_access_helpers import registry
 KINDS = {
     "collaboration": (
         bot_collaboration.AAD,
-        ("/api/runtime/bot-help", "/api/runtime/collaboration/"),
+        ("/api/runtime/collaboration/",),
     ),
     "systems": (systems.AAD, ("/api/runtime/systems/",)),
     "cloud": (cloud.CAPABILITY_AAD, ("/api/runtime/cloud/",)),
@@ -132,8 +132,7 @@ async def test_a_credential_opens_only_its_own_entrance(client, app, route):
         assert response.status_code == 401, f"{other}：{response.status_code} {response.text}"
 
 
-# 求助入口（给节点脚本用的旧接口）没有这道检查。
-@pytest.mark.parametrize("route", [r for r in ENTRANCES if not r.endswith("/bot-help")])
+@pytest.mark.parametrize("route", ENTRANCES)
 async def test_web_pages_cannot_use_a_turn_credential(client, app, route):
     # 管理台自己的页面、本地打开的网页（来源写作 null）也一样不收。
     for origin in ("https://page.example.com", app.state.settings.public_base_url, "null"):

@@ -144,7 +144,6 @@
 "DELETE /api/admin/workspace-copies/{identity}" = "managers"
 
 [bot_collaboration]
-"POST /api/runtime/bot-help" = { need = "task", json = { target_bot_key = "demo-bot", question = "在吗" } }
 "POST /api/runtime/collaboration/mcp" = "task"
 "GET /api/runtime/collaboration/mcp" = "public"  # 固定回 405：只收 POST
 

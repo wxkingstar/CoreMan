@@ -90,7 +90,7 @@ async def test_a_batch_that_lost_its_write_permission_is_refused_as_a_whole(
     )
     # 一段都没排：不是先说「正在执行」、过一会儿才说停了。
     assert await _run_tasks(db_session) == [] and fake.sent == []
-    assert await statuses(db_session) == ["pending", "pending"]
+    assert await statuses(db_session) == ["skipped", "skipped"]
     shown = text_of((await updates(db_session))[-1])
     assert "已不能执行（" in shown and "没有该系统的写入权限" in shown and "整批都没有执行" in shown
     (follow,) = await resumed(db_session)

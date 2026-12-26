@@ -271,15 +271,12 @@ async def test_run_that_shows_up_late_is_followed_not_sent_again(shared: bool):
 
 
 async def test_dispatch_that_never_gets_through_is_sent_five_times_at_most():
-    """触发一直送不到：隔 3 分钟确认没有新的运行才再触发，5 次都不成就交回。"""
+    """触发一直送不到：肯定没触发，隔 3 分钟再来，5 次都不成就交回。"""
     steps, github = _steps()
     github.replies["/dispatches"] = None
-    assert await steps.dispatch() == Later(5)
     for sent in range(1, 5):
-        assert await steps.dispatch(179) == Later(5)
+        assert await steps.dispatch(180) == Later(180)
         assert len(github.sent("/dispatches")) == sent
-        assert await steps.dispatch(1) == Later(5)
-        assert len(github.sent("/dispatches")) == sent + 1
     result = await steps.dispatch(180)
     assert result == Failed("连不上 GitHub，sand 的发布没触发成功")
     assert len(github.sent("/dispatches")) == 5

@@ -149,15 +149,15 @@ def test_an_event_over_one_megabyte_is_dropped_and_logged() -> None:
 @pytest.mark.parametrize(
     ("said", "kept"),
     [
-        ("@_user_1 让 @_user_2 看一下", "让 @_user_2 看一下"),
-        ("@_user_2 @_user_1 你们谁有空", "@_user_2 你们谁有空"),
-        ("问 @_user_2 和 @_user_3 @_user_1", "问 @_user_2 和 @_user_3"),
+        ("@_user_1 让 @_user_2 看一下", "让 @张三 看一下"),
+        ("@_user_2 @_user_1 你们谁有空", "@张三 你们谁有空"),
+        ("问 @_user_2 和 @_user_3 @_user_1", "问 @张三 和 @李四"),
         ("@_user_1 @_user_1 /new", "/new"),
     ],
     ids=["after", "before", "several", "bot_twice"],
 )
 def test_only_the_bots_own_mention_is_taken_out_of_the_text(said: str, kept: str) -> None:
-    """@ 它自己的占位符去掉，命令才认得出来；@ 别人的留着，不然看不出这句话说到了谁。"""
+    """@ 它自己的占位符去掉，命令才认得出来；@ 别人的换成名字，不然看不出这句话说到了谁。"""
     raw = copy.deepcopy(RAW)
     raw["event"]["message"].update(
         content=json.dumps({"text": said}),

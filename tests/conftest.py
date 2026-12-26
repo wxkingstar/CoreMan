@@ -21,6 +21,8 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, make_url, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+# 它在导入时看 os 的几个函数支不支持目录句柄：先导入，免得赶上某条用例正换着 os 的函数。
+import runtime_daemon.state_mirror  # noqa: F401
 from coreman.core.db.session import make_engine, make_session_factory
 
 ROOT = Path(__file__).resolve().parents[1]

@@ -88,9 +88,9 @@ async def _only_for(db_session, bot, user: User) -> None:
     [
         ("bot_disabled", "「员工e1」已停用"),
         ("bot_not_for_him", "「员工e1」的可用名单里"),
-        ("person_inactive", "未启用；去掉这位"),
+        ("person_inactive", "carol的账号没有启用；去掉这位"),
         ("person_without_feishu", "carol没有飞书身份，拉不进群；去掉这位"),
-        ("owner_inactive", "技术负责人：这位成员不存在或未启用；换一位"),
+        ("owner_inactive", "技术负责人：bob的账号没有启用；换一位"),
         ("owner_without_feishu", "技术负责人bob没有飞书身份，拉不进群"),
         ("owner_not_an_id", "tech_owner 要用 find_assignees 返回的同事 id"),
         ("other_owner_without_feishu", "需求负责人carol没有飞书身份，拉不进群"),
@@ -237,7 +237,7 @@ async def test_no_group_id_from_feishu_means_no_task(db_session, monkeypatch: py
     monkeypatch.setattr(group_create, "make_client", fake)
     await _offer(db_session, lead, alice, turn, _args(staff, [bob]))
     outcome, shown = await _confirm(db_session, lead, cipher, turn, bots=staff, people=[bob])
-    assert outcome == "work_task_group_failed" and "飞书没有返回群号" in shown
+    assert outcome == "work_task_group_unsettled" and "飞书没有返回群号" in shown
     assert await db_session.scalar(select(WorkTask.id)) is None
     # 不拿空群号接着拉人、挂标签页。
     assert fake.paths == [CHATS]

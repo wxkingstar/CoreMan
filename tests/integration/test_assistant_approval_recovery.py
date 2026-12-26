@@ -160,7 +160,7 @@ async def test_a_write_cut_off_midway_is_reported_as_possibly_done_and_never_rep
     assert (row.status, row.error_code) == ("failed", "execution_interrupted")
     assert fake.reported == [(row.approval_id, "failed", "execution_interrupted")]
     assert await told(db_session) == ["failed"]
-    assert "操作可能已经生效，先核对再决定" in service.result_text(row)
+    assert "操作可能已经生效" in service.result_text(row)
 
 
 async def test_a_batch_cut_off_midway_never_calls_any_item_untouched(

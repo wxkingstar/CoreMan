@@ -134,10 +134,17 @@ async def test_unreachable_release_service_is_called_once_and_reported(
     monkeypatch.setattr(mcp_client, "call_tool", CALL_TOOL)
     question = await case.approve(card, option)
     await case.tick()
+    if step == "tools/call" and option == "merge_ok":
+        # 合并可能已经成了：先看 PR，不说没成功，也不再发一次。
+        assert question.status == "waiting"
+        assert "先看 PR 合上没有" in question.waiting_on["human_text"]
+        await case.tick(3600)
+        assert question.status == "done" and "到 PR 页面上看一眼" in question.summary
     assert question.status == "done" and question.code in await case.note()
-    if step == "initialize" or option == "merge_ok":
-        # 触发发布时超时的可能已经触发了，怎么说另外定，这里不管。
+    if step == "initialize":
         assert failed in question.summary and f"（{error.__name__}）" in question.summary
+    else:
+        assert failed not in question.summary
     assert "平台已以bob的身份" not in question.summary
     await case.tick(3600)
     assert [one["method"] for one in asked].count(step) == 1

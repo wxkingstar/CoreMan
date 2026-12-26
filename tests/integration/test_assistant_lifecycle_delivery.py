@@ -169,16 +169,19 @@ async def test_the_authorization_card_is_replaced_without_holding_up_the_assista
     assert flow is not None and flow.outcome == "done", flow and flow.error_code
     bot = await db_session.get(Bot, flow.bot_id, populate_existing=True)
     assert bot is not None and bot.assistant_state == "active"
-    if case in ("secret_unreadable", "app_disabled"):
+    if case == "secret_unreadable":
         assert feishu.calls == []
+        return
+    # 换卡片失败、员工应用停用了，都不影响后面的欢迎语。
+    texts = [b for p, b in feishu.sent("POST") if p == "/open-apis/im/v1/messages"]
+    assert [json.loads(b["content"]) for b in texts] == [{"text": provisioning.welcome_text()}]
+    if case == "app_disabled":
+        assert feishu.sent("PATCH") == []
         return
     [(path, sent)] = feishu.sent("PATCH")
     assert path == f"/open-apis/im/v1/messages/{message_id}"
     assert list(sent) == ["content"]
     assert json.loads(sent["content"]) == provisioning.granted_card()
-    # 换卡片失败不影响后面的欢迎语。
-    texts = [b for p, b in feishu.sent("POST") if p == "/open-apis/im/v1/messages"]
-    assert [json.loads(b["content"]) for b in texts] == [{"text": provisioning.welcome_text()}]
 
 
 async def test_the_private_menu_is_set_and_removed_through_the_assistant_app(
@@ -300,11 +303,11 @@ class UnreachableOwner(FakeMessenger):
     """给张三发消息总是失败（例如他已不在应用的可用范围里），别人照常。"""
 
     async def _send(
-        self, session: AsyncSession, app_id: uuid.UUID, user_id: str, *rest: Any
+        self, session: AsyncSession, app_id: uuid.UUID, user_id: str, *rest: Any, **kw: Any
     ) -> tuple[str, str]:
         if user_id == OWNER_PID:
             raise lifecycle.StepRetry("feishu_230013")
-        return await super()._send(session, app_id, user_id, *rest)
+        return await super()._send(session, app_id, user_id, *rest, **kw)
 
 
 async def test_a_notice_that_cannot_be_sent_does_not_stop_the_round(

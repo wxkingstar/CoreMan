@@ -245,7 +245,7 @@ async def test_a_task_that_can_no_longer_be_created_says_why_and_voids_the_card(
 
     assert await confirm() == "work_task_create_failed"
     (shown,) = await _shown(db_session)
-    assert "没有建成：这位成员不存在或未启用" in shown
+    assert "没有建成：bob的账号没有启用" in shown
     # 卡作废：他之后恢复了，再点旧卡也不会突然建出来。
     bob.status = "active"
     await db_session.commit()

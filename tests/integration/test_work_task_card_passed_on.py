@@ -65,7 +65,7 @@ async def test_a_card_is_not_passed_to_the_same_or_a_disabled_person(db_session,
     if who == "same":
         assert refused.value.status == 409 and "问的就是bob" in refused.value.message
     else:
-        assert refused.value.status == 422 and "未启用" in refused.value.message
+        assert refused.value.status == 422 and "没有启用" in refused.value.message
     assert question.ask == before and question.assignee_user_id == bob.id
 
 

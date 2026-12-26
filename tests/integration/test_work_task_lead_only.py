@@ -419,7 +419,7 @@ async def test_one_person_who_cannot_join_is_named_and_nobody_is_added(
         ([ok, 7], "ids 要是 find_assignees 返回的 id 列表"),
         ([ok] * (agent_tools.ADD_MAX + 1), f"ids 一次最多 {agent_tools.ADD_MAX} 个"),
         ([ok, "carol"], "carol 不是 find_assignees 返回的 id"),
-        ([ok, str(gone.id)], "不存在或未启用"),
+        ([ok, str(gone.id)], "gone的账号没有启用；去掉这位再试"),
         ([ok, str(quiet.id)], "quiet没有飞书身份，拉不进群；去掉这位再试"),
         ([ok, str(staff[1].id)], f"代表人不在「{staff[1].name}」的可用名单里；去掉这位再试"),
         ([str(lead.id)], "ids 里没有要拉的人"),

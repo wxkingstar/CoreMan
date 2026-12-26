@@ -157,7 +157,7 @@ async def test_an_unexpected_error_still_closes_the_approval(
     assert [one["status"] for one in await results(db_session)] == ["failed"]
 
 
-async def test_an_unexpected_error_on_a_confirmed_card_is_shown_as_a_failure(
+async def test_an_unexpected_error_on_a_confirmed_card_is_shown_as_unknown(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     install(monkeypatch, BreaksAt(1, RuntimeError("boom")))
@@ -167,7 +167,7 @@ async def test_an_unexpected_error_on_a_confirmed_card_is_shown_as_a_failure(
     state = await state_of(db_session)
     pressed = await press(db_session, bot, scope.task, state.id)
     assert await click(db_session, db_engine, pressed) == "assistant_write_failed"
-    assert "❌ 1. " in body_text(await last_update(db_session))
+    assert "❓ 1. " in body_text(await last_update(db_session))
     note = await resumed(db_session, state)
     assert note is not None and "execution_error" in note and "不要自行重试" in note
 

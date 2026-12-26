@@ -179,11 +179,14 @@ async def test_a_batch_that_never_ran_is_not_shown_as_running(
     await login_as(client, db_session, role="platform_admin")
     (item,) = (await client.get(URL)).json()["data"]["items"]
     assert (item["id"], item["phase"]) == (str(state.id), phase)
-    assert item["pending"] == 2 and item["started_at"] is None and item["finished_at"] is None
+    # 点了确认又被拒的整批跳过，不再算待执行。
+    refused = phase == "not_started"
+    assert item["pending"] == (0 if refused else 2)
+    assert item["started_at"] is None and item["finished_at"] is None
     # 没有在跑的东西可停。
     stopped = await client.post(f"{URL}/{state.id}/stop")
     assert stopped.status_code == 409, stopped.text
     after = await state_of(db_session)
     assert (after.status, dict(after.state)) == before
-    assert await statuses(db_session) == ["pending", "pending"]
+    assert await statuses(db_session) == ["skipped" if refused else "pending"] * 2
     assert not await run_next(db_session, db_engine) and fake.sent == []

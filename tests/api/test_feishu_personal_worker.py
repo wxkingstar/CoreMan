@@ -496,7 +496,8 @@ async def test_verified_oauth_completion_preserves_new_attempt_capability(
         }
 
     monkeypatch.setattr(service, "_http", device)
-    await service._start_authorization(row, secret, app.state.cipher)
+    link = await service._request_link(row, secret, [])
+    service._pend(row, app.state.cipher, "all", [], link)
     await db_session.commit()
     capability = await headers(app, task, user)
     epoch = row.context_epoch

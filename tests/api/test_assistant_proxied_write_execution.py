@@ -203,7 +203,7 @@ async def test_a_proxied_write_cut_off_midway_is_never_sent_twice(
     assert len(posts(fake)) == 1 and len(fake_tower.redeemed) == 1
     [done] = await approvals(db_session)
     assert (done.status, done.error_code) == ("failed", "execution_interrupted")
-    assert "操作可能已经生效，先核对再决定" in service.result_text(done)
+    assert "操作可能已经生效" in service.result_text(done)
     assert await told(db_session) == ["failed"]
 
 

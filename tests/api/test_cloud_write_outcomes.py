@@ -439,7 +439,7 @@ async def test_an_approved_write_with_no_answer_is_reported_as_possibly_done(
     [done] = await unattended.approvals(db_session)
     assert done.error_code == "aliyun_unreachable"
     told = approvals_service.result_text(done)
-    assert "执行失败" in told and "请求可能已经到达阿里云" in told
+    assert "结果未知" in told and "可能已经生效" in told
     assert [r[1:] for r in tower_api.reported] == [("failed", "aliyun_unreachable")]
     [audited] = [c for c in await unattended.cloud_calls(db_session) if c.task_id == job.id]
     assert (audited.risk, audited.outcome, audited.status_code) == (

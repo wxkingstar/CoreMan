@@ -325,7 +325,10 @@ async def test_run_from_enrolment_to_a_clean_shutdown(runtime):
     assert driver.poll() is None and socket_file.is_socket()
     await runtime.stop()
     # 停机收尾：操作交还给平台，子进程和驱动都不留下，本机状态写成离线。
-    assert platform.bodies("poll")[-1] == {"abandoned": ["clone-1"], "slots": 0}
+    handed_back = [body for body in platform.bodies("poll") if body["slots"] == 0]
+    assert handed_back[-2:] == [
+        {"abandoned": [identity], "slots": 0} for identity in ("clone-1", "chat-1")
+    ]
     assert not runtime.git_running()
     assert driver.poll() is not None and not socket_file.exists()
     assert runtime.state()["online"] is False

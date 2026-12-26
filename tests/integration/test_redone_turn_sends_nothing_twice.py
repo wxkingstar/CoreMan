@@ -114,7 +114,7 @@ async def test_each_stale_batch_is_asked_about_once(
     assert relay.requests == []
     cards = [
         (item.target["chat_id"], json.dumps(item.payload["card"], ensure_ascii=False))
-        for item in await _cards(db_session)
+        for item in sorted(await _cards(db_session), key=lambda one: one.id)
         if ":stale_hold:" in item.dedupe_key
     ]
     assert [chat for chat, _ in cards] == [chat for chat, _ in batches]

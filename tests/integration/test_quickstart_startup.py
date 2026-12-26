@@ -125,11 +125,13 @@ def test_services_are_wired_to_each_other(quickstart: Quickstart) -> None:
         assert set(services[name]["networks"]) & set(postgres["networks"]), name
     # 8080 → Caddy → API
     caddy, api = services["caddy"], services["api"]
-    upstream, port = caddy["command"][caddy["command"].index("--to") + 1].split(":")
+    config = next(part for part in caddy["command"] if "reverse_proxy" in part)
+    [proxied] = re.findall(r"^\s*reverse_proxy (\S+)$", config, re.M)
+    upstream, port = proxied.split(":")
     assert upstream == "api" and set(caddy["networks"]) & set(api["networks"])
     assert port == api["command"][api["command"].index("--port") + 1] == str(_listen_port(api))
     assert interpolate(caddy["ports"][0], {}) == "8080:80"
-    assert caddy["command"][caddy["command"].index("--from") + 1] == ":80"
+    assert re.search(r"^\s*:80$", config, re.M)
     # 健康检查查的是服务真正监听的端口，否则 up --wait 永远等不到
     for name, listening in HEALTH_PORTS.items():
         assert _listen_port(services[name]) == listening, name

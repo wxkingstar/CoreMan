@@ -147,7 +147,7 @@ async def test_a_click_that_cannot_get_a_link_says_so(app, db_session, answer):
         outcome = await click(app, db_session, bot, wait)
     assert outcome == "personal_authorization_unavailable"
     text = str((await updated(db_session)).payload)
-    assert "暂时无法生成授权链接，请稍后再试" in text and "open_url" not in text
+    assert "暂时无法生成授权链接。稍后再告诉我一次要做的事" in text and "open_url" not in text
 
 
 # 授权进行中

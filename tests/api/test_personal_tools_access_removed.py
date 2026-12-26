@@ -100,7 +100,6 @@ async def test_a_running_schedule_loses_personal_tools(
     if platform == "feishu":
         row = await feishu.grant(db_session, app, bot, user)
         job = personal_job(bot, user)
-        ttl = {"ttl_seconds": 1800}
     else:
         row = await wecom.bind(db_session, app, user)
         job = CronJob(
@@ -111,7 +110,6 @@ async def test_a_running_schedule_loses_personal_tools(
             prompt="汇总我的待办",
             next_run_at=datetime.now(UTC),
         )
-        ttl = {}
     db_session.add(job)
     await db_session.commit()
     await run_tick(make_session_factory(db_engine), job.next_run_at)
@@ -122,7 +120,7 @@ async def test_a_running_schedule_loses_personal_tools(
         user_id=str(user.id),
         context_epoch=row.context_epoch,
         base_session_id=None,
-        **ttl,
+        ttl_seconds=1800,
     )
     auth = {"Authorization": "Bearer " + token}
     assert await status(client, kit.URL, auth) == 200

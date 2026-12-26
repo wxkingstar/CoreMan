@@ -332,7 +332,6 @@ async def test_colleagues_are_changed_only_through_their_own_employee(
 # ---- 求助凭证 ----
 
 
-@pytest.mark.parametrize("entry", ["help", "mcp"])
 @pytest.mark.parametrize("kind", ["expired", "altered", "made_up"])
 async def test_an_unusable_help_credential_is_refused_as_such(
     client: httpx.AsyncClient,
@@ -340,7 +339,6 @@ async def test_an_unusable_help_credential_is_refused_as_such(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
-    entry: str,
 ) -> None:
     # 只假掉要问飞书的几步：机器人在不在群、应用能不能用。
     for name in ("in_chat", "available", "check_current_group", "begin_runtime"):
@@ -358,19 +356,16 @@ async def test_an_unusable_help_credential_is_refused_as_such(
         token = good[:middle] + ("A" if good[middle] != "A" else "B") + good[middle + 1 :]
     else:
         token = "not-a-credential"
-    question = {"target_bot_key": peer.bot_key, "question": "库存还有多少"}
-    url, body = "/api/runtime/bot-help", question
-    if entry == "mcp":
-        url = "/api/runtime/collaboration/mcp"
-        body = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "request_collaboration",
-                "arguments": {"collaborator_id": peer.bot_key, "question": question["question"]},
-            },
-        }
+    url = "/api/runtime/collaboration/mcp"
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "request_collaboration",
+            "arguments": {"collaborator_id": peer.bot_key, "question": "库存还有多少"},
+        },
+    }
 
     async def asked() -> int:
         count = select(func.count()).select_from(BotCollaboration)
