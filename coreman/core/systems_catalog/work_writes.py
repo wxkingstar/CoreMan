@@ -356,7 +356,9 @@ async def left_off(
     if not why or origin is None:
         return False
     code = int((origin.payload or {}).get("work_task_id") or 0)
-    row = await session.get(WorkTask, code, with_for_update=True)
+    # `moved_on` 没加锁读过它：锁住重读，人刚点了暂停、取消的以他为准。重读会丢掉没写回的，先写回。
+    await session.flush()
+    row = await session.get(WorkTask, code, with_for_update=True, populate_existing=True)
     if row is None:
         return True
     said = (

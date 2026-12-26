@@ -3779,3 +3779,15 @@ async def invoke(
 
 
 NAMES = frozenset(DESCRIPTIONS)
+
+# 会改到下面子任务的工具。
+_BELOW = frozenset({"propose_plan", "restart_task", "cancel_task", "resolve_task", "close_task"})
+# update_task 换目标类型、换负责人时，下面还开着的跟着换。
+_RENAMES = ("goal_kind", "tech_owner_id", "requirement_owner_ids")
+
+
+def changes_below(name: str, args: Any) -> bool:
+    """这次调用会不会改到下面的子任务：会的，锁这件事之前先锁它们（见 handover.lock_below）。"""
+    if name == "update_task":
+        return isinstance(args, dict) and any(args.get(key) is not None for key in _RENAMES)
+    return name in _BELOW

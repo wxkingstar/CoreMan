@@ -1431,7 +1431,7 @@ async def stop(
     的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。停下的几轮没做完的留着，继续
     推进、重开的那一轮带上。调用方先锁回合、再由下往上锁任务（见 stop、handover.lock_below）。
     """
-    from coreman.core.work_tasks import cascade, control, progress, ship, turns
+    from coreman.core.work_tasks import cascade, control, flow, progress, ship, turns
     from coreman.core.work_tasks import stop as turns_stop
     from coreman.core.work_tasks.service import add_event
     from coreman.core.work_tasks.service import now as task_now
@@ -1462,17 +1462,17 @@ async def stop(
         )
     rows = [row]
     if mode == "cancel":
-        rows += list(
-            await session.scalars(
-                select(WorkTask)
-                .where(
-                    WorkTask.root_id == (row.root_id or row.id),
-                    WorkTask.id != row.id,
-                    WorkTask.status.in_(WORK_TASK_OPEN),
+        ids = [c.id for c in await cascade.open_descendants(session, row)]
+        rows += reversed(
+            list(
+                await session.scalars(
+                    select(WorkTask)
+                    .where(WorkTask.id.in_(ids), WorkTask.status.in_(WORK_TASK_OPEN))
+                    .order_by(WorkTask.id.desc())
+                    .with_for_update()
+                    # 平台可能刚做完一步（合并了、发布触发了）：按最新的说。
+                    .execution_options(populate_existing=True)
                 )
-                .with_for_update()
-                # 平台可能刚做完一步（合并了、发布触发了）：按最新的说。
-                .execution_options(populate_existing=True)
             )
         )
     if mode == "pause":
@@ -1516,6 +1516,10 @@ async def stop(
         line = f"{link} 已终止，员工停下了，待确认的问题也一并关掉" + "".join(
             f"；{said}" for said in halfway
         )
+        if row.parent_id:
+            # 上级还开着：在等这件的交回给它，和在任务页上取消一样。
+            await session.flush()
+            await flow.resume_parent(session, row.parent_id, base_url=base_url, child=row)
     await progress.refresh(session, row, base_url=base_url)
     return line
 

@@ -930,7 +930,11 @@ async def tell_parent(session: AsyncSession, child: WorkTask, user: User, text: 
         child.assignee_user_id,
     }:
         return False
-    parent = await session.get(WorkTask, child.parent_id, with_for_update=True)
+    # 前面可能没加锁读过它：锁住重读，人刚点了暂停、取消的以他为准。重读会丢掉没写回的改动，先写回。
+    await session.flush()
+    parent = await session.get(
+        WorkTask, child.parent_id, with_for_update=True, populate_existing=True
+    )
     if (
         parent is None
         or parent.assignee_bot_id is None

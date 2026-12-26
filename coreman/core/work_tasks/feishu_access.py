@@ -405,7 +405,11 @@ async def wake(
     """在等这张卡的那件事交回员工接着做。它已经不在等这张卡了（被取消、人叫它做了别的）就不动。"""
     from coreman.core.work_tasks import wakeups
 
-    row = await session.get(WorkTask, grant.work_task_id, with_for_update=True)
+    # 前面可能没加锁读过它：锁住重读，人刚点了暂停、取消的以他为准。重读会丢掉没写回的改动，先写回。
+    await session.flush()
+    row = await session.get(
+        WorkTask, grant.work_task_id, with_for_update=True, populate_existing=True
+    )
     if row is None:
         return False
     if progress.is_paused(row):
