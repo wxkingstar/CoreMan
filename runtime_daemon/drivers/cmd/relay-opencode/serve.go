@@ -36,10 +36,13 @@ import (
 //     turn would find it, and `run` does not stop before it is gone.
 //   - closing the server's stdin ends it together with the running commands.
 
+// serveStartTimeout bounds each step of starting the server: its address, then
+// its event stream. Tests shorten it.
+var serveStartTimeout = 30 * time.Second
+
 const (
-	serveStartTimeout = 30 * time.Second
-	serveCloseGrace   = 5 * time.Second
-	steerTimeout      = 10 * time.Second
+	serveCloseGrace = 5 * time.Second
+	steerTimeout    = 10 * time.Second
 	// steeredEvent reports, among the run's own events, that the model has
 	// read a steered message.
 	steeredEvent = "coreman.steered"
@@ -200,11 +203,21 @@ type serverEvent struct {
 // watch follows the server's events until it exits. The stream is open when it
 // returns.
 func (s *server) watch() error {
-	resp, err := s.request(context.Background(), http.MethodGet, "/api/event", nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(serveStartTimeout, cancel) // the stream itself has no limit
+	resp, err := s.request(ctx, http.MethodGet, "/api/event", nil)
+	if !timer.Stop() {
+		if err == nil {
+			resp.Body.Close()
+		}
+		return fmt.Errorf("no answer within %s", serveStartTimeout)
+	}
 	if err != nil {
+		cancel()
 		return err
 	}
 	go func() {
+		defer cancel()
 		defer resp.Body.Close()
 		reader := bufio.NewReader(resp.Body)
 		for {
