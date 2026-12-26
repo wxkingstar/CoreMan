@@ -37,6 +37,8 @@ REASON_MAX = 200
 COMMENT_MAX = 4000
 BRIEF_MAX = 20000
 ANSWER_MAX = 2000
+# 还没人接的任务，经过里写执行人的地方用它。
+UNASSIGNED = "未指派"
 MANAGER_ROLES = ("ai_committee", "platform_admin")
 # 人类执行人「待我处理」里算还在手上的状态。
 HELD = ("todo", "in_progress", "waiting")
@@ -185,8 +187,10 @@ def _open(row: WorkTask) -> None:
 
 async def active_user(session: AsyncSession, user_id: uuid.UUID) -> User:
     user = await session.get(User, user_id)
-    if user is None or user.status != "active":
-        raise WorkTaskError(422, "这位成员不存在或未启用")
+    if user is None:
+        raise WorkTaskError(422, f"找不到这位成员（{user_id}）")
+    if user.status != "active":
+        raise WorkTaskError(422, f"{name_of(user)}的账号没有启用")
     return user
 
 
@@ -212,7 +216,7 @@ async def assignee_name(session: AsyncSession, row: WorkTask) -> str:
         return bot.name if bot else "已删除的员工"
     if row.assignee_user_id:
         return name_of(await session.get(User, row.assignee_user_id))
-    return "未指派"
+    return UNASSIGNED
 
 
 # ---- 待选择事项 ----------------------------------------------------------------------------
@@ -992,10 +996,12 @@ async def create(
     source: str = "web",
     origin_bot_id: uuid.UUID | None = None,
     via: str = "",
+    code: str | None = None,
 ) -> WorkTask:
     """人建任务（网页上，或在 AI 员工私聊里确认建立）：建的人就是发起人和代表人。
 
-    `via`：业务系统以这个人的名义建的，写明是哪个系统。"""
+    `via`：业务系统以这个人的名义建的，写明是哪个系统。
+    `code`：沿用上一次没建成时取到的编号，不给就取新的。"""
     title = _require(title, "标题", TITLE_MAX)
     summary = _require(summary, "一句话说明", SUMMARY_MAX, required=False)
     brief = _require(brief, "背景与要求", BRIEF_MAX, required=False)
@@ -1019,6 +1025,8 @@ async def create(
         due_at=due_at,
         start_mode="manual",
     )
+    if code:
+        row.code = code
     session.add(row)
     await session.flush()
     row.root_id = row.id
@@ -1137,7 +1145,7 @@ async def assign(
                 row.ask["passed_by"] = str(user.id)
         after = name_of(person)
     # 两种写法都写明是谁做的：「张三把这件事交给 X」「张三：甲 → 乙」。
-    text = f"{by}：{before} → {after}" if before != "未指派" else f"{by}交给{after}"
+    text = f"{by}：{before} → {after}" if before != UNASSIGNED else f"{by}交给{after}"
     if note:
         text += f"：{note}"
     human_event(

@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, UploadFile
 from fastapi.responses import PlainTextResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -341,6 +341,9 @@ async def work_task_stats(
             .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
             .where(
                 WorkTaskEvent.kind == "handoff",
+                # 原来没人接的是首次指派，不算交接。
+                func.coalesce(WorkTaskEvent.agent_detail["from"].astext, "") != service.UNASSIGNED,
+                func.coalesce(WorkTaskEvent.agent_detail["from_bot"].astext, "-") != "",
                 WorkTask.closed_at >= since,
                 WorkTask.status == "done",
             )
@@ -457,7 +460,7 @@ class CreateIn(BaseModel):
     reviewer_user_id: uuid.UUID | None = None
     review_required: bool | None = None
     priority: str = "normal"
-    due_at: datetime | None = None
+    due_at: AwareDatetime | None = None
     # 交给 AI 员工时建好就开工（以建的人的身份）；默认不开，等人叫或定时领取。
     start: bool = False
 
@@ -497,7 +500,7 @@ class UpdateIn(BaseModel):
     summary: str | None = Field(default=None, max_length=500)
     brief: str | None = Field(default=None, max_length=service.BRIEF_MAX)
     priority: str | None = None
-    due_at: datetime | None = None
+    due_at: AwareDatetime | None = None
     reviewer_user_id: uuid.UUID | None = None
     review_required: bool | None = None
 

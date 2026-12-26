@@ -629,3 +629,14 @@ async def test_lead_pulls_people_into_the_task_group(db_session, monkeypatch: py
         cipher=cipher,
     )
     assert refused["error"] == "refused"
+
+
+async def test_a_disabled_colleague_is_named_before_the_card(db_session):
+    lead, cipher, alice, bob, staff, turn = await _setup(db_session)
+    carol = await _person(db_session, "carol")
+    carol.status = "disabled"
+    await db_session.commit()
+    cap = tools.Capability(turn.id, lead.id, alice.id, "chat", private=True)
+    args = _args(staff, [bob, carol])
+    result = await tools.invoke(db_session, cap, lead, "create_task_group", args)
+    assert "carol" in result["message"]

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import json
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD, ENV_AAD
@@ -139,3 +142,22 @@ def build_ctx(
 
 
 assert base64.b64encode(MASTER)  # 保持 MASTER_KEY 形态一致（api 测试用 base64 串）
+
+
+@contextlib.asynccontextmanager
+async def waits_for_lock(
+    holder: AsyncSession, work: Coroutine[Any, Any, Any]
+) -> AsyncIterator[asyncio.Task[Any]]:
+    """`holder` 锁着的时候跑 `work`：等它真的卡在这把锁上才进来，出去时等它做完。"""
+    pid = await holder.scalar(text("SELECT pg_backend_pid()"))
+    blocked = text("SELECT count(*) FROM pg_locks l WHERE :pid = ANY(pg_blocking_pids(l.pid))")
+    job = asyncio.create_task(work)
+
+    async def stuck() -> None:
+        while not await holder.scalar(blocked, {"pid": pid}):
+            assert not job.done(), "没有等锁就做完了"
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(stuck(), 10)
+    yield job
+    await asyncio.wait_for(job, 10)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import uuid
 from types import SimpleNamespace
@@ -12,8 +13,10 @@ import pytest
 from sqlalchemy import select
 
 from coreman.core.db.models import InboundEvent, InteractionState, OutboxItem, Setting, WorkTask
+from coreman.core.platforms.feishu import FeishuError
 from coreman.core.work_tasks import agent_tools, flow, group_create, group_manage, tools
 from coreman.runtime.worker import work_task_group_cards
+from coreman.runtime.worker.chat import work
 from tests.integration.test_work_task_group_create import (
     BASE,
     FakeFeishu,
@@ -339,3 +342,49 @@ async def test_progress_card_in_own_group_is_pinned(db_session, monkeypatch: pyt
     )
     # 调度员自己建的任务群：网关发出后把这张卡设成群置顶。
     assert card is not None and card.payload["_top_notice"] is True
+
+
+@pytest.mark.parametrize("readable", [True, False])
+async def test_an_unreadable_announcement_is_not_reported_as_empty(
+    db_session, monkeypatch, readable: bool
+):
+    """没读到不等于没写过：说成空的，员工会凭记忆整篇重写，盖掉大家确认过的那版。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+
+    class Board(GroupFeishu):
+        async def call(self, method, path, **kwargs):
+            if path == f"{ANN}/blocks":
+                if readable:
+                    return {"code": 0, "data": {"items": [{"block_id": "oc_task_group"}]}}
+                raise FeishuError(-1, "timeout")
+            return await super().call(method, path, **kwargs)
+
+    monkeypatch.setattr(group_create, "make_client", Board())
+    ctx = SimpleNamespace(
+        task=SimpleNamespace(id=0, payload={"work_task_id": row.id}),
+        public_base_url=BASE,
+        cipher=cipher,
+        session_factory=lambda: contextlib.nullcontext(db_session),
+    )
+    intake = SimpleNamespace(
+        session_key=f"work:{row.code}",
+        chat_type="group",
+        bot=lead,
+        speaker=SimpleNamespace(user_id=alice.id),
+    )
+    await work.read_board(ctx, intake)
+    note = await work.note(db_session, ctx, intake)
+    assert ("群公告还是空的" in note) is readable
+    assert ("这次没读到群公告" in note) is not readable
+
+
+async def test_the_person_who_left_is_named(db_session, monkeypatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol, gone = await _person(db_session, "carol"), await _person(db_session, "gone")
+    gone.status = "disabled"
+    await db_session.commit()
+    unknown = str(uuid.uuid4())
+    for bad, said in ((str(gone.id), "gone"), (unknown, unknown)):
+        ids = {"ids": [str(carol.id), bad]}
+        result = await _use(db_session, row, lead, cipher, turn, "add_to_group", ids)
+        assert result["error"] == "invalid_arguments" and said in result["message"]

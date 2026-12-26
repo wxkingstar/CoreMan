@@ -26,6 +26,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskSignal,
 )
+from coreman.core.db.session import make_session_factory
 from coreman.core.feishu_docs import consent
 from coreman.core.personal_credentials import service as credentials
 from coreman.core.systems_catalog import confirm
@@ -65,6 +66,7 @@ from tests.integration.test_work_task_waits import (
     _wait_ci,
     _webhook_on,  # noqa: F401 整个文件都当作开了 webhook
 )
+from tests.integration.worker_helpers import waits_for_lock
 
 NEW = "三步提交，提交前要核对金额"
 
@@ -1330,3 +1332,34 @@ async def test_an_old_card_running_out_does_not_end_the_wait_for_material(db_ses
     assert await _comment(s, "价目表在 https://example.com/price")
     (turn,) = await _turns(s.db, s.row)
     assert "没有在时限内处理写操作确认卡" in turn.payload["work_note"]
+
+
+@pytest.mark.parametrize("tool", ["close_task", "cancel_task"])
+async def test_a_merge_finished_meanwhile_is_not_reported_as_dropped(
+    db_session, db_engine, monkeypatch, tool: str
+):
+    """关掉的同时平台刚好合并完：按最新的说，做完的那件也不改成取消。"""
+    s = await _lead(db_session, monkeypatch)
+    question = await _ask(s, s.bob)
+    question.status, question.ask = "waiting", None
+    question.waiting_on = {**MERGING, "state": "queued"}
+    s.turn.payload = {k: v for k, v in s.turn.payload.items() if k != "work_task_id"}
+    s.turn.user_id = s.alice.id
+    await s.db.commit()
+    args = {
+        "close_task": {"user_id": str(s.alice.id), "quote": "不做了", "reason": "需求撤了"},
+        "cancel_task": {"code": question.code, "reason": "需求撤了"},
+    }[tool]
+    async with make_session_factory(db_engine)() as platform:
+        done = await platform.get(WorkTask, question.id, with_for_update=True)
+        done.status, done.waiting_on, done.summary = "done", None, "同意；PR 已合并"
+        await platform.flush()
+        async with waits_for_lock(platform, _call(s, tool, **args)) as closing:
+            await platform.commit()
+    out = closing.result()
+    if tool == "close_task":
+        assert out["ok"] and "platform" not in out
+    else:
+        assert "已经结束了" in out["message"]
+    await s.db.refresh(question)
+    assert question.status == "done" and question.summary == "同意；PR 已合并"
