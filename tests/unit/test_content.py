@@ -200,6 +200,71 @@ async def test_text_quote_keeps_current_message_attachment(
     assert json.dumps(qn.parts)
 
 
+@pytest.mark.parametrize("kind", ["image", "file", "mixed"])
+async def test_own_attachments_are_kept_when_quoting_media(
+    builder: ContentBuilder, fake: FakeMedia, kind: str
+) -> None:
+    """引用图片、文件、带附件的转发时，自己这条消息附的图片和文件排在引用内容后面一起送。"""
+    mine_png = PNG + b"mine"
+    quoted_image = {"url": fake.add("/q.png", PNG, aeskey=KEY), "aeskey": KEY}
+    quoted_file = {"url": fake.add("/q.pdf", b"%PDF-1.4 q", aeskey=KEY), "aeskey": KEY}
+    item = {"msg_item": [{"msgtype": "image", "image": quoted_image}]}
+    item["msg_item"].append({"msgtype": "file", "file": quoted_file})
+    ref = {"image": quoted_image, "file": quoted_file, "mixed": item}[kind]
+    built = await builder.build(
+        [
+            _text("对一下"),
+            _image(fake.add("/mine.png", mine_png, aeskey=KEY)),
+            _file(fake.add("/mine", b"%PDF-1.7 mine", aeskey=KEY), "mine.pdf"),
+            _quote(kind, refs=[ref]),
+        ],
+        text="对一下",
+    )
+    assert built.failed is None and built.message_type == f"quote_{kind}"
+    assert "对一下" in built.parts[0]["text"]
+    sent = [
+        p["image_url"]["url"] if p["type"] == "image_url" else p["file_url"]["url"]
+        for p in built.parts
+        if p["type"] != "text"
+    ]
+    image = [_data_uri("image/png", PNG)] if kind != "file" else []
+    file = [_data_uri("application/pdf", b"%PDF-1.4 q")] if kind != "image" else []
+    assert sent == [
+        *image,
+        *file,
+        _data_uri("image/png", mine_png),
+        _data_uri("application/pdf", b"%PDF-1.7 mine"),
+    ]
+    info = built.file_info or {}
+    names = [f["filename"] for f in info.get("files", [info])]
+    assert len(names) == len(file) + 1 and names[-1] == "mine.pdf"
+
+
+@pytest.mark.parametrize("kind", ["image", "file", "mixed"])
+async def test_own_file_that_cannot_be_downloaded_is_reported_when_quoting_media(
+    builder: ContentBuilder, fake: FakeMedia, kind: str
+) -> None:
+    """自己附的文件下载不到：请用户重发，不拿不完整的材料去回答。"""
+    ref = {"url": fake.add("/q", PNG, aeskey=KEY), "aeskey": KEY}
+    refs = [{"msg_item": [{"msgtype": "image", "image": ref}]}] if kind == "mixed" else [ref]
+    broken = _file(fake.add("/broken", b"x", aeskey=KEY, status=500), "mine.pdf")
+    built = await builder.build([_text("看"), broken, _quote(kind, refs=refs)], text="看")
+    assert built.failed_code == "media_failed" and built.failed
+
+
+async def test_own_image_is_not_passed_off_as_a_quoted_image_that_failed(
+    builder: ContentBuilder, fake: FakeMedia
+) -> None:
+    """引用的图没拿到、自己又附了图：写明引用的那张加载失败，免得模型认错。"""
+    mine = _image(fake.add("/mine", PNG, aeskey=KEY))
+    built = await builder.build([_text("改成这样"), mine, _quote("image")], text="改成这样")
+    assert built.parts == [
+        _text(msg("quote_image_prefix", text="改成这样")),
+        _text(msg("media_image_failed_item")),
+        {"type": "image_url", "image_url": {"url": _data_uri("image/png", PNG)}},
+    ]
+
+
 async def test_on_hint_may_be_async_and_follows_locale(fake: FakeMedia) -> None:
     # 对话流水线传的是「把思考区刷给用户」的异步回调：提示必须在下载期间就 await 出去。
     seen: list[str] = []
