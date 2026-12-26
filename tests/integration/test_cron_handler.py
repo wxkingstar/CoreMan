@@ -1,6 +1,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -1044,3 +1045,41 @@ async def test_skipped_run_writes_no_chat_log(
     run = await db_session.scalar(select(CronRun))
     assert run is not None and run.status == "skipped"
     assert await db_session.scalar(select(ChatLog)) is None
+
+
+@pytest.mark.parametrize(
+    "failure, task_status, code, said",
+    [
+        (httpx.ReadTimeout("no bytes"), "timed_out", "timeout", "秒无字节"),
+        (httpx.ConnectError("refused"), "failed", "RelayError", "连接失败"),
+    ],
+)
+async def test_a_run_that_cannot_reach_the_runtime_says_why(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    failure: httpx.TransportError,
+    task_status: str,
+    code: str,
+    said: str,
+) -> None:
+    """超时、连不上运行时：执行记录和推送里都说得清原因，不能只写 RelayError。"""
+
+    class Broken(FakeRelay):
+        async def _handle(self, request: httpx.Request) -> httpx.Response:
+            raise failure
+
+    now = datetime(2026, 1, 5, 12, tzinfo=UTC)
+    await job(db_session, now, target_chats=["test-group"])
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    fake = Broken()
+    await CronRunHandler().run(
+        build_ctx(db_engine, task, relay_client_factory=lambda _: fake.client())
+    )
+    run = await db_session.scalar(select(CronRun))
+    assert run is not None and run.status == "failed" and run.error_message is not None
+    assert run.error_message.startswith(f"{code}: ") and said in run.error_message
+    row = await db_session.get(Task, task.id, populate_existing=True)
+    assert row is not None and (row.status, row.error_code) == (task_status, code)
+    item = await db_session.scalar(select(OutboxItem))
+    assert item is not None and said in item.payload["markdown"]

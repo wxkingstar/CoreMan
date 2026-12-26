@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql import Executable
 
 from coreman.core.api_tasks import uploads as api_task_uploads
+from coreman.core.api_tasks.service import CLIENT_SESSION_PREFIX
 from coreman.core.api_tasks.service import SILENT_KEY as API_SILENT_KEY
 from coreman.core.assistants import access_log, sealed
 from coreman.core.assistants.kinds import BOT_HELP_KIND, SILENT_KINDS
@@ -170,7 +171,8 @@ async def reap_lost_tasks(
             and (task.payload or {}).get("origin")
             in ("admin", "auto", EVACUATE_ORIGIN, DISPATCHER_ORIGIN)
         )
-        entry = _lost_entry(task, stream, bot, now) if turn else None
+        chat_id = await _real_chat_id(session, task)
+        entry = _lost_entry(task, stream, bot, now, chat_id) if turn else None
         task_id = task.id
         # 同上：finish 之后再读要多打一次 SELECT。
         payload, started_at = dict(task.payload or {}), task.started_at
@@ -238,7 +240,7 @@ async def reap_lost_tasks(
                 raise
             # 一件任务收不好不能让整批回滚：总线上照样结掉，任务由巡检兜底。
             log.exception("lost_turn_not_recovered", task_id=task_id)
-        await _tell_user(session, task, stream, bot, said)
+        await _tell_user(session, task, stream, bot, chat_id, said)
         if entry is None:
             continue
         # 开过流的轮次已有进行中的记录：同一事务里按失联结掉，保留开流时写下的内容。
@@ -381,6 +383,7 @@ async def _tell_user(
     task: Task,
     stream: TaskStream | None,
     bot: Bot | None,
+    chat_id: str,
     said: str | None = None,
 ) -> None:
     """把「进程没了」告诉用户：能补流就补流，补不了就主动发一条。
@@ -422,7 +425,6 @@ async def _tell_user(
     # 业务系统任务结果只经查询接口返回，同样不往私聊发。
     if pushable or task.kind in SILENT_KINDS or (task.payload or {}).get(API_SILENT_KEY):
         return
-    chat_id = _chat_id(task)
     if not chat_id:
         return
     await outbox.add(
@@ -446,8 +448,20 @@ def _chat_id(task: Task) -> str:
     return str(_message(task).get("chat_id") or task.session_key or "")
 
 
+async def _real_chat_id(session: AsyncSession, task: Task) -> str:
+    """任务实际所在的会话。业务系统代人发起的任务用自己的独立会话键（`api:<编号>`），不是能发
+    消息的会话，真正的会话记在它的入站事件上。"""
+    chat_id = _chat_id(task)
+    if chat_id.startswith(CLIENT_SESSION_PREFIX) and task.inbound_event_id is not None:
+        found = await session.scalar(
+            select(InboundEvent.chat_id).where(InboundEvent.id == task.inbound_event_id)
+        )
+        return found or chat_id
+    return chat_id
+
+
 def _lost_entry(
-    task: Task, stream: TaskStream | None, bot: Bot | None, now: datetime
+    task: Task, stream: TaskStream | None, bot: Bot | None, now: datetime, chat_id: str
 ) -> ChatLogEntry:
     """收尸也要留一条 `timeout` 日志：管理台的失败率统计不能因为进程没了就少算一笔。"""
     payload: dict[str, Any] = task.payload or {}
@@ -467,7 +481,7 @@ def _lost_entry(
         request_at=request_at,
         user_id=task.user_id,
         platform_user_id=_text_or_none(payload.get("platform_user_id")),
-        chat_id=_chat_id(task) or None,
+        chat_id=chat_id or None,
         session_key=task.session_key or _text_or_none(message.get("session_key")),
         model=bot.model if bot is not None else None,
         stream_id=stream.stream_id if stream is not None else None,
