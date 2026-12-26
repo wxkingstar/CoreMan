@@ -20,6 +20,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from coreman.core.relay.safe_transport import RegisteredTransport
+from coreman.core.relay.sse import split_lines
 
 PROTOCOL_VERSION = "2025-06-18"
 TIMEOUT = 60.0
@@ -57,28 +58,37 @@ def make_http(url: str, *, timeout: float = TIMEOUT) -> httpx.AsyncClient:
 
 
 def _message(response: httpx.Response, want: int) -> dict[str, Any]:
-    """从回应里取出编号是 `want` 的那条 JSON-RPC 消息。"""
+    """从回应里取出编号是 `want` 的那条 JSON-RPC 回应。两个方向各自编号，对方自己发来的请求
+    可能用同一个编号：只认带 `result` 或 `error` 的。"""
+
+    def answers(item: Any) -> bool:
+        return (
+            isinstance(item, dict)
+            and item.get("id") == want
+            and ("result" in item or "error" in item)
+        )
+
     kind = response.headers.get("content-type", "")
     if kind.startswith("text/event-stream"):
-        for line in response.text.splitlines():
+        for line in split_lines(response.text):
             if not line.startswith("data:"):
                 continue
             try:
                 item = json.loads(line[5:].strip())
             except ValueError:
                 continue
-            if isinstance(item, dict) and item.get("id") == want:
-                return item
+            if answers(item):
+                return dict(item)
         raise McpError("MCP 服务没有返回结果")
     try:
         item = response.json()
     except ValueError:
         raise McpError("MCP 服务返回的不是 JSON") from None
     if isinstance(item, list):
-        item = next((i for i in item if isinstance(i, dict) and i.get("id") == want), None)
-    if not isinstance(item, dict) or item.get("id") != want:
+        item = next((i for i in item if answers(i)), None)
+    if not answers(item):
         raise McpError("MCP 服务没有返回结果")
-    return item
+    return dict(item)
 
 
 def _check(response: httpx.Response) -> None:

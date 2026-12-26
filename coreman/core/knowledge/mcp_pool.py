@@ -31,6 +31,7 @@ from coreman.core.db.models import Bot, BotSkill, Skill, SkillMcpAccount, SkillM
 from coreman.core.knowledge import installation as installs
 from coreman.core.logging import get_logger
 from coreman.core.relay.safe_transport import PublicTransport
+from coreman.core.relay.sse import split_lines
 from coreman.core.timeutils import utcnow
 
 log = get_logger(__name__)
@@ -423,7 +424,7 @@ def _reply(response: httpx.Response, want: Any) -> dict[str, Any]:
     kind = response.headers.get("content-type", "")
     candidates: list[Any] = []
     if kind.startswith("text/event-stream"):
-        for line in response.text.splitlines():
+        for line in split_lines(response.text):
             if line.startswith("data:"):
                 try:
                     candidates.append(json.loads(line[5:].strip()))
