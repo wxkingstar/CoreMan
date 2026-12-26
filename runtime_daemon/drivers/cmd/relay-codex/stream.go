@@ -500,9 +500,10 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 	// current child is published atomically so the watcher always signals it.
 	var current atomic.Pointer[exec.Cmd]
 	current.Store(cmd)
+	firstLines := lines
 	stopWatching := context.AfterFunc(r.Context(), func() {
 		killCodex(current.Load())
-		proc.DrainLines(lines)
+		proc.DrainLines(firstLines)
 	})
 	defer stopWatching()
 
