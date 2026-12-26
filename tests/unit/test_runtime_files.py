@@ -169,7 +169,8 @@ def test_interrupted_upload_and_download_resume(node, capsys):
 
     platform.cut = 6
     assert run("get", "v.mp4", "--to", str(workspace)) == 1  # 内容不全，删掉重来
-    part = workspace / f".v.mp4.{platform.stored['v.mp4']['sha256'][:12]}.part"
+    name = hashlib.sha256(b"v.mp4").hexdigest()[:12]
+    part = workspace / f".{name}.{platform.stored['v.mp4']['sha256'][:12]}.part"
     part.write_bytes(b"012345")
     assert run("get", "v.mp4", "--to", str(workspace)) == 0
     assert platform.ranges == [0, 6]
@@ -336,3 +337,25 @@ def test_slow_network_can_upload_a_part_longer_than_the_connect_timeout(node, mo
         server.server_close()
     assert part == {"number": 1, "etag": "e1"}
     assert got == [hashlib.sha256(source.read_bytes()).hexdigest()]
+
+
+@pytest.mark.parametrize("length", [240, 255])
+def test_file_with_a_long_name_comes_back(node, length):
+    run, _platform, workspace, tmp = node
+    name = "b" * length
+    (workspace / name).write_bytes(b"0123")
+    assert run("put", name) == 0
+    assert run("get", name) == 0
+    assert (tmp / name).read_bytes() == b"0123"
+    assert [p.name for p in tmp.iterdir()] == [name]
+
+
+@pytest.mark.parametrize("length", [240, 255])
+def test_file_with_a_long_name_comes_back(node, length):
+    run, _platform, workspace, tmp = node
+    name = "b" * length
+    (workspace / name).write_bytes(b"0123")
+    assert run("put", name) == 0
+    assert run("get", name) == 0
+    assert (tmp / name).read_bytes() == b"0123"
+    assert [p.name for p in tmp.iterdir()] == [name]
