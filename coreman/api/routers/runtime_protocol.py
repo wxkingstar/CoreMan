@@ -83,6 +83,7 @@ NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 HEARTBEAT_HEALTH_DETAIL = "AI 未安装或未登录"
 MAX_POLL_WAIT = 25.0
 MAX_BATCH_FRAMES = 64
+MAX_MODELS = 100
 MAX_BUFFERED_CHUNKS = 128
 
 
@@ -204,14 +205,16 @@ class Capability(BaseModel):
     plan_type: str | None = Field(default=None, max_length=40, pattern=r"^[a-zA-Z0-9_.-]+$")
     account_verified: StrictBool | None = None
     detail: str = Field(default="", max_length=255)
-    models: list[str] = Field(default_factory=list, max_length=100)
+    models: list[str] = Field(default_factory=list)
 
-    @field_validator("models")
+    @field_validator("models", mode="before")
     @classmethod
-    def model_lengths(cls, value: list[str]) -> list[str]:
-        if any(not m or len(m) > 150 for m in value):
-            raise ValueError("模型名称长度无效")
-        return list(dict.fromkeys(value))
+    def known_models(cls, value: object) -> object:
+        # 清单来自 CLI，多少个、多长都不由节点定：不合用的丢掉、多出来的截掉，不让心跳被拒。
+        if not isinstance(value, list):
+            return value
+        names = (m for m in value if isinstance(m, str) and 0 < len(m) <= 150)
+        return list(dict.fromkeys(names))[:MAX_MODELS]
 
 
 class RootChangeResult(BaseModel):
@@ -284,6 +287,12 @@ class HeartbeatIn(BaseModel):
     # 失败、到期时通知管理员；旧节点、没安排过切换时为空。
     release_switch: ReleaseSwitch | None = None
 
+    @field_validator("max_concurrent", mode="before")
+    @classmethod
+    def shown_concurrency(cls, value: object) -> object:
+        # 节点配置里的并发由管理员手写，这里只用于展示：超出的按上限记，不让心跳被拒。
+        return min(value, 256) if isinstance(value, int) else value
+
     @field_validator("release_switch", mode="before")
     @classmethod
     def known_switch(cls, value: object) -> dict[str, str] | None:
@@ -342,9 +351,11 @@ class HeartbeatIn(BaseModel):
 
 
 class PollIn(BaseModel):
-    running: list[uuid.UUID] = Field(default_factory=list, max_length=64)
-    abandoned: list[uuid.UUID] = Field(default_factory=list, max_length=64)
-    slots: int = Field(default=1, ge=0, le=32)
+    # 上限要容得下节点能配的并发，加上不占槽位的调用。
+    running: list[uuid.UUID] = Field(default_factory=list, max_length=1024)
+    abandoned: list[uuid.UUID] = Field(default_factory=list, max_length=1024)
+    # 不设上限：节点有多少空位报多少，一次领几个由 _collect 定。
+    slots: int = Field(default=1, ge=0)
     # 新节点带上最长等待秒数做长轮询；旧节点不带，没有命令时立即返回。
     wait: float = Field(default=0, ge=0, le=MAX_POLL_WAIT)
 

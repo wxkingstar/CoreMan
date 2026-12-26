@@ -7,6 +7,7 @@ import logging
 import os
 import signal
 
+import httpx
 import pytest
 
 import runtime_daemon.daemon as module
@@ -181,3 +182,37 @@ async def test_a_full_node_reports_its_conversations_before_the_long_poll_return
         answered.set()
         await asyncio.wait_for(running, 10)
     assert returned == ["call-1", "late"] and not node.tasks
+
+
+# ---- 并发上限 ----
+
+
+async def test_a_node_reports_no_more_free_slots_than_an_older_platform_accepts(tmp_path):
+    node = make_daemon(tmp_path, max_concurrent=40)
+    asked = []
+
+    async def api(path, body, *, retry=False, budget=None):
+        asked.append(body["slots"])
+        return IDLE
+
+    node.api = api
+    await node.poll_once()
+    assert asked == [32]
+
+
+async def test_a_node_reports_only_models_an_older_platform_accepts(tmp_path, monkeypatch):
+    node = make_daemon(tmp_path)
+    models = ["x" * 151, "", *(f"m-{n}" for n in range(101))]
+
+    def driver(request):
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": name} for name in models]})
+        return httpx.Response(200, json={"capabilities": {}})
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_kw: httpx.MockTransport(driver))
+    monkeypatch.setattr(module, "cli_status", lambda *_args: {"installed": True, "login": "ready"})
+    monkeypatch.setattr(module, "RuntimeAgent", lambda *_args: type("Fake", (), {})())
+    monkeypatch.setattr(node, "start_driver", lambda provider: None)
+    monkeypatch.setattr(node, "socket_path", lambda *_args: tmp_path / "none.sock")
+    await node.discover()
+    assert node.capabilities["claude"]["models"] == [f"m-{n}" for n in range(100)]

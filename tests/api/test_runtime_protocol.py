@@ -742,3 +742,46 @@ async def test_failed_release_switch_alerts_once_until_it_is_dealt_with(client, 
     assert await report(failed) == (True, 1)
     assert await report({"outcome": "waiting"}) == (False, 1)
     assert await report({"outcome": "expired", "detail": "3 天"}) == (True, 2)
+
+
+async def test_a_node_with_more_than_32_free_slots_still_claims_work(
+    client, db_session, app, db_engine
+):
+    """旧节点有多少空位报多少（config.json 可以改到 32 以上），在跑的也可能超过 64 个。"""
+    _, body, headers = await enrollment(client, db_session)
+    async with _caller(app, db_engine, uuid.UUID(body["node_id"])) as caller:
+        pending = asyncio.create_task(caller.get("/health"))
+        try:
+            commands = []
+            while not commands:
+                answer = await client.post(
+                    "/api/runtime/poll",
+                    headers=headers,
+                    json={"slots": 40, "running": [str(uuid.uuid4()) for _ in range(70)]},
+                )
+                assert answer.status_code == 200, answer.text
+                commands = answer.json()["data"]["commands"]
+            assert commands[0]["path"] == "/health"
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_heartbeat_drops_surplus_models_instead_of_the_whole_node(client, db_session):
+    _, body, headers = await enrollment(client, db_session)
+    names = [f"m-{n}" for n in range(101)]
+    beat = {
+        "claude": {},
+        "codex": {},
+        "opencode": {"installed": True, "models": ["x" * 151, "", "m-0", *names]},
+        "version": "test",
+        "service_status": "foreground",
+        "protocol": 2,
+        "max_concurrent": 300,
+    }
+    answer = await client.post("/api/runtime/heartbeat", headers=headers, json=beat)
+    assert answer.status_code == 200, answer.text
+    nodes = (await client.get("/api/admin/runtime-nodes")).json()["data"]
+    row = next(n for n in nodes if n["id"] == body["node_id"])
+    assert row["online"] and row["max_concurrent"] == 256
+    assert row["capabilities"]["opencode"]["models"] == names[:100]

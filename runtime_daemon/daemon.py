@@ -165,6 +165,9 @@ UNAVAILABLE_HEADER = "X-CoreMan-Unavailable"
 CONTROL_DB_OUTAGE_SECONDS = 120.0
 DB_OUTAGE_RETRY_SECONDS = 2.0
 POLL_WAIT_SECONDS = 20.0
+# 平台一次领取、一次心跳收的上限（见 runtime_protocol）：超出时旧平台整条拒绝。
+MAX_POLL_SLOTS = 32
+MAX_MODELS = 100
 # 有新版本等着切换时的长轮询时长：短一些，好在两次领取之间尽快看出空闲。
 SWITCH_POLL_WAIT_SECONDS = 5.0
 LEGACY_POLL_INTERVAL = 0.5
@@ -1823,7 +1826,10 @@ class Daemon:
                                     raise
                                 await asyncio.sleep(DRIVER_CONNECT_RETRY_SECONDS)
                         response.raise_for_status()
-                        cap["models"] = [r["id"] for r in response.json()["data"]]
+                        models = [r["id"] for r in response.json()["data"]]
+                        cap["models"] = [
+                            m for m in models if isinstance(m, str) and 0 < len(m) <= 150
+                        ][:MAX_MODELS]
                         if provider == "claude":
                             health = await client.get("/health")
                             health.raise_for_status()
@@ -2585,7 +2591,7 @@ class Daemon:
         body = {
             "running": [k for k in self.tasks if k not in self.cancel_requested],
             "abandoned": list(abandoned),
-            "slots": slots,
+            "slots": min(slots, MAX_POLL_SLOTS),
             "wait": SWITCH_POLL_WAIT_SECONDS if self.switch_requested() else POLL_WAIT_SECONDS,
         }
         self.slots_freed.clear()
