@@ -56,12 +56,15 @@ const sections = computed(() => [
   ...(home.value && mine.value.length ? [{ key: 'mine', title: t('workTasks.myOpen'), rows: mine.value }] : []),
 ])
 
+let generation = 0
 async function load(append = false, quiet = false): Promise<void> {
+  const request = ++generation
   loading.value = !quiet
   loadError.value = ''
   try {
     if (view.value === 'stats') {
-      stats.value = await workTasks.stats(30)
+      const data = await workTasks.stats(30)
+      if (request === generation) stats.value = data
       return
     }
     const [data, started] = await Promise.all([
@@ -77,6 +80,7 @@ async function load(append = false, quiet = false): Promise<void> {
       }),
       home.value && !append ? workTasks.list({ view: 'created', unfinished: true, limit: MINE_LIMIT }) : null,
     ])
+    if (request !== generation) return
     rows.value = append ? [...rows.value, ...data.items] : data.items
     counts.value = data.counts
     needsMe.value = data.needs_me
@@ -88,9 +92,9 @@ async function load(append = false, quiet = false): Promise<void> {
       upcoming.value = data.upcoming ?? []
     }
   } catch (e) {
-    loadError.value = errorMessage(e)
+    if (request === generation) loadError.value = errorMessage(e)
   } finally {
-    loading.value = false
+    if (request === generation) loading.value = false
   }
 }
 
