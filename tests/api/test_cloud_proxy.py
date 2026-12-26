@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import httpcore
 import httpx
 import pytest
 import respx
@@ -345,6 +346,107 @@ async def test_aliyun_unreachable(
     assert r.status_code == 502 and r.json()["error"] == "aliyun_unreachable"
     [row] = await calls(db_session)
     assert row.outcome == "unreachable"
+
+
+MAYBE_ARRIVED = "请求可能已经到达阿里云：先查询核对"
+SLB_URL = "https://slb.us-east-1.aliyuncs.com/"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ReadTimeout("slow"),
+        httpx.WriteTimeout("slow"),
+        httpx.ReadError("reset"),
+        httpx.RemoteProtocolError("closed"),
+        TimeoutError(),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+@pytest.mark.parametrize("approved", [False, True], ids=["low", "high_approved"])
+async def test_a_write_left_unanswered_says_it_may_have_arrived(
+    client: httpx.AsyncClient,
+    ctx: Any,
+    aliyun_mock: respx.MockRouter,
+    failure: Exception,
+    approved: bool,
+) -> None:
+    *_, auth = ctx
+    route = aliyun_mock.post(SLB_URL).mock(side_effect=failure)
+    headers = {**auth, "X-Tower-Approval": "twa_abc"} if approved else auth
+    r = await client.post(SLB, content=HIGH if approved else LOW, headers=headers)
+    assert r.status_code == 502 and r.json()["error"] == "aliyun_unreachable"
+    assert MAYBE_ARRIVED in r.json()["message"]
+    assert "连不上" not in r.json()["message"]
+    assert route.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "failure"),
+    [
+        (LOW, httpx.ConnectError("down")),
+        (LOW, httpx.ConnectTimeout("down")),
+        (form({"Action": READ, "AclId": ACL}), httpx.ReadTimeout("slow")),
+    ],
+    ids=["write_refused", "write_connect_timeout", "read_unanswered"],
+)
+async def test_reads_and_unsent_writes_do_not_say_it_may_have_arrived(
+    client: httpx.AsyncClient,
+    ctx: Any,
+    aliyun_mock: respx.MockRouter,
+    body: bytes,
+    failure: Exception,
+) -> None:
+    *_, auth = ctx
+    aliyun_mock.post(SLB_URL).mock(side_effect=failure)
+    r = await client.post(SLB, content=body, headers=auth)
+    assert r.status_code == 502 and r.json()["error"] == "aliyun_unreachable"
+    assert r.json()["message"] == "连不上阿里云"
+
+
+class TimedOutStream(httpcore.AsyncNetworkStream):
+    """连上了、请求也写出去了，读答复时总时限到。"""
+
+    async def read(self, *_: Any, **__: Any) -> bytes:
+        raise TimeoutError
+
+    async def write(self, *_: Any, **__: Any) -> None:
+        pass
+
+    async def aclose(self) -> None:
+        pass
+
+    async def start_tls(self, *_: Any, **__: Any) -> httpcore.AsyncNetworkStream:
+        return self
+
+    def get_extra_info(self, info: str) -> Any:
+        return None
+
+
+class TimedOutBackend(httpcore.AsyncNetworkBackend):
+    def __init__(self, *, connects: bool) -> None:
+        self.connects = connects
+
+    async def connect_tcp(self, *_: Any, **__: Any) -> httpcore.AsyncNetworkStream:
+        if not self.connects:
+            raise TimeoutError
+        return TimedOutStream()
+
+
+@pytest.mark.parametrize("connects", [False, True])
+async def test_the_total_time_limit_tells_connecting_from_waiting(
+    client: httpx.AsyncClient, ctx: Any, monkeypatch: pytest.MonkeyPatch, connects: bool
+) -> None:
+    """总时限先于各阶段时限到：走真实的 HTTP 传输，看它停在建连接还是等答复。"""
+    *_, auth = ctx
+    transport = httpx.AsyncHTTPTransport()
+    transport._pool = httpcore.AsyncConnectionPool(
+        network_backend=TimedOutBackend(connects=connects)
+    )
+    monkeypatch.setattr(service, "transport_factory", lambda url: transport)
+    r = await client.post(SLB, content=LOW, headers=auth)
+    assert r.status_code == 502 and r.json()["error"] == "aliyun_unreachable"
+    assert (MAYBE_ARRIVED in r.json()["message"]) is connects
 
 
 async def test_regional_product_without_endpoint_is_503(

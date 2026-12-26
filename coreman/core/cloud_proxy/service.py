@@ -12,7 +12,7 @@ import secrets
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -29,6 +29,7 @@ from coreman.core.config import Settings
 from coreman.core.db.models import Bot, Task, User
 from coreman.core.db.models.cloud_proxy import CloudCall, CloudPendingApproval
 from coreman.core.systems_catalog.fetch import registered_transport
+from coreman.core.systems_catalog.proxy import NOT_SENT
 
 TIMEOUT_SECONDS = 10
 MAX_RESPONSE_CHARS = 100_000
@@ -54,6 +55,9 @@ UNPROMPTED_MESSAGE = (
 )
 # 批准后执行时带回结果回合的响应正文上限（字符）。
 APPROVED_RESULT_CHARS = 8000
+
+# 写请求发出后没等到答复：阿里云可能已经执行，直接重做会做两遍。
+MAYBE_SENT_HINT = "请求可能已经到达阿里云：先查询核对再决定。"
 
 # 测试换成假的阿里云；生产固定只连登记的 endpoint。
 transport_factory: Callable[[httpx.URL], httpx.AsyncBaseTransport] = registered_transport
@@ -173,6 +177,23 @@ class _Signer:
             nonce=uuid.uuid4().hex,
             timestamp=_now_stamp(),
         )
+        connecting = False
+
+        async def trace(event: str, _info: Any) -> None:
+            nonlocal connecting
+            connecting = event.startswith("connection.")
+
+        try:
+            return await self._post(endpoint, body, trace)
+        except TimeoutError as exc:
+            # 总时限也可能在建连接时先到，这时请求肯定没有发出
+            if connecting:
+                raise httpx.ConnectTimeout("连接阿里云超时") from exc
+            raise
+
+    async def _post(
+        self, endpoint: str, body: str, trace: Callable[[str, Any], Awaitable[None]]
+    ) -> _Upstream:
         # httpx 的 timeout 按阶段计、每读一块重置；慢吞吞吐字节的上游要靠总时限兜住
         async with asyncio.timeout(TIMEOUT_SECONDS), self._http(endpoint) as client:
             async with client.stream(
@@ -180,6 +201,7 @@ class _Signer:
                 f"https://{endpoint}/",
                 content=body.encode(),
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                extensions={"trace": trace},
             ) as resp:
                 raw = bytearray()
                 async for chunk in resp.aiter_bytes():
@@ -191,6 +213,11 @@ class _Signer:
                     bytes(raw[:MAX_RESPONSE_BYTES]).decode("utf-8", errors="replace"),
                     resp.headers.get("content-type", ""),
                 )
+
+
+def _maybe_sent(exc: Exception) -> bool:
+    """`_Signer.send` 失败时请求是否可能已经到达阿里云；连接没建起来、本地校验没过的不算。"""
+    return not isinstance(exc, (*NOT_SENT, ValueError))
 
 
 class _Reader:
@@ -586,9 +613,12 @@ async def handle(
 
     try:
         up = await signer.send(product, params)
-    except (httpx.HTTPError, TimeoutError, ValueError):
+    except (httpx.HTTPError, TimeoutError, ValueError) as exc:
         # ValueError 来自固定主机 transport 的构造校验
-        return await finish(error(502, "aliyun_unreachable", "连不上阿里云"), outcome="unreachable")
+        message = "连不上阿里云"
+        if kind == "write" and _maybe_sent(exc):
+            message = f"没有等到阿里云的答复，{MAYBE_SENT_HINT}"
+        return await finish(error(502, "aliyun_unreachable", message), outcome="unreachable")
     return await finish(
         _forwarded(up, signer.access_key_id),
         outcome="ok" if 200 <= up.status < 300 else "http_error",
@@ -694,10 +724,10 @@ class _StagedCall:
         row = await self._record("write_low", "unreachable")
         try:
             up = await signer.send(product, self._params)
-        except (httpx.HTTPError, TimeoutError, ValueError):
+        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
             return {
                 "error": "aliyun_unreachable",
-                "hint": "请求可能已经到达阿里云：先查询核对再决定。",
+                **({"hint": MAYBE_SENT_HINT} if _maybe_sent(exc) else {}),
             }
         await self._session.execute(
             update(CloudCall)

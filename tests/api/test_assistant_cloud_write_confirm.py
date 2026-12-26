@@ -679,3 +679,28 @@ async def test_an_ordinary_employee_low_risk_write_goes_straight_through(
     ]
     assert await batch(db_session) is None
     assert await db_session.scalar(select(OutboxItem)) is None
+
+
+@pytest.mark.usefixtures("settings")
+@pytest.mark.parametrize(
+    ("failure", "maybe_arrived"),
+    [(httpx.ReadTimeout("slow"), True), (httpx.ConnectError("down"), False)],
+    ids=["unanswered", "not_connected"],
+)
+async def test_a_confirmed_write_says_it_may_have_arrived_only_when_it_was_sent(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    aliyun_mock: respx.MockRouter,
+    failure: Exception,
+    maybe_arrived: bool,
+) -> None:
+    aliyun_mock.routes.clear()
+    aliyun_mock.post(SLB_HOST).mock(side_effect=failure)
+    bot, _, task, state = await staged_and_sent(client, app, db_session)
+    pressed = await press(db_session, bot, task, state.id)
+    assert await run_click(db_session, db_engine, pressed) == "cloud_write_failed"
+    note = await resumed(db_session, state)
+    assert note is not None and "aliyun_unreachable" in note
+    assert ("请求可能已经到达阿里云：先查询核对" in note) is maybe_arrived
