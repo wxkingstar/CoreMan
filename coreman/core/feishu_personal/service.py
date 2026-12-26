@@ -317,7 +317,7 @@ async def begin_in_flow(
     *,
     message_range: str | None = None,
 ) -> dict[str, Any]:
-    """用到时发起授权：不选档位。已有未过期的授权流程就复用，旧令牌在这里才作废。
+    """用到时发起授权：不选档位。已有未过期的授权流程就复用，拿到新链接后旧令牌才作废。
 
     `message_range` 只有个人助理开通时给（本人在开通卡片上选的）；不给就沿用这一行现有的。
     """
@@ -336,15 +336,16 @@ async def begin_in_flow(
         pending = jsonlib.loads(cipher.decrypt(row.pending_enc, _aad(row, "pending_enc")))
         return {"status": "pending", "authorization_url": pending["url"], "reused": True}
     selected = await _scopes_for_level(row, secret, level)
+    link = await _request_link(row, secret, selected)
+    # 拿到新链接才作废旧令牌：没拿到时旧授权照常可用。
     row.remote_revoked = await _revoke_remote(cipher, row, secret) if row.token_enc else True
-    row.authorization_level, row.requested_scopes = level, selected
-    return await _start_authorization(row, secret, cipher)
+    return _pend(row, cipher, level, selected, link)
 
 
 async def change_message_range(
     session: AsyncSession, cipher: Cipher, scope: Scope, message_range: str
 ) -> dict[str, Any]:
-    """改消息范围并按原档位重新授权：旧令牌当场作废，新授权只申请这个范围要的读权限。
+    """改消息范围并按原档位重新授权：拿到新链接后旧令牌当场作废，新授权只申请这个范围要的读权限。
 
     进行中的授权链接不复用（它申请的是旧范围）。档位沿用现有的；从没授权过的按 `all`。
     """
@@ -355,9 +356,10 @@ async def change_message_range(
     level = row.authorization_level if row.authorization_level in permissions.LEVELS else "all"
     row.message_range = message_range
     selected = await _scopes_for_level(row, secret, level)
+    link = await _request_link(row, secret, selected)
+    # 拿到新链接才作废旧令牌：没拿到时旧授权照常可用。
     row.remote_revoked = await _revoke_remote(cipher, row, secret) if row.token_enc else True
-    row.authorization_level, row.requested_scopes = level, selected
-    return await _start_authorization(row, secret, cipher)
+    return _pend(row, cipher, level, selected, link)
 
 
 async def ensure_grant_row(session: AsyncSession, cipher: Cipher, scope: Scope) -> None:
@@ -391,20 +393,18 @@ async def choose_authorization(
         raise PersonalError("selection_required")
     level = levels[choice]
     selected = await _scopes_for_level(row, secret, level)
-    row.authorization_level = level
-    row.requested_scopes = selected
     # Only this worker-owned path can select a level; MCP has no level argument.
-    return await _start_authorization(row, secret, cipher)
+    link = await _request_link(row, secret, selected)
+    return _pend(row, cipher, level, selected, link)
 
 
-async def _start_authorization(
-    row: FeishuPersonalGrant, secret: str, cipher: Cipher
-) -> dict[str, Any]:
+async def _request_link(row: FeishuPersonalGrant, secret: str, scopes: list[str]) -> dict[str, Any]:
+    """向飞书申请一个授权链接；不改 `row`，失败时现有授权不受影响。"""
     data = await _http(
         "POST",
         "https://accounts.feishu.cn/oauth/v1/device_authorization",
         auth=(row.app_id, secret),
-        data={"client_id": row.app_id, "scope": " ".join(row.requested_scopes)},
+        data={"client_id": row.app_id, "scope": " ".join(scopes)},
     )
     url = data.get("verification_uri_complete", "")
     parsed = urlparse(url)
@@ -421,11 +421,20 @@ async def _start_authorization(
             error=data.get("error"),
             description=data.get("error_description"),
             upstream_code=code,
-            scopes=len(row.requested_scopes),
+            scopes=len(scopes),
         )
         raise PersonalError(
             "authorization_unavailable", upstream_code=code if isinstance(code, int) else None
         )
+    return data
+
+
+def _pend(
+    row: FeishuPersonalGrant, cipher: Cipher, level: str, scopes: list[str], data: dict[str, Any]
+) -> dict[str, Any]:
+    """换成等待本人同意的新授权：本地旧令牌从这里起不再使用。"""
+    url = data["verification_uri_complete"]
+    row.authorization_level, row.requested_scopes = level, scopes
     row.context_epoch = uuid.uuid4()
     row.status = "pending"
     row.token_enc = None

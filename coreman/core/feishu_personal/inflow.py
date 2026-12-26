@@ -366,7 +366,16 @@ async def handle_upgrade(
             session, ctx.cipher, scope, _target_level(row, wait.need)
         )
     except (PersonalError, ValueError):
-        await _update(session, bot, inbound, "暂时无法生成授权链接，请稍后再试。")
+        # 这张卡的按钮没了：等着它的几轮一起结束，本人再说一次时才会发新卡。
+        for other in await _live(session, scope):
+            if other.status == "offered":
+                other.status = "expired"
+        await _update(
+            session,
+            bot,
+            inbound,
+            "暂时无法生成授权链接。稍后再告诉我一次要做的事，我会重新发一张授权卡片。",
+        )
         return "personal_authorization_unavailable"
     # 一个人只有一张卡：这一点同时放行他在其他聊天里等着的几轮。
     for other in await _live(session, scope):
@@ -377,7 +386,8 @@ async def handle_upgrade(
         session,
         bot,
         inbound,
-        "点下面的按钮完成授权，完成后会自动继续。",
+        # 发卡之后需求可能提高过，这里写的才是实际申请的范围。
+        f"点下面的按钮完成授权，完成后会自动继续。\n范围：{_LEVEL_TEXT[row.authorization_level]}。",
         begun["authorization_url"],
     )
     return "personal_authorization_pending"
