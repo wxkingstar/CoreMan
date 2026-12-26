@@ -191,7 +191,7 @@ coreman bots switch-cancel demo-bot 123                       # 排队中或等�
 
 运行时写名称、节点名或 id；只换模型时写当前运行时。`--mode copy`（默认）把工作目录复制过去，`existing` 使用目标上已有的目录；原运行时离线时，`--allow-stored-memory` 允许用平台上的记忆快照（只能配合 `existing`）。
 
-不加 `--background` 时在这一次请求里迁移完，目录大时可能要等很久。加了之后由 worker 执行：等员工手上这一轮结束再迁移，命令立即返回作业 id；`--background --yes` 不先预览目标目录，`--dir` 不填时按原目录名。`switch-job` 结束且切换成功时退出码为 0，被规则挡下、失败或取消时为 1；开始迁移后取消不了，会跑完为止。只换模型时 `--background` 不起作用，当场完成。
+不加 `--background` 时在这一次请求里迁移完，目录大时可能要等很久。加了之后由 worker 执行：等员工手上这一轮结束再迁移，命令立即返回作业 id；`--background --yes` 不先预览目标目录，`--dir` 不填时按原目录名。`switch-job` 结束且切换成功时退出码为 0，被规则挡下、失败或取消时为 1，加了 `--wait` 却没等到结束也是 1；开始迁移后取消不了，会跑完为止。只换模型时 `--background` 不起作用，当场完成。
 
 审批人（为空表示由发起人自己确认）：
 
@@ -343,11 +343,12 @@ coreman systems set auth_test --test-write-confirm on   # 测试环境写入也�
 coreman systems create crm_test --name 'CRM（测试环境）' --environment test --base-url https://crm.test.example.com
 coreman systems enable|disable crm
 coreman systems allow crm sales_bot support_bot
+coreman systems allow crm sales_bot --yes  # 已开放给全部员工时，改成只开放给列出的员工，并收回其他员工的授权
 coreman systems disallow crm support_bot   # 同时收回该员工的授权
 coreman systems allow-all crm --yes
 coreman systems delivery [--mode env|mcp|proxy]   # 盘点：各系统的令牌下发方式和用得到它的 AI 员工
 coreman systems detach-mcp crm --bot-id <员工UUID> --if-match <系统版本> --skill-revision <技能修订号> --description '客户查询' --yes
-coreman systems refresh crm                # 以自己的身份重新拉取操作目录
+coreman systems refresh crm                # 以自己的身份重新拉取操作目录，没拉到时退出码为 1
 coreman systems test crm                   # 以自己的身份签测试令牌访问测试地址
 coreman systems delete crm --yes
 ```

@@ -24,8 +24,6 @@ from coreman.core.config import get_settings
 from coreman.core.db.models import AdminSession, User
 
 ACTOR_ENV = "COREMAN_CLI_USER"
-# 会话只活一次命令；进程被杀没来得及吊销时，最多再留一小时。
-SESSION_TTL = timedelta(hours=1)
 PAGE_SIZE = 200
 
 
@@ -212,7 +210,13 @@ async def connect(actor_login: str | None) -> AsyncIterator[AdminClient]:
 async def _in_process(login: str) -> AsyncIterator[AdminClient]:
     # 应用只在真正执行命令时才导入：--help 和其它运维命令不必加载整套路由。
     from coreman.api.main import create_app
-    from coreman.api.security import CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE, sign_session_id
+    from coreman.api.security import (
+        CLI_SESSION_MAX_AGE,
+        CSRF_COOKIE,
+        CSRF_HEADER,
+        SESSION_COOKIE,
+        sign_session_id,
+    )
 
     # 只留告警以上的日志：命令行的输出是给人看的结果，不是服务日志。
     settings = get_settings().model_copy(update={"log_level": "WARNING"})
@@ -232,7 +236,7 @@ async def _in_process(login: str) -> AsyncIterator[AdminClient]:
                 auth_method="cli",
                 # 真正操作的人在服务器上：会话里记下系统账号和主机，审计可据会话追到人。
                 user_agent=f"coreman-cli ({operator()})",
-                expires_at=now + SESSION_TTL,
+                expires_at=now + timedelta(seconds=CLI_SESSION_MAX_AGE),
                 last_seen_at=now,
             )
             session.add(row)

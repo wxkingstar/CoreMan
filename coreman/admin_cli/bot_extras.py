@@ -778,7 +778,10 @@ def switch_sessions_text(preview: dict[str, Any]) -> str:
 async def switch_relay(c: AdminClient, args: argparse.Namespace) -> int:
     bot = await c.bot(args.bot)
     target = await _relay(c, args.runtime)
-    moving = target["id"] != bot["relay_server_id"]
+    # 同一运行时换目录也要搬文件，与接口的 is_moving 同一口径。
+    moving = target["id"] != bot["relay_server_id"] or bool(
+        args.dir and args.dir != bot["working_dir"]
+    )
     model = args.model or bot["model"]
     preview = None
     # 后台作业由 worker 去连节点：直接执行时不在这里预览，目录不填由服务端按原目录名定。
@@ -865,10 +868,15 @@ async def switch_job(c: AdminClient, args: argparse.Namespace) -> int:
         while data["status"] in SWITCH_OPEN and time.monotonic() < deadline:
             await asyncio.sleep(3)
             data = await c.get(path)
+    result = data.get("result") or {}
+    if data["status"] in SWITCH_OPEN:
+        # 只看一眼时没结束不算失败；说了要等却没等到，脚本要能分清。
+        code = 1 if args.wait else 0
+    else:
+        code = 0 if data["status"] == "succeeded" and result.get("ok") else 1
     if args.json:
         output.dump(data)
-        return 0
-    result = data.get("result") or {}
+        return code
     output.fields(
         data,
         [
@@ -879,9 +887,9 @@ async def switch_job(c: AdminClient, args: argparse.Namespace) -> int:
             ("说明", lambda d: result.get("message") or d.get("error")),
         ],
     )
-    if data["status"] in SWITCH_OPEN:
-        return 0
-    return 0 if data["status"] == "succeeded" and result.get("ok") else 1
+    if data["status"] in SWITCH_OPEN and args.wait:
+        print("等待超时，作业还没结束")
+    return code
 
 
 async def switch_cancel(c: AdminClient, args: argparse.Namespace) -> int:

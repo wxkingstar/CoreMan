@@ -994,6 +994,8 @@ async def wecom_renewed(c: AdminClient, args: argparse.Namespace) -> int:
 async def wecom_scan(c: AdminClient, args: argparse.Namespace) -> int:
     data = await c.request("POST", f"{ME}/wecom-binding/scan")
     scan = data["scan"]
+    if not scan["url"]:
+        raise CliError(f"二维码没有生成（{scan['error'] or scan['status']}），请稍后重试")
     print(
         f"用企业微信扫码或打开链接完成授权（{scan['expires_at']} 前有效）：\n{scan['url']}",
         file=sys.stderr if args.json else sys.stdout,
@@ -1011,7 +1013,8 @@ async def wecom_scan(c: AdminClient, args: argparse.Namespace) -> int:
     if not args.json:
         print()
     wecom_show(args, data)
-    return 0 if data["status"] == "bound" else 1
+    # 重新扫码没成时原来的绑定还在，要看这一次扫码的结果。
+    return 0 if data["status"] == "bound" and scan["status"] == "succeeded" else 1
 
 
 async def wecom_scan_cancel(c: AdminClient, args: argparse.Namespace) -> int:

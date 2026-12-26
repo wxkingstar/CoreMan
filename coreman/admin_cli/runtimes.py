@@ -508,22 +508,9 @@ def _projected(value: float | None) -> str:
     return "-" if value is None else f"{value:.0f}%"
 
 
-async def rebalance(c: AdminClient, args: argparse.Namespace) -> int:
-    data = await c.get(REBALANCE)
-    skip = {s.casefold() for s in args.skip}
-    # 为了换到更优先的 AI 而挪的不是非挪不可，又要换 AI：要加 --with-priority 才一起换。
-    optional = [row for row in data["items"] if row["changed"] and row["reason"] == "priority"]
-    moves = [
-        row
-        for row in data["items"]
-        if row["changed"]
-        and (args.with_priority or row["reason"] != "priority")
-        and row["bot_key"].casefold() not in skip
-        and row["name"].casefold() not in skip
-    ]
-    if args.json and not args.apply:
-        output.dump(data)
-        return 0
+def print_plan(
+    data: dict[str, Any], args: argparse.Namespace, optional: list[dict[str, Any]]
+) -> None:
     output.table(
         data["pools"],
         [
@@ -560,12 +547,36 @@ async def rebalance(c: AdminClient, args: argparse.Namespace) -> int:
             f"其中 {len(optional)} 位是「更优先的 AI 有余量」，会换 AI，默认不动；"
             "要一起换加 --with-priority"
         )
+
+
+async def rebalance(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(REBALANCE)
+    skip = {s.casefold() for s in args.skip}
+    # 为了换到更优先的 AI 而挪的不是非挪不可，又要换 AI：要加 --with-priority 才一起换。
+    optional = [row for row in data["items"] if row["changed"] and row["reason"] == "priority"]
+    moves = [
+        row
+        for row in data["items"]
+        if row["changed"]
+        and (args.with_priority or row["reason"] != "priority")
+        and row["bot_key"].casefold() not in skip
+        and row["name"].casefold() not in skip
+    ]
+    if args.json:
+        if not args.apply:
+            output.dump(data)
+            return 0
+    else:
+        print_plan(data, args, optional)
     if not args.apply:
         if moves:
             print("这是预览，什么都没改；要执行加 --apply --yes（--skip 排除不想动的员工）")
         return 0
     if not moves:
-        print("没有要换的员工")
+        if args.json:
+            output.dump({"items": [], "counts": {}})
+        else:
+            print("没有要换的员工")
         return 0
     require_yes(args, f"给 {len(moves)} 位员工各排一个切换作业")
     result = await c.request(

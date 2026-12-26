@@ -165,6 +165,10 @@ def register(sub: Any) -> None:
         p = leaf(ops, name, text, handler)
         p.add_argument("key")
         p.add_argument("bots", nargs="+", metavar="AI员工", help="标识、名称或 id")
+        if name == "allow":
+            p.add_argument(
+                "--yes", action="store_true", help="已开放给全部员工时，确认改成只开放给这些员工"
+            )
     p = leaf(ops, "allow-all", "开放给全部 AI 员工", allow_all)
     p.add_argument("key")
     add_yes(p)
@@ -431,17 +435,21 @@ async def save_scope(c: AdminClient, args: argparse.Namespace, ids: list[str] | 
 
 async def allow(c: AdminClient, args: argparse.Namespace) -> int:
     row = await c.system(args.key)
-    if row["allowed_bot_ids"] is None:
-        raise CliError(f"{args.key} 已开放给全部员工")
+    current = row["allowed_bot_ids"]
+    if current is None:
+        require_yes(args, f"{args.key} 已开放给全部员工；改成只开放给这些员工并收回其他员工的授权")
     added = [(await c.bot(ref))["id"] for ref in args.bots]
-    await save_scope(c, args, list(dict.fromkeys([*row["allowed_bot_ids"], *added])))
+    await save_scope(c, args, list(dict.fromkeys([*(current or []), *added])))
     return 0
 
 
 async def disallow(c: AdminClient, args: argparse.Namespace) -> int:
     row = await c.system(args.key)
     if row["allowed_bot_ids"] is None:
-        raise CliError(f"{args.key} 开放给全部员工；先用 allow 列出要开放的员工改成白名单")
+        raise CliError(
+            f"{args.key} 开放给全部员工；先用 coreman systems allow {args.key} <AI员工…> --yes "
+            "改成只开放给列出的员工"
+        )
     removed = {(await c.bot(ref))["id"] for ref in args.bots}
     await save_scope(c, args, [i for i in row["allowed_bot_ids"] if i not in removed])
     return 0
@@ -480,14 +488,15 @@ async def refresh(c: AdminClient, args: argparse.Namespace) -> int:
     else:
         print(f"{args.key} 操作目录：{data.get('status')}")
         output.fields(data, [(k, k) for k in data if k not in ("status", "lint")])
-    return 0
+    return 1 if data and data.get("error") else 0
 
 
 async def test(c: AdminClient, args: argparse.Namespace) -> int:
     data = await c.request("POST", f"{SYSTEMS}/test-access", body={"system_key": args.key})
+    code = 0 if data["success"] else 1
     if args.json:
         output.dump(data)
-        return 0
+        return code
     output.fields(
         data,
         [
@@ -500,7 +509,7 @@ async def test(c: AdminClient, args: argparse.Namespace) -> int:
             ("令牌主体", "subject"),
         ],
     )
-    return 0 if data["success"] else 1
+    return code
 
 
 async def delete(c: AdminClient, args: argparse.Namespace) -> int:

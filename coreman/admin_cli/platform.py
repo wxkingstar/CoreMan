@@ -1652,11 +1652,21 @@ def print_task(data: dict[str, Any]) -> None:
             print(
                 f"照这个做：{doing['action']}（影响范围：{doing['impact']}；核对：{doing['verify']}）"
             )
+            print(f"怎么回滚：{doing['rollback']}")
+            for line in doing.get("writes") or []:
+                print(line)
         if steps := ask.get("steps"):
             print(f"要做什么：{steps.get('todo') or '-'}")
             print(f"去哪做：{steps.get('where') or '-'}")
         if ask.get("human_only"):
             print(f"目前只能由人执行：{ask['human_only']}")
+        for item in ask.get("items") or []:
+            print(f"{item['key']}：{item['question']}")
+            picks = [
+                f"{o['key']}={o['label']}" + ("（推荐）" if o["key"] == item["recommended"] else "")
+                for o in item["options"]
+            ]
+            print(f"  选项：{'，'.join(picks)}")
         keys = [f"{o['key']}={o['label']}" for o in ask["options"]]
         if ask.get("other"):
             keys.append("other=其他")
