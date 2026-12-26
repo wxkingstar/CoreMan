@@ -87,16 +87,20 @@ async def do_reset(
     session_key: str,
     platform_user_id: str | None = None,
 ) -> str:
-    try:
-        await _clear_states(session, bot_id, session_key, platform_user_id)
-        from coreman.core.chat import background_runs
+    from coreman.core.chat import background_runs
 
-        # 后台阶段先关掉：进程还在续这个会话，清掉之后的新消息要起新进程。
-        await background_runs.close_for_session(session, bot_id, session_key, "reset")
-        await sessions.clear(session, bot_id, session_key)
-        # 排着的审批续接要回的是被清掉的那个会话，留着只会在空会话里跑
-        for t in await tasks.open_for_session(session, bot_id, session_key, APPROVAL_RESUME_KIND):
-            await tasks.request_cancel(session, t.id, "user_reset")
+    try:
+        # 放在保存点里：出错时只撤回清理这几步，外层事务还能把「没有重置」这句回执写出去。
+        async with session.begin_nested():
+            await _clear_states(session, bot_id, session_key, platform_user_id)
+            # 后台阶段先关掉：进程还在续这个会话，清掉之后的新消息要起新进程。
+            await background_runs.close_for_session(session, bot_id, session_key, "reset")
+            await sessions.clear(session, bot_id, session_key)
+            # 排着的审批续接要回的是被清掉的那个会话，留着只会在空会话里跑
+            for t in await tasks.open_for_session(
+                session, bot_id, session_key, APPROVAL_RESUME_KIND
+            ):
+                await tasks.request_cancel(session, t.id, "user_reset")
     except Exception:  # noqa: BLE001
         ctx.log.warning("session_reset_failed")
         return msg("session_reset_failed", ctx.locale)
