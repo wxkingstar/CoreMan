@@ -3,6 +3,7 @@ revocation, scopes, and Bearer access to the admin API and the catalog MCP."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import re
@@ -653,3 +654,47 @@ async def test_metadata_document_is_only_fetched_from_public_hosts() -> None:
     for url in ("https://localhost/client.json", "https://127.0.0.1/client.json"):
         with pytest.raises(server.OAuthError):
             await server.fetch_client_document(url)
+
+
+async def test_metadata_document_fetch_has_a_total_time_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """限时是整次取回的总时长，不是每次读取各算各的。"""
+    from coreman.core.oauth import server
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\n")
+        try:
+            for byte in b" " * 28 + b"{}":  # 整份发完是有效文档，只是太慢
+                writer.write(bytes([byte]))
+                await writer.drain()
+                await asyncio.sleep(0.05)
+        except ConnectionError:
+            pass
+        finally:
+            writer.close()
+
+    monkeypatch.setattr(server, "PublicTransport", httpx.AsyncHTTPTransport)
+    monkeypatch.setattr(server, "DOCUMENT_TIMEOUT", 0.2)
+    async with await asyncio.start_server(serve, "127.0.0.1", 0) as site:
+        port = site.sockets[0].getsockname()[1]
+        with pytest.raises(server.OAuthError):
+            await server.fetch_client_document(f"http://127.0.0.1:{port}/client.json")
+
+
+async def test_metadata_document_that_cannot_be_parsed_is_refused(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """解析不了的文档按无效文档处理。"""
+    from coreman.core.oauth import server
+
+    monkeypatch.setattr(
+        server,
+        "PublicTransport",
+        lambda: httpx.MockTransport(lambda _: httpx.Response(200, content=b"[" * 16_000)),
+    )
+    await login_as(client, db_session)
+    page = await client.get("/api/oauth/authorize", params=authorize_params(DOCUMENT_ID, pkce()[1]))
+    assert page.status_code == 400
+    assert "取不到客户端的元数据文档" in page.text

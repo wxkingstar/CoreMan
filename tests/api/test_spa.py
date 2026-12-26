@@ -117,3 +117,19 @@ async def test_spa_catchall_is_last_route(app: FastAPI) -> None:
     for i, route in enumerate(routes):
         if i != catchall_index and "GET" in route.methods:
             assert i < catchall_index
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/%00", "/" + "a" * 300, "/" + "a/" * 700, "/assets/%00", "/assets/" + "a" * 300],
+    ids=["nul", "long-name", "long-path", "asset-nul", "asset-long-name"],
+)
+async def test_unusual_page_path_is_not_a_server_error(
+    api_settings: Settings, dist: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    monkeypatch.setenv("WEB_DIST_DIR", str(dist))
+    app: FastAPI = create_app(Settings())  # type: ignore[call-arg]
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            assert (await c.get(path)).status_code in (200, 404)

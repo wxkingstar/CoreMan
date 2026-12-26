@@ -9,6 +9,7 @@ Metadata Document 草案）。令牌都是不透明的随机串，库里
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -177,7 +178,9 @@ async def fetch_client_document(client_id: str) -> Any:
         "invalid_client", "取不到客户端的元数据文档，请稍后重试或联系客户端的提供方"
     )
     try:
+        # httpx 的 timeout 只管每一次读写，总时长另外限。
         async with (
+            asyncio.timeout(DOCUMENT_TIMEOUT),
             httpx.AsyncClient(
                 transport=PublicTransport(), timeout=DOCUMENT_TIMEOUT, follow_redirects=False
             ) as http,
@@ -190,11 +193,11 @@ async def fetch_client_document(client_id: str) -> Any:
                 raw.extend(chunk)
                 if len(raw) > DOCUMENT_MAX:
                     raise failed
-    except httpx.HTTPError:
+    except (httpx.HTTPError, TimeoutError):
         raise failed from None
     try:
         return json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise failed from None
 
 
