@@ -19,6 +19,15 @@ import (
 // it stops the turn's commands on the way out.
 const appCloseGrace = 5 * time.Second
 
+// How long app-server may take to answer the steps that start a turn: without
+// a limit a silent one holds the turn, and its session, to the platform's own.
+// thread/start and thread/resume also read the history and start MCP servers.
+// Tests shorten them.
+var (
+	initTimeout  = 60 * time.Second
+	startTimeout = 3 * time.Minute
+)
+
 var errAppClosed = errors.New("codex app-server exited")
 
 type appMessage struct {
@@ -113,7 +122,7 @@ func startAppProc(run *appRun, workingDir, tempDir string, vars map[string]strin
 }
 
 func (p *appProc) initialize() error {
-	if _, err := p.call(context.Background(), "initialize", map[string]any{
+	if _, err := p.callWithin(initTimeout, "initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "coreman-relay-codex", "version": version},
 		"capabilities": map[string]bool{"experimentalApi": true},
 	}); err != nil {
@@ -175,6 +184,17 @@ func (p *appProc) write(msg appMessage) error {
 		return errAppClosed
 	}
 	return nil
+}
+
+// callWithin is call for a step that must be answered in time.
+func (p *appProc) callWithin(limit time.Duration, method string, params any) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	raw, err := p.call(ctx, method, params)
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("codex did not answer %s within %s", method, limit)
+	}
+	return raw, err
 }
 
 func (p *appProc) call(ctx context.Context, method string, params any) (json.RawMessage, error) {

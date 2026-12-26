@@ -114,11 +114,13 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	rulesDir := ""
 	if req.SessionID != "" {
 		rulesDir = filepath.Join(sessionStore.AbsDir(), req.SessionID)
-	} else if dir, err := os.MkdirTemp("", "relay-opencode-"); err == nil {
-		rulesDir = dir
-		defer os.RemoveAll(dir)
+	} else if rulesDir, err = os.MkdirTemp("", "relay-opencode-"); err == nil {
+		defer os.RemoveAll(rulesDir)
 	}
-	systemFile, err := writeSystemFile(req.Messages, rulesDir)
+	systemFile := ""
+	if err == nil {
+		systemFile, err = writeSystemFile(req.Messages, rulesDir)
+	}
 	if err != nil {
 		openai.WriteError(w, http.StatusInternalServerError, "server_error", "could not stage the platform rules: "+err.Error())
 		return

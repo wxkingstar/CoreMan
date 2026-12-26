@@ -133,7 +133,7 @@ probe:
 				continue
 			}
 			// Any other silent failure keeps the binding; resetting is the user's call.
-			emitCodexFailure(w, flusher, chatID, created, model, sessionID, zeroOutputMessage(werr, rebuilt))
+			emitCodexFailure(w, flusher, chatID, created, model, sessionID, zeroOutputMessage(werr, stderrTail(), rebuilt))
 			return
 		}
 	}
@@ -614,7 +614,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 			continue
 		}
 		// Any other silent failure keeps the binding; resetting is the user's call.
-		failRequest(w, sessionID, nil, zeroOutputMessage(werr, rebuilt))
+		failRequest(w, sessionID, nil, zeroOutputMessage(werr, stderrTail(), rebuilt))
 		return
 	}
 
@@ -718,11 +718,16 @@ func canRebuildStaleThread(input codexInput, rebuildFresh func() codexInput, std
 }
 
 // zeroOutputMessage is the user-visible reason for a codex run that produced
-// no stdout at all.
-func zeroOutputMessage(werr error, rebuilt bool) string {
+// no stdout at all. codex explains itself on the last line of stderr.
+func zeroOutputMessage(werr error, stderr string, rebuilt bool) string {
 	msg := "codex produced no output"
 	if werr != nil {
 		msg += ": " + werr.Error()
+	}
+	if strings.TrimSpace(stderr) != "" {
+		if detail := openai.Truncate(lastLine(stderr), 500); !strings.Contains(msg, detail) {
+			msg += ": " + detail
+		}
 	}
 	if rebuilt {
 		return msg + "（之前的会话记录已不存在，新会话也未能启动，请稍后重试）"

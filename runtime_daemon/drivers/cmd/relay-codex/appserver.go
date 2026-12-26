@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"sync"
+	"time"
 
 	"clawrelay-api/pkg/proc"
 )
@@ -28,6 +30,7 @@ type appServer struct {
 	messages chan rpcMessage
 	stderr   *tailBuffer
 	nextID   int
+	reap     sync.Once
 }
 
 func startAppServer(ctx context.Context, workingDir string) (*appServer, error) {
@@ -76,9 +79,23 @@ func startAppServer(ctx context.Context, workingDir string) (*appServer, error) 
 }
 
 func (a *appServer) close() {
-	a.stdin.Close()
-	proc.KillGroup(a.cmd)
-	_ = proc.Wait(a.cmd)
+	a.reap.Do(func() {
+		a.stdin.Close()
+		proc.KillGroup(a.cmd)
+		_ = proc.Wait(a.cmd)
+	})
+}
+
+// exitError is why codex ended. Its stderr is complete only once it was waited
+// for, so a child that closed stdout first gets a moment to finish.
+func (a *appServer) exitError() error {
+	a.reap.Do(func() {
+		a.stdin.Close()
+		timer := time.AfterFunc(appCloseGrace, func() { proc.KillGroup(a.cmd) })
+		defer timer.Stop()
+		_ = proc.Wait(a.cmd)
+	})
+	return fmt.Errorf("codex app-server exited: %s", lastLine(a.stderr.String()))
 }
 
 // next returns the next message, or an error once codex exits or ctx ends.
@@ -86,7 +103,7 @@ func (a *appServer) next() (rpcMessage, error) {
 	select {
 	case msg, ok := <-a.messages:
 		if !ok {
-			return msg, fmt.Errorf("codex app-server exited: %s", lastLine(a.stderr.String()))
+			return msg, a.exitError()
 		}
 		return msg, nil
 	case <-a.ctx.Done():

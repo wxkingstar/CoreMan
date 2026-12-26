@@ -217,7 +217,6 @@ func (r *appRun) restart(input codexInput, workingDir string, envExtra map[strin
 // drive runs the turn on p and returns once it has ended. An error means it
 // never started.
 func (r *appRun) drive(p *appProc, kept bool, input codexInput, workingDir string) error {
-	ctx := context.Background()
 	if !kept {
 		if err := p.initialize(); err != nil {
 			return err
@@ -241,7 +240,7 @@ func (r *appRun) drive(p *appProc, kept bool, input codexInput, workingDir strin
 		params["threadId"] = input.App.ThreadID
 		params["excludeTurns"] = true
 	}
-	raw, err := p.call(ctx, method, params)
+	raw, err := p.callWithin(startTimeout, method, params)
 	if err != nil {
 		return err
 	}
@@ -267,7 +266,7 @@ func (r *appRun) drive(p *appProc, kept bool, input codexInput, workingDir strin
 	if input.App.Effort != "" {
 		turn["effort"] = input.App.Effort
 	}
-	raw, err = p.call(ctx, "turn/start", turn)
+	raw, err = p.callWithin(startTimeout, "turn/start", turn)
 	if err != nil {
 		if !errors.Is(err, errAppClosed) {
 			r.emit(map[string]any{"type": "turn.failed", "message": err.Error()})
