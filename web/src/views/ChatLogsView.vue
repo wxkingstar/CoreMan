@@ -158,6 +158,7 @@ function resetFilters() {
   paged.reset()
   range.value = null
   paged.load()
+  if (tab.value === 'stats') loadStats()
 }
 
 function onPageChange(p: number) {
