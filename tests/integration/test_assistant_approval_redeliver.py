@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants.approvals import service
 from coreman.core.assistants.kinds import APPROVAL_RESULT_KIND
-from coreman.core.db.models import Bot, Task
+from coreman.core.db.models import Announcement, Bot, Task
 from coreman.core.timeutils import utcnow
 from tests.integration.approval_helpers import assistant_turn, decided, install, pending, queued
 
@@ -80,3 +80,24 @@ async def test_real_failures_and_stopped_assistants_are_not_redelivered(
     # scheduler 每轮都跑它。
     counts = await service.tick(db_session, utcnow())
     assert counts["assistant_approval_results_redelivered"] == 0
+
+
+async def test_a_result_held_back_by_a_notice_gets_through_once_the_notice_is_over(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """维护公告期间到达的结局：公告没结束时不重投（不白白用掉次数），结束后照常投回助理。"""
+    install(monkeypatch)
+    _, _, scope = await assistant_turn(db_session)
+    row = await pending(db_session, scope)
+    notice = Announcement(scope="global", content="维护中", is_active=True)
+    db_session.add(notice)
+    await decided(db_session, row, "rejected", "语气太硬，改客气点")
+    (first,) = await queued(db_session, APPROVAL_RESULT_KIND)
+    await end(db_session, first, "cancelled", "approval_result_announced", ago=5 * 3600)
+    assert await service.redeliver(db_session, utcnow()) == 0
+    notice.is_active = False
+    await db_session.commit()
+    assert await service.redeliver(db_session, utcnow()) == 1
+    await db_session.commit()
+    again = (await queued(db_session, APPROVAL_RESULT_KIND))[-1]
+    assert again.dedupe_key == f"assistant-approval:{row.id}:result:rejected:retry:1"

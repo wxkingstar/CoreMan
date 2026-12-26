@@ -28,6 +28,7 @@ from urllib.parse import urlparse
 import httpx
 
 from coreman import __version__
+from coreman.core.write_outcome import NOT_SENT, OUTCOME_UNKNOWN, answered_for_sure
 
 AUTH_URL = "https://qyapi.weixin.qq.com/cgi-bin/aibot/cli/get_cli_config"
 BASE_URL = "https://qyapi.weixin.qq.com/cli"
@@ -50,12 +51,21 @@ class GatewayError(Exception):
     """脱敏的网关错误。
 
     code：upstream_unavailable（网络、HTTP 或结构异常）、credentials_rejected（换令牌被拒）、
-    token_expired（853004 / 853005）、wecom_error（企业微信业务错误，带 errcode 与截断后的说明）。
+    token_expired（853004 / 853005）、wecom_error（企业微信业务错误，带 errcode 与截断后的说明）、
+    outcome_unknown（写操作发出后没拿到结果，见 `write`）。
+    maybe_done：请求已经发出、没拿到能看懂的结果，企业微信可能已经处理了。
     """
 
     def __init__(
-        self, code: str, errcode: int | None = None, message: str = "", help_url: str | None = None
+        self,
+        code: str,
+        errcode: int | None = None,
+        message: str = "",
+        help_url: str | None = None,
+        *,
+        maybe_done: bool = False,
     ) -> None:
+        self.maybe_done = maybe_done
         self.code, self.errcode, self.message, self.help_url = code, errcode, message, help_url
         super().__init__(code if errcode is None else f"{code}:{errcode}")
 
@@ -105,20 +115,22 @@ async def _post(
             async for chunk in response.aiter_bytes():
                 raw.extend(chunk)
                 if len(raw) > MAX_RESPONSE_BYTES:
-                    raise GatewayError("upstream_unavailable")
+                    raise GatewayError("upstream_unavailable", maybe_done=True)
     except httpx.HTTPError as exc:
-        raise GatewayError("upstream_unavailable") from exc
+        raise GatewayError(
+            "upstream_unavailable", maybe_done=not isinstance(exc, NOT_SENT)
+        ) from exc
     finally:
         if http is None:
             await client.aclose()
     if status != 200:
-        raise GatewayError("upstream_unavailable")
+        raise GatewayError("upstream_unavailable", maybe_done=not answered_for_sure(status))
     try:
         data = json.loads(raw)
     except ValueError as exc:
-        raise GatewayError("upstream_unavailable") from exc
+        raise GatewayError("upstream_unavailable", maybe_done=True) from exc
     if not isinstance(data, dict):
-        raise GatewayError("upstream_unavailable")
+        raise GatewayError("upstream_unavailable", maybe_done=True)
     return data
 
 
@@ -197,9 +209,9 @@ async def invoke(
     try:
         inner = json.loads(data["results_json"])
     except (KeyError, TypeError, ValueError) as exc:
-        raise GatewayError("upstream_unavailable") from exc
+        raise GatewayError("upstream_unavailable", maybe_done=True) from exc
     if not isinstance(inner, dict):
-        raise GatewayError("upstream_unavailable")
+        raise GatewayError("upstream_unavailable", maybe_done=True)
     error = inner.get("error")
     if isinstance(error, dict) and _errcode(error.get("code", 0)) != 0:
         _raise_for(
@@ -216,11 +228,23 @@ async def invoke(
     if result is None:
         return {}
     if not isinstance(result, str):
-        raise GatewayError("upstream_unavailable")
+        raise GatewayError("upstream_unavailable", maybe_done=True)
     try:
         return json.loads(result) if result else {}
     except ValueError as exc:
-        raise GatewayError("upstream_unavailable") from exc
+        raise GatewayError("upstream_unavailable", maybe_done=True) from exc
+
+
+async def write(
+    token: str, path: str, payload: dict[str, Any], *, http: httpx.AsyncClient | None = None
+) -> Any:
+    """调一个写入或外发的方法：发出之后没拿到结果的，如实报 `outcome_unknown`。"""
+    try:
+        return await invoke(token, path, payload, http=http)
+    except GatewayError as exc:
+        if exc.maybe_done:
+            raise GatewayError(OUTCOME_UNKNOWN) from exc
+        raise
 
 
 def _name(value: str) -> str | None:

@@ -39,6 +39,7 @@ from coreman.core.assistants.kinds import APPROVAL_EXECUTE_KIND, APPROVAL_RESULT
 from coreman.core.assistants.records import inactive_assistant, is_assistant
 from coreman.core.bus import tasks
 from coreman.core.bus.tasks import NewTask
+from coreman.core.chat.announcements import find_announcement
 from coreman.core.cloud_proxy.resume import clean_reason
 from coreman.core.config import get_settings
 from coreman.core.crypto import Cipher
@@ -51,6 +52,7 @@ from coreman.core.db.models import (
     UserIdentity,
 )
 from coreman.core.db.models.storage import StoredObject
+from coreman.core.feishu_personal.errors import UNKNOWN_CODES
 from coreman.core.feishu_personal.files import FileRelay
 from coreman.core.feishu_personal.policy import Scope
 from coreman.core.feishu_personal.service import PersonalError
@@ -990,13 +992,14 @@ async def decide(
     return Decided(known=True, queued=await deliver(session, row, bot, status=status))
 
 
-# 结果回合没跑成、只是「没轮到」（会话忙、让路给所有者、暂停、运行时不可用、被替代）：重投。
+# 结果回合没跑成、只是「没轮到」（会话忙、让路给所有者、暂停、运行时不可用、有公告、被替代）：重投。
 REDELIVER_CODES = frozenset(
     {
         "session_busy",
         "platform_turn_yielded",
         "assistant_paused",
         "relay_unavailable",
+        "approval_result_announced",
         "superseded",
     }
 )
@@ -1016,7 +1019,8 @@ async def redeliver(session: AsyncSession, now: datetime) -> int:
     结果回合不出声，会话忙时直接记失败（`session_busy`），所有者发来消息时让路取消；去重键已
     用掉，不重投就永远送不到。这里按任务表找：同一个结局最近一次的结果任务以「没轮到」的代码
     结束、此后没有在途或成功的同一结局任务的，退避（1 分钟起逐次加倍）后用新的去重键重投，
-    至多 `REDELIVER_MAX` 次；助理已停用或不在 active 的不投。返回重投了几轮。
+    至多 `REDELIVER_MAX` 次；助理已停用或不在 active 的不投，还有公告的等公告结束再投（不占
+    次数）。返回重投了几轮。
     """
     rows = (
         await session.execute(
@@ -1049,6 +1053,8 @@ async def redeliver(session: AsyncSession, now: datetime) -> int:
         row = await session.get(AssistantApproval, uuid.UUID(approval_id))
         bot = await session.get(Bot, row.bot_id) if row is not None else None
         if row is None or bot is None or not bot.enabled or inactive_assistant(bot):
+            continue
+        if await find_announcement(session, bot_id=bot.id, relay_server_id=bot.relay_server_id):
             continue
         if await deliver(session, row, bot, status=outcome, attempt=attempt + 1):
             count += 1
@@ -1094,6 +1100,26 @@ def _opinion(row: AssistantApproval) -> str:
         "不放开别的权限；意见表示他已亲自处理或这件事不用做了的，不要重提，相关的待跟进关掉。\n"
         f"<owner_feedback>\n{row.reason_enc}\n</owner_feedback>"
     )
+
+
+# 执行了、但不知道有没有生效的原因代码：绝不能叫助理直接再提交一次。
+UNCERTAIN = UNKNOWN_CODES | {"execution_interrupted", "execution_error", "aliyun_unreachable"}
+
+
+def uncertain(code: str | None, result: Any = None) -> bool:
+    """这次执行的结果是不是未知。业务系统没响应时由结果里的 `maybe_sent` 说明请求发没发出。"""
+    return code in UNCERTAIN or (isinstance(result, dict) and result.get("maybe_sent") is True)
+
+
+def _partly_done(row: AssistantApproval) -> str:
+    """一项发给多个会话、做到一半停下时，说清前面几个已经发了。"""
+    stored = row.result_enc if isinstance(row.result_enc, dict) else {}
+    results = stored.get("results")
+    done = results.get("done") if isinstance(results, dict) else None
+    count = len(done) if isinstance(done, list) else stored.get("done_count")
+    if not count:
+        return ""
+    return f"这一项里前 {count} 个会话已经执行成功，不要对它们再提交。"
 
 
 def result_text(row: AssistantApproval, *, with_opinion: bool = True) -> str:
@@ -1142,18 +1168,36 @@ def result_text(row: AssistantApproval, *, with_opinion: bool = True) -> str:
             "这一项本身没有问题，需要时重新提交。"
         )
     if row.error_code == SKIPPED:
-        return f"{what}{topic}已批准，但同一张单里前面的一项执行失败，平台已停下，这一项没有执行。"
+        return (
+            f"{what}{topic}已批准，但同一张单里前面的一项没有成功或结果未知，平台已停下，"
+            "这一项没有执行。"
+        )
     if row.error_code == "execution_not_started":
         return (
             f"{what}{topic}已批准，但平台没能开始执行（execution_not_started），没有执行任何操作。{note}\n"
             "确认没有别的问题后，可以重新提交。"
         )
     result = _fenced(row.result_enc)
+    partly = _partly_done(row)
+    if uncertain(row.error_code, (row.result_enc or {}).get("results")):
+        return (
+            f"{what}{topic}已批准，平台已经开始执行，但结果未知（{row.error_code}），"
+            f"操作可能已经生效。{note}\n"
+            f"<execution_result>\n{result}\n</execution_result>\n"
+            f"{partly}先用读工具核对实际有没有生效，再告诉所有者；不要直接再提交一次，"
+            "核对清楚确实没有生效、仍然需要时才再提交。"
+        )
+    if row.error_code == "upstream_unavailable" and row.tool not in catalog.PROXIED:
+        return (
+            f"{what}{topic}已批准，但没有发出：没能连上飞书，或请求没有被受理"
+            f"（upstream_unavailable），操作没有执行。{note}\n"
+            f"<execution_result>\n{result}\n</execution_result>\n"
+            f"平台不会自动重试。{partly}仍然需要时重新调用原工具提交。"
+        )
     return (
         f"{what}{topic}已批准，但执行失败（{row.error_code or 'failed'}）。{note}\n"
         f"<execution_result>\n{result}\n</execution_result>\n"
-        "平台不会自动重试。确认问题、改好之后重新调用原工具提交；"
-        "error 为 execution_interrupted 时操作可能已经生效，先核对再决定。"
+        f"平台不会自动重试。{partly}确认问题、改好之后重新调用原工具提交。"
     )
 
 
@@ -1371,6 +1415,8 @@ async def _revise_item(
     index = next(position for position, item in enumerate(rows, 1) if item.id == row.id)
     body = _body(group)
     first = staged.calls[0]
+    # 先取好：保存点回滚后这一行已过期，再读属性会触发同步加载而抛错。
+    item_id = str(row.id)
     try:
         async with session.begin_nested():
             row.args_enc = _stored_item(fresh, index, len(rows))
@@ -1400,7 +1446,7 @@ async def _revise_item(
             )
     except tower.TowerError as exc:
         await _discard(staged)
-        log.warning("assistant_approval_revise_failed", approval=str(row.id), code=exc.code)
+        log.warning("assistant_approval_revise_failed", approval=item_id, code=exc.code)
         return _tower_failure(exc)
     except attachments.Unavailable:
         await _discard(staged)

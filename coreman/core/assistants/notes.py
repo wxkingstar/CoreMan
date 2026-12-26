@@ -458,9 +458,9 @@ async def delete(
         NotesError: `invalid_path`、`content_locked`、`assistant_only`、`pin_requires_owner`
     """
     _, key = normalize(path)
-    if not owner_present:
-        # 和写入用同一把锁：查完到删掉之间，这一页不会被另一轮置顶。
-        await _serialize(session, bot_id)
+    # 和写入用同一把锁：查完到删掉之间，这一页不会被另一轮置顶；同时在写这一页的，等删完
+    # 再看到页面已经不在。
+    await _serialize(session, bot_id)
     mac, row = await _find(session, bot_id, key)
     if row is None:
         return False

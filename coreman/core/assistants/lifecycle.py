@@ -19,7 +19,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants.apps import app_credentials
+from coreman.core.assistants.apps import SECRET_AAD, is_assistant_app
 from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import AssistantLifecycle, PlatformApp
 from coreman.core.feishu_apps import management
@@ -99,20 +99,23 @@ class Messenger:
         self.cipher = cipher
         self._clients: dict[uuid.UUID, FeishuClient] = {}
 
-    async def _client(self, session: AsyncSession, app_id: uuid.UUID) -> FeishuClient:
+    async def _client(
+        self, session: AsyncSession, app_id: uuid.UUID, *, notice: bool = False
+    ) -> FeishuClient:
+        """`notice`：只是把流程的结局告诉本人，应用刚被管理员停用时也要能发出去。"""
+        app = await session.get(PlatformApp, app_id)
+        if app is None:
+            raise StepFailed("app_missing")
+        if not app.app_id or not (notice or is_assistant_app(app)):
+            raise StepFailed("app_unavailable")
         client = self._clients.get(app_id)
         if client is None:
-            app = await session.get(PlatformApp, app_id)
-            if app is None:
-                raise StepFailed("app_missing")
             try:
-                creds = app_credentials(self.cipher, app)
+                secret = self.cipher.decrypt(app.secret_enc, SECRET_AAD)
             except DecryptError:
                 # 读不出应用密钥多半是主密钥轮换没做完：等一等再试，不能因此放弃开通。
                 raise StepRetry("app_secret_unreadable") from None
-            except ValueError:
-                raise StepFailed("app_unavailable") from None
-            client = FeishuClient(creds["app_id"], creds["app_secret"])
+            client = FeishuClient(app.app_id, secret)
             self._clients[app_id] = client
         return client
 
@@ -124,8 +127,10 @@ class Messenger:
         msg_type: str,
         content: dict[str, Any],
         key: str,
+        *,
+        notice: bool = False,
     ) -> tuple[str, str]:
-        client = await self._client(session, app_id)
+        client = await self._client(session, app_id, notice=notice)
         try:
             body = await client.call(
                 "POST",
@@ -151,7 +156,8 @@ class Messenger:
     async def text(
         self, session: AsyncSession, app_id: uuid.UUID, user_id: str, text: str, key: str
     ) -> None:
-        await self._send(session, app_id, user_id, "text", {"text": text}, key)
+        """流程的说明文字；应用已停用时也发。"""
+        await self._send(session, app_id, user_id, "text", {"text": text}, key, notice=True)
 
     async def card(
         self,

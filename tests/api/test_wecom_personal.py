@@ -437,6 +437,27 @@ async def test_local_files_and_unknown_arguments_are_refused(client, app, db_ses
         assert not mock.calls
 
 
+@pytest.mark.parametrize(
+    ("method", "error", "code"),
+    [
+        ("todo.create", httpx.ReadTimeout, "outcome_unknown"),
+        ("todo.create", httpx.ConnectError, "upstream_unavailable"),
+        ("todo.list", httpx.ReadTimeout, "upstream_unavailable"),
+    ],
+)
+async def test_a_write_whose_reply_was_lost_must_be_checked(
+    client, app, db_session, method, error, code
+):
+    bot, user, task = await setup(db_session, app)
+    await bind(db_session, app, user, level="all_except_send")
+    auth = await headers(app, task, user)
+    with respx.mock as mock:
+        mock.post(gateway.BASE_URL + tools.METHODS[method].path).mock(side_effect=error(""))
+        out = value(await client.post(URL, headers=auth, json=call(method, {"a": 1})))
+    assert out["error"] == code
+    assert ("可能已经生效" in out.get("hint", "")) is (code == "outcome_unknown")
+
+
 async def test_long_content_is_paged(client, app, db_session, monkeypatch):
     monkeypatch.setattr(tools, "CONTENT_PAGE", 10)
     bot, user, task = await setup(db_session, app)

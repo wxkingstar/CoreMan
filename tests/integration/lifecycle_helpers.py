@@ -78,6 +78,8 @@ class FakeMessenger(lifecycle.Messenger):
         msg_type: str,
         content: dict[str, Any],
         key: str,
+        *,
+        notice: bool = False,
     ) -> tuple[str, str]:
         if self.fail:
             raise lifecycle.StepRetry("feishu_99991400")

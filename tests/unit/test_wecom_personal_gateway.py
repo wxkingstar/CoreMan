@@ -104,6 +104,23 @@ async def test_malformed_responses_are_upstream_failures(response):
     assert exc.value.code == "upstream_unavailable"
 
 
+@pytest.mark.parametrize(
+    ("network", "code"),
+    [
+        ({"side_effect": httpx.ReadTimeout("")}, "outcome_unknown"),
+        ({"return_value": httpx.Response(504, text="")}, "outcome_unknown"),
+        ({"side_effect": httpx.ConnectError("")}, "upstream_unavailable"),
+        ({"return_value": httpx.Response(403, text="")}, "upstream_unavailable"),
+    ],
+)
+@respx.mock
+async def test_writes_tell_a_lost_reply_from_a_request_never_sent(network, code):
+    respx.post(gateway.BASE_URL + "/todo/create").mock(**network)
+    with pytest.raises(gateway.GatewayError) as exc:
+        await gateway.write("tok", "/todo/create", {})
+    assert exc.value.code == code
+
+
 @respx.mock
 async def test_oversized_responses_are_rejected(monkeypatch):
     monkeypatch.setattr(gateway, "MAX_RESPONSE_BYTES", 100)

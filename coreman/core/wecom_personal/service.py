@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import WecomPersonalBinding
 from coreman.core.wecom_personal import gateway
+from coreman.core.write_outcome import OUTCOME_UNKNOWN
 
 LEVELS = ("readonly", "all_except_send", "all")
 LEVEL_TITLES = {
@@ -256,12 +257,12 @@ async def verify(cipher: Cipher, row: WecomPersonalBinding) -> None:
 async def call[T](
     cipher: Cipher, row: WecomPersonalBinding, invoke: Callable[[str], Awaitable[T]]
 ) -> T:
-    """复核之后以本人身份调用；企业微信的业务错误原样抛给调用方。"""
+    """复核之后以本人身份调用；企业微信的业务错误与「结果未知」原样抛给调用方。"""
     await verify(cipher, row)
     try:
         return await _with_token(cipher, row, invoke)
     except gateway.GatewayError as exc:
-        if exc.code == "wecom_error":
+        if exc.code in ("wecom_error", OUTCOME_UNKNOWN):
             raise
         if exc.code == "credentials_rejected":
             unbind(row, "credentials_rejected")

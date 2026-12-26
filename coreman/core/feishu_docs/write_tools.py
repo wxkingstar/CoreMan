@@ -14,6 +14,7 @@ from coreman.core.feishu_docs import access, confirm
 from coreman.core.feishu_docs import write_policy as wp
 from coreman.core.feishu_docs.policy import DocsScope
 from coreman.core.feishu_personal import endpoints, inflow
+from coreman.core.feishu_personal.errors import UNKNOWN_CODES
 from coreman.core.feishu_personal.files import FileRelay
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call, bounded
@@ -212,7 +213,8 @@ async def _execute(
     try:
         data = await item.run(args, call)
     except PersonalError as exc:
-        record(session, scope, name, category, target, "failed", digest, exc.upstream_code)
+        status = "unknown" if exc.code in UNKNOWN_CODES else "failed"
+        record(session, scope, name, category, target, status, digest, exc.upstream_code)
         if exc.code == "authorization_required":
             raise
         return exc.payload()

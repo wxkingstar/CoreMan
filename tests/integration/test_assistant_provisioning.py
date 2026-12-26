@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from typing import Any
 
@@ -18,11 +19,13 @@ from coreman.core.db.models import (
     AssistantSettings,
     Bot,
     FeishuPersonalGrant,
+    PlatformApp,
     Setting,
     UserIdentity,
 )
 from coreman.core.db.session import make_session_factory
 from coreman.core.feishu_personal import service as personal
+from coreman.core.platforms.feishu import FeishuClient
 from tests.integration import lifecycle_helpers
 from tests.integration.lifecycle_helpers import (
     CHAT,
@@ -367,13 +370,40 @@ async def test_no_backend_configured_fails_at_once(
     assert messenger.texts[-1][1] == provisioning.FAILURES["no_pool_runtime"]
 
 
+async def test_the_owner_is_told_when_the_app_was_disabled_midway(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """点了开通之后管理员停用助理应用：流程放弃，本人照样收到说明；停用的应用不再发别的。"""
+    install(monkeypatch)
+    owner, _ = await _clicked(db_engine, db_session)
+    owner_id = owner.id
+    await db_session.execute(update(PlatformApp).values(enabled=False))
+    await db_session.commit()
+    sent: list[str] = []
+
+    async def call(self: FeishuClient, method: str, path: str, **kw: Any) -> dict[str, Any]:
+        sent.append(json.loads(kw["json"]["content"])["text"])
+        return {"code": 0, "data": {"message_id": "om_1", "chat_id": CHAT}}
+
+    monkeypatch.setattr(FeishuClient, "call", call)
+    # 用真的 Messenger：替身不看应用是否启用。
+    messenger = lifecycle.Messenger(CIPHER)
+    await tick(make_session_factory(db_engine), messenger)
+    db_session.expire_all()
+    flow = await flow_of(db_session, owner_id)
+    assert flow is not None and (flow.outcome, flow.error_code) == ("failed", "app_unavailable")
+    assert sent == [provisioning.FAILURES["app_unavailable"]]
+    with pytest.raises(lifecycle.StepFailed, match="app_unavailable"):
+        await messenger.card(db_session, flow.platform_app_id, "zhangsan", {}, "k")
+    await messenger.aclose()
+
+
 async def test_an_unreadable_app_secret_is_retried_not_abandoned(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """应用密钥暂时解不开（例如主密钥轮换没做完）：建记录这一步稍后再试，不放弃开通。"""
     from coreman.core.assistants.apps import SECRET_AAD
     from coreman.core.crypto import Cipher
-    from coreman.core.db.models import PlatformApp
 
     install(monkeypatch)
     owner, messenger = await _clicked(db_engine, db_session)
