@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -523,7 +523,12 @@ async def tick(session: AsyncSession, now: datetime, cipher: Cipher, base_url: s
             await recalled(session, root, mark, now, base_url)
             return 1
         mark.alive_at = now
-        if not substantively_changed(mark.content, seen):
+        # 记下的那版 @ 过、改后去掉了的人，读回的消息里没有名字，要从原事件里取。
+        event = await session.get(InboundEvent, mark.event_id) if mark.event_id else None
+        raw = ((event.payload if event else None) or {}).get("raw") or {}
+        before = mention_names(((raw.get("event") or {}).get("message") or {}).get("mentions"))
+        known = replace(seen, mentions=(*seen.mentions, *before.values()))
+        if not substantively_changed(mark.content, known):
             return 0
         await edited(session, root, mark, seen.text, base_url)
         return 1

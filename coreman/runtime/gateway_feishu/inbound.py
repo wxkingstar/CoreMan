@@ -14,6 +14,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.feishu_cards.reply_buttons import ReplyClick, parse_form, parse_reply
 from coreman.core.logging import get_logger
 from coreman.core.personal_credentials.policy import parse_card_task_id, sealed_aad
+from coreman.core.platforms.feishu_content import link_markdown, mention_names, with_mentions
 from coreman.core.systems_catalog.member_writes import parse_card_ref as parse_member_write
 from coreman.core.wecom.cards import parse_task_id
 from coreman.core.wecom.messages import (
@@ -39,6 +40,50 @@ _WORK_FEISHU_CARD = re.compile(
 _DISSOLVE_CARD = re.compile(
     r"personal:dissolve:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
+# 富文本 md 里的 @：`<at user_id="ou_xxx"></at>`。
+_MD_AT = re.compile(r"""<at\s+user_id=["']?([^"'\s>]+)["']?\s*>[^<]*</at>""")
+
+
+class _Mentions:
+    """当前消息里的 @：对本机器人的去掉，其他人换成名字；认不出名字的原样留着。"""
+
+    def __init__(self, mentions: object, bot_open_id: str) -> None:
+        self.own: set[str] = set()
+        self.ids: dict[str, str] = {}
+        names = mention_names(mentions)
+        for item in mentions if isinstance(mentions, list) else []:
+            if not isinstance(item, dict):
+                continue
+            key, open_id = item.get("key"), (item.get("id") or {}).get("open_id")
+            if open_id and open_id == bot_open_id:
+                self.own.update(v for v in (key, open_id) if isinstance(v, str) and v)
+            elif isinstance(open_id, str) and key in names:
+                self.ids[open_id] = names[key]
+        self.names = {key: name for key, name in names.items() if key not in self.own}
+
+    def text(self, value: str) -> str:
+        for key in self.own:
+            # @_user_1 不能吃掉 @_user_10 的前半截。
+            value = re.sub(re.escape(key) + r"(?!\d)", "", value)
+        return with_mentions(value, self.names)
+
+    def at(self, node: dict[str, Any]) -> str:
+        """富文本的 at 节点。"""
+        user_id = str(node.get("user_id") or "")
+        if user_id in self.own:
+            return ""
+        name = node.get("user_name") or self.names.get(user_id) or self.ids.get(user_id)
+        return f"@{name}" if name else ""
+
+    def markdown(self, value: str) -> str:
+        def replace(match: re.Match[str]) -> str:
+            user_id = match[1]
+            if user_id in self.own:
+                return ""
+            name = self.names.get(user_id) or self.ids.get(user_id)
+            return f"@{name}" if name else match[0]
+
+        return _MD_AT.sub(replace, value)
 
 
 _CARD_TEXT_TAGS = {"text", "a", "md", "markdown", "plain_text", "lark_md", "code_block"}
@@ -124,6 +169,20 @@ def _reply_click(
         },
         raw=raw,
     )
+
+
+def _post_nodes(rows: object) -> list[dict[str, Any]]:
+    """富文本各段落里的节点，按原顺序。"""
+    return [
+        node
+        for row in (rows if isinstance(rows, list) else [])
+        for node in (row if isinstance(row, list) else [])
+        if isinstance(node, dict)
+    ]
+
+
+def _post_image(message_id: str, key: str) -> ImagePart:
+    return ImagePart(ref={"message_id": message_id, "file_key": key, "type": "image"})
 
 
 def _normalize_event(
@@ -293,17 +352,9 @@ def _normalize_event(
             return None
         content = {}
     parts: list[Part] = []
+    people = _Mentions(mentions, bot_open_id)
     if kind == "text":
-        text = str(content.get("text") or "")
-        for mention in mentions:
-            if (
-                isinstance(mention, dict)
-                and (mention.get("id") or {}).get("open_id") == bot_open_id
-            ):
-                key = mention.get("key")
-                if isinstance(key, str) and key:
-                    text = text.replace(key, "")
-        parts.append(TextPart(text=text.strip()))
+        parts.append(TextPart(text=people.text(str(content.get("text") or "")).strip()))
     elif kind == "post":
         post = content
         if "content" not in post and "content_v2" not in post:
@@ -318,22 +369,29 @@ def _normalize_event(
         title = post.get("title")
         if title:
             parts.append(TextPart(text=str(title)))
-        for line in post.get("content_v2", post.get("content")) or []:
-            for segment in line if isinstance(line, list) else []:
-                if not isinstance(segment, dict):
-                    continue
-                if segment.get("tag") in {"text", "a", "md", "code_block"}:
-                    parts.append(TextPart(text=str(segment.get("text") or "")))
-                elif segment.get("tag") == "img" and segment.get("image_key"):
-                    parts.append(
-                        ImagePart(
-                            ref={
-                                "message_id": mid,
-                                "file_key": segment["image_key"],
-                                "type": "image",
-                            }
-                        )
-                    )
+        images: list[str] = []
+        for segment in _post_nodes(post.get("content_v2", post.get("content"))):
+            tag = segment.get("tag")
+            if tag in {"text", "code_block"}:
+                parts.append(TextPart(text=str(segment.get("text") or "")))
+            elif tag == "md":
+                parts.append(TextPart(text=people.markdown(str(segment.get("text") or ""))))
+            elif tag == "a":
+                parts.append(TextPart(text=link_markdown(segment)))
+            elif tag == "at":
+                if mention := people.at(segment):
+                    parts.append(TextPart(text=mention))
+            elif tag == "img" and segment.get("image_key"):
+                images.append(segment["image_key"])
+                parts.append(_post_image(mid, segment["image_key"]))
+        if "content_v2" in post:
+            # content_v2 的 md 把图片写成 `![](image_key)`，独立的 img 节点只在 content 里：
+            # 文字用前者保留 Markdown，图片从后者补齐。
+            for segment in _post_nodes(post.get("content")):
+                key = segment.get("image_key")
+                if segment.get("tag") == "img" and key and key not in images:
+                    images.append(key)
+                    parts.append(_post_image(mid, key))
         files = post.get("files")
         if isinstance(files, list):
             for entry in files[:100]:

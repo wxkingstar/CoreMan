@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from coreman.core.chat.commands import strip_mention as strip_mention
+from coreman.core.platforms.feishu_content import mention_names
 
 
 def part_kind(part: dict[str, Any]) -> str:
@@ -36,3 +37,9 @@ def joined_text(parts: list[dict[str, Any]]) -> str:
         str(p.get("text") or p.get("transcript") or "") for p in parts if part_kind(p) == "text"
     ]
     return "\n".join(p for p in pieces if p)
+
+
+def mentioned(message: dict[str, Any]) -> list[str]:
+    """归一化消息里 @ 到的人的名字（飞书；企微事件不带）。"""
+    event = (message.get("raw") or {}).get("event") or {}
+    return list(mention_names((event.get("message") or {}).get("mentions")).values())

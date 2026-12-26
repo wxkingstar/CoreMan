@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from typing import Literal
 
 RESET_WORDS = ("reset", "new", "clear", "重置", "重置会话", "清空")
@@ -59,11 +60,16 @@ def normalize(text: str) -> str:
     return kept.strip().lower()
 
 
-def strip_mention(text: str, bot_name: str) -> str:
-    """去掉群里 @机器人 留下的名字，后面的命令匹配才认得出 `@机器人 stop`。"""
+def strip_mention(text: str, bot_name: str, others: Iterable[str] = ()) -> str:
+    """去掉群里 @机器人 留下的名字，后面的命令匹配才认得出 `@机器人 stop`。
+
+    `others`：消息里 @ 到的人；名字以机器人的名字开头的（小助 / 小助手）不能截掉半个。
+    """
     if not bot_name:
         return text
-    return re.sub(rf"@{re.escape(bot_name)}\s?", "", text)
+    longer = {n[len(bot_name) :] for n in others if n.startswith(bot_name) and n != bot_name}
+    guard = f"(?!{'|'.join(map(re.escape, longer))})" if longer else ""
+    return re.sub(rf"@{re.escape(bot_name)}{guard}\s?", "", text)
 
 
 def command_text(text: str) -> str:

@@ -21,7 +21,7 @@ from coreman.core.chat import busy_choice
 from coreman.core.chat.steering import is_plain as is_plain
 from coreman.core.db.models import Bot, InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
-from coreman.runtime.worker.chat.inbound import joined_text, strip_mention
+from coreman.runtime.worker.chat.inbound import joined_text, mentioned, strip_mention
 from coreman.runtime.worker.chat.models import Intake
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.replies import tell_asker
@@ -51,7 +51,7 @@ def mergeable_text(task: Task, bot_name: str) -> str | None:
         return None
     if (message.get("reply_context") or {}).get("parent_id"):
         return None
-    text = strip_mention(joined_text(parts), bot_name).strip()
+    text = strip_mention(joined_text(parts), bot_name, mentioned(message)).strip()
     return text if text and not text.startswith("/") else None
 
 

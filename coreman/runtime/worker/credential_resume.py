@@ -39,6 +39,7 @@ from coreman.runtime.worker.chat_handler import (
     Intake,
     Prepared,
     joined_text,
+    mentioned,
     strip_mention,
 )
 from coreman.runtime.worker.context import TaskContext
@@ -227,7 +228,7 @@ class CredentialResumeHandler(ChatTaskHandler):
         inbound = await load_inbound(session, ctx.task)
         # 引用来源那一轮的原始请求：会话里可能又来过别的消息，续接要接回它。
         parts = [p for p in (inbound.payload.get("parts") or []) if isinstance(p, dict)]
-        original = strip_mention(joined_text(parts), bot.name)
+        original = strip_mention(joined_text(parts), bot.name, mentioned(inbound.payload))
         # 与 store.save 返回的键名同序（已排序），保存通知和续接消息列出的顺序一致。
         text = (
             cards.delivered_resume_text(row.deliver, original)
