@@ -9,7 +9,7 @@ export interface User {
   locale: string
   email: string | null
   avatar_url: string | null
-  source: 'sync' | 'bootstrap' | 'manual'
+  source: 'sync' | 'bootstrap' | 'manual' | 'service'
   team_id: string | null
 }
 
