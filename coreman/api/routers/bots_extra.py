@@ -343,6 +343,8 @@ async def cancel_switch_job(
     """取消切换：还在排队的直接作废；已经在跑的只在等待员工手上这一轮时生效，开始迁移后跑完为止。"""
     bot = await _job_bot(session, bot_id, user)
     task = await _switch_job(session, bot.id, task_id)
+    # 锁住再看一次状态：读到「排队」之后可能正好被认领，那就不能直接作废，要让执行的一方停手。
+    await session.refresh(task, with_for_update=True)
     if task.status == "queued":
         await tasks.finish(
             session, task.id, status="cancelled", error_message="已取消", bot_id=task.bot_id

@@ -256,6 +256,11 @@ async def deploy_memory(
     actor: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    bot = await require_admin(session, bot_id, actor)
+    await relay_for_memory(session, bot)
+    # 先单独提交：命令发出去以后才失败的，节点上可能已经写了文件，也要留下是谁发起的。
+    await audit(session, request, actor, bot, "deploy_requested")
+    await session.commit()
     bot = await require_admin(session, bot_id, actor, lock=True)
     relay = await relay_for_memory(session, bot)
     rows = list(
@@ -283,7 +288,6 @@ async def deploy_memory(
         > MAX_BATCH_BYTES - 1024
     ):
         raise ApiError(413, 413, "部署请求超过 Agent 大小限制")
-    await audit(session, request, actor, bot, "deploy_requested")
     # Keep the employee lock through deployment so migration cannot start mid-write.
     try:
         capability = await call_agent(relay, request.app.state.cipher, "ping")
