@@ -81,8 +81,7 @@ async def _deploy_runs(
     if not cfg.deploy:
         return set()
     path = f"/repos/{repo}/actions/runs?head_sha={head}&per_page=100"
-    data = await github_hooks._get(client, cfg.token, path)
-    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    runs = await github_hooks._pages(client, cfg.token, path, "workflow_runs")
     return {
         f"/actions/runs/{run.get('id')}/"
         for run in runs or []
@@ -98,14 +97,9 @@ async def _checks(
     细粒度个人令牌没有 Checks 这项权限可选，只看得到 GitHub Actions 的：每个仓库都一样、
     也补不上，不算进没有权限看的。"""
     token = cfg.token or ""
-    data = await github_hooks._get(
-        client, token, f"/repos/{repo}/commits/{head}/check-runs?per_page=100"
-    )
-    if data is None:
-        data = await github_hooks._action_jobs(client, token, repo, head, cfg.deploy)
-    if not isinstance(data, dict):
+    rows = await github_hooks._check_runs(client, token, repo, head, cfg.deploy)
+    if rows is None:
         return None
-    rows = list(data.get("check_runs") or [])
     rows = await github_hooks.newest_checks(client, token, repo, head, rows)
     found = [
         Check(
@@ -117,10 +111,9 @@ async def _checks(
         )
         for row in rows
     ]
-    data = await github_hooks._get(
-        client, token, f"/repos/{repo}/commits/{head}/status?per_page=100"
-    )
-    unseen = "外部 CI 报的提交状态" if data is None else ""
+    path = f"/repos/{repo}/commits/{head}/status?per_page=100"
+    statuses = await github_hooks._pages(client, token, path, "statuses")
+    unseen = "外部 CI 报的提交状态" if statuses is None else ""
     found += [
         Check(
             name=str(row.get("context") or "status"),
@@ -130,7 +123,7 @@ async def _checks(
             since=_time(row, "created_at", "updated_at"),
             outside=True,
         )
-        for row in (data.get("statuses") if isinstance(data, dict) else None) or []
+        for row in statuses or []
         if not github_hooks.deploy_env(repo, str(row.get("context") or ""), cfg.deploy)
     ]
     if any(c.failed or not c.done for c in found):

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -164,18 +165,29 @@ class Check:
     url: str
 
 
+async def _pages(gh: Person, path: str, key: str) -> list[dict[str, Any]]:
+    """翻页读完一个列表（`path` 里带着 `per_page=100`，内容在 `key` 下）。"""
+    rows: list[dict[str, Any]] = []
+    for page in itertools.count(1):
+        data = await gh.get(path if page == 1 else f"{path}&page={page}")
+        found = (data or {}).get(key) or []
+        rows += found
+        if len(found) < 100:
+            break
+    return rows
+
+
 async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
     """这个提交上的检查，加上外部 CI 报的提交状态；令牌没有 Checks 权限时退回看 Actions 运行，
     都读不到返回 None。"""
     try:
-        data = await gh.get(f"{repo}/commits/{sha}/check-runs?per_page=100")
-        rows = (data or {}).get("check_runs") or []
+        rows = await _pages(gh, f"{repo}/commits/{sha}/check-runs?per_page=100", "check_runs")
     except Refused:
         try:
-            data = await gh.get(f"{repo}/actions/runs?head_sha={sha}&per_page=100")
+            path = f"{repo}/actions/runs?head_sha={sha}&per_page=100"
+            rows = await _pages(gh, path, "workflow_runs")
         except Refused:
             return None
-        rows = (data or {}).get("workflow_runs") or []
     found = [
         Check(
             name=str(row.get("name") or "check"),
@@ -187,7 +199,7 @@ async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
         for row in rows
     ]
     try:
-        data = await gh.get(f"{repo}/commits/{sha}/status?per_page=100")
+        statuses = await _pages(gh, f"{repo}/commits/{sha}/status?per_page=100", "statuses")
     except Refused:
         return found
     return found + [
@@ -198,7 +210,7 @@ async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
             at=parse_time(row.get("updated_at")),
             url=str(row.get("target_url") or ""),
         )
-        for row in (data or {}).get("statuses") or []
+        for row in statuses
     ]
 
 
@@ -228,6 +240,7 @@ async def _pull(
             "PR 已经合并了" + (f"（提交 {commit[:7]}）" if commit else ""),
             {"commit": commit, "already_merged": True, "merged_at": pr.get("merged_at")},
         )
+    memo.pop("unanswered", None)
     if pr.get("state") == "closed":
         return Failed("PR 已经关掉了，没有合并")
     if pr.get("draft"):
@@ -451,7 +464,12 @@ async def _merge_now(
     methods = [m for m in _methods(pr) if m not in (memo.get("banned") or [])]
     if not methods:
         return Failed("合并没成功：仓库不允许合并提交、压缩、变基任何一种方式")
-    status, data = await gh.call("PUT", path, {"sha": head, "merge_method": methods[0]})
+    try:
+        status, data = await gh.call("PUT", path, {"sha": head, "merge_method": methods[0]})
+    except Unavailable as exc:
+        if not exc.unsent:
+            memo["unanswered"] = True
+        raise
     data = data if isinstance(data, dict) else {}
     if status == 200 and data.get("merged"):
         commit = str(data.get("sha") or "")
@@ -566,13 +584,14 @@ class Reasons:
 
 async def reasons(gh: Person, repo: str, run_id: Any) -> Reasons:
     try:
-        data = await gh.get(f"{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")
+        path = f"{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
+        jobs = await _pages(gh, path, "jobs")
     except Refused:
         return Reasons("", "")
     shown: list[str] = []
     full: list[str] = []
     aside: list[str] = []
-    for job in (data or {}).get("jobs") or []:
+    for job in jobs:
         if job.get("conclusion") not in FAILED:
             continue
         steps = [
@@ -844,6 +863,15 @@ async def _mine(gh: Person, runs: str, logins: list[str]) -> list[dict[str, Any]
     ]
 
 
+def unknown(env: str, tool: str = "") -> Failed:
+    """不知道发没发出去（`tool`：发布服务那边的原话）。带 `interrupted` 的，这次同意不再沿用
+    （见 `ship.void`）：先核对，确认没发成再请他重新点。"""
+    return Failed(
+        f"平台触发 {env} 的发布时中断了，结果不明：到仓库的 Actions 页面确认，没发成再重新问",
+        {"interrupted": True, **({"tool": tool} if tool else {})},
+    )
+
+
 async def dispatch(
     gh: Person,
     card: dict[str, Any],
@@ -855,12 +883,19 @@ async def dispatch(
 ) -> Result:
     """用他的令牌触发登记的发布流程，拿到运行编号写进 `memo["run"]`（之后由 `track` 跟）。
 
-    触发之前先落库（`since`），断了再来时先找他名下有没有新的运行，不会重复发布。`check`：确定还没
+    触发之前先落库（`sending`，值是这次认领的时间），同一次认领里再进来才真的触发。断了再来时
+    时间对不上：当成不知道触发没触发，先找他名下有没有新的运行，不会重复发布。`check`：确定还没
     触发、马上要触发时再核对一次，不能发的返回原因，要再等等的过一会儿再来。
     """
     repo, env, workflow = repo_path(card), str(card["env"]), str(card["workflow"])
     runs = f"{repo}/actions/workflows/{workflow}/runs"
     text = f"平台正在把 {card['repo']} 发布到 {env}"
+    sending = memo.pop("sending", None)
+    if sending == at.isoformat():
+        return await _send(gh, card, memo, at, text)
+    if sending:
+        # 断在触发前后：从现在起找一会儿，刚触发的运行可能还没列出来。
+        memo["tried"] = at.isoformat()
     if "since" not in memo:
         target = await wanted(gh, card, sha)
         # 要换掉的版本本来就包含这次合并的（见 `swapped`）、记录不准他也同意发的，不能当成不用发。
@@ -883,10 +918,12 @@ async def dispatch(
             seen=[run.get("id") for run in before],
             since=at.isoformat(),
         )
-        return Later(0, text)
     seen = list(memo.get("seen") or [])
     fresh = [run for run in await _mine(gh, runs, memo["logins"]) if run.get("id") not in seen]
     tried = parse_time(memo.get("tried"))
+    if len(fresh) > 1 and tried is not None and card.get("shared"):
+        # 这期间他自己也触发过：分不清哪一次是平台发的、发的是哪个环境。
+        return unknown(env)
     if fresh and (tried is not None or not card.get("shared")):
         return _follow(memo, at, fresh[0], text)
     if fresh:
@@ -896,7 +933,10 @@ async def dispatch(
         if at - tried < (ACCEPTED_WAIT if memo.get("accepted") else LOST_WAIT):
             return Later(5)
         if memo.get("accepted"):
-            return Failed(f"触发了 {env} 的发布，但一直看不到运行：到仓库的 Actions 页面看一眼")
+            return Failed(
+                f"触发了 {env} 的发布，但一直看不到运行：到仓库的 Actions 页面看一眼",
+                {"interrupted": True},
+            )
         if int(memo.get("sends") or 0) >= SENDS_MAX:
             return Failed(f"连不上 GitHub，{env} 的发布没触发成功")
         memo.pop("tried")
@@ -905,12 +945,27 @@ async def dispatch(
     if check and (stopped := await check()):
         return stopped
     memo["sends"] = int(memo.get("sends") or 0) + 1
+    memo["sending"] = at.isoformat()
+    return Later(0, text)
+
+
+async def _send(
+    gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime, text: str
+) -> Result:
+    """真的去触发：`sending` 已经落库了。"""
+    repo, env, workflow = repo_path(card), str(card["env"]), str(card["workflow"])
     body = {"ref": memo["branch"], "inputs": _inputs(card), "return_run_details": True}
     try:
         status, reply = await gh.call(
             "POST", f"{repo}/actions/workflows/{workflow}/dispatches", body
         )
-    except Unavailable:
+    except Unavailable as exc:
+        if exc.unsent:
+            # 肯定没触发：隔一会儿重新核对会带上什么，再触发。
+            if int(memo.get("sends") or 0) >= SENDS_MAX:
+                return Failed(f"连不上 GitHub，{env} 的发布没触发成功")
+            memo.pop("checked", None)
+            return Later(LOST_WAIT.total_seconds())
         # 不知道 GitHub 收没收到：先找一会儿，确实没有再触发。
         memo["tried"] = at.isoformat()
         return Later(5)
@@ -930,7 +985,7 @@ async def rerun(
 ) -> Later | None:
     """等着重发时，有人在 GitHub 上把没成的那次重跑了：接着跟它，不另发一次。"""
     last = memo.get("last")
-    if not last or memo.get("tried"):
+    if not last or memo.get("tried") or memo.get("sending"):
         return None
     try:
         run = await gh.get(f"{repo_path(card)}/actions/runs/{last['id']}")
@@ -983,7 +1038,7 @@ async def track(
             return Failed(
                 f"{env} 的发布跑了 {int(RUN_WAIT.total_seconds() // 3600)} 小时还没完，"
                 "平台不再等：到运行记录里看卡在哪",
-                {"url": url},
+                {"url": url, "interrupted": True},
             )
         return Later(20)
     conclusion = str(run.get("conclusion") or "")

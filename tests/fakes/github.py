@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -16,6 +17,13 @@ import httpx
 HEAD, MERGED = "a" * 40, "c" * 40
 TAG = f"{MERGED[:12]}-11"
 RUN_URL = "https://github.com/o/r/actions/runs"
+
+
+def page_of(rows: list[Any], params: Mapping[str, str]) -> list[Any]:
+    """和真的一样分页：一页最多 100 条，不写是 30 条。"""
+    page = int(params.get("page") or 1)
+    size = min(int(params.get("per_page") or 30), 100)
+    return rows[(page - 1) * size : page * size]
 
 
 class GitHub:
@@ -61,6 +69,8 @@ class GitHub:
         self.compared: dict[str, dict[str, Any]] = {}
         # 连不上；接到了触发、但答复丢了；不返回运行编号。
         self.down = self.lose_reply = self.silent = False
+        # 令牌没有 Checks 权限。
+        self.no_checks = False
         # 合并接口怎么答：None 是合并成功。
         self.merge_reply: tuple[int, dict[str, Any]] | None = None
 
@@ -201,9 +211,11 @@ class GitHub:
         if rest == "branches/main":
             return 200, {"commit": {"sha": "0" * 40}}
         if match := re.fullmatch(r"commits/(\w+)/check-runs", rest):
-            return 200, {"check_runs": self.checks.get(match[1], [])}
+            if self.no_checks:
+                return 403, {"message": "Resource not accessible by personal access token"}
+            return 200, {"check_runs": page_of(self.checks.get(match[1], []), request.url.params)}
         if match := re.fullmatch(r"commits/(\w+)/status", rest):
-            return 200, {"statuses": self.statuses.get(match[1], [])}
+            return 200, {"statuses": page_of(self.statuses.get(match[1], []), request.url.params)}
         if match := re.fullmatch(r"compare/(.+)\.\.\.(.+)", rest):
             status = "behind" if match[2] in self.older else "ahead"
             return 200, {"status": status, "files": [], **self.compared.get(match[0][8:], {})}
@@ -232,7 +244,9 @@ class GitHub:
 
     def _actions(self, rest: str, login: str, params: dict[str, str]) -> tuple[int, Any] | None:
         if rest == "actions/runs":
-            return 200, {"workflow_runs": self.pushes}
+            head = params.get("head_sha")
+            runs = [r for r in self.pushes if head in (None, r.get("head_sha", head))]
+            return 200, {"workflow_runs": page_of(runs, params)}
         if match := re.fullmatch(r"actions/workflows/([\w.-]+)/runs", rest):
             if match[1] not in self.workflows:
                 return None
