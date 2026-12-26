@@ -13,6 +13,7 @@ from sqlalchemy import select
 from coreman.core.db.models import WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import github_hooks, pr_news, pr_state, ship, waits
+from tests.fakes.github import page_of
 from tests.integration.test_work_task_control import _click
 from tests.integration.test_work_task_github_hooks import (
     HEAD,
@@ -69,6 +70,7 @@ class Hub:
         }
         self.checks: dict[str, list[dict[str, Any]]] = {}
         self.runs: list[dict[str, Any]] = []
+        self.jobs: list[dict[str, Any]] = []
         self.statuses: list[dict[str, Any]] = []
         self.reviews: list[dict[str, Any]] = []
         self.inline: dict[int, list[dict[str, Any]]] = {}
@@ -94,13 +96,15 @@ class Hub:
         parts = path.strip("/").split("/")
         body: Any = None
         if path.endswith("/check-runs"):
-            body = {"check_runs": self.checks.get(parts[1], [])}
+            body = {"check_runs": page_of(self.checks.get(parts[1], []), request.url.params)}
         elif path.endswith("/status"):
-            body = {"statuses": [] if parts[1] == BASE_HEAD else self.statuses}
+            rows = [] if parts[1] == BASE_HEAD else self.statuses
+            body = {"statuses": page_of(rows, request.url.params)}
         elif path == "/actions/runs":
-            body = {"workflow_runs": self.runs}
+            rows = [] if request.url.params.get("head_sha") == BASE_HEAD else self.runs
+            body = {"workflow_runs": page_of(rows, request.url.params)}
         elif parts[0] == "actions":
-            body = {"jobs": []}
+            body = {"jobs": page_of(self.jobs, request.url.params)}
         elif parts[0] == "branches":
             body = {"commit": {"sha": BASE_HEAD}}
         elif parts[0] == "compare":
@@ -194,6 +198,30 @@ async def test_a_red_ci_nobody_waits_for_goes_to_the_one_who_made_the_pr(db_sess
     await ci(s, run=3, head=NEW_HEAD)
     assert await tick(s, hub) == 2
     assert len(await notes(s, child)) == 1
+
+
+@pytest.mark.parametrize("listed", ["checks", "statuses", "workflows", "jobs"])
+async def test_a_failure_past_the_first_hundred_is_seen(db_session, monkeypatch, listed: str):
+    """一个提交上的检查超过 100 项、没过的排在后面：照样看得到，不当成都过了。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = Hub(monkeypatch)
+    rows = [check(f"job-{n}", "success", n + 1) for n in range(120)]
+    rows[110] = check("job-110", "failure", 111)
+    if listed == "checks":
+        hub.checks[HEAD] = rows
+    elif listed == "statuses":
+        hub.statuses = [
+            {"context": row["name"], "state": row["conclusion"], "target_url": "https://x"}
+            for row in rows
+        ]
+    else:
+        # 令牌没有 Checks 权限：按 Actions 的运行、运行里的 job 看。
+        hub.denied = ("/check-runs",)
+        hub.runs = [{**row, "id": n} for n, row in enumerate(rows)]
+        if listed == "jobs":
+            hub.runs, hub.jobs = [{"id": 1, "name": "tests", "status": "completed"}], rows
+    state = await pr_state.read(s.db, PR, utcnow(), hub.cfg, hub.http)
+    assert state is not None and [name for name, _ in state.failed] == ["job-110"]
 
 
 async def test_another_job_failing_later_on_the_same_commit_is_told(db_session, monkeypatch):

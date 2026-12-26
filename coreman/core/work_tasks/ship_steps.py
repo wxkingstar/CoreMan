@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -164,18 +165,29 @@ class Check:
     url: str
 
 
+async def _pages(gh: Person, path: str, key: str) -> list[dict[str, Any]]:
+    """翻页读完一个列表（`path` 里带着 `per_page=100`，内容在 `key` 下）。"""
+    rows: list[dict[str, Any]] = []
+    for page in itertools.count(1):
+        data = await gh.get(path if page == 1 else f"{path}&page={page}")
+        found = (data or {}).get(key) or []
+        rows += found
+        if len(found) < 100:
+            break
+    return rows
+
+
 async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
     """这个提交上的检查，加上外部 CI 报的提交状态；令牌没有 Checks 权限时退回看 Actions 运行，
     都读不到返回 None。"""
     try:
-        data = await gh.get(f"{repo}/commits/{sha}/check-runs?per_page=100")
-        rows = (data or {}).get("check_runs") or []
+        rows = await _pages(gh, f"{repo}/commits/{sha}/check-runs?per_page=100", "check_runs")
     except Refused:
         try:
-            data = await gh.get(f"{repo}/actions/runs?head_sha={sha}&per_page=100")
+            path = f"{repo}/actions/runs?head_sha={sha}&per_page=100"
+            rows = await _pages(gh, path, "workflow_runs")
         except Refused:
             return None
-        rows = (data or {}).get("workflow_runs") or []
     found = [
         Check(
             name=str(row.get("name") or "check"),
@@ -187,7 +199,7 @@ async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
         for row in rows
     ]
     try:
-        data = await gh.get(f"{repo}/commits/{sha}/status?per_page=100")
+        statuses = await _pages(gh, f"{repo}/commits/{sha}/status?per_page=100", "statuses")
     except Refused:
         return found
     return found + [
@@ -198,7 +210,7 @@ async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
             at=parse_time(row.get("updated_at")),
             url=str(row.get("target_url") or ""),
         )
-        for row in (data or {}).get("statuses") or []
+        for row in statuses
     ]
 
 
@@ -572,13 +584,14 @@ class Reasons:
 
 async def reasons(gh: Person, repo: str, run_id: Any) -> Reasons:
     try:
-        data = await gh.get(f"{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")
+        path = f"{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
+        jobs = await _pages(gh, path, "jobs")
     except Refused:
         return Reasons("", "")
     shown: list[str] = []
     full: list[str] = []
     aside: list[str] = []
-    for job in (data or {}).get("jobs") or []:
+    for job in jobs:
         if job.get("conclusion") not in FAILED:
             continue
         steps = [

@@ -175,6 +175,30 @@ async def test_look_before_another_system_merges():
     assert "已经关掉了" in (await look()).line
 
 
+@pytest.mark.parametrize("listed", ["checks", "statuses", "workflows"])
+async def test_a_failure_past_the_first_hundred_stops_the_merge(listed: str):
+    """检查超过 100 项、点同意之后没过的排在后面：看得到，不合并。"""
+    steps = Steps()
+    github = steps.github
+    github.pr["mergeable_state"] = "unstable"
+    late = T0 + timedelta(minutes=5)
+    rows = [_check(f"job-{n}", "success", late) for n in range(120)]
+    rows[110] = _check("job-110", "failure", late)
+    if listed == "checks":
+        github.checks[HEAD] = rows
+    elif listed == "statuses":
+        github.statuses[HEAD] = [
+            {"context": r["name"], "state": r["conclusion"], "updated_at": r["completed_at"]}
+            for r in rows
+        ]
+    else:
+        github.no_checks = True
+        github.pushes = [{**row, "head_sha": HEAD} for row in rows]
+    result = await steps.merge()
+    assert isinstance(result, Failed) and "job-110" in result.line
+    assert github.sent("/merge") == []
+
+
 async def test_merge_method_follows_what_the_repo_allows():
     steps = Steps()
     steps.github.pr["base"]["repo"] = {"allow_merge_commit": False, "allow_squash_merge": True}
