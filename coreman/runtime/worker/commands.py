@@ -232,7 +232,14 @@ class CommandHandler:
                 session, ctx, bot, str(ctx.task.payload.get("platform_user_id") or "")
             )
             if bot is not None and bot.platform == "feishu":
-                bot = await session.scalar(select(Bot).where(Bot.id == bot.id).with_for_update())
+                # 不拦外键检查（`key_share`）：看护先锁求助、再给这位员工写出站消息，拦住就互等。
+                bot = await session.scalar(
+                    select(Bot)
+                    .where(Bot.id == bot.id)
+                    .with_for_update(key_share=True)
+                    # 前面已读过这一行：不重读的话，等锁期间刚停用的员工看着还是启用的。
+                    .execution_options(populate_existing=True)
+                )
                 assert bot is not None
                 speaker = await resolve_feishu_event_speaker(
                     session, bot=bot, event=inbound, cipher=ctx.cipher

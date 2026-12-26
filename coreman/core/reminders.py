@@ -224,7 +224,10 @@ async def verified_origin(
     session: AsyncSession, task: Task, cipher: Cipher, text: str
 ) -> tuple[Bot, User, InboundEvent]:
     event = await session.get(InboundEvent, task.inbound_event_id)
-    bot = await session.get(Bot, task.bot_id, with_for_update=True, populate_existing=True)
+    # 员工和人这两行都不拦外键检查（`key_share`）：「停止」接着要锁求助，而看护是先锁求助、
+    # 再给这位员工和这个人排任务、写出站消息，拦住就两边互等。
+    lock = {"key_share": True}
+    bot = await session.get(Bot, task.bot_id, with_for_update=lock, populate_existing=True)
     if (
         not event
         or not bot
@@ -272,7 +275,7 @@ async def verified_origin(
         raise ValueError("origin")
     speaker = await resolve_feishu_event_speaker(session, bot=bot, event=event, cipher=cipher)
     actor = (
-        await session.get(User, speaker.user_id, with_for_update=True, populate_existing=True)
+        await session.get(User, speaker.user_id, with_for_update=lock, populate_existing=True)
         if speaker.user_id
         else None
     )

@@ -6,8 +6,11 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy import text as sql
 
+from coreman.core.bus import tasks
 from coreman.core.db.models import CronJob, InboundEvent, InteractionState, OutboxItem, UserIdentity
+from coreman.core.db.session import make_session_factory
 from coreman.core.reminders import handle_request, parse_request
 from tests.api.test_feishu_personal import setup
 
@@ -887,3 +890,17 @@ async def test_native_text_reminder_names_the_colleague_mentioned(db_session, ap
     await set_native_content(db_session, bot, task, "text", {"text": "确认提醒"})
     assert "已设置" in await handle_request(db_session, task, app.state.cipher)
     assert (await db_session.scalar(select(CronJob))).prompt == "找 @张三 对接口"
+
+
+async def test_a_private_stop_lets_the_platform_queue_work_for_the_same_pair(
+    db_engine, db_session, app
+):
+    """私聊里发「停止」时核对本人要锁员工和人；平台正给他们排下一轮的，不能被拦住互等。"""
+    bot, user, task = await direct(db_session, app, "stop")
+    assert await handle_request(db_session, task, app.state.cipher) is None
+    async with make_session_factory(db_engine)() as other:
+        await other.execute(sql("SET LOCAL lock_timeout = '500ms'"))
+        assert await tasks.enqueue(
+            other, tasks.NewTask(bot_id=bot.id, kind="chat", user_id=user.id, payload={})
+        )
+        await other.commit()
