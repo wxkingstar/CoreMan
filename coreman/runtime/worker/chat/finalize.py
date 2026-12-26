@@ -60,7 +60,7 @@ from coreman.core.wecom.cards import (
 )
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared, Verdict
-from coreman.runtime.worker.chat.records import log_entry
+from coreman.runtime.worker.chat.records import log_entry, recorded
 from coreman.runtime.worker.chat.reply_files import ReplyFiles, file_links
 from coreman.runtime.worker.context import TaskContext
 
@@ -102,6 +102,11 @@ def quota_exhausted_text(
     else:
         said += msg("quota_exhausted_next_admin" if can_switch else "quota_exhausted_next", locale)
     return f"{kept}\n\n{said}" if kept else said
+
+
+# `_record_final` 的结果：判定、是不是这一轮写的终态、后台阶段、要不要不出声、对话记录、
+# 对话记录写成了没有。
+type Recorded = tuple[Verdict, bool, BackgroundRun | None, bool, ChatLogEntry, bool]
 
 
 # 撞限记录发生在送达回复之前，最多等这么久（秒）。
@@ -343,8 +348,10 @@ class FinalizeStage(ChatStageBase):
         supervisor = pre.supervisor
         elapsed = int(ctx.clock() - pre.started_clock)
         # 和点暂停、交回上级这些同时改同一件任务时可能互相等：只重跑这一个事务，发消息都在它之后。
-        verdict, owned, run, collaboration_silent, entry, logged = await outage.retry_deadlock(
-            lambda: self._record_final(ctx, pre, out, verdict), what="finalize"
+        # 库短暂不可用时等它恢复再记：活已经干完，记成失败会让人再发一次、把做过的事重做一遍。
+        written: list[Recorded] = []
+        verdict, owned, run, collaboration_silent, entry, logged = await outage.settle(
+            lambda: self._record_final(ctx, pre, out, verdict, written), what="finalize"
         )
         sandboxed = pre.request.sandbox
         if not owned:
@@ -383,7 +390,7 @@ class FinalizeStage(ChatStageBase):
             if not logged:
                 ctx.chat_logs.submit_finish(entry)
             return
-        logged_text = verdict.final_text
+        logged_text = ctx.final_text = verdict.final_text
         verdict = await self._switch_notice(ctx, pre, verdict)
         # 撞限且自动切换接手了：终稿只有一行状态，不附额度表、不发切换卡。
         continued = await self._continue_after_limit(ctx, pre, verdict, out)
@@ -391,8 +398,12 @@ class FinalizeStage(ChatStageBase):
         if continued is not None:
             verdict = continued
         else:
-            verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
-        verdict = await self._attach_files(ctx, pre, verdict, out)
+            verdict, offer = await outage.settle(
+                lambda: self._postprocess_rate_limit(ctx, pre, verdict), what="finalize_quota"
+            )
+        verdict = await outage.settle(
+            lambda: self._attach_files(ctx, pre, verdict, out), what="finalize_files"
+        )
         from coreman.core.api_tasks.service import parse_client_session_key
 
         if parse_client_session_key(pre.intake.session_key) is not None and verdict.final_text:
@@ -404,7 +415,9 @@ class FinalizeStage(ChatStageBase):
         # 待答状态与卡片排在抢到终态之后：被 reaper 收过尾的那一轮已经告诉用户「异常中断」，
         # 再开一轮提问就是让用户对着一张没人接的卡片作答。
         card = (
-            await self._open_choice(ctx, pre, out.questions)
+            await outage.settle(
+                lambda: self._open_choice(ctx, pre, out.questions), what="finalize_choice"
+            )
             if verdict.log_status == "ask_user" and out.questions
             else None
         )
@@ -457,13 +470,22 @@ class FinalizeStage(ChatStageBase):
             tools=len(out.tools),
         )
         await self._release_writes(ctx, pre, verdict)
-        await self._after_finalize(ctx, pre, verdict)
+        await outage.settle(lambda: self._after_finalize(ctx, pre, verdict), what="finalize_after")
         await self._release_marks(ctx, pre)
 
     async def _record_final(
-        self, ctx: TaskContext, pre: Prepared, out: Outcome, verdict: Verdict
-    ) -> tuple[Verdict, bool, BackgroundRun | None, bool, ChatLogEntry, bool]:
-        """一轮的终态、任务状态、额度与对话记录，都在一个事务里。返回收尾后面几步要用的。"""
+        self,
+        ctx: TaskContext,
+        pre: Prepared,
+        out: Outcome,
+        verdict: Verdict,
+        written: list[Recorded],
+    ) -> Recorded:
+        """一轮的终态、任务状态、额度与对话记录，都在一个事务里。返回收尾后面几步要用的。
+
+        `written`：上一遍走到提交时的结果。提交时断开连接，可能其实已经写进去了：重跑时任务已是
+        那一遍写的终态，就沿用它的结果，不当成被看护收走。
+        """
         intake = pre.intake
         # 收尾的第一件事是抢终态：守卫没过说明 reaper 已经替这个任务写过终态、也已经告诉过
         # 用户「异常中断」。那时候再推送、再改写终稿、再补一条 chat_log，用户会收到两份自相
@@ -495,6 +517,8 @@ class FinalizeStage(ChatStageBase):
                 )
             # Cancellation wins even when it lands between the last SSE frame and finalization.
             current = await session.get(Task, ctx.task.id, with_for_update=True)
+            if current is not None and written and recorded(current, written[0][0]):
+                return written[0]
             if current and current.cancel_requested_at:
                 verdict = self._classify(
                     ctx, pre, replace(out, cancelled=True, reason=current.cancel_reason)
@@ -738,8 +762,10 @@ class FinalizeStage(ChatStageBase):
                         )
                 except Exception:
                     ctx.log.warning("state_mirror_note_failed", exc_info=True)
+            result = (verdict, owned, run, collaboration_silent, entry, logged)
+            written[:] = [result] if owned else []
             await session.commit()
-        return verdict, owned, run, collaboration_silent, entry, logged
+        return result
 
     async def _finish_observe(
         self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome
@@ -767,23 +793,30 @@ class FinalizeStage(ChatStageBase):
             if out.observe_acked:
                 text = msg("observe_ack_vetoed" if success else "observe_ack_failed", ctx.locale)
         bot = pre.intake.bot
-        if text is not None:
+
+        async def first_time() -> bool:
             async with ctx.session_factory() as session:
                 state = await session.get(GroupObserveState, (bot.id, pre.intake.chat_id))
-                if state is not None and state.last_interjected_at is None:
-                    text += "\n\n" + msg("observe_intro", ctx.locale, name=bot.name)
+                return state is not None and state.last_interjected_at is None
+
+        if text is not None and await outage.settle(first_time, what="observe_state"):
+            text += "\n\n" + msg("observe_intro", ctx.locale, name=bot.name)
         sent = text if text is not None else group_observe.NO_REPLY
         done = await pre.writer.complete(sent)
         if text is not None:
             await self._push_if_proactive(ctx, pre, replace(verdict, final_text=sent), done)
-        async with ctx.session_factory() as session:
-            decision_id = ctx.task.payload.get("observe_decision_id")
-            row = await session.get(GroupObserveDecision, decision_id) if decision_id else None
-            if row is not None:
-                row.outcome = outcome
-            if text is not None:
-                await group_observe.mark_spoke(session, bot.id, pre.intake.chat_id)
-            await session.commit()
+
+        async def record() -> None:
+            async with ctx.session_factory() as session:
+                decision_id = ctx.task.payload.get("observe_decision_id")
+                row = await session.get(GroupObserveDecision, decision_id) if decision_id else None
+                if row is not None:
+                    row.outcome = outcome
+                if text is not None:
+                    await group_observe.mark_spoke(session, bot.id, pre.intake.chat_id)
+                await session.commit()
+
+        await outage.settle(record, what="observe_outcome")
         ctx.log.info(
             "observe_turn_finished",
             spoke=text is not None,
@@ -807,16 +840,20 @@ class FinalizeStage(ChatStageBase):
             solo=bool(ctx.task.payload.get("solo")),
         )
         # 叫停一件事和它那一轮收尾可能同时发生、互相等：整个事务重跑一遍，发消息都在它之后。
-        line, result, outcome = await outage.retry_deadlock(
+        line, result, outcome = await outage.settle(
             lambda: self._record_dispatch(ctx, pre, verdict, out, live), what="dispatch"
         )
         sent = line or group_observe.NO_REPLY
         done = await pre.writer.complete(sent)
         if line:
             await self._push_if_proactive(ctx, pre, replace(verdict, final_text=sent), done)
-            async with ctx.session_factory() as session:
-                await group_observe.mark_spoke(session, intake.bot.id, intake.chat_id)
-                await session.commit()
+
+            async def spoke() -> None:
+                async with ctx.session_factory() as session:
+                    await group_observe.mark_spoke(session, intake.bot.id, intake.chat_id)
+                    await session.commit()
+
+            await outage.settle(spoke, what="dispatch_spoke")
         ctx.log.info(
             "dispatch_turn_finished", outcome=outcome, codes=result.get("codes"), spoke=bool(line)
         )
@@ -835,6 +872,9 @@ class FinalizeStage(ChatStageBase):
         async with ctx.session_factory() as session:
             decision_id = ctx.task.payload.get("observe_decision_id")
             row = await session.get(GroupObserveDecision, decision_id) if decision_id else None
+            if row is not None and row.dispatch is not None:
+                # 上一遍提交时断开、其实已经记下了：不再建一遍任务。
+                return row.dispatch.get("said"), row.dispatch, row.outcome
             if verdict.final_text and is_rate_limited(verdict.final_text):
                 # 终稿是额度告示（驱动按出错或按正文回传都有）：不是调度员的决定，不去解析。
                 result["error"] = "rate_limited"
@@ -967,18 +1007,22 @@ class FinalizeStage(ChatStageBase):
                 # 群里卡片的预览写上问的是什么，几轮才分得清；私聊不建卡片，不用带。
                 "question": _question(pre.intake.text) if group else "",
             }
-        async with ctx.session_factory() as session:
-            await outbox.add(
-                session,
-                bot_id=pre.intake.bot.id,
-                platform=pre.intake.bot.platform,
-                kind="send",
-                dedupe_key=f"{ctx.task.id}:send:long_done",
-                target={"chat_id": pre.intake.chat_id},
-                payload=payload,
-                not_before=datetime.now(UTC) + delay,
-            )
-            await session.commit()
+
+        async def write() -> None:
+            async with ctx.session_factory() as session:
+                await outbox.add(
+                    session,
+                    bot_id=pre.intake.bot.id,
+                    platform=pre.intake.bot.platform,
+                    kind="send",
+                    dedupe_key=f"{ctx.task.id}:send:long_done",
+                    target={"chat_id": pre.intake.chat_id},
+                    payload=payload,
+                    not_before=datetime.now(UTC) + delay,
+                )
+                await session.commit()
+
+        await outage.settle(write, what="long_task_notice")
         ctx.log.info("long_task_notice_queued", elapsed_s=elapsed)
 
     async def _enter_background(
@@ -1076,39 +1120,45 @@ class FinalizeStage(ChatStageBase):
         from coreman.core.systems_catalog import confirm as systems_confirm
 
         send = verdict.log_status in ("success", "ask_user")
+        bot_id, task_id = pre.intake.bot.id, ctx.task.id
+
+        async def release_writes() -> bool:
+            async with ctx.session_factory() as session:
+                queued = await systems_confirm.release(
+                    session, ctx.cipher, bot_id=bot_id, task_id=task_id, send=send
+                )
+                await session.commit()
+            return queued
+
+        async def release_batch() -> bool:
+            async with ctx.session_factory() as session:
+                queued = await systems_batch.release(
+                    session, ctx.cipher, bot_id=bot_id, task_id=task_id, send=send
+                )
+                await session.commit()
+            return queued
+
+        async def release_cloud() -> bool:
+            async with ctx.session_factory() as session:
+                queued = await cloud_confirm.release(
+                    session, bot_id=bot_id, task_id=task_id, send=send
+                )
+                await session.commit()
+            return queued
+
         # 各种批次各自一个事务、各自兜住异常：前一个出错不能让后面的不交出去。
         sent = cloud_sent = False
         try:
-            async with ctx.session_factory() as session:
-                sent = await systems_confirm.release(
-                    session,
-                    ctx.cipher,
-                    bot_id=pre.intake.bot.id,
-                    task_id=ctx.task.id,
-                    send=send,
-                )
-                await session.commit()
+            sent = await outage.settle(release_writes, what="systems_write_release")
         except Exception as exc:  # noqa: BLE001 只记类型
             ctx.log.warning("systems_write_release_failed", **failure_fields(exc))
         batch_sent = False
         try:
-            async with ctx.session_factory() as session:
-                batch_sent = await systems_batch.release(
-                    session,
-                    ctx.cipher,
-                    bot_id=pre.intake.bot.id,
-                    task_id=ctx.task.id,
-                    send=send,
-                )
-                await session.commit()
+            batch_sent = await outage.settle(release_batch, what="systems_batch_release")
         except Exception as exc:  # noqa: BLE001 只记类型
             ctx.log.warning("systems_batch_release_failed", **failure_fields(exc))
         try:
-            async with ctx.session_factory() as session:
-                cloud_sent = await cloud_confirm.release(
-                    session, bot_id=pre.intake.bot.id, task_id=ctx.task.id, send=send
-                )
-                await session.commit()
+            cloud_sent = await outage.settle(release_cloud, what="cloud_write_release")
         except Exception as exc:  # noqa: BLE001 只记类型
             ctx.log.warning("cloud_write_release_failed", **failure_fields(exc))
         if sent:
@@ -1125,12 +1175,16 @@ class FinalizeStage(ChatStageBase):
         整批作废。出了意外只记日志：没交出去的批次由确认卡的清理任务删掉，不影响这一轮。"""
         from coreman.core.assistants.approvals import batch
 
-        try:
+        async def release() -> str | None:
             async with ctx.session_factory() as session:
-                released = await batch.release(
+                mode = await batch.release(
                     session, bot_id=pre.intake.bot.id, task_id=ctx.task.id, send=send
                 )
                 await session.commit()
+            return mode
+
+        try:
+            released = await outage.settle(release, what="assistant_writes_release")
         except Exception as exc:  # noqa: BLE001 只记类型
             ctx.log.warning("assistant_writes_release_failed", **failure_fields(exc))
             return
@@ -1214,17 +1268,21 @@ class FinalizeStage(ChatStageBase):
         """主动模式下卡片也得自己入队；幂等键与网关那一路相同，两边抢着入也只会发一张。"""
         if card is None:
             return
-        async with ctx.session_factory() as session:
-            await outbox.add(
-                session,
-                bot_id=pre.intake.bot.id,
-                platform=pre.intake.bot.platform,
-                kind="send",
-                dedupe_key=f"{ctx.task.id}:card:0",
-                target={"chat_id": pre.intake.chat_id},
-                payload={"card": card},
-            )
-            await session.commit()
+
+        async def write() -> None:
+            async with ctx.session_factory() as session:
+                await outbox.add(
+                    session,
+                    bot_id=pre.intake.bot.id,
+                    platform=pre.intake.bot.platform,
+                    kind="send",
+                    dedupe_key=f"{ctx.task.id}:card:0",
+                    target={"chat_id": pre.intake.chat_id},
+                    payload={"card": card},
+                )
+                await session.commit()
+
+        await outage.settle(write, what="final_card")
 
     async def _push_if_proactive(
         self,

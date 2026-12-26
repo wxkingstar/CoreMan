@@ -69,6 +69,8 @@ class TaskContext:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_reason: str | None = None
     stream_id: str | None = None
+    # 收尾定下的终稿：等库恢复超过了上限、没写上时，`WorkerService._fail` 拿它补写。
+    final_text: str | None = field(default=None, repr=False)
     # 本轮注入 CLI 的凭据；开流阶段按最终 env 填好，出站文本与对话记录都按它过滤。
     secrets: frozenset[str] = frozenset()
     # 这一轮挂了本人的企业微信工具：对话记录只给本人看。
