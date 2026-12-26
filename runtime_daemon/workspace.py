@@ -29,6 +29,8 @@ WORKTREE_RECORD_LIMIT = 64 * 1024
 WORKTREE_DEPTH = 100
 # 查看源目录的 Git 配置时最多读这么多（正常的不过几 KB）；更大的、不是普通文件的当作配置无效。
 GIT_CONFIG_LIMIT = 1024 * 1024
+# 查看状态与改动时不进子模块、嵌套仓库：它们各有一份没核对过的配置。指向的提交变了仍然看得到。
+SKIP_SUBMODULES = "--ignore-submodules=dirty"
 # 换机分块：平台按两端 ping 报的 workspace_chunk 取小，旧平台仍按 256KB 读写。
 CHUNK = 2 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
@@ -2261,7 +2263,10 @@ class Workspace:
         parts = PurePosixPath(rel).parts
         args = ["--git-dir", str(gitdir), "--work-tree", str(tree)]
         mark = gitdir / REBUILD_MARK
-        status = self.git([*args, "status", "--porcelain", "-z", "--untracked-files=normal"], main)
+        status = self.git(
+            [*args, "status", "--porcelain", "-z", "--untracked-files=normal", SKIP_SUBMODULES],
+            main,
+        )
         holds_carry = any(root[: len(parts)] == parts for root in self.carry)
         from . import worktree
 
@@ -2269,6 +2274,10 @@ class Workspace:
             # 换机过来还没用到、文件还没检出：标记（和存着的改动）原样接着带。
             return {f"{rel}/{name}" for name in os.listdir(tree) if name != ".git"}
         clean = not status.strip("\0") or (saved and self.data.get("worktree_uncommitted") is True)
+        # 子模块里有没有改动没去看（SKIP_SUBMODULES）：检出了子模块的一律整个带，不当成干净的。
+        staged = self.git([*args, "ls-files", "-z", "--stage"], main).split("\0")
+        links = [entry.split("\t", 1)[1] for entry in staged if entry.startswith("160000 ")]
+        clean = clean and not any(os.path.lexists(tree / name / ".git") for name in links)
         if clean and not holds_carry:
             head = self.git([*args, "rev-parse", "--verify", "HEAD"], main).strip()
             if not SHA.fullmatch(head):
@@ -2578,6 +2587,7 @@ class Workspace:
                     bundle = base64.b64encode(target.read_bytes()).decode()
             tracked = self.git_paths(["ls-files", "-z"], repo)
             options = ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z"]
+            options.append(SKIP_SUBMODULES)
             changed = self.git_paths([*options, "HEAD"], repo)
             deleted = self.git_paths([*options, "--diff-filter=D", "HEAD"], repo)
         except (self.error, ValueError):
@@ -3312,6 +3322,8 @@ class Workspace:
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_SSH_COMMAND": "ssh -oBatchMode=yes",
+                # 一律不联网；仓库配置里单独放开的传输方式也不认。
+                "GIT_ALLOW_PROTOCOL": "",
             }
         )
         return env
@@ -3345,6 +3357,7 @@ class Workspace:
                 "credential",
                 "alias",
                 "url",
+                "hook",
             }:
                 raise self.error("Git 配置含不受支持的执行或凭证设置")
             if name.rsplit(".", 1)[-1] in {
@@ -3429,7 +3442,9 @@ class Workspace:
         if not self.is_repo():
             return {"initialized": False}
         # -z 保留中文与特殊字符路径；重命名项后面跟着一个原路径记录。未跟踪目录只列一项。
-        raw = self.git(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        raw = self.git(
+            ["status", "--porcelain=v1", "-z", "--untracked-files=normal", SKIP_SUBMODULES]
+        )
         entries, skip = [], False
         for line in raw.split("\0"):
             if skip:
@@ -3441,7 +3456,9 @@ class Workspace:
             skip = "R" in status or "C" in status
             if not forbidden(name.rstrip("/")):
                 entries.append({"path": name, "status": status})
-        head = self.optional(["log", "-1", "--format=%h%x00%s%x00%cI"]).split("\0")
+        head = self.optional(
+            ["log", "-1", "--no-show-signature", "--format=%h%x00%s%x00%cI"]
+        ).split("\0")
         ahead = self.optional(["rev-list", "--count", "@{upstream}..HEAD"])
         return {
             "initialized": True,
@@ -3464,11 +3481,13 @@ class Workspace:
         path = self.path(name, allow_link=True)
         if not self.is_repo():
             raise self.error("工作目录不是 Git 仓库")
-        state = self.git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", name])
+        listing = ["status", "--porcelain=v1", "-z", "--untracked-files=all", SKIP_SUBMODULES]
+        state = self.git([*listing, "--", name])
         if state.startswith("??"):
             text = untracked_diff(name, path)
         else:
             options = ["--no-ext-diff", "--no-textconv", "--no-color"]
+            options += [SKIP_SUBMODULES, "--submodule=short"]
             if self.optional(["rev-parse", "--verify", "HEAD"]):
                 text = self.git(["diff", *options, "HEAD", "--", name])
             else:
