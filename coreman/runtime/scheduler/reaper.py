@@ -64,6 +64,7 @@ from coreman.core.settings_schema import SETTING_DEFAULTS
 from coreman.core.settings_store import SettingsStore
 from coreman.core.systems_catalog import batch as systems_batch
 from coreman.core.systems_catalog import confirm as systems_confirm
+from coreman.core.systems_catalog import lost_click
 from coreman.core.work_tasks import recover
 
 # worker 每 10 秒写一次任务心跳，60 秒一次都没写上来就当这个 worker 没了。
@@ -173,6 +174,7 @@ async def reap_lost_tasks(
         task_id = task.id
         # 同上：finish 之后再读要多打一次 SELECT。
         payload, started_at = dict(task.payload or {}), task.started_at
+        said: str | None = None
         await tasks.finish(
             session,
             task.id,
@@ -216,10 +218,8 @@ async def reap_lost_tasks(
                     )
                 )
         if task.kind == "card_action":
-            # 正在按确认卡执行业务系统写操作时没了：把每一项做到哪一步告诉用户和模型。
-            await systems_confirm.lost_click(
-                session, get_settings().build_cipher(), (task.payload or {}).get("card_action")
-            )
+            # 正在按确认卡执行时没了：把每一项做到哪一步告诉用户和模型，不能只叫他再点一次。
+            said = await _lost_click(session, task, payload)
         if task.kind == credential_requests.DELIVER_KIND:
             # 直接投递密钥时没了：不再重投，按「结果未知」或「没有提交」更新卡片、告诉用户或续接。
             await credential_requests.lost_delivery(session, task_id, payload)
@@ -238,7 +238,7 @@ async def reap_lost_tasks(
                 raise
             # 一件任务收不好不能让整批回滚：总线上照样结掉，任务由巡检兜底。
             log.exception("lost_turn_not_recovered", task_id=task_id)
-        await _tell_user(session, task, stream, bot)
+        await _tell_user(session, task, stream, bot, said)
         if entry is None:
             continue
         # 开过流的轮次已有进行中的记录：同一事务里按失联结掉，保留开流时写下的内容。
@@ -363,10 +363,31 @@ async def close_abandoned_turns(session: AsyncSession, now: datetime) -> int:
     return len(rows)
 
 
+async def _lost_click(session: AsyncSession, task: Task, payload: dict[str, Any]) -> str | None:
+    """收口一次丢了的卡片点击；返回该对用户说的话（`messages` 的键），None 照普通失联说。"""
+    try:
+        async with session.begin_nested():
+            return await lost_click.settle(session, get_settings().build_cipher(), task, payload)
+    except Exception as exc:
+        if outage.deadlocked(exc) or outage.unavailable(exc):
+            raise
+        # 一张卡收不好不能让整批回滚；做到哪不清楚，就不能叫用户重试。
+        log.exception("lost_click_not_settled", task_id=task.id)
+        return systems_confirm.LOST_UNKNOWN
+
+
 async def _tell_user(
-    session: AsyncSession, task: Task, stream: TaskStream | None, bot: Bot | None
+    session: AsyncSession,
+    task: Task,
+    stream: TaskStream | None,
+    bot: Bot | None,
+    said: str | None = None,
 ) -> None:
-    """把「进程没了」告诉用户：能补流就补流，补不了就主动发一条。"""
+    """把「进程没了」告诉用户：能补流就补流，补不了就主动发一条。
+
+    Args:
+        said: 点确认卡执行到一半的，按做到哪说（`_lost_click`），不说「请重试」
+    """
     # 只有还在推的流式回复才能靠 finish 送达；proactive 与 finish 已推的流，网关不会再碰它。
     pushable = (
         stream is not None
@@ -387,7 +408,7 @@ async def _tell_user(
         )
     else:
         # 命令、点卡片这些不是对话轮次，没有「继续」可言：重试就是再发一次、再点一次。
-        lost = msg(LOST_ERROR_CODE)
+        lost = msg(said or LOST_ERROR_CODE)
     if stream is not None and not stream.is_complete:
         prefix = f"{body}\n\n" if body else ""
         await streams.complete(

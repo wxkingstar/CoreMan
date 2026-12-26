@@ -862,3 +862,15 @@ async def test_one_failing_retention_job_does_not_skip_the_others(
     monkeypatch.setattr(reaper, "cleanup_outbox", later)
     counts = await reaper.run_retention(make_session_factory(db_engine), datetime.now(UTC))
     assert counts["old_tasks"] == 0 and "old_outbox" in counts
+
+
+async def test_each_round_settles_member_writes_whose_worker_died(
+    db_engine: AsyncEngine,
+    runtime_settings,
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    from coreman.core.systems_catalog import member_tower
+
+    monkeypatch.setattr(member_tower, "recover_stuck", _polled)
+    [reaped] = [e for e in await _one_round(monkeypatch) if e["event"] == "scheduler_reaped"]
+    assert reaped["member_writes_recovered"] == 1

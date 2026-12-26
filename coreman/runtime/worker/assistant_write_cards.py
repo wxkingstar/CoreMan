@@ -172,6 +172,9 @@ async def handle(
         return "assistant_write_rejected"
     # 先落库再调飞书：中途崩溃、任务重试、并发点击都不会再执行一遍。
     state.status = "submitted"
+    state.state = systems_confirm.begun(
+        staged, ctx.task.id, [_label(index, item) for index, item in enumerate(items, 1)]
+    )
     await session.commit()
     refused = await _refused(session, bot, scope.user_id)
     if refused is not None or not items:
@@ -184,6 +187,10 @@ async def handle(
             f"所有者点了确认，但现在不能执行（{reason}），这批飞书操作都没有执行。不要自行重试。",
         )
         return "assistant_write_unavailable"
+
+    async def mark(index: int, status: str) -> bool:
+        return await systems_confirm.mark(session, state.id, index, status)
+
     ran = await batch.run_confirmed(
         ctx.session_factory,
         session,
@@ -192,7 +199,10 @@ async def handle(
         origin,
         items,
         FileRelay(get_settings(), ctx.cipher),
+        mark,
     )
+    if ran is None:
+        return "assistant_write_interrupted"
     if isinstance(ran, tuple):
         index, code = ran
         where_text = f"第 {index} 项" if index else "授权"

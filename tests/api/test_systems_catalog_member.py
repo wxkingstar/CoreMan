@@ -290,7 +290,7 @@ def worker_ctx(app: Any) -> Any:
         settings_store=app.state.settings_store,
         external_jwt_key=None,
         business_token_providers={},
-        task=SimpleNamespace(kind="card_action", status="running", cancel_requested_at=None),
+        task=SimpleNamespace(id=1, kind="card_action", status="running", cancel_requested_at=None),
     )
 
 

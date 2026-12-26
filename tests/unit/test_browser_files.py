@@ -327,6 +327,7 @@ async def test_authenticated_click_and_once():
     cipher = Cipher(b"z" * 32)
     ctx = NS(
         task=NS(
+            id=8,
             kind="card_action",
             status=next(iter(tasks.ACTIVE)),
             cancel_requested_at=None,

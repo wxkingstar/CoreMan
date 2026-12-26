@@ -1360,3 +1360,46 @@ async def test_revising_one_item_rebuilds_the_whole_rich_body_even_from_an_old_r
     reloaded = await db_session.get(AssistantApproval, rows[0].id)
     assert reloaded is not None and reloaded.args_enc is not None
     assert reloaded.args_enc["rich"].startswith('<font color="grey">回复 李四：')
+
+
+async def test_a_worker_killed_midway_leaves_a_card_that_says_what_may_have_taken_effect(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.i18n.messages import msg
+    from coreman.runtime.scheduler import reaper
+
+    class WorkerDied(BaseException):
+        pass
+
+    bot, scope, state, feishu, _ = await staged_and_sent(db_session, db_engine, monkeypatch)
+    pressed = await press(db_session, bot, scope.task, state.id)
+    again = await press(db_session, bot, scope.task, state.id)
+    perform = execute.perform
+
+    async def dies(*args: Any, **kwargs: Any) -> Any:
+        await perform(*args, **kwargs)
+        raise WorkerDied
+
+    monkeypatch.setattr(execute, "perform", dies)
+    with pytest.raises(WorkerDied):
+        await CardActionHandler().run(build_ctx(db_engine, pressed))
+    assert len(feishu.writes) == 1
+    again.heartbeat_at = now = utcnow()
+    row = await db_session.get(Task, pressed.id, populate_existing=True)
+    assert row is not None
+    row.heartbeat_at = now - timedelta(seconds=61)
+    await db_session.commit()
+    assert await reaper.reap_lost_tasks(db_session, now) == 1
+    await db_session.commit()
+
+    shown = body_text(await last_update(db_session))
+    assert "❓ 1. " in shown and "⏸ 2. " in shown and "可能已经生效，请先核对" in shown
+    note = await resumed(db_session, state)
+    assert note is not None and "可能已经生效" in note and "未执行" in note
+    told = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"{pressed.id}:send:lost")
+    )
+    assert told is not None and told.payload["markdown"] == msg("card_click_lost_unknown")
+    # 又点的那一下不会执行第二遍。
+    assert await click(db_session, db_engine, again) == "expired"
+    assert len(feishu.writes) == 1
