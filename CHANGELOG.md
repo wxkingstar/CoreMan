@@ -89,6 +89,7 @@ From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with t
 
 ### Fixed
 
+- A write to a business system that a gateway answers with 502 or 504 (or a CDN with 520 or 524) is now "outcome unknown", like a read timeout, because the business system may have done it already. Batch retries no longer send such items again, confirmation cards, task history and the API say it may have taken effect, and the AI employee is told to check first. Reads, 500 and 503 are unchanged. No database migration.
 - Stopping a Claude AI employee now also stops the command it is running. The driver killed Claude as soon as the interrupted turn's result arrived, before Claude had stopped the command, which then ran to its end on the node. The driver now gives Claude up to 5 seconds to exit by itself, and kills it after that. Runtime nodes need an upgrade. No database migration.
 - Images, files and quoted replies really go into the running turn now. The platform did not know the capability `turn_steer_media_v1` that runtime nodes report and dropped it, so these messages kept queueing. No node upgrade is needed beyond the one for follow-ups.
 - The progress of a turn no longer stops in the middle of a sentence while a long command runs. Text and steps that arrived within half a second of the last update were only shown with the next output of the AI; they are now shown within about a second.

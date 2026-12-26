@@ -85,6 +85,13 @@ NOT_SENT = (
     httpx.PoolTimeout,
     httpx.UnsupportedProtocol,
 )
+# 网关或 CDN 代答的状态码：转给业务系统后没等到（完整的）响应，业务系统可能已经处理完。502、504 是
+# 标准的，520、524 是 CDN 的同一类情况。500、503 不在内：那是业务系统自己答的出错或没有接单。
+GATEWAY_LOST = (502, 504, 520, 524)
+GATEWAY_LOST_NOTE = (
+    "网关没有等到业务系统的响应，业务系统可能已经处理。"
+    "不要重试：先用读操作核对实际结果，再告诉用户。"
+)
 _TEXT_TYPES = ("json", "text/", "xml", "yaml", "javascript", "x-www-form-urlencoded")
 
 Scalar = str | int | float | bool
@@ -918,6 +925,9 @@ async def send(
         result["required"] = refused["required"]
         result["message"] = refused["message"] + "返回内容里有权限码时以它为准。不要换身份重试。"
         result["next"] = refused["next"]
+    if op["risk"] != "read" and response.status_code in GATEWAY_LOST:
+        # 和没等到响应一样是「结果未知」（见上面的 `maybe_sent`），不能当成「没做」。
+        result.update(maybe_sent=True, message=GATEWAY_LOST_NOTE)
     if response.status_code == 202 and system_approves(system, op):
         result["message"] = SYSTEM_APPROVAL_NOTE
     return {"system": system.key, "operation_id": p.operation_id, **result, **DATA_TRUST}

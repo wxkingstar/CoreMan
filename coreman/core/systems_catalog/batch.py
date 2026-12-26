@@ -1129,7 +1129,7 @@ def _brief(result: dict[str, Any]) -> str:
 
 
 # 服务端出错、超时、限流才值得原样再发；其余 4xx 是业务系统按规则拒绝（状态不允许、参数不对、
-# 没有权限……），再发多少次结果都一样。
+# 没有权限……），再发多少次结果都一样。网关代报的 502、504 记为结果未知，不会走到这里。
 _TRANSIENT = (408, 425, 429)
 
 
@@ -1359,9 +1359,11 @@ async def run_chunk(
             raise Halt(str(result.get("message")))
         if result.get("ok"):
             item.status = "ok"
+        elif result.get("maybe_sent"):
+            # 发出后没等到响应的（包括网关代报的），业务系统可能已经处理：结果未知，不算失败。
+            item.status = "unknown"
         elif result.get("error") == "system_unreachable":
-            # 发出后没等到响应的，业务系统可能已经处理：结果未知，不算失败。
-            item.status = "unknown" if result.get("maybe_sent") else "unreachable"
+            item.status = "unreachable"
         else:
             item.status = "http_error"
         status = result.get("status")

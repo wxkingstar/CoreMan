@@ -472,6 +472,41 @@ async def test_first_failure_stops_the_rest(client, app, db_session, db_engine, 
     assert "未执行" in follow.payload[confirm.RESULT_KEY]
 
 
+@pytest.mark.parametrize("code", [502, 504])
+async def test_a_gateway_error_may_have_taken_effect(
+    client, app, db_session, db_engine, fake, code
+) -> None:
+    """网关代报的没等到响应：后端可能已经处理完，卡片和 AI 员工都不能说成没有成功。"""
+    bot, user, task = await turn(db_session, app)
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: httpx.Response(
+        code, html="<h1>gateway</h1>"
+    )
+    await stage(client, app, task, user, draft("SKU-1"), draft("SKU-2"))
+    await release(app, task)
+    state = await batch(db_session)
+    await run_click(db_session, db_engine, await press(db_session, bot, task, state.id))
+    assert posts(fake) == ["/api/stock/documents"]
+    update = await last_update(db_session)
+    assert "结果未知，可能已经生效" in update and "请先到业务系统核对" in update
+    assert "没有成功" not in update
+    (follow,) = await resumed(db_session)
+    note = follow.payload[confirm.RESULT_KEY]
+    assert "先用读操作核对实际状态，不要直接重做" in note
+
+
+async def test_a_gateway_error_on_a_read_stays_an_ordinary_error(
+    client, app, db_session, fake
+) -> None:
+    _, user, task = await turn(db_session, app)
+    fake.routes[("GET", "/api/stock/documents")] = lambda request: httpx.Response(
+        504, json={"code": 504}
+    )
+    read = {"system": "stock", "operation_id": "listDocuments", "query": {"status": "draft"}}
+    (out,) = await stage(client, app, task, user, read)
+    assert out["status"] == 504 and out["ok"] is False
+    assert "maybe_sent" not in out and "message" not in out
+
+
 async def test_batch_is_capped(client, app, db_session, fake, monkeypatch) -> None:
     monkeypatch.setattr(confirm, "MAX_ITEMS", 2)
     _, user, task = await turn(db_session, app)

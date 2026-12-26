@@ -390,6 +390,30 @@ async def test_write_waits_for_the_members_click_on_the_card(
     assert updated is not None and "已完成" in str(updated.payload["card"])
 
 
+async def test_a_gateway_error_leaves_the_members_write_unknown(
+    app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: httpx.Response(
+        504, html="<h1>gateway</h1>"
+    )
+    bot, _, _, access = await setup(db_session)
+    write = {
+        "system": "stock",
+        "operation_id": "createDraft",
+        "body": {"sku": "SKU-9", "quantity": 3},
+        "note": {"target": "SKU-9 入库草稿"},
+    }
+    async with agent(app, access) as client:
+        confirmation = (await call(client, "systems_call", write))["confirmation_id"]
+        await click(app, db_session, bot, confirmation, "confirm")
+        done = await call(client, "systems_call_result", {"confirmation_id": confirmation})
+    assert done["status"] == "unknown" and "不要直接重做" in done["message"]
+    updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
+    assert updated is not None
+    card = str(updated.payload["card"])
+    assert "结果未知，可能已经生效，请先到业务系统核对" in card and "没有成功" not in card
+
+
 def _buttons(node: Any) -> list[dict[str, Any]]:
     if isinstance(node, dict):
         found = [node] if node.get("tag") == "button" else []

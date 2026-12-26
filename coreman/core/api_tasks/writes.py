@@ -192,6 +192,15 @@ _DIRECT = {
 }
 
 
+def _direct_status(call: SystemCall) -> str:
+    from coreman.core.systems_catalog.proxy import GATEWAY_LOST
+
+    if call.outcome.endswith("_http_error") and call.status_code in GATEWAY_LOST:
+        # 网关代报的没等到响应：和连接中断一样，业务系统可能已经处理了。
+        return "unknown"
+    return _DIRECT[call.outcome]
+
+
 def _batch_status(state: InteractionState, now: Any) -> str:
     if state.status == "open":
         lapsed = state.expires_at is not None and state.expires_at <= now
@@ -251,7 +260,7 @@ async def view(session: AsyncSession, row: ApiTask) -> list[dict[str, Any]]:
                 {
                     "system": call.system_key,
                     "operation": call.operation_id,
-                    "status": _DIRECT[call.outcome],
+                    "status": _direct_status(call),
                     **({"silent": True} if call.outcome.startswith("silent_") else {}),
                 }
             ],
