@@ -552,7 +552,7 @@ async def settings_patch(
 @router.get("/settings/chats")
 async def settings_chats(
     request: Request,
-    query: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)] = Query(""),
+    query: Annotated[str, StringConstraints(strip_whitespace=True, max_length=64), Query()] = "",
     own: Mine = Depends(mine),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
