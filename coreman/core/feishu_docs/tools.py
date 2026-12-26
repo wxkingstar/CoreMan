@@ -189,7 +189,7 @@ async def _read_any(
 
     needed = access.READ_ENDPOINTS[link.kind] + also
 
-    async def ask_authorization() -> dict[str, Any]:
+    async def ask_authorization(needed: tuple[str, ...]) -> dict[str, Any]:
         result = await inflow.request(
             session,
             cipher,
@@ -203,8 +203,9 @@ async def _read_any(
         return result
 
     if who is None or not who.reaches(*needed):
-        return await ask_authorization()
+        return await ask_authorization(needed)
     user = Call(session, cipher, who.scope, files)
+    kind = link.kind
     try:
         kind, token = await _resolve(user, link)
         data = await read(user, kind, token, False)
@@ -212,9 +213,13 @@ async def _read_any(
         if exc.code == "authorization_required":
             # 令牌刷新失败等：授权已失效，等同没连接。
             await session.flush()
-            return await ask_authorization()
+            return await ask_authorization(needed)
         if exc.code in _CALLER_ERRORS:
             raise
+        # 知识库链接要解析后才知道实际是哪种文档：缺的是读这一种的权限，补授权就行，不是他打不开。
+        actual = access.READ_ENDPOINTS[kind] + also
+        if exc.code == "selected_permission_missing" and not who.reaches(*actual):
+            return await ask_authorization(actual)
         return {**_no_access("asker_cannot_open"), "upstream": exc.payload()}
     return {
         **data,

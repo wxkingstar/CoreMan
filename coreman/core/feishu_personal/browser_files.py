@@ -509,9 +509,16 @@ async def run(
             or (name == "file_transfer" and not upload)
         )
         if poll and result.get("state") in {"queued", "running"}:
-            result = await invoke(
-                client, "file_status", {"job_id": result["job_id"], "wait_seconds": 20}
-            )
+            job_id = result["job_id"]
+            try:
+                result = await invoke(client, "file_status", {"job_id": job_id, "wait_seconds": 20})
+            except (ValueError, httpx.HTTPError):
+                # 任务已经在用户电脑上排队，只是没等到结果。
+                return {
+                    "error": "outcome_unknown",
+                    "job_id": job_id,
+                    "hint": "任务已提交，先用 file_status 查回执，不要重复提交。",
+                }
         if upload and name == "file_transfer" and result.get("state") not in CHALLENGES:
             source: dict[str, Any] = {
                 k: params[k] for k in ("name", "size", "sha256", "operation_id") if k in params
