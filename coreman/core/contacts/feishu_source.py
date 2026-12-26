@@ -55,12 +55,64 @@ def parse_feishu_directory(
     return Directory("feishu", depts, list(members.values()))
 
 
+# 飞书明确的权限/范围拒绝码：仅这些业务码表示“当前应用没有全员根部门权限”，
+# 网络错误（-1）、协议错误（-2）、429/5xx 等瞬时故障必须继续向上抛出。
+_SCOPE_DENIED_CODES = frozenset({40003, 40004, 40014, 41050, 99991640, 99991672, 99991679})
+
+
+def _valid_identifier(value: Any) -> bool:
+    return isinstance(value, str) and bool(value) and not any(c in value for c in "/?#")
+
+
+async def _has_full_directory_scope(client: FeishuClient, params: dict[str, Any]) -> bool:
+    """探测根部门 0 的下级部门与直属成员；任一被拒即视为部分授权。"""
+    probes = (
+        ("/open-apis/contact/v3/departments/0/children", {**params, "page_size": 1}),
+        (
+            "/open-apis/contact/v3/users/find_by_department",
+            {**params, "department_id": "0", "page_size": 1},
+        ),
+    )
+    for path, probe_params in probes:
+        try:
+            await client.call("GET", path, params=probe_params)
+        except FeishuError as exc:
+            if exc.code not in _SCOPE_DENIED_CODES:
+                raise
+            return False
+    return True
+
+
+async def _expand_feishu_group(
+    client: FeishuClient,
+    group_id: str,
+    roots: set[str],
+    direct_users: set[str],
+) -> None:
+    """展开用户组成员；缺权限或非法标识直接抛错，保持 fail-closed。"""
+    for member_type, member_id_type, target in (
+        ("user", "user_id", direct_users),
+        ("department", "department_id", roots),
+    ):
+        rows = await client.pages(
+            f"/open-apis/contact/v3/group/{group_id}/member/simplelist",
+            {"member_type": member_type, "member_id_type": member_id_type},
+            items_key="memberlist",
+        )
+        for row in rows:
+            member_id = row.get("member_id")
+            if not _valid_identifier(member_id):
+                raise FeishuError(-2, "invalid directory scope identifiers")
+            target.add(member_id)
+
+
 async def fetch_feishu_directory(client: FeishuClient) -> Directory:
     async with asyncio.timeout(600):
         params = {"department_id_type": "department_id", "user_id_type": "user_id"}
         # An individual-only grant does not authorize reading department 0.
         roots: set[str] = set()
         direct_users: set[str] = set()
+        groups: set[str] = set()
         page_token = ""
         seen: set[str] = set()
         for _ in range(2000):
@@ -72,17 +124,16 @@ async def fetch_feishu_directory(client: FeishuClient) -> Directory:
             data = body.get("data")
             if not isinstance(data, dict):
                 raise FeishuError(-2, "invalid scope response")
-            if data.get("group_ids"):
-                raise FeishuError(-2, "group-based directory scope is not supported")
-            for key, target in (("department_ids", roots), ("user_ids", direct_users)):
+            for key, target in (
+                ("department_ids", roots),
+                ("user_ids", direct_users),
+                ("group_ids", groups),
+            ):
                 values = data.get(key, [])
-                if not isinstance(values, list) or any(
-                    not isinstance(v, str) or not v or "/" in v or "?" in v or "#" in v
-                    for v in values
-                ):
+                if not isinstance(values, list) or any(not _valid_identifier(v) for v in values):
                     raise FeishuError(-2, "invalid directory scope identifiers")
                 target.update(values)
-            if len(roots) + len(direct_users) > 100_000:
+            if len(roots) + len(direct_users) + len(groups) > 100_000:
                 raise FeishuError(-2, "directory scope limit exceeded")
             if data.get("has_more") is False:
                 break
@@ -93,6 +144,17 @@ async def fetch_feishu_directory(client: FeishuClient) -> Directory:
             page_token = next_token
         else:
             raise FeishuError(-2, "scope page limit exceeded")
+        if groups:
+            if await _has_full_directory_scope(client, params):
+                # 全员范围已覆盖租户全部部门与根部门直属成员，忽略 user/group 列表，
+                # 也不需要额外申请 contact:group:readonly。
+                roots = {"0"}
+                direct_users.clear()
+            else:
+                for gid in sorted(groups):
+                    await _expand_feishu_group(client, gid, roots, direct_users)
+                    if len(roots) + len(direct_users) > 100_000:
+                        raise FeishuError(-2, "directory scope limit exceeded")
         departments: dict[str, dict[str, Any]] = {}
         for did in sorted(roots):
             if did != "0":
