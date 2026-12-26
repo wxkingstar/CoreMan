@@ -841,7 +841,7 @@
  },
  {
   "step": "去掉正文里 @员工 留下的名字",
-  "where": "coreman/runtime/worker/chat/inbound.py strip_mention",
+  "where": "coreman/core/chat/commands.py strip_mention",
   "py": [
    "tests/integration/test_incoming_message_decisions.py::test_mentioned_reset_in_a_group_starts_over",
    "tests/integration/test_incoming_message_decisions.py::test_mentioned_help_and_stop_never_reach_the_model",

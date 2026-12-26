@@ -397,7 +397,7 @@ func TestTaskListIsReadWhole(t *testing.T) {
 	t.Run("报给平台的变化", func(t *testing.T) {
 		tasks := twoTasks()
 		frames := newTaskFrames(tasks)
-		frames.markSent()
+		_, frames.sent = tasks.snapshot()
 		var frame []byte
 		whileHalfway(t, &tasks.mu,
 			func() { tasks.tasks["t1"].Status = "completed" },
