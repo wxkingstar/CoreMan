@@ -473,3 +473,21 @@ def test_broken_content_of_parsed_kinds_is_still_dropped_and_logged(monkeypatch)
     unmentioned["event"]["message"]["mentions"] = []
     assert normalize_event(unmentioned, **KW) is None
     assert seen == []
+
+
+def test_reopening_a_private_chat_with_history_is_not_a_first_visit():
+    """每次打开私聊飞书都推这个事件；会话里已经有消息的不算第一次进来，不再发欢迎语。"""
+    raw = {
+        "header": {
+            "app_id": "cli_a",
+            "event_type": "im.chat.access_event.bot_p2p_chat_entered_v1",
+            "event_id": "ev_open",
+        },
+        "event": {"chat_id": "oc_private", "operator_id": {"user_id": "employee"}},
+    }
+    first = normalize_event(raw, **KW)
+    assert first is not None and first.kind == "enter_chat" and first.chat_type == "single"
+    raw["event"].update(last_message_id="", last_message_create_time="")
+    assert normalize_event(raw, **KW) is not None
+    raw["event"].update(last_message_id="om_9", last_message_create_time="1700000000000")
+    assert normalize_event(raw, **KW) is None

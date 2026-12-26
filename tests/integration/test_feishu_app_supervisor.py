@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import uuid
 
+from sqlalchemy import event
+from sqlalchemy.util import await_only
+
 from coreman.core.assistants.records import new_assistant_bot
 from coreman.core.db.models import AppLease, Bot, BotLease, PlatformApp, User
 from coreman.runtime.gateway_feishu.service import GatewayFeishuService
@@ -190,5 +193,70 @@ async def test_standard_lease_heartbeat_survives_a_failing_app_lease_heartbeat(
                 break
             await asyncio.sleep(0.05)
         assert lease.heartbeat_at > old
+    finally:
+        await service.on_shutdown()
+
+
+async def test_shutdown_finishes_when_the_database_fails_mid_scan(
+    db_session, runtime_settings, monkeypatch
+):
+    """停机信号落在扫描途中、库又正好出错：停机照样往下走，子进程停掉、租约交还。"""
+    _, app, standard = await _seed(db_session)
+    service = GatewayFeishuService(port=0, interval=0.05)
+    processes: list[FakeProcess] = []
+
+    async def spawn(_key, _child):
+        processes.append(FakeProcess())
+        return processes[-1]
+
+    monkeypatch.setattr(service, "spawn", spawn)
+    await service.on_start()
+    await _started(service, app.id, standard.id)
+    scan = service._jobs[0]
+    scanning, down = asyncio.Event(), True
+
+    def execute(*_):
+        nonlocal down
+        if not down or asyncio.current_task() is not scan:
+            return
+        if not scanning.is_set():
+            scanning.set()
+            await_only(asyncio.sleep(3600))  # 查询卡着，等停机来取消
+        down = False  # 只错这一次，随后库就恢复了
+        raise ConnectionRefusedError("connection refused")
+
+    event.listen(service._engine.sync_engine, "before_cursor_execute", execute)
+    await asyncio.wait_for(scanning.wait(), 10)
+    stopping = asyncio.create_task(service.on_shutdown())
+    try:
+        await asyncio.wait({stopping}, timeout=5)
+        assert stopping.done(), "停机一直等不到扫描循环结束"
+        assert processes and all(process.terminated for process in processes)
+        for model, key in ((BotLease, standard.id), (AppLease, app.id)):
+            lease = await db_session.get(model, key, populate_existing=True)
+            assert lease.holder_instance is None
+    finally:
+        scan.cancel()
+        await asyncio.wait_for(stopping, 10)
+
+
+async def test_a_failed_bot_scan_does_not_hold_up_the_assistant_apps(
+    db_session, runtime_settings, monkeypatch
+):
+    """普通机器人那边扫描出错，助理应用这一轮照样扫。"""
+    _, app, _standard = await _seed(db_session)
+    service = GatewayFeishuService(port=0, interval=30)
+
+    async def spawn(_key, _child):
+        return FakeProcess()
+
+    async def broken():
+        raise ConnectionRefusedError("connection refused")
+
+    monkeypatch.setattr(service, "spawn", spawn)
+    monkeypatch.setattr(service.lease_loop, "round", broken)
+    await service.on_start()
+    try:
+        await _started(service, app.id)
     finally:
         await service.on_shutdown()

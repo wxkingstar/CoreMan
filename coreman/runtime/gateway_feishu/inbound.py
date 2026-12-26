@@ -151,6 +151,9 @@ def _normalize_event(
         chat_id = str(event.get("chat_id") or "")
         if not chat_id or not header.get("event_id"):
             return None
+        if event.get("last_message_id"):
+            # 私聊每打开一次都会推；带着最近一条可见消息的，说明早就聊过，不是第一次进来。
+            return None
         operator = event.get("operator_id") or {}
         kind = "group" if event_type == "im.chat.member.bot.added_v1" else "single"
         return InboundMessage(
