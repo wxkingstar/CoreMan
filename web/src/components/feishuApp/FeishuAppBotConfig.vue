@@ -3,6 +3,7 @@ import { ElMessage } from 'element-plus'
 import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { feishuApps, type FeishuAppOverview, type FeishuMenu, type FeishuMenuKind } from '@/api/feishuApps'
+import LoadState from '@/components/LoadState.vue'
 import { errorMessage } from '@/utils/errors'
 
 const props = defineProps<{ botId: string; overview: FeishuAppOverview; disabled?: boolean }>()
@@ -94,7 +95,14 @@ async function save(): Promise<void> {
     data-test="feishu-app-bot"
   >
     <h3>{{ t('feishuApp.botConfig') }}</h3>
+    <!-- 保存是整体替换：没读到现有菜单时不给编辑，否则会拿空菜单盖掉。 -->
+    <LoadState
+      v-if="overview.errors.versions"
+      :error="t('feishuApp.menuReadError', { code: overview.errors.versions })"
+      @retry="emit('changed')"
+    />
     <el-form
+      v-else
       label-width="120px"
       :disabled="disabled"
       @submit.prevent

@@ -269,6 +269,7 @@ const en = {
     notPublished: 'Not published',
     underReview: 'Under review',
     appReadError: 'Could not read the Feishu app (error code {code}). The app may lack the permission to manage its own resources. Scan to add permissions, then publish a version.',
+    menuReadError: 'Could not read the current menus of this app (error code {code}). Editing is unavailable until they load, so existing menus are not overwritten.',
     appCredentialError: 'Could not access Feishu as this app (error code {code}): the app ID or secret is invalid, or the app is disabled. Check the credentials under Edit, or scan to create a new app.',
     underReviewHint: 'A version is under review. Feishu does not allow configuration changes or another release until the review finishes.',
     publishHint: 'Changes to the avatar, name and bot menu take effect only after you publish a new version and it passes review. Slash commands need no release and take effect in about 5 minutes. Feishu only allows API changes to apps created in the developer console; you will see a message if this app is not supported.',

@@ -45,3 +45,36 @@ it('saves the picked approvers via the replace endpoint', async () => {
   await flushPromises()
   expect(bots.setApprovers).toHaveBeenCalledWith('b1', ['u9'])
 })
+
+it.each([true, false])('shows the failure instead of an empty list until a retry succeeds (can_edit: %s)', async (canEdit) => {
+  vi.mocked(bots.approvers).mockRejectedValueOnce(new Error('名单接口超时'))
+  const w = mountPanel(canEdit)
+  await flushPromises()
+  // 没读到名单时既不能保存，也不能显示成「0 人」。
+  expect(w.find('[data-test="save-approvers"]').exists()).toBe(false)
+  expect(w.text()).toContain('名单接口超时')
+  expect(w.get('h3').text()).not.toContain('0')
+  expect(w.text()).not.toContain('—')
+
+  vi.mocked(bots.approvers).mockResolvedValue([{ user_id: 'u1', login_name: 'zhangsan', display_name: '张三' }])
+  await w.get('.cm-state button').trigger('click')
+  await flushPromises()
+  expect(w.text()).not.toContain('名单接口超时')
+  expect(w.text()).toContain('张三')
+  if (!canEdit) return
+  vi.mocked(bots.setApprovers).mockResolvedValue([])
+  await w.get('[data-test="save-approvers"]').trigger('click')
+  await flushPromises()
+  expect(bots.setApprovers).toHaveBeenCalledWith('b1', ['u1'])
+})
+
+it('offers no save while the list is still loading', async () => {
+  let finish!: (rows: never[]) => void
+  vi.mocked(bots.approvers).mockReturnValue(new Promise((resolve) => { finish = resolve }))
+  const w = mountPanel()
+  await flushPromises()
+  expect(w.find('[data-test="save-approvers"]').exists()).toBe(false)
+  finish([])
+  await flushPromises()
+  expect(w.find('[data-test="save-approvers"]').exists()).toBe(true)
+})
