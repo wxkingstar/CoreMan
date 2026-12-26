@@ -1,0 +1,1791 @@
+[
+ {
+  "step": "读配置，缺项或主密钥不合法就拒绝启动",
+  "where": "coreman/core/config.py get_settings",
+  "py": [
+   "tests/unit/test_config.py::test_defaults"
+  ],
+  "go": []
+ },
+ {
+  "step": "用当前主密钥加历史密钥解开机器人凭证",
+  "where": "coreman/core/config.py Settings.build_cipher",
+  "py": [
+   "tests/unit/test_config.py::test_rotation_keeps_old_rows_readable"
+  ],
+  "go": []
+ },
+ {
+  "step": "数据库迁移能跑到最新，表结构和模型一致，只有一个头",
+  "where": "migrations/env.py、migrations/versions/",
+  "py": [
+   "tests/integration/test_migrations.py::test_models_match_migrations"
+  ],
+  "go": []
+ },
+ {
+  "step": "迁移只加不减，升级窗口里旧进程还能写库",
+  "where": "migrations/versions/*.py 的 upgrade()",
+  "py": [
+   "tests/unit/test_migration_rules.py::test_upgrade_only_expands_schema"
+  ],
+  "go": []
+ },
+ {
+  "step": "首次启动：先迁移，再起服务",
+  "where": "deploy/coreman cmd_up",
+  "py": [
+   "tests/unit/test_coreman_script.py::test_up_sequence_and_env_bootstrap"
+  ],
+  "go": []
+ },
+ {
+  "step": "每个容器用对启动命令，健康检查查对端口",
+  "where": "deploy/docker-compose.yml",
+  "py": [
+   "tests/unit/test_compose.py::test_runtime_entrypoints_and_health_ports"
+  ],
+  "go": []
+ },
+ {
+  "step": "API 启动：建连接池，/health 真的连库",
+  "where": "coreman/api/main.py create_app 的 lifespan；coreman/api/routers/health.py",
+  "py": [
+   "tests/api/test_health.py::test_health_ok"
+  ],
+  "go": []
+ },
+ {
+  "step": "API 挂上节点接口，启动数据库监听，并把它和共用连接池交给反向通道",
+  "where": "coreman/api/main.py create_app",
+  "py": [
+   "tests/api/test_runtime_protocol.py::test_long_poll_is_woken_by_new_call_and_reports_protocol",
+   "tests/api/test_runtime_protocol.py::test_notifications_are_routed_by_call_id",
+   "tests/api/test_runtime_protocol.py::test_api_registers_shared_pool_and_fallback_is_a_small_pool"
+  ],
+  "go": []
+ },
+ {
+  "step": "运行时进程的公共骨架：开健康端口、执行启动、收到停止信号正常退出",
+  "where": "coreman/runtime/base.py Service.run",
+  "py": [
+   "tests/runtime/test_service_base.py::test_health_and_graceful_stop",
+   "tests/runtime/test_service_base.py::test_sigterm_stops_service"
+  ],
+  "go": []
+ },
+ {
+  "step": "后台循环意外退出时，/health 变 503",
+  "where": "coreman/runtime/base.py Service._on_background_done",
+  "py": [
+   "tests/runtime/test_service_base.py::test_crashed_background_coroutine_is_logged_and_turns_health_503",
+   "tests/integration/test_background_coroutines.py::test_wecom_gateway_loop_exit_turns_health_503"
+  ],
+  "go": []
+ },
+ {
+  "step": "worker 启动：登记实例、按并发建连接池、起两条车道的认领循环",
+  "where": "coreman/runtime/worker/service.py WorkerService._start",
+  "py": [
+   "tests/integration/test_worker_service.py::test_claims_via_notify_respects_slots_and_cancels",
+   "tests/integration/test_worker_service.py::test_pool_is_sized_from_stored_concurrency_and_reported_at_start"
+  ],
+  "go": []
+ },
+ {
+  "step": "数据库通知通道：提交后才送达，断线后自动重连",
+  "where": "coreman/core/bus/notify.py Listener",
+  "py": [
+   "tests/integration/test_bus_notify.py::test_listener_reconnects",
+   "tests/integration/test_bus_notify.py::test_notify_delivered_only_after_commit"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点守护进程启动准备：数据目录锁、节点身份、信任链、私有套接字目录",
+  "where": "runtime_daemon/daemon.py Daemon.prepare",
+  "py": [
+   "tests/unit/test_runtime_daemon_health.py::test_prepare_builds_trust_chain_and_private_socket_dir"
+  ],
+  "go": []
+ },
+ {
+  "step": "平台受理节点注册，安装链接只能用一次",
+  "where": "coreman/api/routers/runtime_protocol.py enroll",
+  "py": [
+   "tests/api/test_runtime_nodes.py::test_link_enrollment_retry_capabilities_and_disable"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点探测各 AI 命令行，拉起四个 Go 驱动，读出可用模型",
+  "where": "runtime_daemon/daemon.py Daemon.discover、_start_driver",
+  "py": [
+   "tests/unit/test_runtime_daemon_health.py::test_discovery_restarts_a_driver_whose_socket_directory_was_cleaned",
+   "tests/unit/test_runtime_daemon_health.py::test_prepare_builds_trust_chain_and_private_socket_dir"
+  ],
+  "go": []
+ },
+ {
+  "step": "驱动掉了自动重起；有在跑的对话先等，但不无限等",
+  "where": "runtime_daemon/daemon.py Daemon.heal_driver",
+  "py": [
+   "tests/unit/test_runtime_daemon_health.py::test_discovery_restarts_a_driver_whose_socket_directory_was_cleaned",
+   "tests/unit/test_runtime_daemon_health.py::test_restart_waits_for_running_requests_but_not_forever"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点每 10 秒上报一次心跳",
+  "where": "runtime_daemon/daemon.py Daemon.heartbeat_loop",
+  "py": [
+   "tests/unit/test_runtime_daemon_live.py::test_heartbeat_reports_live_sessions",
+   "tests/unit/test_runtime_daemon.py::test_heartbeat_is_retried_soon_during_a_database_outage"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点接口鉴权：停用或不认识的节点拒绝",
+  "where": "coreman/api/routers/runtime_protocol.py node_auth",
+  "py": [
+   "tests/api/test_runtime_nodes.py::test_link_enrollment_retry_capabilities_and_disable"
+  ],
+  "go": []
+ },
+ {
+  "step": "给每个机器人补一行租约，只认领启用的、没人持有或已过期的，同时只有一个网关持有",
+  "where": "coreman/core/bus/leases.py ensure_rows、acquirable、acquire",
+  "py": [
+   "tests/integration/test_bus_leases.py::test_acquire_heartbeat_release_and_takeover"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书网关启动：认领机器人，每个起一个子进程，崩了按退避重启",
+  "where": "coreman/runtime/gateway_feishu/service.py _start、lease_connect、_supervise",
+  "py": [
+   "tests/integration/test_feishu_supervisor.py::test_supervisor_restarts_with_backoff_and_stops_before_releasing"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书子进程从预加载的进程里拉起，各用自己的事件循环",
+  "where": "coreman/runtime/gateway_feishu/preload.py；child.py run_process",
+  "py": [
+   "tests/unit/test_feishu_forkserver.py::test_run_process_gives_each_child_its_own_sdk_loop",
+   "tests/unit/test_feishu_forkserver.py::test_children_fork_from_preloaded_server"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书网关持续续租约",
+  "where": "coreman/runtime/gateway_feishu/service.py _heartbeat_loop",
+  "py": [
+   "tests/integration/test_feishu_app_supervisor.py::test_standard_lease_heartbeat_survives_a_failing_app_lease_heartbeat"
+  ],
+  "go": []
+ },
+ {
+  "step": "同一个飞书应用只许一条连接，交接时等上一任交出",
+  "where": "coreman/runtime/gateway_feishu/child.py take_app_lock",
+  "py": [
+   "tests/integration/test_lease_handoff.py::test_app_lock_is_waited_for_while_the_old_connection_hands_it_over"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书长连接断了能很快发现并重连",
+  "where": "coreman/runtime/gateway_feishu/channel.py _shorten_reconnect",
+  "py": [
+   "tests/unit/test_feishu_channel.py::test_dead_connections_are_found_and_replaced_quickly"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微网关启动：认领机器人，解密凭证，建长连接",
+  "where": "coreman/runtime/gateway_wecom/service.py _start、lease_connect；runner.py load_bot_info",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_lease_connect_inbound_dedupe_and_welcome",
+   "tests/integration/test_gateway_media_cards.py::test_pending_card_is_sent_after_finish_frame"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微长连接：订阅，定时发心跳",
+  "where": "coreman/runtime/gateway_wecom/ws_client.py _subscribe、_heartbeat",
+  "py": [
+   "tests/integration/test_ws_client.py::test_subscribe_receive_send_and_stop"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微断线、订阅被拒、链路假死都会重连",
+  "where": "coreman/runtime/gateway_wecom/ws_client.py _run、_watchdog",
+  "py": [
+   "tests/integration/test_ws_client.py::test_rejected_subscribe_backs_off_then_recovers",
+   "tests/integration/test_ws_client.py::test_watchdog_reconnects_when_idle",
+   "tests/integration/test_ws_client.py::test_errcode_events_and_connection_takeover"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微被别处顶下线多次后熔断，不再互踢",
+  "where": "coreman/runtime/gateway_wecom/ws_client.py _record_kick",
+  "py": [
+   "tests/integration/test_ws_client.py::test_kick_fuse_stops_reconnecting"
+  ],
+  "go": []
+ },
+ {
+  "step": "连接状态写回租约行",
+  "where": "coreman/runtime/gateway_wecom/runner.py BotRunner._on_state",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_lease_connect_inbound_dedupe_and_welcome"
+  ],
+  "go": []
+ },
+ {
+  "step": "机器人停用后断开连接，通知丢了由扫描兜底",
+  "where": "coreman/runtime/gateway_common/lease_loop.py round；gateway_wecom/service.py _apply_bot_change",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_disabled_bot_is_dropped_by_the_lease_poll_without_notify"
+  ],
+  "go": []
+ },
+ {
+  "step": "租约被别的网关拿走后，旧连接立刻断开",
+  "where": "coreman/runtime/gateway_common/lease_loop.py _orphans_to_cut；gateway_wecom/service.py lease_orphaned",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_stolen_lease_stops_the_orphan_runner"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：连接把消息事件分发给我们",
+  "where": "coreman/runtime/gateway_feishu/channel.py _build_dispatcher",
+  "py": [
+   "tests/unit/test_feishu_channel.py::test_actual_sdk_dispatcher_preserves_header_and_waits_for_handler"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：先落库提交再应答，失败或超时让平台重推",
+  "where": "coreman/runtime/gateway_feishu/channel.py _persist_before_ack",
+  "py": [
+   "tests/unit/test_feishu_channel.py::test_ack_waits_for_committed_callback_and_errors_request_redelivery",
+   "tests/unit/test_feishu_channel.py::test_ack_timeout_cancels_uncommitted_work"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：核对应用、发言人类型、私聊还是群",
+  "where": "coreman/runtime/gateway_feishu/inbound.py _normalize_event",
+  "py": [
+   "tests/unit/test_feishu_inbound.py::test_admission_requires_exact_bot_mention_and_human",
+   "tests/unit/test_feishu_inbound.py::test_forwarded_chat_sent_privately_is_kept_whatever_its_placeholder_content"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：群里只理 @ 到它的消息，或开了旁听的机器人",
+  "where": "coreman/runtime/gateway_feishu/inbound.py _normalize_event",
+  "py": [
+   "tests/unit/test_feishu_inbound.py::test_admission_requires_exact_bot_mention_and_human",
+   "tests/unit/test_feishu_inbound.py::test_group_observe_admits_unmentioned_group_messages"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：文字消息取正文，去掉 @ 它的占位符",
+  "where": "coreman/runtime/gateway_feishu/inbound.py _normalize_event",
+  "py": [
+   "tests/unit/test_feishu_inbound.py::test_admission_requires_exact_bot_mention_and_human"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：富文本取标题、正文和随附文件",
+  "where": "coreman/runtime/gateway_feishu/inbound.py _normalize_event",
+  "py": [
+   "tests/unit/test_feishu_inbound.py::test_post_preserves_top_level_files_from_real_feishu_shape",
+   "tests/api/test_self_reminders.py::test_native_plain_post_proposal_and_confirmation[localized]"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：图片、文件、视频消息取资源编号",
+  "where": "coreman/runtime/gateway_feishu/inbound.py _normalize_event",
+  "py": [
+   "tests/unit/test_feishu_inbound.py::test_no_guessing_identity_or_remote_media_url",
+   "tests/unit/test_feishu_inbound.py::test_video_is_received_as_a_downloadable_file"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：合并转发、卡片这类网关不解析的，打标记让 worker 重读",
+  "where": "coreman/runtime/gateway_feishu/inbound.py _normalize_event",
+  "py": [
+   "tests/unit/test_feishu_inbound.py::test_forwarded_chats_stickers_and_videos_are_rendered_by_the_worker",
+   "tests/unit/test_feishu_inbound.py::test_forwarded_chat_sent_privately_is_kept_whatever_its_placeholder_content"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：带上本条、被回复的那条和话题的编号，回复才找得到地方",
+  "where": "coreman/runtime/gateway_feishu/inbound.py _normalize_event",
+  "py": [
+   "tests/unit/test_human_collaboration.py::test_reply_threading_keeps_root_id",
+   "tests/unit/test_feishu_inbound.py::test_topic_messages_carry_their_thread"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：准入后入队，同一事务里排上「处理中」表情",
+  "where": "coreman/runtime/gateway_feishu/reply_buttons.py admit",
+  "py": [
+   "tests/integration/test_feishu_received_reaction.py::test_message_gets_the_emoji_as_soon_as_it_is_queued"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微：收帧，把消息交给处理函数",
+  "where": "coreman/runtime/gateway_wecom/ws_client.py _receive",
+  "py": [
+   "tests/integration/test_ws_client.py::test_subscribe_receive_send_and_stop",
+   "tests/integration/test_ws_client.py::test_errcode_events_and_connection_takeover"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微：解析出会话、发言人、正文和回复坐标",
+  "where": "coreman/runtime/gateway_wecom/inbound.py normalize_frame",
+  "py": [
+   "tests/unit/test_inbound_normalize.py::test_text_single_and_group"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微：解析图片、文件、语音文字、图文混排和引用的附件",
+  "where": "coreman/runtime/gateway_wecom/inbound.py _item_parts、_quote_part",
+  "py": [
+   "tests/unit/test_wecom_messages_media.py::test_image_file_video_refs_are_kept_not_downloaded",
+   "tests/unit/test_wecom_messages_media.py::test_mixed_and_quote_shapes",
+   "tests/unit/test_inbound_normalize.py::test_media_voice_quote_and_events"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微：收到后在同一事务里写事件和任务并提交",
+  "where": "coreman/runtime/gateway_wecom/runner.py BotRunner._on_frame",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_lease_connect_inbound_dedupe_and_welcome"
+  ],
+  "go": []
+ },
+ {
+  "step": "验重：平台重推同一条，不再建任务",
+  "where": "coreman/runtime/gateway_common/inbound.py _ingest",
+  "py": [
+   "tests/integration/test_feishu_received_reaction.py::test_commands_and_redelivered_events_add_no_extra_emoji",
+   "tests/integration/test_gateway_wecom.py::test_inbound_enqueue_is_logged_once_with_message_event_and_task_ids",
+   "tests/integration/test_upgrade_exercise.py::test_gateway_ab_handoff_retains_messages_and_dedup"
+  ],
+  "go": []
+ },
+ {
+  "step": "开了旁听的机器人：@ 它的照样回答，没 @ 的只记账",
+  "where": "coreman/runtime/gateway_common/inbound.py _ingest",
+  "py": [
+   "tests/integration/test_group_observe.py::test_mention_is_a_normal_turn_and_clears_pending",
+   "tests/integration/test_group_observe.py::test_unmentioned_message_queues_a_delayed_judgement_not_a_turn"
+  ],
+  "go": []
+ },
+ {
+  "step": "别的机器人发的消息，不当普通用户消息处理",
+  "where": "coreman/runtime/gateway_common/inbound.py _ingest",
+  "py": [
+   "tests/integration/test_bot_collaboration.py::test_real_receipts_required_and_replay_is_idempotent"
+  ],
+  "go": []
+ },
+ {
+  "step": "定会话键（私聊、群、话题各自一个），区分命令和普通消息，建任务",
+  "where": "coreman/runtime/gateway_common/inbound.py _enqueue_task；coreman/core/chat/topics.py key_for",
+  "py": [
+   "tests/integration/test_feishu_topics.py::test_session_keys",
+   "tests/integration/test_feishu_topics.py::test_main_chat_message_keeps_the_group_session",
+   "tests/integration/test_feishu_topics.py::test_topic_commands_apply_to_the_topic",
+   "tests/integration/test_gateway_wecom.py::test_lease_connect_inbound_dedupe_and_welcome"
+  ],
+  "go": []
+ },
+ {
+  "step": "同一人上一条没做完：新消息排后面，并给一张选择卡",
+  "where": "coreman/runtime/gateway_common/inbound.py _queue_behind_own",
+  "py": [
+   "tests/integration/test_busy_choice.py::test_a_second_message_waits_and_offers_a_choice",
+   "tests/integration/test_busy_choice.py::test_feishu_card_quotes_the_new_message",
+   "tests/integration/test_group_observe.py::test_another_persons_mention_waits_instead_of_stopping_the_current_task"
+  ],
+  "go": []
+ },
+ {
+  "step": "群里别人的事没做完：新消息排后面，不打断",
+  "where": "coreman/runtime/gateway_common/inbound.py _queue_behind_others",
+  "py": [
+   "tests/integration/test_group_observe.py::test_another_persons_mention_waits_instead_of_stopping_the_current_task"
+  ],
+  "go": []
+ },
+ {
+  "step": "能不能插进正在跑的那一轮：只有同一个人的普通消息才行",
+  "where": "coreman/runtime/gateway_common/inbound.py _steers",
+  "py": [
+   "tests/integration/test_steering.py::test_only_plain_text_from_the_same_person_joins"
+  ],
+  "go": []
+ },
+ {
+  "step": "话题里第一次找它：先问要不要带群里的上下文，再来一条就放行",
+  "where": "coreman/runtime/gateway_common/inbound.py _enqueue_task",
+  "py": [
+   "tests/integration/test_feishu_topics.py::test_first_topic_message_is_held_and_asks",
+   "tests/integration/test_feishu_topics.py::test_another_message_counts_as_independent"
+  ],
+  "go": []
+ },
+ {
+  "step": "换运行时期间来的消息照常排队，只提示一次",
+  "where": "coreman/runtime/gateway_common/inbound.py _enqueue_task、_notice_migrating",
+  "py": [
+   "tests/integration/test_busy_choice.py::test_messages_sent_while_switching_runtimes_get_one_notice_and_no_busy_card"
+  ],
+  "go": []
+ },
+ {
+  "step": "任务入队后随事务提交通知 worker，两条车道都叫醒",
+  "where": "coreman/core/bus/tasks.py enqueue；coreman/runtime/worker/service.py _queued_loop",
+  "py": [
+   "tests/integration/test_bus_tasks.py::test_enqueue_dedupe_and_claim_order",
+   "tests/integration/test_bus_notify.py::test_notify_delivered_only_after_commit",
+   "tests/integration/test_worker_service.py::test_queued_notice_survives_a_claim_in_flight_on_the_other_lane",
+   "tests/integration/test_worker_service.py::test_claims_via_notify_respects_slots_and_cancels"
+  ],
+  "go": []
+ },
+ {
+  "step": "按车道算空位，不超并发，也不占用命令车道",
+  "where": "coreman/runtime/worker/service.py WorkerService._slots",
+  "py": [
+   "tests/integration/test_worker_service.py::test_claims_via_notify_respects_slots_and_cancels"
+  ],
+  "go": []
+ },
+ {
+  "step": "先按优先级、再按先来后到认领一条，并立刻提交",
+  "where": "coreman/core/bus/tasks.py claim；coreman/runtime/worker/service.py _claim_loop",
+  "py": [
+   "tests/integration/test_bus_tasks.py::test_enqueue_dedupe_and_claim_order",
+   "tests/integration/test_bus_tasks.py::test_lifecycle_cancel_and_supersede"
+  ],
+  "go": []
+ },
+ {
+  "step": "多个 worker 不会领到同一条",
+  "where": "coreman/core/bus/tasks.py claim 的 SQL",
+  "py": [
+   "tests/integration/test_bus_tasks.py::test_claim_is_exclusive_across_sessions",
+   "tests/integration/test_upgrade_exercise.py::test_two_worker_burst_completes_each_task_once"
+  ],
+  "go": []
+ },
+ {
+  "step": "没到时间的不领，正在换运行时的员工不领",
+  "where": "coreman/core/bus/tasks.py claim 的 SQL",
+  "py": [
+   "tests/integration/test_busy_merge.py::test_a_stale_batch_asks_first_and_does_not_start",
+   "tests/integration/test_switch_jobs.py::test_drain_fences_new_claims_and_can_be_cancelled"
+  ],
+  "go": []
+ },
+ {
+  "step": "同一会话一条接一条做",
+  "where": "coreman/core/bus/tasks.py claim 的 SQL",
+  "py": [
+   "tests/integration/test_bot_collaboration.py::test_serial_claim_waits_for_cancelled_runtime_and_preserves_fifo"
+  ],
+  "go": []
+ },
+ {
+  "step": "遇到解不开的加密任务，标记失败后继续领下一条",
+  "where": "coreman/core/bus/tasks.py claim",
+  "py": [
+   "tests/integration/test_assistant_undecryptable.py::test_claim_fails_the_undecryptable_task_and_moves_on"
+  ],
+  "go": []
+ },
+ {
+  "step": "找到处理器执行；处理器崩了就结掉任务、补上终稿并告诉提问的人",
+  "where": "coreman/runtime/worker/service.py _run、_fail、_tell_crashed",
+  "py": [
+   "tests/integration/test_worker_service.py::test_handler_crash_before_any_reply_tells_the_asker",
+   "tests/integration/test_worker_service.py::test_handler_crash_after_open_keeps_what_was_written_and_names_the_task",
+   "tests/integration/test_worker_service.py::test_unknown_kind_and_handler_crash_are_recorded",
+   "tests/integration/test_db_outage.py::test_a_turn_that_outlasts_the_wait_is_recorded_once_the_database_is_back"
+  ],
+  "go": []
+ },
+ {
+  "step": "开跑前先看这条是不是已经被取消",
+  "where": "coreman/runtime/worker/chat/handler.py _prepare；opening.py _open",
+  "py": [
+   "tests/integration/test_bot_collaboration.py::test_cancel_between_resolve_and_open_does_not_create_session",
+   "tests/integration/test_command_handler.py::test_stop_also_cancels_a_credential_resume_queued_behind_the_turn"
+  ],
+  "go": []
+ },
+ {
+  "step": "取出正文、会话键和员工；员工已停用就不处理",
+  "where": "coreman/runtime/worker/chat/intake.py _intake",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_normal_round_trip_new_session_then_resume",
+   "tests/integration/test_chat_handler.py::test_user_stop_and_superseded",
+   "tests/integration/test_chat_handler.py::test_whitelist_unsupported_help_and_disabled"
+  ],
+  "go": []
+ },
+ {
+  "step": "认出发言人是谁；离职的不认",
+  "where": "coreman/core/chat/identity.py resolve_speaker、resolve_feishu_event_speaker",
+  "py": [
+   "tests/integration/test_identity.py::test_feishu_union_event_resolution_and_fail_closed",
+   "tests/integration/test_identity.py::test_resolve_by_platform_user_id_open_id_and_unknown",
+   "tests/integration/test_identity.py::test_disabled_identity_is_not_an_authorized_speaker",
+   "tests/integration/test_identity_openuserid.py::test_resolves_persists_open_id_and_caches",
+   "tests/integration/test_chat_handler.py::test_known_identity_and_group_speaker_change",
+   "tests/integration/test_chat_handler.py::test_feishu_union_private_message_establishes_notification_target"
+  ],
+  "go": []
+ },
+ {
+  "step": "公告拦截和可用人检查：不在名单里的明确拒绝，不进模型",
+  "where": "coreman/runtime/worker/chat/intake.py _announced、_denied",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_whitelist_unsupported_help_and_disabled",
+   "tests/integration/test_chat_handler.py::test_allowlist_and_commands_come_before_relay_check",
+   "tests/integration/test_announcements.py::test_chat_task_is_intercepted_before_everything"
+  ],
+  "go": []
+ },
+ {
+  "step": "帮助、重置、停止这些命令不进模型",
+  "where": "coreman/runtime/worker/chat/intake.py _command",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_allowlist_and_commands_come_before_relay_check"
+  ],
+  "go": []
+ },
+ {
+  "step": "员工没配运行时或运行时已停用，直接说明",
+  "where": "coreman/runtime/worker/chat/intake.py _intake",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_allowlist_and_commands_come_before_relay_check"
+  ],
+  "go": []
+ },
+ {
+  "step": "开跑前看账号额度：够用就放行，都用完就排队等",
+  "where": "coreman/runtime/worker/chat/capacity.py _capacity_before_turn",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_normal_round_trip_new_session_then_resume",
+   "tests/integration/test_auto_switch_turns.py::test_no_capacity_anywhere_waits_and_tells_the_session_once"
+  ],
+  "go": []
+ },
+ {
+  "step": "「上一条还在处理」卡片的选择：等、停下上一条、放弃这条，只认本人",
+  "where": "coreman/runtime/worker/busy_choice.py handle",
+  "py": [
+   "tests/integration/test_busy_choice.py::test_stop_cancels_the_running_message",
+   "tests/integration/test_busy_choice.py::test_cancel_drops_the_new_message_only",
+   "tests/integration/test_busy_choice.py::test_someone_else_cannot_stop_it"
+  ],
+  "go": []
+ },
+ {
+  "step": "同一人连发的排队消息合成一轮，不并别人的",
+  "where": "coreman/runtime/worker/chat/queued_batch.py gather、apply",
+  "py": [
+   "tests/integration/test_busy_merge.py::test_queued_messages_become_one_turn",
+   "tests/integration/test_busy_merge.py::test_someone_elses_message_is_not_run_with_this_persons_identity"
+  ],
+  "go": []
+ },
+ {
+  "step": "排太久的消息先问还要不要，过期了告诉用户",
+  "where": "coreman/runtime/worker/chat/queued_batch.py hold_if_stale、tell_expired",
+  "py": [
+   "tests/integration/test_busy_merge.py::test_a_stale_batch_asks_first_and_does_not_start",
+   "tests/integration/test_busy_merge.py::test_resume_runs_the_whole_batch_once",
+   "tests/integration/test_busy_merge.py::test_an_expired_hold_tells_the_sender_in_the_chat"
+  ],
+  "go": []
+ },
+ {
+  "step": "会话还有后台任务在跑：本人的消息接进去，别人的等",
+  "where": "coreman/runtime/worker/chat/handler.py _hold_for_background、_resend_live",
+  "py": [
+   "tests/integration/test_background_runs.py::test_another_sender_waits_for_the_background_phase",
+   "tests/integration/test_background_runs.py::test_owner_message_joins_the_live_process_without_issuing_tokens",
+   "tests/integration/test_background_runs.py::test_joined_turn_falls_back_to_a_normal_turn_when_the_session_just_ended"
+  ],
+  "go": []
+ },
+ {
+  "step": "新一轮取代旧一轮，等旧的真停下再开；停不下就延后重试",
+  "where": "coreman/runtime/worker/chat/handler.py _take_session、_session_busy；opening.py _wait_superseded",
+  "py": [
+   "tests/unit/test_daemon_boundaries.py::test_supersede_does_not_continue_while_victim_runs",
+   "tests/integration/test_chat_handler.py::test_busy_session_defers_new_message_instead_of_failing"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书：回复某条消息或转发聊天记录时，补出原文和附件，只认同一会话",
+  "where": "coreman/runtime/worker/chat/feishu_quote.py enrich；content.py gather",
+  "py": [
+   "tests/integration/test_feishu_quote.py::test_archived_reply_is_quoted_without_http",
+   "tests/integration/test_feishu_quote.py::test_cross_chat_parent_is_refused_even_when_api_returns_text",
+   "tests/integration/test_feishu_quote.py::test_merge_forward_sent_directly_keeps_its_prefix_and_attachments",
+   "tests/integration/test_feishu_quote.py::test_same_chat_delivered_card_is_quoted_after_session_reset"
+  ],
+  "go": []
+ },
+ {
+  "step": "先发附件再单独 @ 它：把同一个人刚发的附件带进来",
+  "where": "coreman/runtime/worker/chat/lead_in.py find",
+  "py": [
+   "tests/integration/test_lead_in_attachments.py::test_finds_attachments_sent_right_before_the_mention",
+   "tests/integration/test_lead_in_attachments.py::test_mention_after_attachments_reads_them"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书语音先转成文字再给模型",
+  "where": "coreman/core/chat/content.py ContentBuilder.build",
+  "py": [
+   "tests/unit/test_content.py::test_feishu_voice_is_transcribed_before_it_reaches_the_model"
+  ],
+  "go": []
+ },
+ {
+  "step": "下载图片和文件，拼进发给模型的内容",
+  "where": "coreman/runtime/worker/chat/content.py _build_content；coreman/core/platforms/feishu_media.py",
+  "py": [
+   "tests/unit/test_feishu_media.py::test_feishu_resources_are_scoped_to_current_message_and_bounded",
+   "tests/integration/test_chat_handler_media.py::test_feishu_uses_its_resource_fetcher_with_shared_wecom_fetcher",
+   "tests/integration/test_chat_handler_media.py::test_image_round_trip",
+   "tests/integration/test_chat_handler_media.py::test_file_and_quote_fill_log_fields",
+   "tests/unit/test_content.py::test_mixed_message"
+  ],
+  "go": []
+ },
+ {
+  "step": "附件下载失败要说明并收尾，下载途中可以停止",
+  "where": "coreman/runtime/worker/chat/content.py _build_content",
+  "py": [
+   "tests/integration/test_chat_handler_media.py::test_media_failure_ends_the_round_with_error",
+   "tests/integration/test_chat_handler_media.py::test_download_can_be_cancelled_before_relay_starts"
+  ],
+  "go": []
+ },
+ {
+  "step": "锁住员工重读配置：认领后换了运行时，就派到现在这台",
+  "where": "coreman/runtime/worker/chat/opening.py _open",
+  "py": [
+   "tests/integration/test_rebind_turns.py::test_a_second_rebind_while_fetching_ends_in_the_text_carry_not_in_a_loop"
+  ],
+  "go": []
+ },
+ {
+  "step": "会话续接：没过期就沿用原会话",
+  "where": "coreman/core/chat/sessions.py get_or_create",
+  "py": [
+   "tests/integration/test_chat_sessions.py::test_ttl_backend_and_speaker_change",
+   "tests/integration/test_chat_handler.py::test_normal_round_trip_new_session_then_resume"
+  ],
+  "go": []
+ },
+ {
+  "step": "换运行时后的第一轮：把原会话搬过来，搬不来就带最近的对话文字",
+  "where": "coreman/runtime/worker/chat/opening.py _open、_settle_rebound",
+  "py": [
+   "tests/integration/test_rebind_turns.py::test_first_turn_after_a_rebind_brings_the_session_over_and_resumes_it",
+   "tests/integration/test_rebind_turns.py::test_session_falls_back_to_the_text_carry_when_it_cannot_be_brought_over",
+   "tests/integration/test_chat_handler.py::test_first_turn_after_switch_carries_history"
+  ],
+  "go": []
+ },
+ {
+  "step": "按本次发言人和会话重建环境变量，不会用上别人的身份",
+  "where": "coreman/runtime/worker/chat/opening.py _open；coreman/core/prompting/env_vars.py build_env",
+  "py": [
+   "tests/unit/test_env_vars.py::test_aliases_override_and_identity",
+   "tests/unit/test_env_vars.py::test_static_credentials_never_survive_request_identity_rebinding",
+   "tests/integration/test_chat_handler.py::test_known_identity_and_group_speaker_change"
+  ],
+  "go": []
+ },
+ {
+  "step": "拼系统提示词和本轮说明",
+  "where": "coreman/runtime/worker/chat/opening.py _system_prompt；coreman/core/prompting/system_prompt.py",
+  "py": [
+   "tests/unit/test_system_prompt.py::test_claude_order",
+   "tests/unit/test_system_prompt.py::test_load_segments_override_and_fallback",
+   "tests/integration/test_chat_handler.py::test_normal_round_trip_new_session_then_resume",
+   "tests/integration/test_chat_handler.py::test_known_identity_and_group_speaker_change"
+  ],
+  "go": []
+ },
+ {
+  "step": "把模型和思考深度写进请求",
+  "where": "coreman/runtime/worker/chat/api.py resolve_turn_model；opening.py _open",
+  "py": [
+   "tests/integration/test_api_task_model_override.py::test_override_execution_effort_fit_and_continuation_without_api_task_id"
+  ],
+  "go": []
+ },
+ {
+  "step": "拼成发给节点的请求体：系统提示词、本轮说明加正文、会话号、环境变量",
+  "where": "coreman/core/relay/client.py ChatRequest.to_body",
+  "py": [
+   "tests/unit/test_relay_chat_stream.py::test_to_body_claude_and_codex",
+   "tests/unit/test_relay_client.py::test_turn_context_goes_before_the_user_message"
+  ],
+  "go": []
+ },
+ {
+  "step": "开流：记下回复到哪条消息，写上租约代次，把这一轮记为进行中",
+  "where": "coreman/runtime/worker/replies.py open_stream；chat/opening.py _open",
+  "py": [
+   "tests/integration/test_feishu_card_interactions.py::test_accepted_click_opens_a_turn_and_greys_out_the_row",
+   "tests/integration/test_e2e_wecom.py::test_wecom_message_round_trip_and_stop",
+   "tests/integration/test_turn_log_lifecycle.py::test_chat_turn_is_visible_as_running_then_finished_in_place"
+  ],
+  "go": []
+ },
+ {
+  "step": "声明这一轮的总时长，调用期限按它算",
+  "where": "coreman/core/relay/client.py chat_stream；coreman/core/runtime_nodes/transport.py call_seconds",
+  "py": [
+   "tests/unit/test_daemon_boundaries.py::test_queue_timeout_surfaces_as_busy_and_declares_total_timeout",
+   "tests/api/test_runtime_queue.py::test_call_deadline_follows_the_declared_total_timeout"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点正在排空时不接新对话",
+  "where": "coreman/core/runtime_nodes/transport.py ReverseTransport.handle_async_request",
+  "py": [
+   "tests/api/test_runtime_protocol.py::test_live_calls_still_reach_a_draining_node"
+  ],
+  "go": []
+ },
+ {
+  "step": "把请求加密写库成一条排队调用，并通知节点来领",
+  "where": "coreman/core/runtime_nodes/transport.py ReverseTransport.handle_async_request",
+  "py": [
+   "tests/api/test_runtime_nodes.py::test_reverse_stream_cross_session_and_cancel",
+   "tests/api/test_runtime_protocol.py::test_long_poll_is_woken_by_new_call_and_reports_protocol"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点满载时排队等空位，被领走后改按读超时等",
+  "where": "coreman/core/runtime_nodes/transport.py ReverseTransport.handle_async_request",
+  "py": [
+   "tests/api/test_runtime_queue.py::test_chat_waits_in_queue_beyond_connect_timeout_until_a_slot_frees",
+   "tests/api/test_runtime_nodes.py::test_claimed_request_gets_read_budget_for_headers",
+   "tests/api/test_runtime_queue.py::test_queue_timeout_is_busy_and_cancels_the_queued_call"
+  ],
+  "go": []
+ },
+ {
+  "step": "排队等超时就撤回并报繁忙；等的时候节点掉线就提前放弃",
+  "where": "coreman/core/runtime_nodes/transport.py handle_async_request、cancel_unclaimed",
+  "py": [
+   "tests/api/test_runtime_queue.py::test_queue_timeout_is_busy_and_cancels_the_queued_call",
+   "tests/api/test_runtime_queue.py::test_queued_chat_gives_up_early_when_the_node_cannot_take_it"
+  ],
+  "go": []
+ },
+ {
+  "step": "按空闲位置领取；满载后一有空位马上再领",
+  "where": "runtime_daemon/daemon.py Daemon.poll_once",
+  "py": [
+   "tests/unit/test_runtime_daemon_live.py::test_live_sessions_take_slots_once_each",
+   "tests/unit/test_runtime_daemon_protocol.py::test_full_node_polls_again_when_a_slot_frees"
+  ],
+  "go": []
+ },
+ {
+  "step": "平台按到达顺序派活，领走即标为在跑，没人等的不派",
+  "where": "coreman/api/routers/runtime_protocol.py poll、_collect、_dispatch",
+  "py": [
+   "tests/api/test_runtime_nodes.py::test_no_duplicate_claim_and_node_isolation",
+   "tests/api/test_assistant_runtime_protocol.py::test_ordinary_only_poll_never_touches_the_assistant_path",
+   "tests/api/test_runtime_protocol.py::test_idle_poll_skips_stale_queue_and_heartbeat_settles_it"
+  ],
+  "go": []
+ },
+ {
+  "step": "领到的调用立即开始执行",
+  "where": "runtime_daemon/daemon.py Daemon.accept_poll",
+  "py": [
+   "tests/unit/test_runtime_daemon_live.py::test_live_calls_are_marked_when_claimed",
+   "tests/unit/test_runtime_daemon_protocol.py::test_slotless_call_claimed_by_a_superseded_poll_still_runs"
+  ],
+  "go": []
+ },
+ {
+  "step": "校验请求：目录不越界、会话号合法、不收控制类环境变量",
+  "where": "runtime_daemon/daemon.py Daemon.validate_command",
+  "py": [
+   "tests/unit/test_runtime_daemon.py::test_workspace_and_identity_protection"
+  ],
+  "go": []
+ },
+ {
+  "step": "开轮前备好员工的记忆目录，目录有问题也不拦聊天",
+  "where": "runtime_daemon/daemon.py Daemon.attach_memory",
+  "py": [
+   "tests/unit/test_runtime_memory_layout.py::test_claude_requests_point_auto_memory_at_the_main_workspace",
+   "tests/unit/test_runtime_memory_layout.py::test_broken_layout_does_not_block_the_chat"
+  ],
+  "go": []
+ },
+ {
+  "step": "开轮前从镜像恢复会话文件，答完再镜像出去",
+  "where": "runtime_daemon/daemon.py Daemon.execute",
+  "py": [
+   "tests/unit/test_runtime_daemon_state_mirror.py::test_session_is_restored_from_the_mirror_before_the_driver_runs",
+   "tests/unit/test_runtime_daemon_state_mirror.py::test_turn_is_mirrored_after_the_response_and_acknowledged"
+  ],
+  "go": []
+ },
+ {
+  "step": "把这一轮的环境变量和临时区交给驱动",
+  "where": "runtime_daemon/daemon.py Daemon.execute",
+  "py": [
+   "tests/unit/test_runtime_daemon_assistant.py::test_standard_turn_reaches_the_resident_driver_unchanged",
+   "tests/unit/test_runtime_daemon_state_mirror.py::test_chat_turns_get_a_scratch_directory_outside_the_workspace"
+  ],
+  "go": []
+ },
+ {
+  "step": "会话还在旧驱动里就发给旧驱动；换席位时旧驱动等在跑的请求结束",
+  "where": "runtime_daemon/daemon.py Daemon.driver_gen_for、reap_retired",
+  "py": [
+   "tests/unit/test_runtime_daemon_live.py::test_live_join_chat_goes_to_the_old_driver_and_takes_no_slot",
+   "tests/unit/test_runtime_seats.py::test_rotation_keeps_the_old_driver_until_its_requests_finish"
+  ],
+  "go": []
+ },
+ {
+  "step": "把请求转给本机驱动，回答原样逐段送回",
+  "where": "runtime_daemon/daemon.py Daemon.execute",
+  "py": [
+   "tests/unit/test_runtime_daemon_assistant.py::test_standard_turn_reaches_the_resident_driver_unchanged"
+  ],
+  "go": []
+ },
+ {
+  "step": "驱动连不上或执行出错时，回一个明确的错误帧",
+  "where": "runtime_daemon/daemon.py Daemon.execute",
+  "py": [
+   "tests/unit/test_runtime_daemon_errors.py::test_unexpected_errors_stay_type_only",
+   "tests/unit/test_runtime_daemon_errors.py::test_chat_request_operation_error_is_logged_but_not_answered",
+   "tests/unit/test_runtime_daemon_state_mirror.py::test_failed_turn_is_still_mirrored"
+  ],
+  "go": []
+ },
+ {
+  "step": "会话锁：同一会话同时只放行一轮",
+  "where": "runtime_daemon/drivers/pkg/proc/lifecycle.go AcquireSession",
+  "py": [],
+  "go": [
+   "./pkg/proc::TestSessionGateHeldUntilRelease"
+  ]
+ },
+ {
+  "step": "Claude 启动参数：本轮系统提示词、权限模式、续接会话号",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/process.go buildClaudeArgs",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestPersonalKeepsNormalCapabilities",
+   "./cmd/relay-claude::TestResumedSessionsGetTheCurrentSystemPrompt"
+  ]
+ },
+ {
+  "step": "Claude：把文字、图片、文件拼成输入",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/prompt.go buildPromptFromMessages",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestImagesReachCLIAsNativeBlocks",
+   "./cmd/relay-claude::TestTextOnlyTurnKeepsStringContent",
+   "./cmd/relay-claude::TestHeadlessQuestionHostReceivesStructuredPrompt"
+  ]
+ },
+ {
+  "step": "Claude：子进程带上本轮变量，剔除上一人的凭据",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/process.go cleanEnv",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestPersonalEnvironmentIsolation",
+   "./cmd/relay-claude::TestPersonalCredentialsStayWithTheirServer"
+  ]
+ },
+ {
+  "step": "Claude：续接会话；会话丢了带文字续接重建；真实报错原样给用户",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/process.go startClaudeStreamOpts",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestResumeRetriesWhenSessionMissing",
+   "./cmd/relay-claude::TestResumeMissRetryCarriesFallback",
+   "./cmd/relay-claude::TestResumeForwardsErrorResultWithoutRetry",
+   "./cmd/relay-claude::TestMissingForkSourceStartsFreshWithFallback"
+  ]
+ },
+ {
+  "step": "Claude：启动后一直不出字，看门狗杀掉并报错",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/process.go launchClaude",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestFirstLineWatchdogKillsSilentHang",
+   "./cmd/relay-claude::TestResumeSniffWatchdogKillsPostInitHang"
+  ]
+ },
+ {
+  "step": "Claude：还没出字就先发响应头和保活，启动失败给出原因",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/stream.go sseHandshake、waitClaudeReady",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestStreamHeadersSentBeforeClaudeFirstOutput",
+   "./cmd/relay-claude::TestStreamReadyErrorEmitsInStreamErrorChunk"
+  ]
+ },
+ {
+  "step": "Claude：事件译成正文、工具、错误，子代理的话不混进回答",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/translate.go sseTranslator.feed",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestSubagentTextIsNotReplyFallback",
+   "./cmd/relay-claude::TestErrorResultSurfacesErrorText",
+   "./cmd/relay-claude::TestSuccessResultUnchanged",
+   "./cmd/relay-claude::TestStreamedBashStartCarriesDescriptionAndCommand",
+   "./cmd/relay-claude::TestStreamHeadersSentBeforeClaudeFirstOutput"
+  ]
+ },
+ {
+  "step": "Claude：答完就让进程退出，还有后台任务时先交付回答",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/live_proc.go claudeProc.observe",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestLiveTurnWithoutBackgroundEndsProcess",
+   "./cmd/relay-claude::TestLiveSessionLifecycle"
+  ]
+ },
+ {
+  "step": "Claude：向用户提问时出提问卡并停下；中途补的话读到且只读一次",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/translate.go feed；steer.go steer",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestQuestionWaitsForCompleteAssistantBeforeInterrupt",
+   "./cmd/relay-claude::TestSteerIsReadInTheRunningTurn",
+   "./cmd/relay-claude::TestSteerUnreadAtTheResultContinuesTheReply"
+  ]
+ },
+ {
+  "step": "Claude：累计用量折算成本轮用量，随结束帧带回",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/session_meter.go perTurn",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestSessionMeterDiffsResumedCumulative",
+   "./cmd/relay-claude::TestUsageChunkCarriesThisRequestsRateLimits",
+   "./cmd/relay-claude::TestLiveSessionLifecycle"
+  ]
+ },
+ {
+  "step": "Codex 一轮：带系统提示词开轮，正文、工具、用量译成统一事件，失败和崩溃可见",
+  "where": "runtime_daemon/drivers/cmd/relay-codex/appturn.go drive、notify、completed",
+  "py": [],
+  "go": [
+   "./cmd/relay-codex::TestAppTurnTranslatesItems",
+   "./cmd/relay-codex::TestAppTurnFailureIsReportedOnce",
+   "./cmd/relay-codex::TestAppServerExitMidTurnIsIncomplete"
+  ]
+ },
+ {
+  "step": "Codex 续接：续原线程只发最新一条；线程丢了带文字续接重建",
+  "where": "runtime_daemon/drivers/cmd/relay-codex/codex.go buildCodexInput；stream.go canRebuildStaleThread",
+  "py": [],
+  "go": [
+   "./cmd/relay-codex::TestBuildCodexInputInjectsSystemBlockOnResume",
+   "./cmd/relay-codex::TestThreadMapReadsBindingReplacedOnDisk",
+   "./cmd/relay-codex::TestZeroStdoutMissingRolloutStartsNewThread",
+   "./cmd/relay-codex::TestZeroStdoutAuthErrorPreservesSession",
+   "./cmd/relay-codex::TestStaleThreadRetryCarriesResumeFallback"
+  ]
+ },
+ {
+  "step": "Codex 保留进程复用：换人、换模型、换权限就关掉重开",
+  "where": "runtime_daemon/drivers/cmd/relay-codex/warm.go takeWarm；appturn.go launchAppTurn",
+  "py": [],
+  "go": [
+   "./cmd/relay-codex::TestKeptProcessServesTheNextTurnWithItsOwnCredentials",
+   "./cmd/relay-codex::TestResumeThatKeptTheOldConfigIsNotUsed",
+   "./cmd/relay-codex::TestKeptProcessIsClosedForAnyOtherTurn"
+  ]
+ },
+ {
+  "step": "Codex 上下文快满时先压缩再答，并说明为什么慢",
+  "where": "runtime_daemon/drivers/cmd/relay-codex/compaction.go ensureCompaction",
+  "py": [],
+  "go": [
+   "./cmd/relay-codex::TestStreamWaitsForCompactionWithNotice",
+   "./cmd/relay-codex::TestCompactionGetsTheTurnsSystemPrompt"
+  ]
+ },
+ {
+  "step": "Codex 附件存进工作目录，后面几轮还能读到",
+  "where": "runtime_daemon/drivers/cmd/relay-codex/main.go chatCompletionsHandler",
+  "py": [],
+  "go": [
+   "./cmd/relay-codex::TestLaterTurnStillReadsAnEarlierAttachment"
+  ]
+ },
+ {
+  "step": "OpenCode 一轮：事件译成统一事件并记下会话；失败、提前退出、起不来都可见",
+  "where": "runtime_daemon/drivers/cmd/relay-opencode/stream.go handleStreamResponse；serve.go",
+  "py": [],
+  "go": [
+   "./cmd/relay-opencode::TestStreamTranslatesRecordedTurn",
+   "./cmd/relay-opencode::TestSilentModelFailureEndsTurnAfterGrace",
+   "./cmd/relay-opencode::TestExitWithoutFinishIsIncomplete",
+   "./cmd/relay-opencode::TestServerThatDoesNotStartFailsTheTurn"
+  ]
+ },
+ {
+  "step": "OpenCode：参数、输入、规则文件，会话丢了带文字续接重建",
+  "where": "runtime_daemon/drivers/cmd/relay-opencode/opencode.go buildInput、writeSystemFile",
+  "py": [],
+  "go": [
+   "./cmd/relay-opencode::TestPromptGoesThroughStdinAndFilesAfterIt",
+   "./cmd/relay-opencode::TestV2BuildInput",
+   "./cmd/relay-opencode::TestSystemRulesFile",
+   "./cmd/relay-opencode::TestMissingSessionStartsFreshWithFallback",
+   "./cmd/relay-opencode::TestV2GoneSessionRebuildsBeforeRunning"
+  ]
+ },
+ {
+  "step": "Antigravity 一轮：带规则和环境变量开轮，译成统一事件；没登录、提前退出都可见",
+  "where": "runtime_daemon/drivers/cmd/relay-antigravity/turn.go runTurn",
+  "py": [],
+  "go": [
+   "./cmd/relay-antigravity::TestStreamTranslatesTurn",
+   "./cmd/relay-antigravity::TestNotLoggedInFailsVisibly",
+   "./cmd/relay-antigravity::TestExitBeforeResultIsIncomplete"
+  ]
+ },
+ {
+  "step": "Antigravity 续接：只发最新一条和变更的规则，会话丢了带文字续接重开",
+  "where": "runtime_daemon/drivers/cmd/relay-antigravity/main.go prepare、runWithFallback",
+  "py": [],
+  "go": [
+   "./cmd/relay-antigravity::TestResumeSendsOnlyLatestMessageAndChangedRules",
+   "./cmd/relay-antigravity::TestMissingConversationStartsFreshWithFallback"
+  ]
+ },
+ {
+  "step": "定期清理旧会话文件，不误删还在用的",
+  "where": "runtime_daemon/drivers/pkg/sessions/store.go cleanupOldSessions",
+  "py": [],
+  "go": [
+   "./pkg/sessions::TestCleanupKeepsSessionWithFreshChildFile"
+  ]
+ },
+ {
+  "step": "节点把回答分批、连续编号，发失败的留着重发",
+  "where": "runtime_daemon/daemon.py FrameBatcher",
+  "py": [
+   "tests/unit/test_runtime_daemon_protocol.py::test_batcher_coalesces_small_parts_and_merges_the_header",
+   "tests/unit/test_runtime_daemon_protocol.py::test_batcher_resends_frames_whose_send_failed",
+   "tests/unit/test_runtime_daemon_protocol.py::test_batcher_flushes_at_16_kib_and_splits_into_chunk_sized_frames"
+  ],
+  "go": []
+ },
+ {
+  "step": "平台收帧：重发的跳过，断号拒收，写库后马上叫醒 worker",
+  "where": "coreman/api/routers/runtime_protocol.py frame",
+  "py": [
+   "tests/api/test_runtime_protocol.py::test_batched_frames_are_idempotent_contiguous_and_single_frames_still_work",
+   "tests/api/test_runtime_protocol.py::test_long_poll_is_woken_by_new_call_and_reports_protocol"
+  ],
+  "go": []
+ },
+ {
+  "step": "正常结束：最后一帧把调用记为完成，剩下的读完才算完",
+  "where": "coreman/api/routers/runtime_protocol.py frame；coreman/core/runtime_nodes/transport.py ReverseStream",
+  "py": [
+   "tests/api/test_runtime_protocol.py::test_batched_frames_are_idempotent_contiguous_and_single_frames_still_work"
+  ],
+  "go": []
+ },
+ {
+  "step": "worker 按序号读，读一片删一片",
+  "where": "coreman/core/runtime_nodes/transport.py ReverseStream._read_batch",
+  "py": [
+   "tests/api/test_runtime_protocol.py::test_batched_frames_are_idempotent_contiguous_and_single_frames_still_work"
+  ],
+  "go": []
+ },
+ {
+  "step": "worker 读的时候续租，超过两分钟的回答不会被当成没人要",
+  "where": "coreman/core/runtime_nodes/transport.py ReverseStream._read_batch",
+  "py": [
+   "tests/api/test_runtime_protocol.py::test_consumer_renews_its_lease_only_once_it_has_aged"
+  ],
+  "go": []
+ },
+ {
+  "step": "把每一帧认成正文、思考、工具、用量或错误",
+  "where": "coreman/core/relay/sse.py",
+  "py": [
+   "tests/unit/test_sse_parser.py::test_text_thinking_tool_usage_finish",
+   "tests/unit/test_sse_parser.py::test_relay_error_and_codex_markers"
+  ],
+  "go": []
+ },
+ {
+  "step": "没有结束标记按失败处理；节点错误、繁忙、离线各有各的说法",
+  "where": "coreman/core/relay/client.py RelayClient.chat_stream",
+  "py": [
+   "tests/unit/test_relay_chat_stream.py::test_normal_scenario_yields_events_and_records_request",
+   "tests/unit/test_daemon_boundaries.py::test_eof_after_partial_output_fails",
+   "tests/unit/test_daemon_boundaries.py::test_node_error_code_survives_as_interrupted_error",
+   "tests/unit/test_daemon_boundaries.py::test_queue_timeout_surfaces_as_busy_and_declares_total_timeout"
+  ],
+  "go": []
+ },
+ {
+  "step": "逐帧记进这一轮的结果，正文累加，工具之后另起一段",
+  "where": "coreman/runtime/worker/chat/converse.py _converse、_apply；stream_writer.py add_text",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_normal_round_trip_new_session_then_resume",
+   "tests/unit/test_stream_writer.py::test_text_after_tool_starts_a_new_paragraph",
+   "tests/unit/test_stream_writer.py::test_existing_newlines_count_toward_the_gap"
+  ],
+  "go": []
+ },
+ {
+  "step": "边生成边按节流写库",
+  "where": "coreman/runtime/worker/stream_writer.py StreamWriter.flush",
+  "py": [
+   "tests/integration/test_e2e_wecom.py::test_wecom_message_round_trip_and_stop"
+  ],
+  "go": []
+ },
+ {
+  "step": "每写一次版本加一，网关据此知道有新内容",
+  "where": "coreman/core/bus/streams.py update_state",
+  "py": [
+   "tests/integration/test_bus_streams_outbox.py::test_stream_versions_and_pushed"
+  ],
+  "go": []
+ },
+ {
+  "step": "数据库短暂不可用：平台回 503，读到一半的流等恢复后接着读，节点也不取消",
+  "where": "coreman/api/errors.py；transport.py ReverseStream.read_batch；runtime_daemon/daemon.py hold_control_lease",
+  "py": [
+   "tests/api/test_runtime_db_outage.py::test_stream_keeps_reading_across_a_database_outage",
+   "tests/api/test_errors.py::test_database_outage_returns_503_with_the_marker_header",
+   "tests/unit/test_runtime_daemon.py::test_database_outage_holds_the_control_lease_longer"
+  ],
+  "go": []
+ },
+ {
+  "step": "凭证出站前先打码",
+  "where": "coreman/runtime/worker/stream_writer.py StreamWriter.visible",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_leaked_credentials_never_reach_delivery_or_chat_logs"
+  ],
+  "go": []
+ },
+ {
+  "step": "回答途中同一人补的话：不占位置领取，送进正在跑的那一轮，只答一次",
+  "where": "coreman/runtime/worker/chat/steering.py；coreman/core/relay/client.py steer；runtime_daemon/daemon.py execute_steer",
+  "py": [
+   "tests/integration/test_steering.py::test_a_follow_up_joins_the_running_turn",
+   "tests/unit/test_relay_client.py::test_steer_tells_accepted_from_refused",
+   "tests/api/test_runtime_protocol.py::test_live_calls_are_claimed_without_free_slots",
+   "tests/unit/test_runtime_daemon_steer.py::test_it_goes_to_the_driver_running_the_turn"
+  ],
+  "go": []
+ },
+ {
+  "step": "到了硬性时限或长时间没动静就停掉，保留正文并说明原因",
+  "where": "coreman/runtime/worker/background.py tick；chat/converse.py _converse",
+  "py": [
+   "tests/integration/test_background_push.py::test_hard_ttl_cancels_and_notifies",
+   "tests/integration/test_background_push.py::test_a_turn_silent_far_past_suspected_stuck_is_stopped_with_a_reason"
+  ],
+  "go": []
+ },
+ {
+  "step": "失败分类：运行时报错、空回复、连接中断、被停止各有说明，已写出的正文保留",
+  "where": "coreman/runtime/worker/chat/classify.py _classify",
+  "py": [
+   "tests/unit/test_daemon_boundaries.py::test_zero_event_unconfirmed_stream_is_empty_stream",
+   "tests/unit/test_daemon_boundaries.py::test_relay_error_wins_over_unconfirmed_terminal",
+   "tests/integration/test_chat_handler.py::test_relay_error_empty_and_tools_only"
+  ],
+  "go": []
+ },
+ {
+  "step": "额度用完换成人话，按失败收尾",
+  "where": "coreman/runtime/worker/chat/classify.py；finalize.py _postprocess_rate_limit",
+  "py": [
+   "tests/integration/test_rate_limit_switch.py::test_rate_limited_turn_is_recorded_as_failed_not_as_an_answer",
+   "tests/integration/test_rate_limit_switch.py::test_member_who_cannot_switch_gets_plain_words_and_every_judgement_stays"
+  ],
+  "go": []
+ },
+ {
+  "step": "抢这条任务的终态，被别处收过尾的就收手，不发第二份",
+  "where": "coreman/runtime/worker/chat/finalize.py _finalize、_record_final",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_reaped_task_is_not_finished_twice"
+  ],
+  "go": []
+ },
+ {
+  "step": "对话记录和用量跟任务终态一起入库",
+  "where": "coreman/runtime/worker/chat/finalize.py _record_final；coreman/core/chat/chat_logs.py finish_turn",
+  "py": [
+   "tests/integration/test_chat_handler.py::test_normal_round_trip_new_session_then_resume"
+  ],
+  "go": []
+ },
+ {
+  "step": "对话记录写失败不拖垮回答",
+  "where": "coreman/core/chat/chat_logs.py finish_turn",
+  "py": [
+   "tests/integration/test_turn_log_lifecycle.py::test_log_failures_roll_back_only_their_savepoint"
+  ],
+  "go": []
+ },
+ {
+  "step": "终稿写库并标记完成，带回此刻由谁负责投递",
+  "where": "coreman/runtime/worker/stream_writer.py StreamWriter.complete；coreman/core/bus/streams.py complete",
+  "py": [
+   "tests/integration/test_bus_streams_outbox.py::test_stream_versions_and_pushed",
+   "tests/integration/test_chat_handler.py::test_normal_round_trip_new_session_then_resume"
+  ],
+  "go": []
+ },
+ {
+  "step": "收尾时发现网关已放手，由 worker 把剩下的正文排进出站箱",
+  "where": "coreman/runtime/worker/chat/finalize.py _push_if_proactive",
+  "py": [
+   "tests/unit/test_daemon_boundaries.py::test_takeover_error_keeps_full_reason"
+  ],
+  "go": []
+ },
+ {
+  "step": "不进模型的即时答复（没权限、命令回执、节点不可用）当场收尾",
+  "where": "coreman/runtime/worker/replies.py reply_once",
+  "py": [
+   "tests/integration/test_command_handler.py::test_reset_and_stop"
+  ],
+  "go": []
+ },
+ {
+  "step": "子进程被本机器人的通知叫醒，没通知时定时看",
+  "where": "coreman/runtime/gateway_feishu/child.py wait_for_notice",
+  "py": [
+   "tests/unit/test_feishu_child_wakeup.py::test_wakes_up_for_this_bot_and_ignores_other_bots"
+  ],
+  "go": []
+ },
+ {
+  "step": "推送前核对租约并持有出站锁，新旧进程不会同时发",
+  "where": "coreman/runtime/gateway_feishu/transport.py fence、round",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_card_identity_and_sequence_survive_takeover",
+   "tests/integration/test_feishu_transport.py::test_output_lock_on_a_guard_connection_keeps_a_second_child_out"
+  ],
+  "go": []
+ },
+ {
+  "step": "只推本机器人还没收尾的回答",
+  "where": "coreman/runtime/gateway_feishu/transport.py _deliver",
+  "py": [
+   "tests/integration/test_feishu_app_outbound.py::test_unreadable_streams_are_closed_instead_of_staying_due"
+  ],
+  "go": []
+ },
+ {
+  "step": "建流式卡片并记下编号，换进程后不重发",
+  "where": "coreman/runtime/gateway_feishu/transport.py push、send",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_card_identity_and_sequence_survive_takeover"
+  ],
+  "go": []
+ },
+ {
+  "step": "新增正文写进卡片",
+  "where": "coreman/runtime/gateway_feishu/transport.py stream_update",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_thinking_only_first_push_keeps_the_answer_placeholder",
+   "tests/integration/test_feishu_transport.py::test_finished_block_is_inserted_while_streaming"
+  ],
+  "go": []
+ },
+ {
+  "step": "流式模式被平台关掉就续开重写，快到 10 分钟提前续期",
+  "where": "coreman/runtime/gateway_feishu/transport.py put_text、renew_streaming、rebuild_stream",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_closed_stream_is_reopened_and_text_retried",
+   "tests/integration/test_feishu_transport.py::test_long_stream_renews_streaming_instead_of_going_static",
+   "tests/integration/test_feishu_transport.py::test_layout_drift_rebuilds_the_streaming_card"
+  ],
+  "go": []
+ },
+ {
+  "step": "终稿整卡替换并标记收尾",
+  "where": "coreman/runtime/gateway_feishu/transport.py push、final_cards",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_final_answer_is_compiled_into_rich_card_with_summary",
+   "tests/integration/test_feishu_transport.py::test_card_identity_and_sequence_survive_takeover"
+  ],
+  "go": []
+ },
+ {
+  "step": "带表格、图表的卡片被拒收时，换成只有文字的卡",
+  "where": "coreman/runtime/gateway_feishu/transport.py plain_cards",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_rejected_rich_card_falls_back_to_plain_card_in_place"
+  ],
+  "go": []
+ },
+ {
+  "step": "长回答拆成多张卡依次发",
+  "where": "coreman/core/feishu_cards/compile.py compile_reply；gateway_feishu/transport.py enqueue_cards",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_long_answer_spills_into_continuation_cards",
+   "tests/integration/test_feishu_transport.py::test_rejected_continuation_card_is_resent_as_its_own_text_only",
+   "tests/unit/test_feishu_cards_compile.py::test_long_reply_spills_into_continuation_cards"
+  ],
+  "go": []
+ },
+ {
+  "step": "一条回复出错只影响自己，连续失败后改发普通消息",
+  "where": "coreman/runtime/gateway_feishu/transport.py _deliver、enqueue_final",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_a_reply_that_crashes_rendering_does_not_block_other_replies",
+   "tests/integration/test_feishu_transport.py::test_bad_card_does_not_block_notices_and_final_falls_back"
+  ],
+  "go": []
+ },
+ {
+  "step": "答案送达后撤掉「处理中」表情",
+  "where": "coreman/runtime/gateway_feishu/reactions.py typing",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_typing_survives_thinking_and_failed_answer_then_cleans_after_delivery",
+   "tests/integration/test_feishu_transport.py::test_typing_cleanup_retries_after_stream_is_finished"
+  ],
+  "go": []
+ },
+ {
+  "step": "中断的一轮卡片标红，群里提醒提问人一次",
+  "where": "coreman/runtime/gateway_feishu/transport.py enqueue_interrupt_notice",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_interrupted_turn_marks_card_and_mentions_requester_once"
+  ],
+  "go": []
+ },
+ {
+  "step": "出站箱：发文字卡，被拒改普通消息，成功后标记已发",
+  "where": "coreman/runtime/gateway_feishu/transport.py consume_one",
+  "py": [
+   "tests/integration/test_feishu_transport.py::test_outbox_markdown_is_sent_as_card_and_falls_back_to_post",
+   "tests/integration/test_feishu_transport.py::test_outbox_permanent_platform_rejection_is_visible"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书接口令牌过期时，刷新后重试一次",
+  "where": "coreman/core/platforms/feishu.py FeishuClient.call",
+  "py": [
+   "tests/unit/test_qa_feishu_http_errors.py::test_expired_token_on_http_error_refreshes_once"
+  ],
+  "go": []
+ },
+ {
+  "step": "找出有新内容的回答，各机器人各推各的，一个卡住不拖累别的",
+  "where": "coreman/runtime/gateway_wecom/service.py _stream_loop、_outbox_loop、_dispatch；coreman/core/bus/streams.py pending_for_bot",
+  "py": [
+   "tests/integration/test_bus_streams_outbox.py::test_stream_versions_and_pushed",
+   "tests/integration/test_bus_streams_outbox.py::test_poll_probes_find_only_the_bots_that_have_work",
+   "tests/integration/test_gateway_media_cards.py::test_pending_card_is_sent_after_finish_frame",
+   "tests/integration/test_gateway_wecom_delivery.py::test_a_stuck_bot_does_not_hold_up_the_other_bots",
+   "tests/integration/test_gateway_wecom.py::test_stream_push_finish_and_outbox"
+  ],
+  "go": []
+ },
+ {
+  "step": "把回答渲染成企微内容，不超过平台的长度上限",
+  "where": "coreman/core/wecom/stream_render.py render_wecom_stream",
+  "py": [
+   "tests/unit/test_stream_render.py::test_states",
+   "tests/unit/test_stream_render.py::test_truncation_keeps_text_and_tail_of_thinking",
+   "tests/unit/test_stream_render.py::test_suffix_counts_against_the_budget"
+  ],
+  "go": []
+ },
+ {
+  "step": "进行中的内容按节流推，没变不重复推",
+  "where": "coreman/runtime/gateway_wecom/pusher.py _progress",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_stream_push_finish_and_outbox",
+   "tests/integration/test_gateway_wecom_delivery.py::test_a_retryable_errcode_on_a_stream_frame_does_not_block_the_stream"
+  ],
+  "go": []
+ },
+ {
+  "step": "答完发收尾帧，标记收尾，再放行选择卡",
+  "where": "coreman/runtime/gateway_wecom/pusher.py _finish、_send_frame",
+  "py": [
+   "tests/integration/test_gateway_media_cards.py::test_pending_card_is_sent_after_finish_frame",
+   "tests/integration/test_gateway_wecom.py::test_proactive_stream_is_finished_once_with_suffix",
+   "tests/integration/test_gateway_wecom.py::test_stream_push_finish_and_outbox"
+  ],
+  "go": []
+ },
+ {
+  "step": "发出后等平台回执，分清送达、被拒和结果未知",
+  "where": "coreman/runtime/gateway_wecom/ws_client.py send_confirmed、_handle_ack",
+  "py": [
+   "tests/integration/test_gateway_media_cards.py::test_outbox_card_send_and_card_update",
+   "tests/unit/test_daemon_boundaries.py::test_ack_before_send_returns_is_not_lost",
+   "tests/unit/test_daemon_boundaries.py::test_missing_ack_is_unknown_not_success",
+   "tests/unit/test_daemon_boundaries.py::test_late_old_ack_cannot_complete_new_attempt"
+  ],
+  "go": []
+ },
+ {
+  "step": "平台回临时错误时，下一轮原样重推",
+  "where": "coreman/runtime/gateway_wecom/pusher.py _send_frame",
+  "py": [
+   "tests/integration/test_gateway_wecom_delivery.py::test_a_retryable_errcode_on_a_stream_frame_does_not_block_the_stream"
+  ],
+  "go": []
+ },
+ {
+  "step": "平台把流关掉后：没答完的交给 worker 主动推，答完的改走出站箱",
+  "where": "coreman/runtime/gateway_wecom/pusher.py note_stream_dead、hand_off、deliver_final",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_dead_stream_hands_the_rest_over_to_the_worker",
+   "tests/integration/test_gateway_wecom.py::test_rejected_finish_frame_sends_the_final_text_via_outbox"
+  ],
+  "go": []
+ },
+ {
+  "step": "快到 10 分钟的时限时转后台，改用主动消息接着推，不重复不漏段",
+  "where": "coreman/runtime/worker/chat/opening.py _open；background.py tick、decide、finish",
+  "py": [
+   "tests/integration/test_background_push.py::test_platform_policy_ignores_legacy_settings_after_ten_minutes",
+   "tests/integration/test_background_push.py::test_switches_to_background_and_pushes_increments",
+   "tests/unit/test_background_pusher.py::test_boundary_driven_pushes_and_min_interval",
+   "tests/unit/test_background_pusher.py::test_finish_and_truncation",
+   "tests/unit/test_background_pusher.py::test_finish_failed_never_claims_success"
+  ],
+  "go": []
+ },
+ {
+  "step": "转后台时给原消息补一帧收尾，只带已经交代过的那段",
+  "where": "coreman/runtime/gateway_wecom/pusher.py _push_row、_view_up_to",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_proactive_stream_is_finished_once_with_suffix",
+   "tests/unit/test_daemon_boundaries.py::test_completed_background_handoff_still_limits_stream_to_owned_prefix"
+  ],
+  "go": []
+ },
+ {
+  "step": "出站箱：断线不领，被拒或没写出去的退避重试",
+  "where": "coreman/runtime/gateway_wecom/outbox_consumer.py consume、_handle",
+  "py": [
+   "tests/integration/test_gateway_media_cards.py::test_outbox_card_send_and_card_update",
+   "tests/integration/test_gateway_wecom_delivery.py::test_a_stuck_bot_does_not_hold_up_the_other_bots",
+   "tests/integration/test_bus_streams_outbox.py::test_same_task_card_cannot_overtake_retry_or_unconfirmed_result",
+   "tests/integration/test_gateway_wecom.py::test_rejected_send_goes_back_to_the_queue_and_is_retried",
+   "tests/integration/test_gateway_wecom_delivery.py::test_outbox_queued_while_the_subscription_is_rejected_is_delivered_later",
+   "tests/integration/test_gateway_wecom_delivery.py::test_a_frame_that_never_left_the_socket_is_retried_and_dependents_wait"
+  ],
+  "go": []
+ },
+ {
+  "step": "出站箱本身：同一条只入队一次，同一任务按先后发，失败退避、到上限放行后面的",
+  "where": "coreman/core/bus/outbox.py add、claim_next、_retry_or_fail",
+  "py": [
+   "tests/integration/test_bus_streams_outbox.py::test_outbox_claim_backoff_and_retry",
+   "tests/integration/test_bus_streams_outbox.py::test_same_task_card_cannot_overtake_retry_or_unconfirmed_result",
+   "tests/integration/test_bus_streams_outbox.py::test_permanent_failure_releases_dependents_and_retry_restores_order"
+  ],
+  "go": []
+ },
+ {
+  "step": "用户发「停止」：停掉自己问的那一轮，群里不碰别人的",
+  "where": "coreman/runtime/worker/commands.py do_stop",
+  "py": [
+   "tests/integration/test_command_handler.py::test_reset_and_stop",
+   "tests/integration/test_command_handler.py::test_group_stop_only_cancels_the_speakers_own_task"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书卡片上点「停止」：只认提问人，只停这一条",
+  "where": "coreman/runtime/gateway_feishu/reply_buttons.py _stop_click；coreman/runtime/worker/stream_stop.py handle",
+  "py": [
+   "tests/integration/test_card_actions.py::test_feishu_stream_stop_button",
+   "tests/integration/test_feishu_card_interactions.py::test_stop_button_toast_knows_whether_the_requester_clicked"
+  ],
+  "go": []
+ },
+ {
+  "step": "停止请求传到正在跑的那一轮，worker 断开和节点的连接",
+  "where": "coreman/runtime/worker/service.py _cancel_loop、_apply_cancel；chat/converse.py _converse",
+  "py": [
+   "tests/integration/test_worker_service.py::test_claims_via_notify_respects_slots_and_cancels",
+   "tests/integration/test_chat_handler.py::test_user_stop_and_superseded",
+   "tests/unit/test_relay_chat_stream.py::test_closing_generator_disconnects"
+  ],
+  "go": []
+ },
+ {
+  "step": "平台把调用记为取消，通知节点，之后的内容不再收",
+  "where": "coreman/core/runtime_nodes/transport.py ReverseStream.aclose；coreman/api/routers/runtime_protocol.py _collect、frame",
+  "py": [
+   "tests/api/test_runtime_protocol.py::test_consumer_cancellation_wakes_waiting_poll",
+   "tests/api/test_runtime_nodes.py::test_reverse_stream_cross_session_and_cancel"
+  ],
+  "go": []
+ },
+ {
+  "step": "四个驱动在连接断开时让 AI 命令行停下，不退就强杀",
+  "where": "runtime_daemon/drivers/cmd/relay-claude/stream.go abortTurn；relay-codex/stream.go；relay-opencode/stream.go；relay-antigravity/turn.go",
+  "py": [],
+  "go": [
+   "./cmd/relay-claude::TestInterruptLetsClaudeStopItsCommand",
+   "./cmd/relay-claude::TestInterruptKillsClaudeThatDoesNotExit",
+   "./cmd/relay-claude::TestPreReadyDisconnectKillsClaude",
+   "./cmd/relay-codex::TestDisconnectInterruptsTheTurn",
+   "./cmd/relay-opencode::TestStopTakesUnreadMessagesBack",
+   "./cmd/relay-antigravity::TestClientDisconnectCancelsAndMetersTheTurn"
+  ]
+ },
+ {
+  "step": "停止正好落在答完和收尾之间，仍按停止算",
+  "where": "coreman/runtime/worker/chat/finalize.py _record_final",
+  "py": [
+   "tests/integration/test_collaboration_tools.py::test_cancellation_at_finalization_cannot_become_success"
+  ],
+  "go": []
+ },
+ {
+  "step": "排空工具：接手的就绪了才请旧的排空，等它的任务、租约、连接都交完",
+  "where": "coreman/operations.py drain",
+  "py": [
+   "tests/integration/test_operations.py::test_drain_requires_replacement_and_never_kills_running_instance"
+  ],
+  "go": []
+ },
+ {
+  "step": "升级脚本：先起新的，排空旧的，再停旧的",
+  "where": "deploy/coreman upgrade_worker、upgrade_gateway",
+  "py": [
+   "tests/unit/test_coreman_script.py::test_upgrade_worker_is_blue_green",
+   "tests/unit/test_coreman_script.py::test_upgrade_gateway_drains_before_stop"
+  ],
+  "go": []
+ },
+ {
+  "step": "worker 排空：不再领新的，手上的做完，新消息由新 worker 接",
+  "where": "coreman/runtime/worker/service.py _heartbeat_loop、_claim_loop",
+  "py": [
+   "tests/integration/test_worker_service.py::test_drain_stops_claiming_and_waits",
+   "tests/integration/test_upgrade_exercise.py::test_worker_blue_green_finishes_old_and_accepts_new"
+  ],
+  "go": []
+ },
+ {
+  "step": "worker 直接收到停止信号：等手上的做完再退",
+  "where": "coreman/runtime/worker/service.py on_shutdown",
+  "py": [
+   "tests/integration/test_worker_service.py::test_claims_via_notify_respects_slots_and_cancels"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微网关排空：在答的补上收尾，断开连接，交还租约，新的接手不丢不重",
+  "where": "coreman/runtime/gateway_wecom/service.py _instance_loop、lease_drain；runner.py drain",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_disable_via_config_changed_and_drain",
+   "tests/integration/test_upgrade_exercise.py::test_gateway_ab_handoff_retains_messages_and_dedup"
+  ],
+  "go": []
+ },
+ {
+  "step": "机器人很多时分批并发排空，在停机宽限内做完",
+  "where": "coreman/runtime/gateway_common/drain.py；gateway_wecom/service.py _drain_all",
+  "py": [
+   "tests/integration/test_gateway_drain_budget.py::test_drain_all_fits_many_bots_into_the_stop_grace"
+  ],
+  "go": []
+ },
+ {
+  "step": "新网关接管上一任没推完的回答：企微改主动消息补齐，飞书沿用同一张卡",
+  "where": "coreman/runtime/gateway_wecom/pusher.py _takeover；gateway_feishu/transport.py fence",
+  "py": [
+   "tests/integration/test_gateway_wecom.py::test_drain_records_the_offset_it_delivered_and_takeover_records_zero",
+   "tests/integration/test_feishu_transport.py::test_card_identity_and_sequence_survive_takeover",
+   "tests/integration/test_gateway_wecom.py::test_drain_loses_the_race_to_the_worker_and_falls_back_to_outbox"
+  ],
+  "go": []
+ },
+ {
+  "step": "飞书先连后断：旧连接留到新网关连上再断",
+  "where": "coreman/runtime/gateway_feishu/service.py on_shutdown、hand_off；gateway_common/lease_loop.py _orphans_to_cut；child.py give_up_app_lock",
+  "py": [
+   "tests/integration/test_lease_handoff.py::test_shutdown_hands_off_to_a_live_peer_before_stopping_children",
+   "tests/integration/test_lease_handoff.py::test_old_connection_stays_until_the_successor_is_subscribed",
+   "tests/integration/test_lease_handoff.py::test_app_lock_is_waited_for_while_the_old_connection_hands_it_over",
+   "tests/integration/test_lease_handoff.py::test_release_clears_the_handoff_request_and_peers_are_counted"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点关停：刚领到的交还平台，再停掉驱动",
+  "where": "runtime_daemon/daemon.py Daemon.accept_poll、stop_work",
+  "py": [
+   "tests/unit/test_runtime_daemon_protocol.py::test_stopping_mid_poll_hands_claimed_commands_back",
+   "tests/unit/test_runtime_daemon_assistant.py::test_shutdown_terminates_drivers_without_waiting_for_the_assistant"
+  ],
+  "go": []
+ },
+ {
+  "step": "驱动收到停止信号或守护进程没了时，把 AI 命令行整组收掉",
+  "where": "runtime_daemon/drivers/pkg/proc/lifecycle.go Serve；proc.go KillGroup",
+  "py": [],
+  "go": [
+   "./pkg/proc::TestLifecycleReapsCLIOnSignalAndParentLoss",
+   "./pkg/proc::TestKillGroupKillsWholeTree"
+  ]
+ },
+ {
+  "step": "worker 每轮给在跑的任务写心跳，被判失联或取消的就地停手",
+  "where": "coreman/runtime/worker/service.py _heartbeat_loop；context.py on_heartbeat",
+  "py": [
+   "tests/integration/test_worker_service.py::test_heartbeat_round_gives_each_task_its_own_verdict",
+   "tests/integration/test_worker_service.py::test_heartbeat_round_is_one_statement_for_all_running_tasks"
+  ],
+  "go": []
+ },
+ {
+  "step": "scheduler 同时只有一个在看护，主退出后备用接手",
+  "where": "coreman/runtime/scheduler/service.py _leader_loop、_try_lock",
+  "py": [
+   "tests/integration/test_scheduler_reaper.py::test_leader_lock_single_leader",
+   "tests/integration/test_background_coroutines.py::test_scheduler_retries_the_lock_when_the_connection_drops_mid_query"
+  ],
+  "go": []
+ },
+ {
+  "step": "刚接手看护先等满 60 秒，再判谁失联",
+  "where": "coreman/runtime/scheduler/service.py _tick_loop",
+  "py": [
+   "tests/integration/test_scheduler_reaper.py::test_lost_tasks_wait_a_full_timeout_after_taking_over"
+  ],
+  "go": []
+ },
+ {
+  "step": "worker 被杀后收掉它的任务，保留半截内容并告诉用户",
+  "where": "coreman/runtime/scheduler/reaper.py reap_lost_tasks、_tell_user",
+  "py": [
+   "tests/integration/test_scheduler_reaper.py::test_reap_lost_task_completes_stream_and_logs",
+   "tests/integration/test_scheduler_reaper.py::test_reap_also_collects_claimed_tasks",
+   "tests/integration/test_scheduler_reaper.py::test_reap_lost_task_falls_back_to_outbox_when_stream_unpushable"
+  ],
+  "go": []
+ },
+ {
+  "step": "任务已结束但回答没收尾的，补上终稿",
+  "where": "coreman/runtime/scheduler/reaper.py recover_terminal_streams",
+  "py": [
+   "tests/integration/test_scheduler_reaper.py::test_terminal_task_incomplete_stream_is_recovered_once",
+   "tests/integration/test_scheduler_reaper.py::test_failed_task_recovered_stream_is_marked_interrupted"
+  ],
+  "go": []
+ },
+ {
+  "step": "网关死在等回执时，那条出站消息放回队列",
+  "where": "coreman/core/bus/outbox.py recover_abandoned",
+  "py": [
+   "tests/integration/test_bus_streams_outbox.py::test_abandoned_attempt_is_retried_while_the_dependent_card_waits"
+  ],
+  "go": []
+ },
+ {
+  "step": "死网关的租约会被放掉，过期的会话和旧回答流会被清掉",
+  "where": "coreman/runtime/scheduler/reaper.py release_stale_leases、cleanup_sessions、cleanup_streams",
+  "py": [
+   "tests/integration/test_scheduler_reaper.py::test_cleanups",
+   "tests/integration/test_bus_instances.py::test_heartbeat_revives_an_instance_marked_dead_while_it_slept"
+  ],
+  "go": []
+ },
+ {
+  "step": "worker 崩溃后，没人等的调用由节点心跳收掉",
+  "where": "coreman/api/routers/runtime_protocol.py heartbeat",
+  "py": [
+   "tests/api/test_runtime_protocol.py::test_idle_poll_skips_stale_queue_and_heartbeat_settles_it"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点和平台失联超过 40 秒，停掉在跑的对话；短暂抖动不停",
+  "where": "runtime_daemon/daemon.py Daemon.watch_control_lease",
+  "py": [
+   "tests/unit/test_runtime_daemon.py::test_control_lease_does_not_cancel_short_outages",
+   "tests/unit/test_runtime_daemon.py::test_database_outage_holds_the_control_lease_longer"
+  ],
+  "go": []
+ },
+ {
+  "step": "节点放弃的调用，平台记为失败，不重新派一遍",
+  "where": "coreman/api/routers/runtime_protocol.py poll",
+  "py": [
+   "tests/api/test_runtime_nodes.py::test_abandoned_execution_is_failed_without_replay"
+  ],
+  "go": []
+ },
+ {
+  "step": "企微整链路：真网关加真 worker，一条消息从收到到答完，再点停止（运行时是假的）",
+  "where": "coreman/runtime/gateway_wecom/service.py；coreman/runtime/worker/service.py",
+  "py": [
+   "tests/integration/test_e2e_wecom.py::test_wecom_message_round_trip_and_stop"
+  ],
+  "go": []
+ }
+]

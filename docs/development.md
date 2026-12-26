@@ -27,7 +27,8 @@ npm run dev
 ## 验证
 
 ```bash
-uv run pytest                          # 数据库测试需 Docker 或独立 TEST_DATABASE_URL
+uv run python scripts/main-flow.py pytest -n auto  # 只跑消息处理主流程，PR 和合入 main 时 CI 跑的就是这一组
+uv run pytest                          # 全量；数据库测试需 Docker 或独立 TEST_DATABASE_URL
 uv run pytest -n auto                  # 并行：每个 worker 在 TEST_DATABASE_URL 所在服务器上建独立库，账号需 CREATEDB
 uv run ruff check .
 uv run mypy coreman
@@ -46,7 +47,9 @@ export TEST_DATABASE_URL=postgresql+asyncpg://coreman:coreman@127.0.0.1:55432/co
 
 测试会清空 `TEST_DATABASE_URL` 指向的库。所以库名按 `_` 或 `-` 分段后，必须有一段是 `test` 或 `dev`（`coreman_test`、`coreman_dev` 可以，`coreman`、`coreman_prod` 不行），否则测试一启动就拒绝执行，不会碰任何库。
 
-改动 Runtime 驱动时，还需在 `runtime_daemon/drivers` 下执行 `go test ./...`。
+改动 Runtime 驱动时，还需在 `runtime_daemon/drivers` 下执行 `go test ./...`；只跑主流程用 `python3 scripts/main-flow.py go`。
+
+CI 在 PR 和合入 main 时只跑静态检查和主流程用例，全量每天定时跑一次。所以提交前请在本机跑一遍和改动有关的测试。改了主流程的步骤（见 [消息处理主流程](message-main-flow.md)），或重命名了里面的用例，要同时改 `tests/main_flow.json`。
 
 请勿让测试连接生产数据库。真实平台的权限、回调、网络及 AI CLI 登录状态需要在自己的部署环境中验证；模拟测试通过不代表外部平台接入已完成。
 
