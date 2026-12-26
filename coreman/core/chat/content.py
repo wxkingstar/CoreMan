@@ -70,6 +70,14 @@ def _file_info(media: Media) -> dict[str, Any]:
     return {"filename": media.filename, "size": len(media.data), "mime": media.mime}
 
 
+def _merged_info(
+    first: dict[str, Any] | None, second: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """两份附件元信息合成一份，形状不变：一个文件直接放，多个放进 `files`。"""
+    files = [f for info in (first, second) if info for f in info.get("files", [info])]
+    return files[0] if len(files) == 1 else ({"files": files} if files else None)
+
+
 def _has_ref(ref: dict[str, Any]) -> bool:
     """企微偶尔会给出缺 url 或缺 aeskey 的残缺引用；缺哪个都下不动，提前降级。"""
     return bool(
@@ -279,7 +287,28 @@ class ContentBuilder:
     async def _with_quote(
         self, quote: dict[str, Any], own: list[dict[str, Any]], text: str
     ) -> BuiltContent:
-        """带引用的消息：引用内容拼进用户这句话的前缀，图片另外挂成 image part。"""
+        """带引用的消息：先放引用的内容，再接上这条消息自己带的图片和文件。"""
+        quoted = await self._quoted(quote, text)
+        media = [part for part in own if part.get("type") in {"image", "file"}]
+        if not media:
+            return quoted
+        built = await self._mixed([_text_part(quoted.text), *media], text)
+        if built.failed:
+            return replace(built, quoted_content=quoted.quoted_content)
+        attached = quoted.parts[1:]
+        if quoted.message_type == "quote_image" and not attached:
+            # 引用的图没拿到要写明，不然模型会把用户自己附的图当成被引用的那张。
+            attached = [_text_part(msg("media_image_failed_item", self.locale))]
+        return replace(
+            built,
+            parts=[built.parts[0], *attached, *built.parts[1:]],
+            message_type="mixed" if quoted.message_type == "text" else quoted.message_type,
+            quoted_content=quoted.quoted_content,
+            file_info=_merged_info(quoted.file_info, built.file_info),
+        )
+
+    async def _quoted(self, quote: dict[str, Any], text: str) -> BuiltContent:
+        """只组装引用：内容拼进用户这句话的前缀，图片、文件挂在这段文字后面。"""
         kind = str(quote.get("kind") or "text")
         refs = [r for r in (quote.get("refs") or []) if isinstance(r, dict)]
         quoted = quote.get("text")
@@ -288,10 +317,6 @@ class ContentBuilder:
             if quote.get("self"):
                 key = "self_render_prefix"
             body = msg(key, self.locale, quoted=quoted or "", text=text)
-            current_media = [part for part in own if part.get("type") in {"image", "file"}]
-            if current_media:
-                built = await self._mixed([_text_part(body), *current_media], body)
-                return replace(built, quoted_content=quoted or "")
             return BuiltContent([_text_part(body)], body, "text", quoted or "", None, None)
         if kind == "image":
             ref = dict(refs[0]) if refs else {}

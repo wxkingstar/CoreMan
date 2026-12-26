@@ -598,6 +598,33 @@ async def test_merge_forward_attachments_are_downloaded_from_the_forwarded_messa
     assert names == ["产品文档.pdf", "任务中心.pdf"]
 
 
+@pytest.mark.parametrize("kind", ["image", "file", "merge_forward"])
+async def test_an_image_sent_with_the_question_is_kept_when_quoting_media(
+    db_engine, db_session, monkeypatch, kind
+):
+    """回复图片、文件、带附件的合并转发时，自己这条消息带的图也要下载并交给模型。"""
+    bot = await _feishu_bot(db_session)
+    own = {"message_id": "om_ask", "file_key": "img_own", "type": "image"}
+    parts = [{"type": "text", "text": "改成这样"}, {"type": "image", "ref": own}]
+    task = await chat_task(db_session, bot, "改成这样", chat_id="oc_same", parts=parts)
+    event = await db_session.get(InboundEvent, task.inbound_event_id)
+    event.platform_msg_id = "om_ask"
+    await _set_parent(db_session, task, "om_fw", "oc_same")
+    quoted, images = {
+        "image": ([_api_message("om_fw", "image", {"image_key": "img_q"})], 2),
+        "file": ([_api_message("om_fw", "file", {"file_key": "f_q", "file_name": "a.pdf"})], 1),
+        "merge_forward": (_forwarded_attachments(), 2),
+    }[kind]
+    _serve(monkeypatch, *quoted)
+    fetched = _serve_resources(monkeypatch)
+    relay = FakeRelay("normal")
+    await run(db_engine, task, relay)
+    assert fetched[-1] == ("om_ask", "img_own", "image")
+    sent = user_input(relay.requests[0])
+    assert sum(p.get("type") == "image_url" for p in sent) == images
+    assert sent[-1]["type"] == "image_url"
+
+
 async def test_merge_forward_attachment_failure_keeps_the_transcript(
     db_engine, db_session, monkeypatch
 ):
