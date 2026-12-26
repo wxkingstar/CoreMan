@@ -35,6 +35,8 @@ from coreman.core.feishu_personal.policy import PRIVATE_TURN_KINDS, self_only
 
 AAD = "wecom_personal.task_capability.v1"
 PREFIX = "COREMAN_WECOM_PERSONAL_"
+# 工具凭证覆盖整轮：机器人的单轮上限（sse_timeout_seconds）再加这点余量。
+CAPABILITY_GRACE = 300
 # 运行时声明了它，才会把企业微信个人工具作为附加 MCP 挂上。
 RUNTIME_CAPABILITY = "wecom_personal_tools_v1"
 
@@ -73,11 +75,12 @@ def issue_capability(
     user_id: str,
     context_epoch: uuid.UUID,
     base_session_id: uuid.UUID | None,
+    ttl_seconds: int,
 ) -> str:
     claims: dict[str, Any] = {
         "task": task_id,
         "actor": user_id,
-        "exp": time.time() + 1800,
+        "exp": time.time() + ttl_seconds,
         "epoch": str(context_epoch),
     }
     if base_session_id is not None:

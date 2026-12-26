@@ -155,6 +155,7 @@ async def headers(app, task, user):
             user_id=str(user.id),
             context_epoch=epoch,
             base_session_id=info.relay_session_id,
+            ttl_seconds=600,
         )
     }
 
@@ -593,6 +594,7 @@ async def test_scheduled_capability_revalidates_the_job(app, client, db_session,
         user_id=str(user.id),
         context_epoch=row.context_epoch,
         base_session_id=None,
+        ttl_seconds=600,
     )
     auth = {"Authorization": "Bearer " + token}
     with respx.mock as mock:

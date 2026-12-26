@@ -743,6 +743,7 @@ class CronRunHandler:
             user_id=str(actor.id),
             context_epoch=binding.context_epoch,
             base_session_id=None,
+            ttl_seconds=bot.sse_timeout_seconds + wecom_policy.CAPABILITY_GRACE,
         )
         rules, note = wecom_guidance(binding, scheduled=True)
         ctx.turn_notes.append(note)

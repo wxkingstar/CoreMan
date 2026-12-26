@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -64,43 +65,54 @@ async def _target(session: AsyncSession, row: WecomPersonalBinding) -> UserReach
     return reached
 
 
+async def _remind_one(
+    session: AsyncSession, row: WecomPersonalBinding, now: datetime, page: str
+) -> bool:
+    """这份绑定该提醒就发一条；返回发没发。"""
+    moment = service.next_expiry(row)
+    if moment is None or moment - now > REMIND_BEFORE or now - moment > REMIND_UNTIL:
+        return False
+    if row.reminded_at is not None and now - row.reminded_at < REMIND_EVERY:
+        return False
+    target = await _target(session, row)
+    if target is None:
+        return False
+    # 带上一次提醒的时刻：隔够时间的下一条不会被当成重复丢掉，同时跑的两轮仍只发一条。
+    last = int(row.reminded_at.timestamp()) if row.reminded_at else 0
+    await outbox.add(
+        session,
+        bot_id=target.bot_id,
+        platform="wecom",
+        kind="send",
+        dedupe_key=f"wecom_personal:remind:{row.user_id}:{int(moment.timestamp())}:{last}",
+        target={"chat_id": target.platform_chat_id},
+        payload={"markdown": message(row, moment, page)},
+    )
+    row.reminded_at = now
+    return True
+
+
 async def remind(factory: async_sessionmaker[AsyncSession], base_url: str) -> int:
     """给估计一天内到期的绑定发提醒；返回发出的条数。"""
     now = datetime.now(UTC)
     page = base_url.rstrip("/") + "/my-wecom" if base_url else "CoreMan「我的企业微信」页面"
     sent = 0
     async with factory() as session:
-        rows = (
-            await session.scalars(
-                select(WecomPersonalBinding)
-                .where(
-                    WecomPersonalBinding.status == "bound",
-                    WecomPersonalBinding.enabled.is_(True),
-                )
-                .limit(BATCH)
+        # 是否到期要取出来才能算：按主键一批批看完，不能只看前一批。
+        after: uuid.UUID | None = None
+        while True:
+            query = select(WecomPersonalBinding).where(
+                WecomPersonalBinding.status == "bound",
+                WecomPersonalBinding.enabled.is_(True),
             )
-        ).all()
-        for row in rows:
-            moment = service.next_expiry(row)
-            if moment is None or moment - now > REMIND_BEFORE or now - moment > REMIND_UNTIL:
-                continue
-            if row.reminded_at is not None and now - row.reminded_at < REMIND_EVERY:
-                continue
-            target = await _target(session, row)
-            if target is None:
-                continue
-            # 带上一次提醒的时刻：隔够时间的下一条不会被当成重复丢掉，同时跑的两轮仍只发一条。
-            last = int(row.reminded_at.timestamp()) if row.reminded_at else 0
-            await outbox.add(
-                session,
-                bot_id=target.bot_id,
-                platform="wecom",
-                kind="send",
-                dedupe_key=f"wecom_personal:remind:{row.user_id}:{int(moment.timestamp())}:{last}",
-                target={"chat_id": target.platform_chat_id},
-                payload={"markdown": message(row, moment, page)},
-            )
-            row.reminded_at = now
-            sent += 1
-        await session.commit()
-    return sent
+            if after is not None:
+                query = query.where(WecomPersonalBinding.user_id > after)
+            rows = (
+                await session.scalars(query.order_by(WecomPersonalBinding.user_id).limit(BATCH))
+            ).all()
+            for row in rows:
+                sent += await _remind_one(session, row, now, page)
+            await session.commit()
+            if len(rows) < BATCH:
+                return sent
+            after = rows[-1].user_id

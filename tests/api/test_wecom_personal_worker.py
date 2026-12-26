@@ -458,3 +458,21 @@ async def test_a_connected_turn_mounts_the_tools_and_is_owner_only(
     await login_existing(client, db_session, user)
     listed = (await client.get("/api/admin/chat-logs")).json()["data"]["items"]
     assert [item["id"] for item in listed] == [log.id]
+
+
+async def test_the_credential_lasts_as_long_as_the_bot_allows_a_turn(
+    db_session, app, db_engine, monkeypatch
+):
+    bot, user, task = await setup(db_session, app)
+    await supported(db_session, bot)
+    await bind(db_session, app, user)
+    bot.sse_timeout_seconds = 7200
+    intake = await intake_for(db_session, bot, task, "把周报整理成文档")
+    ctx = build_ctx(db_engine, task)
+    _, env = await wecom_personal.configure(db_session, ctx, intake, uuid.uuid4(), "", {})
+    token, now = env[policy.PREFIX + "TOKEN"], policy.time.time()
+    monkeypatch.setattr(policy.time, "time", lambda: now + 7200)
+    assert policy.read_capability(ctx.cipher, token).task_id == task.id
+    monkeypatch.setattr(policy.time, "time", lambda: now + 7200 + 600)
+    with pytest.raises(ValueError, match="expired_capability"):
+        policy.read_capability(ctx.cipher, token)
