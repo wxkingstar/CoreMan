@@ -36,14 +36,20 @@ async function compute() {
   try {
     const data = await runtimeRebalance.plan()
     if (mine !== seq) return
+    clearPicked()
     plan.value = data
     await nextTick()
     selectAllChanges()
   } catch (e) {
-    if (mine === seq) { plan.value = null; error.value = errorMessage(e) }
+    if (mine === seq) { clearPicked(); plan.value = null; error.value = errorMessage(e) }
   } finally {
     if (mine === seq) loading.value = false
   }
+}
+/** 换方案前先清掉勾选：表格会留住旧方案的行，不清就按旧方案计数和提交。 */
+function clearPicked() {
+  table.value?.clearSelection()
+  selected.value = []
 }
 /** 要换的员工默认选上，只是为了换到更优先的 AI 的除外；切换「只看要换的」后表格重建，按之前的勾选恢复。 */
 function selectAllChanges(keep?: Set<string>) {

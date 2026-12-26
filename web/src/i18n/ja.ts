@@ -472,7 +472,7 @@ const ja = {
   "revoke": "取り消す",
   "installHint": "対象ユーザーの環境で実行します。Linux、macOS、既存の chroot/nspawn に対応。",
   "rootHint": "対象マシンの絶対パス。すべてのプロジェクトをこの配下に作成します。",
-  "nameAuto": "ユーザー@ホストを自動設定",
+  "nameAuto": "ユーザー{'@'}ホストを自動設定",
   "validHours": "有効時間",
   "advanced": "詳細設定",
   "proxy": "HTTP(S) プロキシ",
