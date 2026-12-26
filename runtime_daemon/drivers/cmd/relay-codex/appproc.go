@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +18,15 @@ import (
 // appCloseGrace is how long app-server may take to exit after its stdin closed;
 // it stops the turn's commands on the way out.
 const appCloseGrace = 5 * time.Second
+
+// How long app-server may take to answer the steps that start a turn: without
+// a limit a silent one holds the turn, and its session, to the platform's own.
+// thread/start and thread/resume also read the history and start MCP servers.
+// Tests shorten them.
+var (
+	initTimeout  = 60 * time.Second
+	startTimeout = 3 * time.Minute
+)
 
 var errAppClosed = errors.New("codex app-server exited")
 
@@ -56,6 +64,7 @@ type appProc struct {
 	exited  chan struct{} // closed when stdout ended
 	reaped  chan struct{} // closed when the child was waited for
 	waitErr error         // written once, before close(reaped)
+	readErr error         // why reading stdout was given up; before close(exited)
 }
 
 // startAppProc starts and initializes a child for run.
@@ -101,6 +110,9 @@ func startAppProc(run *appRun, workingDir, tempDir string, vars map[string]strin
 		<-p.exited
 		stderrDone.Wait()
 		p.waitErr = proc.Wait(cmd)
+		if p.readErr != nil {
+			p.waitErr = fmt.Errorf("codex was stopped: %w", p.readErr)
+		}
 		if p.waitErr != nil {
 			log.Printf("codex command error: %v", p.waitErr)
 		}
@@ -110,7 +122,7 @@ func startAppProc(run *appRun, workingDir, tempDir string, vars map[string]strin
 }
 
 func (p *appProc) initialize() error {
-	if _, err := p.call(context.Background(), "initialize", map[string]any{
+	if _, err := p.callWithin(initTimeout, "initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "coreman-relay-codex", "version": version},
 		"capabilities": map[string]bool{"experimentalApi": true},
 	}); err != nil {
@@ -174,6 +186,17 @@ func (p *appProc) write(msg appMessage) error {
 	return nil
 }
 
+// callWithin is call for a step that must be answered in time.
+func (p *appProc) callWithin(limit time.Duration, method string, params any) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	raw, err := p.call(ctx, method, params)
+	if errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("codex did not answer %s within %s", method, limit)
+	}
+	return raw, err
+}
+
 func (p *appProc) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	raw, err := json.Marshal(params)
 	if err != nil {
@@ -215,13 +238,10 @@ func (p *appProc) call(ctx context.Context, method string, params any) (json.Raw
 // read dispatches everything app-server says until its stdout ends.
 func (p *appProc) read(stdout io.Reader) {
 	defer close(p.exited)
-	s := bufio.NewScanner(stdout)
-	// Generated images travel inline as base64.
-	s.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
-	for s.Scan() {
+	p.readErr = proc.ReadLines(stdout, p.closeStdin, func() { proc.KillGroup(p.cmd) }, func(line []byte) {
 		var msg appMessage
-		if json.Unmarshal(s.Bytes(), &msg) != nil {
-			continue
+		if json.Unmarshal(line, &msg) != nil {
+			return
 		}
 		switch {
 		case msg.Method == "":
@@ -237,11 +257,7 @@ func (p *appProc) read(stdout io.Reader) {
 		default:
 			p.notify(msg)
 		}
-	}
-	if err := s.Err(); err != nil {
-		log.Printf("WARNING: codex app-server stdout scan aborted: %v (remaining output lost)", err)
-		io.Copy(io.Discard, stdout) //nolint:errcheck // keep the child from blocking on a full pipe
-	}
+	})
 }
 
 // refuse answers a request app-server makes of its client. Nobody is there to

@@ -73,15 +73,17 @@ func ContentPreview(text string, max int) string {
 	return fmt.Sprintf("len=%d content=%q", len(text), Truncate(text, max))
 }
 
+// platformToken reports a variable that carries a credential the platform
+// issued for this turn, e.g. COREMAN_COLLABORATION_TOKEN.
+func platformToken(key string) bool {
+	return strings.HasPrefix(key, SpeakerTokenPrefix) ||
+		(strings.HasPrefix(key, "COREMAN_") && strings.HasSuffix(key, "_TOKEN"))
+}
+
 // RedactCollaborationToken prevents CLI diagnostics echoing task credentials.
 func RedactCollaborationToken(text string, env map[string]string) string {
-	for _, key := range []string{"COREMAN_COLLABORATION_TOKEN", "COREMAN_FEISHU_PERSONAL_TOKEN", "COREMAN_WECOM_PERSONAL_TOKEN", "COREMAN_SYSTEMS_MCP_TOKEN"} {
-		if token := env[key]; token != "" {
-			text = strings.ReplaceAll(text, token, "[REDACTED]")
-		}
-	}
 	for key, token := range env {
-		if strings.HasPrefix(key, SpeakerTokenPrefix) && token != "" {
+		if platformToken(key) && token != "" {
 			text = strings.ReplaceAll(text, token, "[REDACTED]")
 		}
 	}
@@ -94,4 +96,39 @@ func PrivateContentPreview(text string, max int, private bool) string {
 		return fmt.Sprintf("len=%d [private]", len(text))
 	}
 	return ContentPreview(text, max)
+}
+
+// failureKinds are the fixed failures worth telling apart in a log, with the
+// phrases that identify them. The codes are the platform's own (see
+// provider_failure in coreman/core/relay/observations.py).
+var failureKinds = []struct {
+	code    string
+	markers []string
+}{
+	{"account_restricted", []string{"account is on hold", "account_on_hold"}},
+	{"session_expired", []string{"session has expired", "session_expired", "session expired", "token_expired", "sign in again"}},
+	{"authentication_error", []string{"not logged in", "authentication required", "authentication_error", "invalid api key", "unauthorized"}},
+	{"quota_limited", []string{"usage limit", "quota exceeded", "exceeded your current quota", "resource_exhausted"}},
+	{"rate_limited", []string{"too many requests", "rate limit"}},
+	{"stream_disconnected", []string{"stream disconnected"}},
+	{"incomplete_result", []string{"incomplete_result"}},
+}
+
+// FailureForLog is a CLI failure as it may appear in the log. The text can
+// quote what the CLI was working on, so a private turn logs only its length
+// and, for the fixed failures, which one it was.
+func FailureForLog(text string, private bool) string {
+	if !private {
+		return text
+	}
+	preview := PrivateContentPreview(text, 0, true)
+	lower := strings.ToLower(text)
+	for _, kind := range failureKinds {
+		for _, marker := range kind.markers {
+			if strings.Contains(lower, marker) {
+				return kind.code + " " + preview
+			}
+		}
+	}
+	return preview
 }

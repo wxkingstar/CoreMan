@@ -88,6 +88,7 @@ var (
 // appRun is one turn on an appProc.
 type appRun struct {
 	uploads string // where attachments of the session are written
+	private bool   // a personal turn: its failure text stays out of the log
 
 	emitMu sync.Mutex
 	closed bool // lines is closed
@@ -132,6 +133,7 @@ func launchAppTurn(input codexInput, workingDir string, envExtra map[string]stri
 	run := &appRun{
 		uploads: resolveCodexUploadDir(workingDir, sessionStore.AbsDir(), input.App.SessionID),
 		lines:   make(chan string, 128), steered: map[string]bool{}, commands: map[string]bool{},
+		private:  openai.PersonalPrivate(envExtra),
 		turnDone: make(chan struct{}), done: make(chan struct{}),
 	}
 	p := takeWarm(input.App, workingDir)
@@ -157,7 +159,7 @@ func launchAppTurn(input codexInput, workingDir string, envExtra map[string]stri
 		err := run.drive(p, kept, input, workingDir)
 		if err != nil && kept {
 			// The turn has not started, so a new process can still take it.
-			log.Printf("kept codex app-server could not take the turn, starting a new one session_id=%s: %v", input.App.SessionID, err)
+			log.Printf("kept codex app-server could not take the turn, starting a new one session_id=%s: %s", input.App.SessionID, openai.FailureForLog(err.Error(), run.private))
 			p.close()
 			if p, err = run.restart(input, workingDir, envExtra); p != nil {
 				err = run.drive(p, false, input, workingDir)
@@ -215,7 +217,6 @@ func (r *appRun) restart(input codexInput, workingDir string, envExtra map[strin
 // drive runs the turn on p and returns once it has ended. An error means it
 // never started.
 func (r *appRun) drive(p *appProc, kept bool, input codexInput, workingDir string) error {
-	ctx := context.Background()
 	if !kept {
 		if err := p.initialize(); err != nil {
 			return err
@@ -239,7 +240,7 @@ func (r *appRun) drive(p *appProc, kept bool, input codexInput, workingDir strin
 		params["threadId"] = input.App.ThreadID
 		params["excludeTurns"] = true
 	}
-	raw, err := p.call(ctx, method, params)
+	raw, err := p.callWithin(startTimeout, method, params)
 	if err != nil {
 		return err
 	}
@@ -265,7 +266,7 @@ func (r *appRun) drive(p *appProc, kept bool, input codexInput, workingDir strin
 	if input.App.Effort != "" {
 		turn["effort"] = input.App.Effort
 	}
-	raw, err = p.call(ctx, "turn/start", turn)
+	raw, err = p.callWithin(startTimeout, "turn/start", turn)
 	if err != nil {
 		if !errors.Is(err, errAppClosed) {
 			r.emit(map[string]any{"type": "turn.failed", "message": err.Error()})
@@ -479,7 +480,7 @@ func (r *appRun) notify(method string, n appNotice) {
 	case "error":
 		// A final error also ends the turn, which reports it.
 		if n.WillRetry && n.Error != nil {
-			log.Printf("[CODEX RETRY] %s", n.Error.text())
+			log.Printf("[CODEX RETRY] %s", openai.FailureForLog(n.Error.text(), r.private))
 		}
 	case "turn/completed":
 		r.completed(n)

@@ -795,7 +795,8 @@ class CronRunHandler:
                 if isinstance(event, AskUserQuestionEvent):
                     raise CronStreamError(
                         "interactive_answer_required",
-                        partial="".join(parts),
+                        # 提问前写的正文同样进执行记录与 chat_logs，和下面的 reply 过同一道闸门。
+                        partial=ctx.redact("".join(parts).strip()) or "",
                         usage=usage,
                         tools=tools,
                     )

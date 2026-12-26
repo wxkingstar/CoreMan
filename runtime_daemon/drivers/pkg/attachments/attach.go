@@ -17,6 +17,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+
+	"clawrelay-api/pkg/openai"
 )
 
 // Saved describes one decoded attachment on disk.
@@ -97,9 +100,9 @@ type Image struct {
 }
 
 // Images returns a message's image_url parts in order without touching disk,
-// for CLIs that take images natively instead of reading them from a path.
-func Images(content json.RawMessage) []Image {
-	var images []Image
+// for CLIs that take images natively instead of reading them from a path, and
+// how many could not be decoded.
+func Images(content json.RawMessage) (images []Image, broken int) {
 	for _, p := range parseParts(content) {
 		if p.Type != "image_url" || p.ImageURL == nil || !strings.HasPrefix(p.ImageURL.URL, "data:") {
 			continue
@@ -111,6 +114,7 @@ func Images(content json.RawMessage) []Image {
 		raw, err := base64.StdEncoding.DecodeString(data)
 		if err != nil {
 			log.Printf("Failed to decode image base64: %v", err)
+			broken++
 			continue
 		}
 		mediaType, _, _ := strings.Cut(header, ";")
@@ -119,7 +123,7 @@ func Images(content json.RawMessage) []Image {
 		}
 		images = append(images, Image{MediaType: mediaType, Data: data})
 	}
-	return images
+	return images, broken
 }
 
 // SaveImage writes one image the way ExtractAndSave does and returns its path,
@@ -130,28 +134,56 @@ func SaveImage(img Image, sessionDir, prefix string) (string, error) {
 
 // SaveFiles is ExtractAndSave limited to file_url parts; image_url parts are
 // left to the caller (see Images).
-func SaveFiles(content json.RawMessage, sessionDir, prefixFile string) []Saved {
-	var files []contentPart
+func SaveFiles(content json.RawMessage, sessionDir, prefixFile string) (files []Saved, lost string) {
+	var parts []contentPart
 	for _, p := range parseParts(content) {
 		if p.Type == "file_url" {
-			files = append(files, p)
+			parts = append(parts, p)
 		}
 	}
-	return save(files, sessionDir, "", prefixFile)
+	return save(parts, sessionDir, "", prefixFile)
 }
 
 // ExtractAndSave walks a message's `content` field looking for image_url and
 // file_url parts encoded as `data:` URIs. Each decoded payload is written to
 // disk and returned. When sessionDir is non-empty, files are content-hashed
 // for cross-turn dedup; otherwise each call gets a fresh /tmp filename and
-// the caller should delete the files after use.
-func ExtractAndSave(content json.RawMessage, sessionDir, prefixImage, prefixFile string) []Saved {
+// the caller should delete the files after use. lost is a line for the message
+// about those that could not be written (see LostNote), "" when all were.
+func ExtractAndSave(content json.RawMessage, sessionDir, prefixImage, prefixFile string) (files []Saved, lost string) {
 	return save(parseParts(content), sessionDir, prefixImage, prefixFile)
 }
 
-func save(parts []contentPart, sessionDir, prefixImage, prefixFile string) []Saved {
+// LostImage names an image in LostNote; images carry no filename.
+const LostImage = "图片"
+
+// LostNote tells the model which attachments of a message did not reach this
+// machine, so that it can say so instead of answering as if there were none.
+func LostNote(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return "[以下附件没能存到本机，工具打不开；如果你看不到内容，请告诉用户重新发送：" + strings.Join(names, "、") + "]"
+}
+
+// fileExt is the extension a stored file takes from its name, "" when what
+// follows the last dot is not one ("2026.<a long title>", "v1.0/final").
+func fileExt(name string) string {
+	dot := strings.LastIndex(name, ".")
+	if dot < 0 || dot == len(name)-1 || len(name)-dot > 32 {
+		return ""
+	}
+	for _, r := range name[dot+1:] {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '_' {
+			return ""
+		}
+	}
+	return name[dot:]
+}
+
+func save(parts []contentPart, sessionDir, prefixImage, prefixFile string) (files []Saved, lost string) {
 	if len(parts) == 0 {
-		return nil
+		return nil, ""
 	}
 
 	if prefixImage == "" {
@@ -161,7 +193,7 @@ func save(parts []contentPart, sessionDir, prefixImage, prefixFile string) []Sav
 		prefixFile = "file"
 	}
 
-	var files []Saved
+	var lostNames []string
 	for _, p := range parts {
 		var dataURL string
 		var isImage bool
@@ -192,19 +224,27 @@ func save(parts []contentPart, sessionDir, prefixImage, prefixFile string) []Sav
 
 		ext := MimeToExt(header)
 		if p.Type == "file_url" && p.FileURL != nil && p.FileURL.Filename != "" {
-			if dot := strings.LastIndex(p.FileURL.Filename, "."); dot >= 0 {
-				ext = p.FileURL.Filename[dot:]
+			if named := fileExt(p.FileURL.Filename); named != "" {
+				ext = named
 			}
 		}
 
 		filePath, err := write(sessionDir, prefix, ext, b64Data)
 		if err != nil {
 			log.Printf("Failed to save attachment: %v", err)
+			name := LostImage
+			if !isImage {
+				name = "文件"
+				if p.FileURL.Filename != "" {
+					name = openai.Truncate(strings.Join(strings.Fields(p.FileURL.Filename), " "), 120)
+				}
+			}
+			lostNames = append(lostNames, name)
 			continue
 		}
 		files = append(files, Saved{Path: filePath, IsImage: isImage})
 	}
-	return files
+	return files, LostNote(lostNames)
 }
 
 // write stores one base64 payload and returns its path. Under sessionDir the

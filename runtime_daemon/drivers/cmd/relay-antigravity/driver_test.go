@@ -55,6 +55,9 @@ for line in sys.stdin:
     elif method == "session/set_config_option":
         if p["configId"] == "model" and p["value"] == "nope":
             err(-32602, "Unknown model ID: nope")
+        elif mode == "stderr-option":
+            sys.stderr.write("cannot open mail: birthday plan\n"); sys.stderr.flush()
+            sys.exit(3)
         else:
             update(p["sessionId"], {"sessionUpdate": "config_option_update", "configOptions": [{"id": p["configId"], "currentValue": p["value"]}]})
             ok({})
@@ -62,6 +65,9 @@ for line in sys.stdin:
         err(-32602, "Unknown model ID: " + p["modelId"])
     elif method == "session/prompt":
         sid = p["sessionId"]
+        if mode == "stderr":
+            sys.stderr.write("cannot open mail: birthday plan\n"); sys.stderr.flush()
+            sys.exit(3)
         if mode == "cancel":
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working"}})
             for line2 in sys.stdin:

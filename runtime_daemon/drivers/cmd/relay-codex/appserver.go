@@ -1,12 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os/exec"
+	"sync"
+	"time"
 
 	"clawrelay-api/pkg/proc"
 )
@@ -29,6 +30,7 @@ type appServer struct {
 	messages chan rpcMessage
 	stderr   *tailBuffer
 	nextID   int
+	reap     sync.Once
 }
 
 func startAppServer(ctx context.Context, workingDir string) (*appServer, error) {
@@ -53,15 +55,14 @@ func startAppServer(ctx context.Context, workingDir string) (*appServer, error) 
 	}
 	go func() {
 		defer close(srv.messages)
-		s := bufio.NewScanner(stdout)
-		s.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
-		for s.Scan() {
+		if err := proc.ReadLines(stdout, func() { stdin.Close() }, func() { proc.KillGroup(cmd) }, func(line []byte) {
 			var msg rpcMessage
-			if json.Unmarshal(s.Bytes(), &msg) == nil {
+			if json.Unmarshal(line, &msg) == nil {
 				srv.messages <- msg
 			}
+		}); err != nil {
+			srv.stderr.add(err.Error())
 		}
-		io.Copy(io.Discard, stdout) //nolint:errcheck // keep the child from blocking on a full pipe
 	}()
 	if _, err := srv.call("initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "coreman-relay-codex", "version": version},
@@ -78,9 +79,23 @@ func startAppServer(ctx context.Context, workingDir string) (*appServer, error) 
 }
 
 func (a *appServer) close() {
-	a.stdin.Close()
-	proc.KillGroup(a.cmd)
-	_ = proc.Wait(a.cmd)
+	a.reap.Do(func() {
+		a.stdin.Close()
+		proc.KillGroup(a.cmd)
+		_ = proc.Wait(a.cmd)
+	})
+}
+
+// exitError is why codex ended. Its stderr is complete only once it was waited
+// for, so a child that closed stdout first gets a moment to finish.
+func (a *appServer) exitError() error {
+	a.reap.Do(func() {
+		a.stdin.Close()
+		timer := time.AfterFunc(appCloseGrace, func() { proc.KillGroup(a.cmd) })
+		defer timer.Stop()
+		_ = proc.Wait(a.cmd)
+	})
+	return fmt.Errorf("codex app-server exited: %s", lastLine(a.stderr.String()))
 }
 
 // next returns the next message, or an error once codex exits or ctx ends.
@@ -88,7 +103,7 @@ func (a *appServer) next() (rpcMessage, error) {
 	select {
 	case msg, ok := <-a.messages:
 		if !ok {
-			return msg, fmt.Errorf("codex app-server exited: %s", lastLine(a.stderr.String()))
+			return msg, a.exitError()
 		}
 		return msg, nil
 	case <-a.ctx.Done():

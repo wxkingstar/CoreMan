@@ -154,3 +154,39 @@ func TestPersonalMissingRolloutStartsNewThread(t *testing.T) {
 		t.Error("personal stderr reached the log")
 	}
 }
+
+// The user gets a personal turn's failure text; the log only gets its kind.
+func TestPersonalFailureTextIsNotLogged(t *testing.T) {
+	for _, c := range []struct {
+		event, message, want string
+		env                  map[string]string
+	}{
+		{"turn.failed", "cannot open mail: birthday plan", "[CODEX ERROR] len=31 [private]", personalEnv("single")},
+		{"turn.failed", "You have hit your usage limit", "[CODEX ERROR] quota_limited len=29 [private]", personalEnv("single")},
+		{"error", "Reconnecting... 1/2 (birthday plan)", "[CODEX RETRY] len=35 [private]", personalEnv("single")},
+		{"turn.failed", "cannot open mail: birthday plan", "[CODEX ERROR] cannot open mail: birthday plan", nil},
+	} {
+		dir := fakeCodex(t, "/bin/cat >/dev/null\necho '{\"type\":\""+c.event+"\",\"message\":\""+c.message+"\"}'\n")
+		withSessionState(t)
+		for _, stream := range []bool{true, false} {
+			var output bytes.Buffer
+			old := log.Writer()
+			log.SetOutput(&output)
+			rec, req := httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil)
+			if stream {
+				handleStreamResponse(rec, req, codexInput{}, "r", 1, "m", false, dir, c.env, "s1", nil)
+			} else {
+				handleNonStreamResponse(rec, req, codexInput{}, "r", 1, "m", dir, c.env, "s1", nil)
+			}
+			log.SetOutput(old)
+			if c.event == "turn.failed" && !strings.Contains(rec.Body.String(), c.message) {
+				t.Fatalf("the user must see the failure: %s", rec.Body.String())
+			}
+			// A non-streamed failure is only returned, not logged.
+			logs := stream || c.event == "error"
+			if got := output.String(); (logs && !strings.Contains(got, c.want+"\n")) || (c.env != nil && strings.Contains(got, c.message)) {
+				t.Fatalf("stream=%v log:\n%s", stream, got)
+			}
+		}
+	}
+}

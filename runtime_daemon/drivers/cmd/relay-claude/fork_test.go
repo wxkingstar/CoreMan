@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"clawrelay-api/pkg/openai"
+	"clawrelay-api/pkg/sessions"
 )
 
 // withForkState gives the test its own usage baselines and turn points.
@@ -243,6 +244,9 @@ func TestRunClaudeForksOnMiss(t *testing.T) {
 
 func TestStreamRecordsTheTurnPoint(t *testing.T) {
 	withForkState(t)
+	old := sessionStore
+	sessionStore = sessions.New(t.TempDir())
+	t.Cleanup(func() { sessionStore = old })
 	tr := newSSETranslator("chatcmpl-fork", 1, "m", "sess-p", identityMeter{}, "")
 	rec := httptest.NewRecorder()
 	for _, line := range []string{
