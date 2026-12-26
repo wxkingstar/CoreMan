@@ -63,10 +63,13 @@ const dark = ref(document.documentElement.classList.contains('dark'))
 const mobileOpen = ref(false)
 const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 const deployment = ref<'standard' | 'quickstart'>('standard')
+const publicHttp = ref(false)
 onMounted(async () => {
   try {
-    deployment.value = (await authApi.providers()).deployment ?? 'standard'
-  } catch { /* 取不到就当标准部署，不显示快速体验版提示 */ }
+    const info = await authApi.providers()
+    deployment.value = info.deployment ?? 'standard'
+    publicHttp.value = info.public_http ?? false
+  } catch { /* 取不到就当标准部署，不显示部署相关的提示 */ }
 })
 // 侧栏「任务」上的数字，和任务列表页「待我处理」是同一个数：列表接口每次都带它，这里只取一行。
 // 进后台取一次，之后每换一个页面取一次；取不到就不显示，也不提示。
@@ -183,6 +186,13 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
           type="warning"
           :closable="false"
           :title="t('onboarding.quickstartNotice')"
+        />
+        <el-alert
+          v-if="publicHttp && auth.user?.role === 'platform_admin'"
+          data-test="public-http-notice"
+          type="warning"
+          :closable="false"
+          :title="t('onboarding.publicHttpNotice')"
         />
         <router-view :key="route.path" />
       </el-main>

@@ -8,12 +8,14 @@ import (
 
 func TestSystemMCPMountsWithTokenInEnvironment(t *testing.T) {
 	req := &openai.ChatCompletionRequest{EnvVars: map[string]string{
-		"COREMAN_SYSTEM_MCPS": `[{"key":"lookup","url":"https://mcp.example.test/mcp"},{"key":"failed","url":""}]`,
+		"COREMAN_SYSTEM_MCPS": `[{"key":"lookup","url":"https://mcp.example.test/mcp"},{"key":"failed","url":""},{"key":"own","url":"http://localhost:8080/own/mcp","platform":true},{"key":"plain","url":"http://plain.example.test/mcp"}]`,
 		"BOT_TOKEN_LOOKUP":    "lookup-marker",
+		"BOT_TOKEN_OWN":       "own-marker",
+		"BOT_TOKEN_PLAIN":     "plain-marker",
 	}}
 	args, _ := buildClaudeArgs(req, "m", textPrompt("hi"), "rules")
 	joined := strings.Join(args, " ")
-	for _, want := range []string{`"system_lookup"`, "https://mcp.example.test/mcp", "${BOT_TOKEN_LOOKUP}", "mcp__system_failed"} {
+	for _, want := range []string{`"system_lookup"`, "https://mcp.example.test/mcp", "${BOT_TOKEN_LOOKUP}", "mcp__system_failed", "http://localhost:8080/own/mcp", "mcp__system_plain"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %s: %s", want, joined)
 		}

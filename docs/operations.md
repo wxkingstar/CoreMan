@@ -119,6 +119,16 @@ docker compose run --rm setup-info      # 打印管理台地址、用户名、�
 - **升级**：下载新版本的 `compose.yaml` 覆盖（或改其中的镜像标签），再 `docker compose up -d`。
 - **重置**：`docker compose down -v` 会同时删除数据库和 `secrets` 卷。只删 `secrets` 卷而保留 `pgdata` 会让数据库密码对不上，服务无法启动，不要这样做。
 
+## 访问地址与 HTTPS
+
+AI 员工的任务工具和账号池技能由节点经 `PUBLIC_BASE_URL` 调用平台，请求里带着本轮的调用凭证：
+
+- **HTTPS**：正常使用。
+- **http，且只在本机或内网**：正常使用，快速体验版默认的 `http://localhost:8080` 就是这种。包括 `localhost`、内网 IP、不带点的主机名，以及 `.localhost`、`.local`、`.internal`、`.lan`、`.home.arpa` 结尾的名字。节点要升级到支持的版本，旧节点在 http 地址下仍会停用这两类工具。
+- **http，且是公网 IP 或普通域名**：这两类工具停用，免得凭证明文经过公网；管理台顶部会提示平台管理员。平台只看地址、不解析域名，所以只在内网解析的普通域名也算这一类。配置 HTTPS 后把 `PUBLIC_BASE_URL` 改成 https 地址并重启服务，或者改用内网 IP。
+
+登记的业务系统 MCP 服务不受此影响，地址始终必须是 HTTPS。
+
 ## 镜像回退
 
 ```bash

@@ -30,6 +30,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BotSkill, Skill, SkillMcpAccount, SkillMcpPool
 from coreman.core.knowledge import installation as installs
 from coreman.core.logging import get_logger
+from coreman.core.public_address import public_http
 from coreman.core.relay.safe_transport import PublicTransport
 from coreman.core.timeutils import utcnow
 
@@ -169,8 +170,8 @@ async def mount(
     public_base_url: str,
     mcp_supported: bool,
 ) -> None:
-    """把员工装的账号池技能挂进这一轮。"""
-    if not mcp_supported:
+    """把员工装的账号池技能挂进这一轮；平台地址是公网 http 时不挂（见 work_tools）。"""
+    if not mcp_supported or public_http(public_base_url):
         return
     skills = await mounted_skills(session, bot.id)
     if not skills:
@@ -186,7 +187,7 @@ async def mount(
     base = public_base_url.rstrip("/") + API_PATH
     for skill in skills:
         key = mount_key(skill)
-        mounts.append({"key": key, "url": f"{base}{skill.id}"})
+        mounts.append({"key": key, "url": f"{base}{skill.id}", "platform": True})
         env[token_env_var(key)] = issue_capability(cipher, bot_id=bot.id, skill_id=skill.id)
     env[MCP_MOUNTS_ENV] = json.dumps(mounts)
 
