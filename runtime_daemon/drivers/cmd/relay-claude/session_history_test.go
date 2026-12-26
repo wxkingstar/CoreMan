@@ -27,6 +27,7 @@ func sessionHistory(t *testing.T, sessionID string) []string {
 			ID       string               `json:"id"`
 			Input    string               `json:"input"`
 			Usage    *openai.UsageInfo    `json:"usage"`
+			Error    string               `json:"error"`
 		}
 		if err := json.Unmarshal(ev.Data, &data); err != nil {
 			t.Fatal(err)
@@ -43,7 +44,7 @@ func sessionHistory(t *testing.T, sessionID string) []string {
 			}
 			out = append(out, fmt.Sprintf("response_done %d", tokens))
 		default:
-			out = append(out, ev.Type+" "+strings.TrimSpace(data.Text))
+			out = append(out, ev.Type+" "+strings.TrimSpace(data.Text+data.Error))
 		}
 	}
 	return out
@@ -133,8 +134,12 @@ func TestJoinedTurnCutShortIsClosedInTheSessionHistory(t *testing.T) {
 	chat.until("reply:Human: hang", 5*time.Second)
 	proc.KillGroup(lookupLive("sess-cut").p.cmd)
 	chat.rest(5 * time.Second)
-	want := []string{"request hang", "response_delta reply:Human: hang", "response_done 0"}
-	if got := sessionHistory(t, "sess-cut"); len(got) != 6 || !reflect.DeepEqual(got[3:], want) {
-		t.Fatalf("会话记录\n得到 %q\n最后三条应为 %q", got, want)
+	want := []string{"request hang", "response_delta reply:Human: hang", "error ", "response_done 0"}
+	got := sessionHistory(t, "sess-cut")
+	if len(got) == 7 && len(got[5]) > len("error ") {
+		want[2] = got[5] // 原因的措辞不在这里核对，有就行
+	}
+	if len(got) != 7 || got[5] == "error " || !reflect.DeepEqual(got[3:], want) {
+		t.Fatalf("会话记录\n得到 %q\n最后四条应为 %q", got, want)
 	}
 }

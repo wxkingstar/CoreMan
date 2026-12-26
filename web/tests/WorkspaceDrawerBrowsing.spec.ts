@@ -383,7 +383,7 @@ describe('WorkspaceDrawer used from its buttons', () => {
 
   it('explains a save conflict and stops further saves until the file is reopened', async () => {
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
-    api.write.mockRejectedValue(new ApiError(409, 409, 'File changed'))
+    api.write.mockRejectedValue(new ApiError(409, 40901, 'File changed'))
     await open()
     await entry('notes.md')
     await editor().setValue('my edits')

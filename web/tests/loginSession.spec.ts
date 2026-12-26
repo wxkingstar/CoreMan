@@ -35,10 +35,17 @@ describe('login session', () => {
     expect(router.currentRoute.value.name).toBe('home')
   })
 
-  it.each([
-    ['the server is unreachable', new ApiError(0, 0, 'offline')],
-    ['the session has already expired', new ApiError(401, 401, 'expired')],
-  ])('forgets the user on logout even when %s', async (_case, failure) => {
+  // 服务端还认这次登录：本地要是先忘了，刷新一下又会登录回来。
+  it('keeps the user signed in when the server could not be reached to log out', async () => {
+    const auth = useAuthStore()
+    auth.user = user('member')
+    const failure = new ApiError(0, 0, 'offline')
+    vi.mocked(api.logout).mockRejectedValueOnce(failure)
+    await expect(auth.logout()).rejects.toBe(failure)
+    expect(auth.user?.id).toBe('u1')
+  })
+
+  it('forgets the user on logout even when the session has already expired', async () => {
     vi.mocked(api.me).mockResolvedValue(user('platform_admin'))
     vi.mocked(onboarding.status).mockResolvedValue({ completed_at: null } as never)
     await router.push('/bots')
@@ -46,8 +53,8 @@ describe('login session', () => {
     expect(router.currentRoute.value.name).toBe('setup')
 
     const auth = useAuthStore()
-    vi.mocked(api.logout).mockRejectedValueOnce(failure)
-    await auth.logout().catch(() => {})
+    vi.mocked(api.logout).mockRejectedValueOnce(new ApiError(401, 401, 'expired'))
+    await auth.logout()
     expect(auth.user).toBeNull()
     await router.push('/bots')
     expect(router.currentRoute.value.name).toBe('login')

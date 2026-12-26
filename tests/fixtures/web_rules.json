@@ -78,7 +78,7 @@
   "skills": {"path": "/api/admin/skills", "query": {"page": "1", "per_page": "200"}},
   "skill_approvals": {"path": "/api/admin/skill-approvals", "query": {"page": "2", "per_page": "50"}},
   "relays": {"path": "/api/admin/relay-servers", "query": {"is_active": "true", "per_page": "200"}},
-  "bot_options": {"path": "/api/admin/bots", "query": {"per_page": "200", "scope": "all"}},
+  "bot_options": {"path": "/api/admin/bots", "query": {"page": "1", "per_page": "200", "scope": "all"}},
   "observe": {"path": "/api/admin/bots/00000000-0000-0000-0000-000000000001/group-observe/decisions", "query": {"before_id": "7", "chat_id": "oc_demo", "limit": "50", "would_speak": "true"}},
   "workspace_list": {"path": "/api/admin/bots/00000000-0000-0000-0000-000000000001/workspace/files", "query": {"path": "docs"}},
   "workspace_read": {"path": "/api/admin/bots/00000000-0000-0000-0000-000000000001/workspace/file", "query": {"length": "262144", "offset": "262144", "path": "docs/a.md"}}

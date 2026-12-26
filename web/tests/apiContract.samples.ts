@@ -374,6 +374,6 @@ export const SAMPLES = {
 
 /** web/src/api 里导出但不发请求的函数。 */
 export const NOT_REQUESTS = [
-  'client.http', 'client.call', 'client.readCookie', 'client.attachCsrf', 'client.setUnauthorizedHandler', 'client.onResponseError', 'client.ApiError',
+  'client.http', 'client.call', 'client.callRaw', 'client.readCookie', 'client.attachCsrf', 'client.setUnauthorizedHandler', 'client.onResponseError', 'client.ApiError',
   'statistics.totalTokens',
 ]

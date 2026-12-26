@@ -454,7 +454,7 @@ describe('pages offer exactly the values the backend knows', () => {
     serve()
     const menu = { menu_id: 'm1', parent_menu_id: null, name: 'x', kind: 'message', pc_url: null, mobile_url: null, event_key: null, sort: 0 }
     const online = { bot: { menu_enabled: true, menu_display_strategy: 1, menus: [menu] } }
-    const wrapper = await open(await load('components/feishuApp/FeishuAppBotConfig'), '/a', { botId: DEMO, overview: { versions: { under_review: null, online } } })
+    const wrapper = await open(await load('components/feishuApp/FeishuAppBotConfig'), '/a', { botId: DEMO, overview: { versions: { under_review: null, online }, errors: {} } })
     expect(inSelects(wrapper).slice(0, 2)).toEqual([wanted('feishu_app.menu_strategy'), wanted('feishu_app.menu_kind')])
   })
 

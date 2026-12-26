@@ -236,7 +236,7 @@ const CHOICES: Record<string, () => Promise<void>> = {
   },
   'FeishuApp language': async () => {
     // 读不到飞书应用资料时，语言用页面写死的默认值。
-    const overview = { app: null, versions: { online: null, under_review: null }, employee: { name: '示例员工', description: '说明' } }
+    const overview = { app: null, errors: {}, versions: { online: null, under_review: null }, employee: { name: '示例员工', description: '说明' } }
     await open(FeishuAppProfile, { botId: BOT, overview })
     await click('use-employee')
     await click('profile-save')

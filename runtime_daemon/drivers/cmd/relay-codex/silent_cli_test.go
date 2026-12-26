@@ -90,7 +90,9 @@ func TestStreamStaysAliveWhileCodexIsSilent(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			withSessionState(t)
 			dir := fakeCodex(t, "exec 2>&-\n"+script)
-			hearNothingFor(t, 5*time.Minute)
+			// The stub answers turn/start only after its silence: any longer, and
+			// the driver gives the start up.
+			hearNothingFor(t, startTimeout-10*time.Second)
 			input := buildCodexInput(appRequest("s"), "m", "", "")
 			synctest.Test(t, func(t *testing.T) {
 				rec := newGapRecorder()

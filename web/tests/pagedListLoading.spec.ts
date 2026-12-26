@@ -53,9 +53,9 @@ describe('a paged list page', () => {
     vi.mocked(auditLogs.list).mockRejectedValueOnce(new ApiError(503, 503, REASON))
     await wrapper.get('[data-test="search"]').trigger('click')
     await flushPromises()
-    // 留着上一次的行会让人以为这就是查询结果；只清空又会让人以为没有记录。
+    // 留着上一次的行会让人以为这就是查询结果；只清空又会让人以为没有记录。总数留着，分页条才不会跳回第 1 页。
     expect(wrapper.text()).not.toContain('bot.update')
-    expect(pagerTotal()).toBe(0)
+    expect(pagerTotal()).toBe(120)
     expect(wrapper.get('.cm-state .el-alert').text()).toContain(REASON)
     expect(messages()).toContain(REASON)
     await vi.waitFor(() => expect(wrapper.find('.el-loading-mask').exists()).toBe(false))
