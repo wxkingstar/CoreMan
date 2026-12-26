@@ -56,10 +56,9 @@ describe('external provider model helpers', () => {
 
   it('filters protocols by agent in backend order and by configured endpoints', () => {
     const endpoints = { anthropic: 'a', openai_responses: 'r', openai_chat: 'c' }
-    expect(compatibleProtocols('claude', endpoints)).toEqual(['anthropic'])
-    expect(compatibleProtocols('codex', endpoints)).toEqual(['openai_responses', 'openai_chat'])
     expect(compatibleProtocols('opencode', endpoints)).toEqual(['openai_chat', 'openai_responses', 'anthropic'])
-    expect(compatibleProtocols('codex', { anthropic: 'a' })).toEqual([])
+    expect(compatibleProtocols('claude', endpoints)).toEqual([])
+    expect(compatibleProtocols('codex', endpoints)).toEqual([])
     expect(compatibleProtocols('antigravity', endpoints)).toEqual([])
   })
 })

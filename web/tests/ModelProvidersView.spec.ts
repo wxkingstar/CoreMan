@@ -245,4 +245,46 @@ describe('ModelProvidersView', () => {
     expect(error).toHaveBeenCalledWith('仍有运行时实例绑定该供应商，请先解除绑定')
     wrapper.unmount()
   })
+
+  it('requires re-entering api_key and custom headers when an endpoint changes', async () => {
+    const p1 = provider({ extra_headers: { 'X-Tenant': 'te••••nt' } })
+    vi.mocked(modelProviders.list).mockResolvedValue([p1])
+    const error = vi.spyOn(ElMessage, 'error').mockImplementation(() => ({ close: () => {} }) as never)
+    const wrapper = await mountView()
+
+    await wrapper.findAll('[data-test="edit-provider"]')[0].trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      form: { endpoints: Record<string, string>; api_key: string; extra_headers: Record<string, string> }
+      dialogVisible: boolean
+      submitForm: () => Promise<void>
+    }
+    vm.form.endpoints.openai_chat = 'https://new.deepseek.com/v1'
+    await flushPromises()
+    expect(q('[data-test="endpoint-change-warning"]')).not.toBeNull()
+
+    // Missing api_key is rejected before calling the API.
+    await vm.submitForm()
+    expect(error).toHaveBeenCalledWith(t('modelProviders.form.apiKeyRequiredOnEndpointChange'))
+    expect(modelProviders.update).not.toHaveBeenCalled()
+
+    // Masked old headers cannot be reused for the new address.
+    vm.form.api_key = 'sk-new-key-123456'
+    await vm.submitForm()
+    expect(error).toHaveBeenCalledWith(t('modelProviders.form.extraHeadersReenter'))
+    expect(modelProviders.update).not.toHaveBeenCalled()
+
+    // Re-entered key and headers succeed.
+    vm.form.extra_headers = { 'X-Tenant': 'tenant-new' }
+    vi.mocked(modelProviders.update).mockResolvedValue({ ...p1, version: 4 })
+    await vm.submitForm()
+    await flushPromises()
+    expect(modelProviders.update).toHaveBeenCalledWith('p1', expect.objectContaining({
+      endpoints: { openai_chat: 'https://new.deepseek.com/v1' },
+      api_key: 'sk-new-key-123456',
+      extra_headers: { 'X-Tenant': 'tenant-new' },
+    }))
+    expect(vm.dialogVisible).toBe(false)
+    wrapper.unmount()
+  })
 })

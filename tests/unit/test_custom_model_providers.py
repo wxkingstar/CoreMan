@@ -54,8 +54,8 @@ from coreman.core.relay.models import (
 
 CATALOG = [
     ModelCatalog(
-        provider="claude",
-        model="claude-sonnet-5-6",
+        provider="opencode",
+        model="opencode/glm-5.4",
         is_default=True,
         retired=False,
         supports_xhigh=True,
@@ -63,8 +63,8 @@ CATALOG = [
         sort_order=100,
     ),
     ModelCatalog(
-        provider="claude",
-        model="claude-haiku-5-5",
+        provider="opencode",
+        model="opencode/glm-5.3-flash",
         is_default=False,
         retired=False,
         supports_xhigh=False,
@@ -110,7 +110,7 @@ def _binding(provider: ModelProvider, **overrides: object) -> RelayProviderBindi
         "id": uuid.uuid4(),
         "relay_server_id": uuid.uuid4(),
         "provider_id": provider.id,
-        "protocol": "anthropic",
+        "protocol": "openai_chat",
         "allowed_models": ["claude-sonnet-4-6"],
         "is_active": True,
         "provider": provider,
@@ -122,7 +122,7 @@ def _binding(provider: ModelProvider, **overrides: object) -> RelayProviderBindi
 def _relay(**overrides: object) -> RelayServer:
     values: dict[str, object] = {
         "name": "r",
-        "model_provider": "claude",
+        "model_provider": "opencode",
         "supported_models_mode": "inherit",
         "allow_subscription_models": True,
     }
@@ -180,21 +180,20 @@ def test_protocol_compatibility_and_default_order() -> None:
         "openai_responses": "https://gw.example.com/v1",
         "openai_chat": "https://gw.example.com/v1",
     }
-    assert choose_protocol("claude", endpoints) == "anthropic"
-    assert choose_protocol("codex", endpoints) == "openai_responses"
     assert choose_protocol("opencode", endpoints) == "openai_chat"
-    assert choose_protocol("codex", endpoints, "openai_chat") == "openai_chat"
     assert choose_protocol("opencode", endpoints, "anthropic") == "anthropic"
+    assert choose_protocol("opencode", endpoints, "openai_responses") == "openai_responses"
     for backend, protocol in (
-        ("claude", "openai_chat"),
-        ("codex", "anthropic"),
+        ("claude", "anthropic"),
+        ("codex", "openai_responses"),
         ("opencode", "bogus"),
         ("antigravity", "anthropic"),
     ):
         with pytest.raises(CustomProviderError):
             validate_protocol_for_backend(backend, protocol, endpoints)
-    with pytest.raises(CustomProviderError):
-        choose_protocol("codex", {"anthropic": "https://gw.example.com"})
+    for backend in ("claude", "codex", "antigravity"):
+        with pytest.raises(CustomProviderError):
+            choose_protocol(backend, endpoints)
 
 
 def test_model_normalization_and_allowed_subset() -> None:
@@ -253,27 +252,27 @@ def test_extra_headers_and_encryption_use_independent_aad() -> None:
 
 
 def test_external_model_naming_and_parsing() -> None:
-    name = make_ext_model("claude", "my-gw", "claude-sonnet-4-6")
-    assert name == "claude/ext/my-gw/claude-sonnet-4-6"
+    name = make_ext_model("opencode", "my-gw", "glm-5.4")
+    assert name == "opencode/ext/my-gw/glm-5.4"
     assert is_ext_model(name)
-    assert parse_ext_model(name) == ("claude", "my-gw", "claude-sonnet-4-6")
+    assert parse_ext_model(name) == ("opencode", "my-gw", "glm-5.4")
     nested = make_ext_model("opencode", "ds", "deepseek/deepseek-v3")
     assert parse_ext_model(nested) == ("opencode", "ds", "deepseek/deepseek-v3")
     assert not is_ext_model("claude-opus-5-6")
-    assert is_ext_model("claude/ext/only-slug")
-    assert parse_ext_model("claude/ext/only-slug") is None
+    assert is_ext_model("opencode/ext/only-slug")
+    assert parse_ext_model("opencode/ext/only-slug") is None
 
 
 def test_effective_models_merges_external_and_respects_subscription_switch() -> None:
     provider = _provider()
     binding = _binding(provider)
     relay = _relay()
-    ext = "claude/ext/gw/claude-sonnet-4-6"
+    ext = "opencode/ext/gw/claude-sonnet-4-6"
 
     # 订阅与外部共存，外部不进入 inherit 自动继承集，只由显式绑定放行。
     assert effective_models(relay, CATALOG, [binding]) == [
-        "claude-sonnet-5-6",
-        "claude-haiku-5-5",
+        "opencode/glm-5.4",
+        "opencode/glm-5.3-flash",
         ext,
     ]
     # 关闭订阅模型后只剩外部模型。
@@ -295,21 +294,21 @@ def test_node_capability_and_login_required_expose_only_external_models() -> Non
     provider = _provider()
     binding = _binding(provider)
     relay = _relay()
-    node = _node({"claude": {"installed": True, "login": "required", "custom_provider_v1": True}})
-    ext = "claude/ext/gw/claude-sonnet-4-6"
+    node = _node({"opencode": {"installed": True, "login": "required", "custom_provider_v1": True}})
+    ext = "opencode/ext/gw/claude-sonnet-4-6"
     assert effective_models(relay, CATALOG, [binding], node=node) == [ext]
     assert relay_default_model(relay, CATALOG, [binding], node=node) == ext
 
     # 旧节点没有 custom_provider_v1：既不能暴露外部模型，也不能暴露订阅模型。
-    old_node = _node({"claude": {"installed": True, "login": "required"}})
+    old_node = _node({"opencode": {"installed": True, "login": "required"}})
     assert effective_models(relay, CATALOG, [binding], node=old_node) == []
     assert relay_default_model(relay, CATALOG, [binding], node=old_node) is None
 
     # 登录完成后订阅模型恢复，外部模型继续存在。
-    ready = _node({"claude": {"installed": True, "login": "ready", "custom_provider_v1": True}})
+    ready = _node({"opencode": {"installed": True, "login": "ready", "custom_provider_v1": True}})
     assert effective_models(relay, CATALOG, [binding], node=ready) == [
-        "claude-sonnet-5-6",
-        "claude-haiku-5-5",
+        "opencode/glm-5.4",
+        "opencode/glm-5.3-flash",
         ext,
     ]
 
@@ -317,8 +316,8 @@ def test_node_capability_and_login_required_expose_only_external_models() -> Non
 def test_external_model_effort_flags() -> None:
     provider = _provider()
     binding = _binding(provider)
-    sonnet = "claude/ext/gw/claude-sonnet-4-6"
-    gpt = "claude/ext/gw/gpt-5.4"
+    sonnet = "opencode/ext/gw/claude-sonnet-4-6"
+    gpt = "opencode/ext/gw/gpt-5.4"
     assert supports_effort(sonnet, "max", CATALOG, [binding])
     assert not supports_effort(sonnet, "xhigh", CATALOG, [binding])
     assert supports_effort(gpt, "xhigh", CATALOG, [binding])
@@ -334,7 +333,7 @@ def _request(model: str, provider_config: dict | None = None) -> ChatRequest:
         user_content="u",
         working_dir="/w",
         session_id="sid",
-        backend="claude",
+        backend="opencode",
         provider_config=provider_config,
     )
 
@@ -348,18 +347,18 @@ def test_to_body_attaches_provider_config_only_for_ext_and_refuses_missing() -> 
         "model_id": "claude-sonnet-4-6",
         "extra_headers": {},
     }
-    body = _request("claude/ext/gw/claude-sonnet-4-6", config).to_body()
+    body = _request("opencode/ext/gw/claude-sonnet-4-6", config).to_body()
     assert body["provider_config"] == config
-    assert "provider_config" not in _request("claude-sonnet-5-6").to_body()
+    assert "provider_config" not in _request("opencode/glm-5.4").to_body()
     with pytest.raises(ExternalProviderUnavailable):
-        _request("claude/ext/gw/claude-sonnet-4-6").to_body()
+        _request("opencode/ext/gw/claude-sonnet-4-6").to_body()
 
 
 def test_external_only_node_is_selectable_with_bindings() -> None:
     provider = _provider()
     binding = _binding(provider)
     node = _node(
-        {"claude": {"installed": True, "login": "required", "custom_provider_v1": True}},
+        {"opencode": {"installed": True, "login": "required", "custom_provider_v1": True}},
         is_active=True,
         draining=False,
         heartbeat_at=datetime.now(UTC),
@@ -477,3 +476,16 @@ async def test_probe_provider_refuses_link_local_target_without_request(
     monkeypatch.setattr(custom_providers, "_http_client", no_client)
     with pytest.raises(CustomProviderError):
         await probe_provider(cipher, provider, protocol="openai_chat")
+
+
+def test_finalize_skips_runtime_health_and_quota_for_external_provider() -> None:
+    from coreman.runtime.worker.chat.finalize import updates_runtime_account_state
+
+    external = _request("opencode/ext/gw/claude-sonnet-4-6", {"slug": "gw"})
+    subscription = _request("claude-sonnet-5-6")
+    # External 401 / 429 failures and rate-limit frames belong to the external
+    # gateway: they must not touch runtime health, auto-switch or subscription quota.
+    assert updates_runtime_account_state(external, sandboxed=False) is False
+    assert updates_runtime_account_state(external, sandboxed=True) is False
+    assert updates_runtime_account_state(subscription, sandboxed=False) is True
+    assert updates_runtime_account_state(subscription, sandboxed=True) is False

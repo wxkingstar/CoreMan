@@ -32,6 +32,13 @@ ROUTE_EXEMPT = {
     "/api/admin/work-tasks/{code}/attachments/{attachment_id}/thumbnail": (
         "任务页显示图片附件用的小图；命令行取附件用 download"
     ),
+    "/api/admin/model-providers": "外部模型供应商只在管理台维护，命令行暂不提供",
+    "/api/admin/relay-servers/{relay_id}/provider-bindings": (
+        "外部供应商绑定只在管理台维护，命令行暂不提供"
+    ),
+    "/api/admin/relay-servers/{relay_id}/subscription-models": (
+        "订阅模型开关随管理台实例页维护，命令行暂不提供"
+    ),
 }
 # 「方法 路径」→ {字段: 原因}；"*" 表示整个请求体都不逐项对应参数。
 FIELD_EXEMPT = {

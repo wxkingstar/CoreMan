@@ -62,12 +62,17 @@ const (
 // BaseURL, APIKey and ExtraHeaders are authoritative for this turn only: they
 // are never written to any CLI configuration file on the node.
 type ProviderConfig struct {
-	Slug         string            `json:"slug,omitempty"`
-	Protocol     string            `json:"protocol"`
-	BaseURL      string            `json:"base_url"`
-	APIKey       string            `json:"api_key"`
-	ModelID      string            `json:"model_id"`
-	ExtraHeaders map[string]string `json:"extra_headers,omitempty"`
+	Slug          string            `json:"slug,omitempty"`
+	Protocol      string            `json:"protocol"`
+	BaseURL       string            `json:"base_url"`
+	APIKey        string            `json:"api_key"`
+	ModelID       string            `json:"model_id"`
+	AllowedModels []string          `json:"allowed_models,omitempty"`
+	ExtraHeaders  map[string]string `json:"extra_headers,omitempty"`
+	// CAFile is the node's merged trust bundle path for the loopback proxy's
+	// upstream TLS client. Filled by the daemon per external-provider turn;
+	// never inherited through driver/CLI environment variables.
+	CAFile string `json:"ca_file,omitempty"`
 
 	// Runtime-only routing state filled by the relay after extproxy registers
 	// this turn's loopback route. Never parsed from or written to JSON.

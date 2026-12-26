@@ -7,6 +7,7 @@
 package extproxy
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
@@ -20,6 +21,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -89,7 +91,7 @@ func Register(cfg openai.ProviderConfig) (localBaseURL string, nonce string, cle
 	if err != nil {
 		return "", "", nil, err
 	}
-	rt := &route{nonce: nonce, cfg: cloneConfig(cfg), client: newHTTPClient()}
+	rt := &route{nonce: nonce, cfg: cloneConfig(cfg), client: newHTTPClient(cfg.CAFile)}
 	p.mu.Lock()
 	p.routes[turnID] = rt
 	p.mu.Unlock()
@@ -220,18 +222,35 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	suffix, ok = allowedProviderPath(rt.cfg.Protocol, suffix)
+	if !ok {
+		writeProxyError(w, http.StatusForbidden, "permission_error", "path is not allowed for this provider protocol")
+		return
+	}
+	body, err := validatedRequestBody(rt.cfg, suffix, r)
+	if err != nil {
+		status := http.StatusBadRequest
+		errType := "invalid_request_error"
+		if errors.Is(err, errModelNotAllowed) {
+			status = http.StatusForbidden
+			errType = "permission_error"
+		}
+		writeProxyError(w, status, errType, err.Error())
+		return
+	}
+
 	target, err := buildTargetURL(rt.cfg.BaseURL, suffix, r.URL.RawQuery)
 	if err != nil {
 		writeProxyError(w, http.StatusBadGateway, "proxy_error", "invalid upstream provider address")
 		return
 	}
 
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(body))
 	if err != nil {
 		writeProxyError(w, http.StatusBadGateway, "proxy_error", "could not build upstream request")
 		return
 	}
-	outReq.ContentLength = r.ContentLength
+	outReq.ContentLength = int64(len(body))
 	copyRequestHeaders(outReq.Header, r.Header)
 	applyAuthHeaders(outReq.Header, rt.cfg, r.Header)
 
@@ -262,6 +281,112 @@ func splitTurnPath(path string) (turnID, suffix string, ok bool) {
 		return rest[:i], rest[i:], true
 	}
 	return rest, "", true
+}
+
+// allowedProviderPath restricts the paths a CLI may reach through a turn's
+// route to the inference API of the configured wire protocol. Normalizes a
+// trailing slash and rejects traversal or any other path (including arbitrary
+// host/admin endpoints that share the provider's base URL).
+func allowedProviderPath(protocol, suffix string) (string, bool) {
+	if suffix == "" || !strings.HasPrefix(suffix, "/") {
+		return "", false
+	}
+	if strings.Contains(suffix, "..") || path.Clean(suffix) != strings.TrimSuffix(suffix, "/") {
+		return "", false
+	}
+	clean := strings.TrimSuffix(suffix, "/")
+	if clean == "" {
+		return "", false
+	}
+	var allowed map[string]bool
+	switch protocol {
+	case openai.ProviderProtocolAnthropic:
+		allowed = map[string]bool{
+			"/messages": true, "/v1/messages": true,
+			"/messages/count_tokens": true, "/v1/messages/count_tokens": true,
+			"/models": true, "/v1/models": true,
+		}
+	case openai.ProviderProtocolOpenAIResponses:
+		allowed = map[string]bool{
+			"/responses": true, "/v1/responses": true,
+			"/models": true, "/v1/models": true,
+		}
+	case openai.ProviderProtocolOpenAIChat:
+		allowed = map[string]bool{
+			"/chat/completions": true, "/v1/chat/completions": true,
+			"/models": true, "/v1/models": true,
+		}
+	default:
+		return "", false
+	}
+	if !allowed[clean] {
+		return "", false
+	}
+	return clean, true
+}
+
+var errModelNotAllowed = errors.New("request model is not allowed for this provider binding")
+
+// modelFromBody extracts the model field from an inference request body.
+func modelFromBody(body []byte) (string, error) {
+	var payload struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", errors.New("request body must be valid JSON")
+	}
+	model := strings.TrimSpace(payload.Model)
+	if model == "" {
+		return "", errors.New("request body must name a model")
+	}
+	return model, nil
+}
+
+// validatedRequestBody enforces the binding's model allowlist on the request
+// body before it reaches the upstream provider, so a CLI cannot bypass
+// allowed_models by asking for a different model with the same credential.
+// Returns the full body to forward.
+func validatedRequestBody(cfg openai.ProviderConfig, suffix string, r *http.Request) ([]byte, error) {
+	if r.Method == http.MethodGet || suffix == "/models" || suffix == "/v1/models" {
+		if r.Body == nil {
+			return nil, nil
+		}
+		return io.ReadAll(io.LimitReader(r.Body, 64*1024*1024))
+	}
+	if r.Body == nil {
+		return nil, errors.New("request body is required")
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64*1024*1024+1))
+	if err != nil {
+		return nil, errors.New("could not read request body")
+	}
+	if len(body) > 64*1024*1024 {
+		return nil, errors.New("request body is too large")
+	}
+	model, err := modelFromBody(body)
+	if err != nil {
+		return nil, err
+	}
+	if !modelAllowed(cfg, model) {
+		return nil, fmt.Errorf("%w: %q", errModelNotAllowed, model)
+	}
+	return body, nil
+}
+
+func modelAllowed(cfg openai.ProviderConfig, model string) bool {
+	allowed := cfg.AllowedModels
+	if len(allowed) == 0 {
+		if cfg.ModelID == "" {
+			return false
+		}
+		allowed = []string{cfg.ModelID}
+	}
+	for _, candidate := range allowed {
+		if candidate == model {
+			return true
+		}
+	}
+	return false
 }
 
 func authorized(r *http.Request, nonce string) bool {
@@ -445,7 +570,7 @@ func writeProxyError(w http.ResponseWriter, status int, errType, message string)
 // newHTTPClient builds an upstream client that honors the node's outbound
 // proxy variables and system / SSL_CERT_FILE trust roots. Automatic gzip is
 // disabled so requests and compressed responses pass through untouched.
-func newHTTPClient() *http.Client {
+func newHTTPClient(caFile string) *http.Client {
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -456,7 +581,7 @@ func newHTTPClient() *http.Client {
 		ExpectContinueTimeout: time.Second,
 		DisableCompression:    true,
 	}
-	if roots := rootCertPool(); roots != nil {
+	if roots := rootCertPool(caFile); roots != nil {
 		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
 	}
 	return &http.Client{
@@ -469,16 +594,21 @@ func newHTTPClient() *http.Client {
 	}
 }
 
-func rootCertPool() *x509.CertPool {
+func rootCertPool(caFile string) *x509.CertPool {
 	pool, err := x509.SystemCertPool()
 	if err != nil {
 		pool = nil
 	}
+	var paths []string
+	if caFile = strings.TrimSpace(caFile); caFile != "" {
+		paths = append(paths, caFile)
+	}
 	for _, env := range []string{"SSL_CERT_FILE", "COREMAN_CA_FILE"} {
-		path := strings.TrimSpace(os.Getenv(env))
-		if path == "" {
-			continue
+		if value := strings.TrimSpace(os.Getenv(env)); value != "" {
+			paths = append(paths, value)
 		}
+	}
+	for _, path := range paths {
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
 			continue

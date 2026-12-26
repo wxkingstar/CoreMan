@@ -97,6 +97,21 @@ const editingRow = ref<ModelProviderOut | null>(null)
 const form = reactive<ProviderForm>(emptyForm())
 const editingBound = computed(() => isBound(editingRow.value))
 
+function endpointEntries(endpoints: Partial<Record<ProviderProtocol, string>>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const protocol of PROTOCOLS) out[protocol] = (endpoints[protocol] ?? '').trim()
+  return out
+}
+
+// Changing any provider address must not send credentials saved for the old
+// address: the operator has to re-enter api_key and custom headers.
+const endpointsChanged = computed(() => {
+  if (!editingRow.value) return false
+  const next = endpointEntries(form.endpoints)
+  const original = endpointEntries(editingRow.value.endpoints)
+  return PROTOCOLS.some(protocol => next[protocol] !== original[protocol])
+})
+
 function openCreate() {
   editingRow.value = null
   Object.assign(form, emptyForm())
@@ -206,6 +221,16 @@ async function submitForm() {
   if (!form.id && !apiKey) {
     ElMessage.error(t('login.required', { field: t('modelProviders.form.apiKey') }))
     return
+  }
+  if (form.id && endpointsChanged.value) {
+    if (!apiKey || apiKey.includes('•')) {
+      ElMessage.error(t('modelProviders.form.apiKeyRequiredOnEndpointChange'))
+      return
+    }
+    if (Object.values(form.extra_headers).some(value => value.includes('•'))) {
+      ElMessage.error(t('modelProviders.form.extraHeadersReenter'))
+      return
+    }
   }
 
   saving.value = true
@@ -525,6 +550,13 @@ defineExpose({
           </div>
           <p class="field-hint">
             {{ t('modelProviders.form.endpointsHint') }}
+          </p>
+          <p
+            v-if="endpointsChanged"
+            class="field-hint"
+            data-test="endpoint-change-warning"
+          >
+            {{ t('modelProviders.form.endpointsChangedHint') }}
           </p>
         </el-form-item>
 

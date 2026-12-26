@@ -21,17 +21,18 @@ def node(tmp_path):
     path.write_text(json.dumps({"workspace_root": str(root), "api_url": "http://localhost"}))
     daemon = Daemon(path)
     daemon.socket_dir = Path(tempfile.mkdtemp(dir="/tmp"))
-    daemon.agents["claude"] = agent_module.Agent(
-        root=root,
-        home=tmp_path / "home",
-        api_url="http://localhost",
-        token="synthetic-test-token-123456789",
-        relay_id="relay-1",
-    )
+    for provider, relay_id in (("claude", "relay-1"), ("opencode", "relay-2")):
+        daemon.agents[provider] = agent_module.Agent(
+            root=root,
+            home=tmp_path / "home",
+            api_url="http://localhost",
+            token="synthetic-test-token-123456789",
+            relay_id=relay_id,
+        )
     return daemon
 
 
-def command(data, provider="claude", path="/v1/chat/completions"):
+def command(data, provider="opencode", path="/v1/chat/completions"):
     return {
         "id": "test",
         "provider": provider,
@@ -53,9 +54,9 @@ def provider_config():
 
 
 def test_driver_capabilities_advertise_custom_provider():
-    for provider in ("claude", "codex", "opencode"):
-        assert "custom_provider_v1" in module.DRIVER_CAPABILITIES[provider]
-    assert "custom_provider_v1" not in module.DRIVER_CAPABILITIES["antigravity"]
+    assert "custom_provider_v1" in module.DRIVER_CAPABILITIES["opencode"]
+    for provider in ("claude", "codex", "antigravity"):
+        assert "custom_provider_v1" not in module.DRIVER_CAPABILITIES[provider]
 
 
 async def test_assistant_only_never_reports_custom_provider(node, monkeypatch):
@@ -66,9 +67,14 @@ async def test_assistant_only_never_reports_custom_provider(node, monkeypatch):
         assert node.capabilities[provider]["custom_provider_v1"] is False
 
 
-def test_validate_command_passes_provider_config_to_driver(node):
+def test_validate_command_passes_provider_config_to_driver(node, tmp_path):
     cfg = provider_config()
+    node.trust_file = tmp_path / "trust.pem"
     payload = {"working_dir": "bot-1", "env_vars": {}, "provider_config": cfg}
+    out = node.validate_command(command(payload))
+    assert out["provider_config"] == {**cfg, "ca_file": str(node.trust_file)}
+    # Without a custom trust bundle the driver gets exactly the platform config.
+    node.trust_file = None
     out = node.validate_command(command(payload))
     assert out["provider_config"] == cfg
 
@@ -85,18 +91,19 @@ def test_validate_command_blocks_provider_config_in_assistant_sandbox(node, key)
         node.validate_command(command(payload))
 
 
-def test_validate_command_blocks_provider_config_for_antigravity(node):
+@pytest.mark.parametrize("provider", ["antigravity", "codex", "claude"])
+def test_validate_command_blocks_provider_config_for_unsupported_backend(node, provider):
     root = Path(node.config["workspace_root"])
-    node.agents["antigravity"] = agent_module.Agent(
+    node.agents[provider] = agent_module.Agent(
         root=root,
         home=Path(node.config["workspace_root"]).parent / "home",
         api_url="http://localhost",
         token="synthetic-test-token-123456789",
-        relay_id="relay-2",
+        relay_id=f"relay-{provider}",
     )
     payload = {"working_dir": "bot-1", "env_vars": {}, "provider_config": provider_config()}
     with pytest.raises(ValueError, match="不支持自定义模型供应商"):
-        node.validate_command(command(payload, provider="antigravity"))
+        node.validate_command(command(payload, provider=provider))
 
 
 def test_validate_command_rejects_provider_config_off_chat_path(node):
@@ -114,7 +121,12 @@ def test_redact_provider_config_masks_secrets():
     assert data["provider_config"]["api_key"] == "sk-live-secret"
 
 
-def test_start_driver_uses_ca_file_without_overwriting_host_ssl_cert(node, tmp_path, monkeypatch):
+def test_start_driver_env_has_no_provider_trust_variable(node, tmp_path, monkeypatch):
+    """Driver/CLI environments stay identical when no external provider is used.
+
+    The node trust bundle is attached only to a request carrying provider_config
+    (see validate_command), never to every driver environment.
+    """
     captured: dict = {}
 
     def fake_popen(argv, **kwargs):
@@ -127,9 +139,9 @@ def test_start_driver_uses_ca_file_without_overwriting_host_ssl_cert(node, tmp_p
     monkeypatch.setenv("SSL_CERT_FILE", "/host/ca.pem")
     node.trust_file = tmp_path / "trust.pem"
 
-    node._start_driver("claude")
-
-    env = captured["env"]
-    assert env["COREMAN_CA_FILE"] == str(node.trust_file)
-    assert env["SSL_CERT_FILE"] == "/host/ca.pem"
+    for provider in ("claude", "codex", "opencode"):
+        node._start_driver(provider)
+        env = captured["env"]
+        assert "COREMAN_CA_FILE" not in env
+        assert env["SSL_CERT_FILE"] == "/host/ca.pem"
 

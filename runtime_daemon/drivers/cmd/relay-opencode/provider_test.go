@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -142,5 +143,46 @@ func TestOpencodeNormalTurnHasNoProviderSection(t *testing.T) {
 	cfg, _ := buildTurnConfig(req, "")
 	if strings.Contains(cfg, "\"provider\"") {
 		t.Fatalf("normal turn must not add a provider section: %s", cfg)
+	}
+}
+
+// Unconfigured provider turns must not add provider config or env keys.
+func TestOpencodeUnconfiguredProviderLeavesCliInvocationUnchanged(t *testing.T) {
+	req := &openai.ChatCompletionRequest{
+		Model:   "opencode/model-x",
+		EnvVars: map[string]string{"COREMAN_USER_LOGIN": "alice"},
+	}
+	raw, _ := buildTurnConfig(req, "")
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		t.Fatalf("turn config invalid JSON: %v", err)
+	}
+	if _, ok := cfg["provider"]; ok {
+		t.Fatalf("unconfigured turn config must not contain provider: %s", raw)
+	}
+	input := buildInput(req, "opencode/model-x", "sess", "", "")
+	if _, ok := input.Env["COREMAN_EXT_API_KEY"]; ok {
+		t.Fatal("unconfigured opencode env contains COREMAN_EXT_API_KEY")
+	}
+	for k := range input.Env {
+		if strings.HasPrefix(k, "COREMAN_EXT_") || k == "COREMAN_CA_FILE" {
+			t.Fatalf("unconfigured opencode leaked %q", k)
+		}
+	}
+	if opencodeProviderConfig(nil) != nil || opencodeProviderModel(nil) != "" {
+		t.Fatal("provider helpers must be no-ops when unconfigured")
+	}
+	// Baseline of the pre-provider cleanEnv filter.
+	var want []string
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") || strings.HasPrefix(e, "OPENCODE_CONFIG_CONTENT=") || strings.HasPrefix(e, "OPENCODE_PERMISSION=") || strings.HasPrefix(e, seatHomeEnv+"=") {
+			continue
+		}
+		want = append(want, e)
+	}
+	want = append(want, "OPENCODE_DISABLE_AUTOUPDATE=1")
+	got := cleanEnv(map[string]string{})
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("unconfigured cleanEnv changed:\ngot:  %v\nwant: %v", got, want)
 	}
 }

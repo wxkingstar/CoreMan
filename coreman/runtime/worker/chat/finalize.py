@@ -114,6 +114,16 @@ type Recorded = tuple[Verdict, bool, BackgroundRun | None, bool, ChatLogEntry, b
 OBSERVE_TIMEOUT_SECONDS = 5
 
 
+def updates_runtime_account_state(request: Any, *, sandboxed: bool) -> bool:
+    """Whether this turn may update the instance's health, quota or auto-switch.
+
+    Personal-assistant sandbox turns and external-provider turns must not:
+    their stream frames and failures (401/429 included) belong to the sandbox
+    or the external gateway, not to the node's subscription account.
+    """
+    return not sandboxed and request.provider_config is None
+
+
 class FinalizeStage(ChatStageBase):
     """收尾：抢到终态之后才推送、开卡片、落日志。"""
 
@@ -369,10 +379,11 @@ class FinalizeStage(ChatStageBase):
             lambda: self._record_final(ctx, pre, out, verdict, written), what="finalize"
         )
         sandboxed = pre.request.sandbox
+        external_provider = not updates_runtime_account_state(pre.request, sandboxed=sandboxed)
         if not owned:
             ctx.log.warning("task_already_finalized", status=verdict.task_status, elapsed_s=elapsed)
             return
-        if verdict.error_code == RATE_LIMITED_CODE and not sandboxed:
+        if verdict.error_code == RATE_LIMITED_CODE and not external_provider:
             await self._observe_auto_switch(ctx, pre, out)
             # 任务会话的一轮：任务已停在等额度，先试自动切换，换成了就提前接着做。
             await self._work_after_limit(ctx, pre, out)
@@ -553,7 +564,10 @@ class FinalizeStage(ChatStageBase):
             # 个人助理在沙箱里的一轮：流里的额度、运行时、报错帧都可能是沙箱里的进程伪造的，不拿来改
             # 实例的额度与健康记录（这一轮自己的用量照常记进它的对话记录）。
             sandboxed = pre.request.sandbox
-            quota = None if sandboxed else _quota_of(out)
+            # 外部模型供应商的一轮走平台下发的 provider_config，报错/额度属于外部
+            # 网关，不是节点上订阅账号的健康与额度：不写实例健康状态与订阅额度。
+            external_provider = not updates_runtime_account_state(pre.request, sandboxed=sandboxed)
+            quota = None if sandboxed or external_provider else _quota_of(out)
             if owned and ctx.task.payload.get("api_client"):
                 verdict = await self._queue_for_quota(session, ctx, pre, verdict, quota)
             # 流里收到了 background 帧、请求也没被我们断开：进程已经在后台阶段，不论这一轮怎么
@@ -646,7 +660,12 @@ class FinalizeStage(ChatStageBase):
             if owned and quota is not None:
                 await save_quota(session, pre.relay.id, quota)
             model_overridden = pre.intake.model != pre.intake.bot.model
-            if owned and not sandboxed and verdict.error_code == RATE_LIMITED_CODE:
+            if (
+                owned
+                and not sandboxed
+                and not external_provider
+                and verdict.error_code == RATE_LIMITED_CODE
+            ):
                 # 撞限也是一次观测：给这一轮所用席位的账号记下「已用完」。放在保存额度之后，
                 # 这一轮自己带回的用量不会把刚记下的状态清掉。
                 # 节点没在流里报席位（未升级）时按开流时的当前席位记：这一轮进行中席位可能被换走，
@@ -660,7 +679,7 @@ class FinalizeStage(ChatStageBase):
             # Actual provider output proves inference; cancellations, queue
             # waits and business/tool failures do not prove a model failure.
             observation = None
-            if sandboxed:
+            if sandboxed or external_provider:
                 pass
             elif (
                 owned
