@@ -34,7 +34,7 @@ from coreman.core.bus import outbox, streams
 from coreman.core.db.models import Task, TaskStream
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
-from coreman.core.wecom.stream_render import StreamView, render_wecom_stream
+from coreman.core.wecom.stream_render import StreamView, cap_message, render_wecom_stream
 from coreman.runtime.gateway_wecom.ws_client import (
     DeliveryNotSent,
     DeliveryRejected,
@@ -372,7 +372,7 @@ class StreamPusher:
                 kind="send",
                 dedupe_key=f"{task_id}:send:final",
                 target={"chat_id": chat_id},
-                payload={"markdown": text},
+                payload={"markdown": cap_message(text, row.session_url)},
             )
         await self.queue_pending_card(session, row)
         await streams.mark_pushed(session, task_id, row.version)
@@ -421,7 +421,7 @@ class StreamPusher:
             kind="send",
             dedupe_key=f"{row.task_id}:send:finish_gap",
             target={"chat_id": chat_id},
-            payload={"markdown": text},
+            payload={"markdown": cap_message(text, row.session_url)},
         )
         self._log.info(
             "stream_finish_gap_queued", task_id=row.task_id, confirmed=confirmed, offset=offset
