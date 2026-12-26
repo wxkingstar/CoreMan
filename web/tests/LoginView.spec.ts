@@ -388,4 +388,18 @@ describe('LoginView', () => {
     await flushPromises()
     expect(wrapper.find('[data-test="first-run-hint"]').exists()).toBe(false)
   })
+
+  // 飞书和企业微信登录共用这个错误码，提示不能只点名其中一个。
+  it.each(['zh', 'en', 'ja'] as const)('does not name a platform when a non-member is refused (%s)', async (locale) => {
+    const router = makeRouter()
+    await router.push('/login?error=not_member')
+    i18n.global.locale.value = locale
+    const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const text = wrapper.get('.el-alert').text()
+    i18n.global.locale.value = 'zh'
+    expect(text).not.toBe('')
+    expect(text).not.toMatch(/企业微信|WeCom|飞书|Feishu/)
+    wrapper.unmount()
+  })
 })

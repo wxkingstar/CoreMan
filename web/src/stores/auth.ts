@@ -23,10 +23,12 @@ export const useAuthStore = defineStore('auth', {
     async logout() {
       try {
         await api.logout()
-      } finally {
-        this.user = null
-        resetOnboardingCheck()
+      } catch (e) {
+        // 401 是登录已经过期，等于退出了；别的失败服务端仍是登录状态，本地也不能清，不然刷新又登录回来。
+        if (!(e instanceof ApiError && e.status === 401)) throw e
       }
+      this.user = null
+      resetOnboardingCheck()
     },
   },
 })
