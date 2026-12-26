@@ -45,6 +45,7 @@ from coreman.core.feishu_cards.sanitize import validate_card
 from coreman.core.logging import get_logger
 from coreman.core.richtext.blocks import Segment, split
 from coreman.core.richtext.degrade import (
+    at_all_as_text,
     block_to_markdown,
     escape_cell,
     invalid_to_markdown,
@@ -160,7 +161,7 @@ def summary_of(text: str) -> str:
     """消息列表预览：第一句有内容的纯文本。"""
     for seg in split(text, final=True):
         if seg.kind == "block" and isinstance(seg.model, HeaderBlock):
-            return seg.model.title[:SUMMARY_CHARS]
+            return at_all_as_text(seg.model.title)[:SUMMARY_CHARS]
         if seg.kind != "markdown":
             continue
         for line in strip_feishu_inline(seg.text).splitlines():
@@ -168,6 +169,31 @@ def summary_of(text: str) -> str:
             if plain and not plain.startswith("```"):
                 return plain[:SUMMARY_CHARS]
     return ""
+
+
+def without_at_all(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """组件里的文字（markdown、lark_md、plain_text、表格单元格）把 @所有人 标签换成文字。"""
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        if not isinstance(node, dict):
+            return node
+        out = {k: v if k == "chart_spec" else walk(v) for k, v in node.items()}
+        if node.get("tag") in ("markdown", "lark_md", "plain_text") and isinstance(
+            node.get("content"), str
+        ):
+            out["content"] = at_all_as_text(node["content"])
+        if node.get("tag") == "table" and isinstance(node.get("rows"), list):
+            out["rows"] = [
+                {k: at_all_as_text(v) if isinstance(v, str) else v for k, v in row.items()}
+                if isinstance(row, dict)
+                else row
+                for row in node["rows"]
+            ]
+        return out
+
+    return [walk(e) for e in elements]
 
 
 def card_shell(
@@ -179,7 +205,7 @@ def card_shell(
     streaming_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """卡片外壳：共享卡片、撑满宽度、半透明面板色、统一留白。流式卡片和终稿同一套外壳，
-    结束时整卡替换不会出现宽度或边距跳动。"""
+    结束时整卡替换不会出现宽度或边距跳动。所有卡片都从这里出去，@所有人 标签也在这里换掉。"""
     config: dict[str, Any] = {
         "update_multi": True,
         "width_mode": "fill",
@@ -197,11 +223,11 @@ def card_shell(
         "body": {
             "padding": style.BODY_PADDING,
             "vertical_spacing": style.BODY_SPACING,
-            "elements": elements,
+            "elements": without_at_all(elements),
         },
     }
     if header:
-        card["header"] = header
+        [card["header"]] = without_at_all([header])
     return card
 
 

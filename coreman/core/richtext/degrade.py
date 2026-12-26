@@ -446,6 +446,12 @@ def _code_block(text: str, lang: str) -> str:
 _ATTRS = r"""(?:\s+[\w-]+\s*=\s*(?:'[^']*'|"[^"]*"|[^\s'">]+))*\s*"""
 _FONT = re.compile(rf"<font{_ATTRS}>(.*?)</font\s*>", re.IGNORECASE | re.DOTALL)
 _TEXT_TAG = re.compile(rf"<text_tag{_ATTRS}>(.*?)</text_tag\s*>", re.IGNORECASE | re.DOTALL)
+# @所有人：卡片写 id / ids，普通消息写 user_id；标签里的文字一并去掉。
+_AT_ALL = re.compile(
+    r"""<at\s(?=[^<>]*?\b(?:id|ids|user_id)\s*=\s*["']?\s*all\s*["']?[\s/>])"""
+    r"[^<>]*(?:(?<=/)>|>(?:[^<]*</at\s*>)?)",
+    re.IGNORECASE,
+)
 _TICKS = re.compile(r"`+")
 
 
@@ -517,6 +523,19 @@ def strip_feishu_inline(md: str) -> str:
         return md
     return "".join(
         chunk if is_code else _strip_tags(chunk) for is_code, chunk in _prose_and_code(md)
+    )
+
+
+def at_all_as_text(md: str) -> str:
+    """`<at id=all></at>` → `@所有人`：群里没开权限时整条消息发不出去，开了又会打扰全群。
+
+    @ 具体某个人的标签、代码块和行内代码里的内容不动。
+    """
+    if "<at" not in md.lower():
+        return md
+    return "".join(
+        chunk if is_code else _AT_ALL.sub("@所有人", chunk)
+        for is_code, chunk in _prose_and_code(md)
     )
 
 

@@ -10,14 +10,17 @@ from coreman.core.feishu_cards.compile import (
     compile_reply,
     count_elements,
     image_urls,
+    plain_text,
     simple_cards,
     streaming_text,
     summary_of,
 )
 from coreman.core.feishu_cards.samples import SAMPLE_IMAGE_URL, SAMPLES
 from coreman.core.feishu_cards.sanitize import validate_card
+from coreman.core.feishu_cards.stream import stream_units
 from coreman.core.feishu_cards.thinking import thinking_panel
 from coreman.core.richtext.degrade import readable
+from coreman.runtime.gateway_feishu.cards import post_content, stream_card
 
 
 def tags(node: Any) -> list[str]:
@@ -393,3 +396,74 @@ def test_split_native_table_shows_tags_as_text_in_fallback() -> None:
     compiled = compile_reply(_block("raw", {"elements": [table]}))
     assert len(compiled.cards) > 1
     assert compiled.texts[0].splitlines()[2].endswith("字 | 正常 |")
+
+
+# ---------------------------------------------------------------- @所有人
+
+_AT_ALL = "<at id=all></at>"
+_AT_ALL_REPLIES: dict[str, str] = {
+    "prose": f"{_AT_ALL} 今晚发版",
+    "prose_quoted": '<at id="all">所有人</at> 今晚发版',
+    "prose_ids": "<at ids='all'></at> 今晚发版",
+    "header": _block("header", {"title": f"{_AT_ALL} 日报"}) + f"\n\n{_AT_ALL} 正文",
+    "callout": _block("callout", {"title": f"{_AT_ALL} 注意", "text": f"{_AT_ALL} 今晚发版"}),
+    "kpi": _block("kpi", {"items": [{"label": "订单", "value": "1", "note": _AT_ALL}]}),
+    "item": _block("item", {"title": f"{_AT_ALL} 样品", "meta": [_AT_ALL]}),
+    "timeline": _block("timeline", {"steps": [{"text": f"{_AT_ALL} 发版", "time": "09:00"}]}),
+    "table": _block(
+        "table",
+        {
+            "title": f"{_AT_ALL} 排班",
+            "columns": [
+                {"key": "a", "name": "说明"},
+                {"key": "b", "name": "b", "type": "markdown"},
+            ],
+            "rows": [{"a": f"{_AT_ALL} 早班", "b": f"{_AT_ALL} 晚班"}],
+        },
+    ),
+    "note": _block("note", {"text": f"{_AT_ALL} 口径"}),
+    "recommend": _block("recommend", {"title": f"{_AT_ALL} 今晚发", "reason": f"问 {_AT_ALL}"}),
+    "details": _block("details", {"title": f"{_AT_ALL} 明细", "text": f"{_AT_ALL} 正文"}),
+    "raw": _block(
+        "raw",
+        {
+            "elements": [
+                {"tag": "markdown", "content": f"{_AT_ALL} 今晚发版"},
+                {"tag": "div", "text": {"tag": "lark_md", "content": _AT_ALL}},
+            ],
+            "fallback": f"{_AT_ALL} 今晚发版",
+        },
+    ),
+}
+
+
+def _outlets(text: str) -> dict[str, str]:
+    """同一条回复在飞书各出口实际发出去的内容。"""
+    outlets = {
+        "final": compile_reply(text).cards,
+        "streaming": [[u.text, list(u.elements)] for u in stream_units(text)],
+        "stream_card": stream_card("", text),
+        "simple": simple_cards(text),
+        "post": [post_content(t) for t in [*compile_reply(text).texts, plain_text(text)]],
+    }
+    return {name: json.dumps(sent, ensure_ascii=False) for name, sent in outlets.items()}
+
+
+@pytest.mark.parametrize("name", sorted(_AT_ALL_REPLIES))
+def test_at_all_is_sent_as_plain_text_everywhere(name: str) -> None:
+    for outlet, sent in _outlets(_AT_ALL_REPLIES[name]).items():
+        assert not re.search(r"<at\b", sent), outlet
+        assert "@所有人" in sent, outlet
+
+
+def test_at_all_in_the_thinking_panel_is_plain_text() -> None:
+    panel = json.dumps(thinking_panel(f"先提醒 {_AT_ALL}"), ensure_ascii=False)
+    assert "先提醒 @所有人" in panel and "<at" not in panel
+
+
+def test_at_all_inside_code_and_other_mentions_are_kept() -> None:
+    kept = "示例 `<at id=all></at>`，<at id=ou_1></at> 请看"
+    for outlet, sent in _outlets(kept).items():
+        assert "`<at id=all></at>`" in sent, outlet
+        assert "<at id=ou_1></at>" in sent, outlet
+        assert "@所有人" not in sent, outlet

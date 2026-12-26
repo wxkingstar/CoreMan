@@ -11,6 +11,7 @@ from coreman.core.feishu_cards.compile import card_shell, streaming_text
 from coreman.core.feishu_cards.components import bubble
 from coreman.core.feishu_cards.context import RenderContext
 from coreman.core.feishu_cards.thinking import thinking_panel
+from coreman.core.richtext.degrade import at_all_as_text
 from coreman.core.wecom.cards import clip
 
 THINKING_BYTES = 4000
@@ -62,6 +63,7 @@ def remote_images_as_links(markdown: str) -> str:
 
 def post_content(markdown: str) -> dict[str, Any]:
     """富文本消息：md 标签不支持图片，image_key 图片各占一段 img 节点。"""
+    markdown = at_all_as_text(markdown)
     rows: list[list[dict[str, Any]]] = []
     last = 0
     for match in KEY_IMAGE.finditer(markdown):
