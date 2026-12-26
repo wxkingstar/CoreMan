@@ -273,6 +273,51 @@ async def test_an_unattended_write_is_staged_only_where_approvals_can_be_submitt
     assert detail["call"]["allowed"] is True and "提交给所有者审批" in detail["call"]["message"]
 
 
+async def test_request_headers_are_listed_on_the_approval_card(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_session: AsyncSession,
+    fake: FakeBusinessSystem,
+    fake_tower: FakeTower,
+) -> None:
+    """写到哪家店由请求头决定：所有者在卡片上就看得到，不用展开完整正文；凭据类的值遮住。"""
+    assert isinstance(fake.spec, dict)
+    fake.spec["paths"]["/api/stock/price"] = {
+        "put": {
+            "operationId": "setPrice",
+            "tags": ["documents"],
+            "summary": "修改价格",
+            "x-permission": "stock:doc:write",
+            "parameters": [
+                {"name": "X-Shop", "in": "header", "schema": {"type": "string"}},
+                {"name": "X-Edit-Token", "in": "header", "schema": {"type": "string"}},
+            ],
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": {"type": "object"}}},
+            },
+            "responses": {"200": {"description": "OK"}},
+        }
+    }
+    _, owner, task = await owner_turn(db_session, STAGEABLE[0])
+    out = await call(
+        client,
+        bearer(app, task, owner),
+        "systems_call",
+        {
+            "system": "stock",
+            "operation_id": "setPrice",
+            "headers": {"X-Shop": "shop-7", "X-Edit-Token": "abc123456"},
+            "body": {"price": 5},
+        },
+    )
+    assert out["status"] == "pending_approval", out
+    [sent] = fake_tower.submitted
+    card = json.dumps(sent["detail"], ensure_ascii=False)
+    assert "请求头 · X-Shop" in card and "shop-7" in card
+    assert "请求头 · X-Edit-Token" in card and "abc123456" not in card
+
+
 async def test_a_repeated_call_reuses_the_live_approval(
     client: httpx.AsyncClient,
     app: Any,

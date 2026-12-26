@@ -39,6 +39,7 @@ from coreman.core.assistants.kinds import APPROVAL_EXECUTE_KIND, APPROVAL_RESULT
 from coreman.core.assistants.records import inactive_assistant, is_assistant
 from coreman.core.bus import tasks
 from coreman.core.bus.tasks import NewTask
+from coreman.core.chat.announcements import find_announcement
 from coreman.core.cloud_proxy.resume import clean_reason
 from coreman.core.config import get_settings
 from coreman.core.crypto import Cipher
@@ -991,13 +992,14 @@ async def decide(
     return Decided(known=True, queued=await deliver(session, row, bot, status=status))
 
 
-# 结果回合没跑成、只是「没轮到」（会话忙、让路给所有者、暂停、运行时不可用、被替代）：重投。
+# 结果回合没跑成、只是「没轮到」（会话忙、让路给所有者、暂停、运行时不可用、有公告、被替代）：重投。
 REDELIVER_CODES = frozenset(
     {
         "session_busy",
         "platform_turn_yielded",
         "assistant_paused",
         "relay_unavailable",
+        "approval_result_announced",
         "superseded",
     }
 )
@@ -1017,7 +1019,8 @@ async def redeliver(session: AsyncSession, now: datetime) -> int:
     结果回合不出声，会话忙时直接记失败（`session_busy`），所有者发来消息时让路取消；去重键已
     用掉，不重投就永远送不到。这里按任务表找：同一个结局最近一次的结果任务以「没轮到」的代码
     结束、此后没有在途或成功的同一结局任务的，退避（1 分钟起逐次加倍）后用新的去重键重投，
-    至多 `REDELIVER_MAX` 次；助理已停用或不在 active 的不投。返回重投了几轮。
+    至多 `REDELIVER_MAX` 次；助理已停用或不在 active 的不投，还有公告的等公告结束再投（不占
+    次数）。返回重投了几轮。
     """
     rows = (
         await session.execute(
@@ -1050,6 +1053,8 @@ async def redeliver(session: AsyncSession, now: datetime) -> int:
         row = await session.get(AssistantApproval, uuid.UUID(approval_id))
         bot = await session.get(Bot, row.bot_id) if row is not None else None
         if row is None or bot is None or not bot.enabled or inactive_assistant(bot):
+            continue
+        if await find_announcement(session, bot_id=bot.id, relay_server_id=bot.relay_server_id):
             continue
         if await deliver(session, row, bot, status=outcome, attempt=attempt + 1):
             count += 1

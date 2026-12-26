@@ -293,7 +293,11 @@ def _system_detail(
     )
     rows = [
         (f"{part} · {key}", value)
-        for part, given in (("路径", arguments["path_params"]), ("查询", arguments["query"]))
+        for part, given in (
+            ("路径", arguments["path_params"]),
+            ("查询", arguments["query"]),
+            ("请求头", arguments.get("headers")),
+        )
         if given
         for key, value in _args_rows(given)
     ]
