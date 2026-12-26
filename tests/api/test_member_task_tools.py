@@ -31,7 +31,7 @@ async def test_handing_work_to_an_ai_employee(
     app: Any, db_session: AsyncSession, fake: Any
 ) -> None:
     bot, member, _, access = await setup(db_session)
-    args = {"title": "修好价格筛选", "brief": BRIEF, "assignee": bot.name}
+    args = {"title": "修好价格筛选", "brief": BRIEF, "assignee": bot.name, "code_state": "pushed"}
     async with agent(app, access) as client:
         names = [t["name"] for t in (await rpc(client, "tools/list"))["result"]["tools"]]
         assert names[-2:] == ["task_create", "task_get"]
@@ -61,13 +61,16 @@ async def test_handing_work_to_an_ai_employee(
 
 async def test_refusals_create_nothing(app: Any, db_session: AsyncSession, fake: Any) -> None:
     bot, _, _, access = await setup(db_session)
-    args = {"title": "修好价格筛选", "brief": BRIEF, "assignee": bot.bot_key}
+    args = {"title": "修好价格筛选", "brief": BRIEF, "assignee": bot.bot_key, "code_state": "none"}
     async with agent(app, access) as client:
         unknown = await call(client, "task_create", {**args, "assignee": "没有这个人"})
         assert unknown["error"] == "assignee_not_found"
         assert {"key": bot.bot_key, "name": bot.name} in unknown["candidates"]
         long = await call(client, "task_create", {**args, "title": "长" * 31})
         assert long["error"] == "invalid_tool_or_arguments"
+        # 代码还只在用户本机：接手的员工看不到，不建。
+        local = await call(client, "task_create", {**args, "code_state": "local_only"})
+        assert local["error"] == "code_not_pushed" and "功能分支" in local["message"]
         # 用户不在这位员工的可用名单里：不建，候选里也没有它。
         other = User(login_name="other", display_name="别人", email="other@example.test")
         db_session.add(other)
@@ -86,6 +89,9 @@ async def test_the_handoff_skill_is_served(app: Any, db_session: AsyncSession, f
         assert hello["capabilities"]["resources"] == {}
         assert mcp_rpc.SKILLS_EXTENSION in hello["capabilities"]["extensions"]
         assert skills.HANDOFF_URI in hello["instructions"]
+        # Codex 平时只看得到说明的第一行：交接和目录都要在里面。
+        first = hello["instructions"].splitlines()[0]
+        assert "task_create" in first and "systems_search" in first
         listed = (await rpc(client, "skills/list"))["result"]["skills"]
         uri = {"uri": skills.HANDOFF_URI}
         assert (await rpc(client, "skills/get", uri))["result"]["skill"] == listed[0]
