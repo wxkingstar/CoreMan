@@ -256,3 +256,41 @@ async def test_browser_secret_endpoint_settings(client, db_session) -> None:
     dumped = " ".join(str(a.diff) for a in audits)
     assert key not in dumped and "cleared" in dumped and "set" in dumped
     assert "cleared_url_changed" in dumped
+
+
+async def test_leaving_mcp_delivery_clears_browser_secret_settings(client, db_session) -> None:
+    """管理台不带取密两项：改掉 MCP 交付时一并清掉并留审计；明着又填取密接口的仍然拒绝。"""
+    await login_as(client, db_session, role="platform_admin")
+    body = {
+        "name": "Bridge",
+        "token_delivery": "mcp",
+        "mcp_url": MCP_URL,
+        "browser_secrets_url": "http://browser-bridge.demo.svc",
+        "browser_secrets_key": "redeem-key-0123456789abcdef",
+        "allowed_bot_ids": [],
+    }
+    created = await client.post("/api/admin/systems", json=body | {"key": "bridge"})
+    assert created.status_code == 201, created.text
+    headers = {"If-Match": f'"{created.json()["data"]["version"]}"'}
+    update = {
+        "name": "Bridge",
+        "token_delivery": "env",
+        "mcp_url": "",
+        "openapi_url": "",
+        "allowed_bot_ids": [],
+    }
+    for explicit in ("browser_secrets_url", "browser_secrets_key"):
+        r = await client.put(
+            "/api/admin/systems/bridge",
+            json=update | {explicit: body[explicit]},
+            headers=headers,
+        )
+        assert r.status_code == 422, (explicit, r.text)
+    r = await client.put("/api/admin/systems/bridge", json=update, headers=headers)
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert data["token_delivery"] == "env"
+    assert data["browser_secrets_url"] is None and data["browser_secrets_key_set"] is False
+    diff = (await db_session.scalars(select(AuditLog).order_by(AuditLog.id.desc()))).first().diff
+    assert diff["browser_secrets_url"] == [body["browser_secrets_url"], None]
+    assert diff["browser_secrets_key"] == [None, "cleared"]
