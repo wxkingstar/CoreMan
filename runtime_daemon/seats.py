@@ -461,6 +461,9 @@ class LoginSession:
     # 登录成功后交出长期令牌，浏览器登录交 None（删掉旧的长期令牌）。
     method: str = "oauth"
     on_token: Callable[[str | None], None] | None = None
+    # 会话可能在另一个线程还在读终端时被作废；描述符关掉后号码会给别人用，读写与关闭要互斥。
+    io: threading.Lock = field(default_factory=threading.Lock)
+    closed: bool = False
 
 
 class SeatLogins:
@@ -493,10 +496,12 @@ class SeatLogins:
                     os.killpg(session.proc.pid, signal.SIGKILL)
                 except OSError:
                     pass
-        try:
-            os.close(session.master)
-        except OSError:
-            pass
+        with session.io:
+            session.closed = True
+            try:
+                os.close(session.master)
+            except OSError:
+                pass
         if session.scratch is not None:
             shutil.rmtree(session.scratch, ignore_errors=True)
 
@@ -524,19 +529,27 @@ class SeatLogins:
             text = ESCAPES.sub("", session.output.decode(errors="replace"))
             if until and all(p.search(text) for p in until):
                 return text
-            ready, _, _ = select.select([session.master], [], [], 0.2)
-            if ready:
-                try:
-                    chunk = os.read(session.master, 4096)
-                except OSError:
-                    chunk = b""
-                if not chunk:
+            with session.io:
+                if session.closed:
                     break
-                if len(session.output) < MAX_OUTPUT:
-                    session.output += chunk
-            elif session.proc.poll() is not None:
-                break
+                ready, _, _ = select.select([session.master], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(session.master, 4096)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        break
+                    if len(session.output) < MAX_OUTPUT:
+                        session.output += chunk
+                elif session.proc.poll() is not None:
+                    break
         return ESCAPES.sub("", session.output.decode(errors="replace"))
+
+    def send(self, session: LoginSession, text: str) -> None:
+        with session.io:
+            if not session.closed:
+                os.write(session.master, text.encode())
 
     def start_key_login(self, seat_id: str, env: dict[str, str]) -> dict:
         now = time.monotonic()
@@ -577,6 +590,35 @@ class SeatLogins:
             self.pending_keys.pop(key, None)
         return {"success": True, "message": "登录完成"}
 
+    def launch(
+        self, command: list[str], env: dict[str, str], cwd: Path, provider: str, seat_id: str
+    ) -> LoginSession:
+        """在 pty 里启动登录命令。持锁调用。"""
+        scratch = None
+        if provider == "antigravity":
+            scratch = Path(tempfile.mkdtemp(prefix="coreman-agy-login-"))
+            env = no_browser_env({**env, "HOME": str(scratch)})
+        master, slave = os.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+            )
+        except OSError:
+            os.close(master)
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
+            raise OperationError("无法启动 CLI 登录") from None
+        finally:
+            os.close(slave)
+        return LoginSession(proc, master, provider, seat_id, scratch=scratch)
+
     def start(
         self,
         provider: str,
@@ -591,11 +633,6 @@ class SeatLogins:
             return self.start_key_login(seat_id, env)
         if method not in ("oauth", "token") or (method == "token" and provider != "claude"):
             raise OperationError("不支持的登录方式")
-        with self.lock:
-            self.reap()
-            self.close_seat(provider, seat_id)
-            if len(self.sessions) >= MAX_SESSIONS:
-                raise OperationError("进行中的登录过多，请稍后再试")
         command = {
             "claude": (
                 ["claude", "setup-token"] if method == "token" else ["claude", "auth", "login"]
@@ -606,53 +643,26 @@ class SeatLogins:
         extra = {"TERM": "dumb", "NO_COLOR": "1", "BROWSER": "true"}
         # 席位已有的长期令牌不带进登录命令，免得 CLI 以为已经登录。
         env = {k: v for k, v in env.items() if k != CLAUDE_TOKEN_ENV}
-        scratch = None
         if provider == "antigravity":
-            scratch = Path(tempfile.mkdtemp(prefix="coreman-agy-login-"))
             # 它是全屏界面，TERM=dumb 下不画；强制把令牌存成文件（macOS 默认存钥匙串）。
             extra = {
                 "TERM": "xterm-256color",
                 "BROWSER": "true",
-                "HOME": str(scratch),
                 "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
                 "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
             }
         # 链接很长，终端放宽，免得折行；BROWSER 设成 true，CLI 不在节点上尝试打开浏览器。
         # agy 不认 BROWSER、直接调 open / xdg-open，所以再换掉 PATH 上的这两个命令。
         launch_env = {**env, **extra}
-        if provider == "antigravity":
-            launch_env = no_browser_env(launch_env)
-        master, slave = os.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
-        try:
-            proc = subprocess.Popen(
-                command,
-                cwd=cwd,
-                env=launch_env,
-                stdin=slave,
-                stdout=slave,
-                stderr=slave,
-                start_new_session=True,
-            )
-        except OSError:
-            os.close(master)
-            if scratch is not None:
-                shutil.rmtree(scratch, ignore_errors=True)
-            raise OperationError("无法启动 CLI 登录") from None
-        finally:
-            os.close(slave)
-        session = LoginSession(
-            proc,
-            master,
-            provider,
-            seat_id,
-            scratch=scratch,
-            deliver=deliver,
-            method=method,
-            on_token=on_token,
-        )
-        key = secrets.token_urlsafe(24)
         with self.lock:
+            # 作废旧会话、核对数量、启动并登记新会话是一步：同时发起的几次登录最后只留一个进程。
+            self.reap()
+            self.close_seat(provider, seat_id)
+            if len(self.sessions) >= MAX_SESSIONS:
+                raise OperationError("进行中的登录过多，请稍后再试")
+            session = self.launch(command, launch_env, cwd, provider, seat_id)
+            session.deliver, session.method, session.on_token = deliver, method, on_token
+            key = secrets.token_urlsafe(24)
             self.sessions[key] = session
         timer = threading.Timer(SESSION_TTL, self.expire, args=(key, session))
         timer.daemon = True
@@ -662,7 +672,7 @@ class SeatLogins:
         if provider == "antigravity":
             patterns = (ANTIGRAVITY_URL, ANTIGRAVITY_PROMPT)
             if not ANTIGRAVITY_URL.search(self.read(session, deadline, ANTIGRAVITY_MENU)):
-                os.write(master, b"\r")  # 菜单默认停在 Google OAuth
+                self.send(session, "\r")  # 菜单默认停在 Google OAuth
         else:
             patterns = (CLAUDE_URL,) if provider == "claude" else (CODEX_URL, CODEX_CODE)
         text = self.read(session, deadline, *patterns)
@@ -670,6 +680,8 @@ class SeatLogins:
         code = CODEX_CODE.search(text) if provider == "codex" else None
         if url is None or (provider == "codex" and code is None):
             with self.lock:
+                if session.closed:
+                    raise OperationError("这个席位又发起了一次登录，请用最新的登录链接")
                 self.close(key)
             raise OperationError("CLI 没有给出登录链接，请确认 CLI 版本后重试")
         return {
@@ -697,7 +709,7 @@ class SeatLogins:
                 raise OperationError("这里需要浏览器认证码，已有长期令牌请使用「粘贴 Token」")
             if not CODE.fullmatch(text):
                 raise OperationError("认证码格式不对，请复制浏览器页面上的完整认证码")
-            os.write(session.master, (text + "\r").encode())
+            self.send(session, text + "\r")
             deadline = time.monotonic() + COMPLETE_TIMEOUT
             if session.method == "token":
                 return self.complete_token(key, session, deadline)
@@ -744,7 +756,7 @@ class SeatLogins:
             raise OperationError("授权码格式不对，请复制浏览器页面上的完整授权码")
         assert session.scratch is not None
         token = session.scratch / ANTIGRAVITY_TOKEN
-        os.write(session.master, (text + "\r").encode())
+        self.send(session, text + "\r")
         deadline = time.monotonic() + COMPLETE_TIMEOUT
         done = False
         while time.monotonic() < deadline and not done:

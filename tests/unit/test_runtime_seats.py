@@ -13,11 +13,13 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 from pathlib import Path
 
 import pytest
 
 import runtime_daemon.daemon as module
+import runtime_daemon.seats as seats_module
 from runtime_daemon.agent import Agent, OperationError
 from runtime_daemon.seats import DEFAULT, SeatLogins, Seats, cli_env
 from tests.unit.runtime_daemon_support import make_daemon
@@ -275,6 +277,63 @@ def test_claude_login_with_a_wrong_code_fails(tmp_path, cli):
     started = logins.start("claude", seat, seats.env("claude", seat), tmp_path)
     with pytest.raises(OperationError, match="未能完成"):
         logins.complete(started["session_id"], "claude", seat, "wrong-code-999")
+
+
+@pytest.fixture
+def launched(monkeypatch):
+    """登录期间起过的进程；用例结束时都收掉。"""
+    procs = []
+    popen = subprocess.Popen
+
+    def record(*args, **kwargs):
+        procs.append(popen(*args, **kwargs))
+        return procs[-1]
+
+    monkeypatch.setattr(seats_module.subprocess, "Popen", record)
+    yield procs
+    for proc in procs:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait(10)
+
+
+def test_a_second_login_of_the_same_seat_replaces_the_first(tmp_path, cli, launched):
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("claude", "B")
+    logins = SeatLogins()
+    first = logins.start("claude", seat, seats.env("claude", seat), tmp_path)
+    second = logins.start("claude", seat, seats.env("claude", seat), tmp_path)
+    assert [proc.poll() is None for proc in launched] == [False, True]
+    with pytest.raises(OperationError, match="过期"):
+        logins.complete(first["session_id"], "claude", seat, "good-code-123#state")
+    assert logins.complete(second["session_id"], "claude", seat, "good-code-123#state")["success"]
+
+
+def test_simultaneous_logins_of_one_seat_leave_a_single_process(tmp_path, cli, launched):
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("claude", "B")
+    logins = SeatLogins()
+    barrier = threading.Barrier(4)
+    started, failed = [], []
+
+    def login():
+        barrier.wait()
+        try:
+            started.append(logins.start("claude", seat, seats.env("claude", seat), tmp_path))
+        except OperationError as exc:
+            failed.append(str(exc))
+
+    threads = [threading.Thread(target=login) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert sum(proc.poll() is None for proc in launched) == 1 and len(logins.sessions) == 1
+    # 被顶掉的请求说清原因，不怪 CLI；最后那次的链接能用。
+    assert all("最新的登录链接" in message for message in failed)
+    (key,) = logins.sessions
+    assert key in [result["session_id"] for result in started]
+    assert logins.complete(key, "claude", seat, "good-code-123#state")["success"] is True
 
 
 def test_codex_device_login_waits_for_the_browser(tmp_path, cli):
