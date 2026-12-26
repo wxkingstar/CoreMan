@@ -490,7 +490,9 @@ async def _tell_lead(session: AsyncSession, row: WorkTask, why: str, *, again: b
     不了时返回 False，过一会儿再来。"""
     from coreman.core.work_tasks import execute, results
 
-    lead = await session.get(WorkTask, row.parent_id, with_for_update=True)
+    # 前面没加锁读过它：锁住重读，人刚点了暂停、取消的以他为准。重读会丢掉没写回的改动，先写回。
+    await session.flush()
+    lead = await session.get(WorkTask, row.parent_id, with_for_update=True, populate_existing=True)
     if lead is None or lead.assignee_bot_id is None or lead.status not in WORK_TASK_OPEN:
         return True
     note = (
