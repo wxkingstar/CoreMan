@@ -1,15 +1,25 @@
 """MCP 技能的账号池：平台保存、续期令牌，员工经平台代理调用，被限流时换账号。"""
 
 import json
+import re
+import uuid
 from datetime import timedelta
 
 import httpx
 import pytest
 from sqlalchemy import select
 
-from coreman.api.routers import skill_mcp_pool
+from coreman.api.routers import skill_catalog, skill_mcp_pool
 from coreman.core.auth.system_access import MCP_MOUNTS_ENV, token_env_var
-from coreman.core.db.models import BotSkill, SkillMcpAccount, Task, User
+from coreman.core.db.models import (
+    BotSkill,
+    Skill,
+    SkillMcpAccount,
+    SkillMcpPool,
+    SkillSource,
+    Task,
+    User,
+)
 from coreman.core.knowledge import mcp_pool
 from coreman.runtime.worker import skill_install
 from tests.api.conftest import login_as, login_existing
@@ -486,3 +496,118 @@ async def test_login_needs_a_capable_node(client, db_session, monkeypatch, upstr
     started = await client.post(f"/api/admin/skills/{skill.id}/mcp-pool/login")
     assert started.status_code == 409
     assert "Claude Code" in started.json()["message"]
+
+
+async def test_skills_with_similar_names_get_their_own_mounts(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    """名字只差连字符、大小写或前 40 个字符相同的技能，各挂各的，令牌各归各的。"""
+    bot, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    cipher = client._transport.app.state.cipher
+    names = ["a-b", "a_b", "A-B", "x" * 45 + "1", "x" * 45 + "2"]
+    ids = {str(skill.id)}
+    for name in names:
+        other = Skill(
+            name=name,
+            source_id=skill.source_id,
+            enabled=True,
+            install_type="mcp",
+            mcp_oauth=True,
+            mcp_config_enc=skill.mcp_config_enc,
+        )
+        db_session.add(other)
+        await db_session.flush()
+        ids.add(str(other.id))
+        db_session.add_all(
+            [
+                SkillMcpPool(skill_id=other.id, set_by=bot.created_by),
+                BotSkill(bot_id=bot.id, skill_id=other.id, status="installed"),
+            ]
+        )
+    await db_session.commit()
+
+    env = await mounted(db_session, bot, cipher)
+    mounts = json.loads(env[MCP_MOUNTS_ENV])
+    keys = [m["key"] for m in mounts]
+    assert len(set(keys)) == len(names) + 1
+    # 驱动只认这个格式的名字（runtime_daemon/drivers/pkg/openai/system_mcp.go）。
+    assert all(re.fullmatch(r"[a-z][a-z0-9_]{0,49}", key) for key in keys)
+    assert "skill_figma" in keys and "skill_a_b" in keys
+    assert {m["url"].rsplit("/", 1)[1] for m in mounts} == ids
+    for mount in mounts:
+        skill_id = uuid.UUID(mount["url"].rsplit("/", 1)[1])
+        _, granted = await mcp_pool.caller_scope(
+            db_session, cipher, env[token_env_var(mount["key"])], skill_id
+        )
+        assert granted.id == skill_id
+
+
+@pytest.mark.parametrize("change", ["git", "no_oauth"])
+async def test_pool_must_be_closed_before_the_skill_stops_needing_it(
+    client, db_session, db_engine, monkeypatch, upstream, change
+):
+    """改成用不了账号池的技能，页面上就没有账号池按钮了：先提示关闭账号池。"""
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    body = {"name": skill.name, "source_id": str(skill.source_id), "enabled": True}
+    body |= {"install_type": "git"} if change == "git" else {"install_type": "mcp"}
+    if change == "no_oauth":
+        body["mcp_oauth"] = False
+    path = f"/api/admin/skills/{skill.id}"
+
+    async def save():
+        await db_session.refresh(skill)
+        return await client.put(path, json=body, headers={"If-Match": str(skill.revision)})
+
+    refused = await save()
+    assert refused.status_code == 409 and "账号池" in refused.json()["message"], refused.text
+    off = await client.put(f"{path}/mcp-pool", json={"enabled": False})
+    assert off.status_code == 200, off.text
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+
+
+async def test_source_sync_does_not_strand_an_open_pool(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    source = await db_session.get(SkillSource, skill.source_id)
+    entry = {"name": skill.name, "description": "", "version": "2", "mcp_config": None}
+    monkeypatch.setattr(skill_catalog, "fetch_catalog", lambda *args: [entry])
+    synced = await client.post(
+        f"/api/admin/skill-sources/{source.id}/sync", headers={"If-Match": str(source.version)}
+    )
+    assert synced.status_code == 409, synced.text
+    assert skill.name in synced.json()["message"] and "账号池" in synced.json()["message"]
+    await db_session.refresh(skill)
+    assert skill.install_type == "mcp"
+
+
+async def test_leftover_pool_of_a_git_skill_is_not_mounted(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    """以前已经改成 Git 技能、账号池还留着的：不再给员工挂必定报错的代理。"""
+    bot, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    skill.install_type, skill.mcp_oauth, skill.mcp_config_enc = "git", False, None
+    await db_session.commit()
+    assert await mounted(db_session, bot, client._transport.app.state.cipher) == {}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/.well-known/oauth-authorization-server/realms/demo",
+        "/.well-known/openid-configuration/realms/demo",
+        "/realms/demo/.well-known/openid-configuration",
+    ],
+)
+async def test_issuer_with_a_path_is_found_at_every_standard_location(monkeypatch, path):
+    def serve(request):
+        if str(request.url) == "https://auth.example.com" + path:
+            return httpx.Response(200, json={"token_endpoint": TOKEN_URL})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(mcp_pool, "transport_factory", lambda: httpx.MockTransport(serve))
+    found = await mcp_pool.discover_token_endpoint(
+        "https://auth.example.com/realms/demo", "https://mcp.example.com/mcp"
+    )
+    assert found == TOKEN_URL

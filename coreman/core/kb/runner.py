@@ -373,7 +373,14 @@ async def _extract(
             state.more = True
             break
         drafts: list[extract.Draft] = []
+        blocked = False
         for batch in unit.batches:
+            # 材料是运行开始时收进来的，群可能在这之后被拉黑：不再交给模型。
+            if unit.source == chats.SOURCE:
+                async with factory() as session:
+                    blocked = not await chats.still_readable(session, unit)
+                if blocked:
+                    break
             # 每一批之前都重新看额度：上一轮用掉的已经记上了。超过阈值就换后端，都不够就停，
             # 把余量留给调度回合。
             picked, reason = await _repick(factory, bot, quota, state.now())
@@ -389,7 +396,12 @@ async def _extract(
             except extract.ParseError:
                 state.failed_batches += 1
                 log.warning("kb_extract_unparsed", source=batch.source, refs=list(batch.refs)[:5])
+        if blocked:
+            continue
         async with factory() as session:
+            # 抽取要几分钟，入库前在同一个事务里再看一次。
+            if unit.source == chats.SOURCE and not await chats.still_readable(session, unit):
+                continue
             for draft in drafts:
                 rule = filters.hit(f"{draft.topic}\n{draft.text}")
                 session.add(
@@ -431,7 +443,7 @@ async def _compile(
         pending = list(
             (
                 await session.execute(
-                    select(KnowledgeItem)
+                    select(KnowledgeItem.id)
                     .where(KnowledgeItem.bot_id == bot.id, KnowledgeItem.status == "pending")
                     .order_by(KnowledgeItem.id)
                 )
@@ -451,7 +463,6 @@ async def _compile(
                 for kind in ("catalog", "usage")
             }
         )
-        session.expunge_all()
     if not pending:
         return backend
     before = await wiki.read_tree(backend.relay, bot)
@@ -464,7 +475,23 @@ async def _compile(
             state.more, state.stopped = True, reason
             return backend
         backend = picked
-        chunk = pending[start : start + wiki.CHUNK]
+        # 前面几批编译期间可能有条目被清除：只取现在还待编译的。
+        async with factory() as session:
+            chunk = list(
+                (
+                    await session.execute(
+                        select(KnowledgeItem)
+                        .where(
+                            KnowledgeItem.id.in_(pending[start : start + wiki.CHUNK]),
+                            KnowledgeItem.status == "pending",
+                        )
+                        .order_by(KnowledgeItem.id)
+                    )
+                ).scalars()
+            )
+            session.expunge_all()
+        if not chunk:
+            continue
         output = await _round(
             backend,
             system_prompt=wiki.SYSTEM_PROMPT,
@@ -496,9 +523,16 @@ async def _compile(
         present = wiki.cited(after)
         now = datetime.now(UTC)
         async with factory() as session:
+            # 这一批编译期间被清除的保持已清除，已经写进 Wiki 的由下一次清除回合去掉。
             rows = (
                 await session.execute(
-                    select(KnowledgeItem).where(KnowledgeItem.id.in_([item.id for item in chunk]))
+                    select(KnowledgeItem)
+                    .where(
+                        KnowledgeItem.id.in_([item.id for item in chunk]),
+                        KnowledgeItem.status == "pending",
+                    )
+                    .order_by(KnowledgeItem.id)
+                    .with_for_update()
                 )
             ).scalars()
             for row in rows:
@@ -566,12 +600,11 @@ async def _cleanup(
         remaining = sorted(wiki.still_cited(after) & purged)
         state.purged += len(left) - len(remaining)
         tree, left = after, remaining
-    if left:
-        # 两轮都没清干净：告警，留到下一次每日运行再试，不在十分钟一次的检查里反复起回合。
-        state.purge_left = left
-        await store.set(PURGE_KEY, PURGE_RETRY)
-        return backend
-    # 清的过程中又有条目被清除：标志留着，下一次接着清。
+    # 两轮都没清干净：告警，留到下一次每日运行再试，不在十分钟一次的检查里反复起回合。
+    state.purge_left = left
+    await store.set(PURGE_KEY, PURGE_RETRY if left else False)
+    # 清的过程中又有条目被清除：标志重新打开，下一次接着清。要在改完标志之后再查，否则查完到
+    # 改标志之间清除的条目会漏掉。
     async with factory() as session:
         late = set(
             (
@@ -584,8 +617,8 @@ async def _cleanup(
                 )
             ).scalars()
         )
-    if not late & wiki.still_cited(tree):
-        await store.set(PURGE_KEY, False)
+    if late & wiki.still_cited(tree):
+        await store.set(PURGE_KEY, True)
     return backend
 
 
@@ -767,23 +800,6 @@ async def _alive(factory: async_sessionmaker[AsyncSession], run_id: int) -> Asyn
             await task
 
 
-async def _claim(factory: async_sessionmaker[AsyncSession]) -> bool:
-    """把心跳早就停了的运行记成中断；还有活着的运行返回 False。"""
-    alive = func.coalesce(KnowledgeRun.heartbeat_at, KnowledgeRun.started_at)
-    cutoff = datetime.now(UTC) - STALE_RUNNING
-    async with factory() as session:
-        await session.execute(
-            update(KnowledgeRun)
-            .where(KnowledgeRun.status == "running", alive < cutoff)
-            .values(status="failed", error=INTERRUPTED, finished_at=func.now())
-        )
-        await session.commit()
-        busy = (
-            await session.execute(select(KnowledgeRun.id).where(KnowledgeRun.status == "running"))
-        ).first()
-    return busy is None
-
-
 async def _start(
     factory: async_sessionmaker[AsyncSession],
     bot: Bot,
@@ -791,7 +807,29 @@ async def _start(
     backend: rounds.Backend | None,
     why: str,
 ) -> int:
+    """登记一次运行，返回它的编号；心跳早就停了的运行顺带记成中断。
+
+    查有没有在跑和登记在同一把锁里做：同时开始的两次只有一次登记得上。
+
+    Raises:
+        KnowledgeError: 已有一次运行在进行
+    """
+    alive = func.coalesce(KnowledgeRun.heartbeat_at, KnowledgeRun.started_at)
     async with factory() as session:
+        await session.execute(
+            select(func.pg_advisory_xact_lock(func.hashtextextended("knowledge-run", 0)))
+        )
+        await session.execute(
+            update(KnowledgeRun)
+            .where(KnowledgeRun.status == "running", alive < datetime.now(UTC) - STALE_RUNNING)
+            .values(status="failed", error=INTERRUPTED, finished_at=func.now())
+        )
+        busy = (
+            await session.execute(select(KnowledgeRun.id).where(KnowledgeRun.status == "running"))
+        ).first()
+        if busy is not None:
+            await session.commit()
+            raise KnowledgeError("已有一次知识库运行在进行，等它结束再试")
         row = KnowledgeRun(
             bot_id=bot.id,
             mode=mode,
@@ -956,51 +994,53 @@ async def run(
         "notes": {},
         "batch_limit": cap,
     }
-    if apply:
-        if not await _claim(factory):
-            raise KnowledgeError("已有一次知识库运行在进行，等它结束再试")
-        if backend is None:
-            # 没有可用的后端就什么都不读：读了也用不上。
-            skipped = await _start(factory, bot, report["mode"], None, why)
-            report.update(status="skipped", error=why)
-            await store.set(STATE_KEY, report)
-            await _review(factory, store, bot, config, skipped, report, now)
-            return report
-    purge_sessions = backend is not None and await rounds.can_purge(backend.relay)
-    cursor = {source: {} for source in sources.SOURCES} if cold_start else await cursors(store)
-    collect_started = time.monotonic()
-    found = await collect(
-        factory,
-        bot,
-        cursor,
-        today,
-        config=config,
-        now=now,
-        cipher=cipher,
-        groups=purge_sessions and cipher is not None,
-        limit=cap,
-    )
-    if cipher is not None and backend is not None and not purge_sessions:
-        # 节点还不能在抽取之后删掉会话记录：群对话先不读，升级节点后自动开始。
-        found.note("group_needs_node_upgrade")
-    report.update(sources=planned(found.units), notes=found.notes)
+
+    async def gather() -> tuple[dict[str, dict[str, Any]], sources.Collected, bool]:
+        """读进度、收材料；返回进度、材料，以及节点能不能在抽取之后删掉会话记录。"""
+        purge_sessions = backend is not None and await rounds.can_purge(backend.relay)
+        cursor = {source: {} for source in sources.SOURCES} if cold_start else await cursors(store)
+        found = await collect(
+            factory,
+            bot,
+            cursor,
+            today,
+            config=config,
+            now=now,
+            cipher=cipher,
+            groups=purge_sessions and cipher is not None,
+            limit=cap,
+        )
+        if cipher is not None and backend is not None and not purge_sessions:
+            # 节点还不能在抽取之后删掉会话记录：群对话先不读，升级节点后自动开始。
+            found.note("group_needs_node_upgrade")
+        report.update(sources=planned(found.units), notes=found.notes)
+        return cursor, found, purge_sessions
+
     if not apply:
+        await gather()
         return {**report, "preview": True, "pending_items": waiting, "skip_reason": why or None}
-    assert backend is not None
-    if cold_start:
-        for source in sources.SOURCES:
-            await store.set(CURSOR_PREFIX + source, {})
-        await store.set(COLD_KEY, True)
+    # 先登记再收材料：收材料可能要几分钟，这期间别的运行要看得到已经有一次在跑。
     run_id = await _start(factory, bot, report["mode"], backend, why)
+    if backend is None:
+        # 没有可用的后端就什么都不读：读了也用不上。
+        report.update(status="skipped", error=why)
+        await store.set(STATE_KEY, report)
+        await _review(factory, store, bot, config, run_id, report, now)
+        return report
     state = _Run(now)
-    state.purge_sessions = purge_sessions
-    state.timings["collect"] = round(time.monotonic() - collect_started, 1)
+    found = sources.Collected()
     status: str = "ok"
     error: str | None = None
     crash: Exception | None = None
     day = today.isoformat()
     try:
         async with _alive(factory, run_id):
+            async with state.timed("collect"):
+                cursor, found, state.purge_sessions = await gather()
+            if cold_start:
+                for source in sources.SOURCES:
+                    await store.set(CURSOR_PREFIX + source, {})
+                await store.set(COLD_KEY, True)
             async with state.timed("cleanup"):
                 backend = await _cleanup(factory, store, bot, backend, config.quota, day, state)
             if state.stopped is None:
@@ -1067,8 +1107,6 @@ async def cleanup(
         session.expunge_all()
     if backend is None:
         return None
-    if not await _claim(factory):
-        raise KnowledgeError("已有一次知识库运行在进行，等它结束再试")
     report: dict[str, Any] = {"at": now.isoformat(), "mode": "purge", "bot_key": bot.bot_key}
     run_id = await _start(factory, bot, "purge", backend, why)
     state = _Run(now)
