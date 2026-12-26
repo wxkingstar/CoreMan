@@ -30,6 +30,9 @@ CHANNELS = (
 RUNTIME_CALL_CHANNEL = "runtime_call"
 RUNTIME_NODE_CHANNEL = "runtime_node"
 RUNTIME_CHANNELS = (RUNTIME_CALL_CHANNEL, RUNTIME_NODE_CHANNEL)
+# 监听连接断了、暂时连不上时会遇到的错，一律重连：InterfaceError 是连接恰好在一条语句的两次往返
+# 之间断开时 asyncpg 自己报的（connection is closed），不属于 PostgresError。
+_CONNECTION_ERRORS = (OSError, asyncpg.PostgresError, asyncpg.InterfaceError)
 log = get_logger(__name__)
 
 
@@ -111,7 +114,7 @@ class Listener:
     async def _connect(self) -> None:
         old, self._conn = self._conn, None
         if old is not None and not old.is_closed():
-            with contextlib.suppress(OSError, asyncpg.PostgresError, TimeoutError):
+            with contextlib.suppress(*_CONNECTION_ERRORS):
                 await old.close(timeout=5)
         self._conn = await asyncpg.connect(self._dsn)
         for ch in self._channels:
@@ -132,7 +135,7 @@ class Listener:
             return True
         try:
             await conn.fetchval("SELECT 1")
-        except (OSError, asyncpg.PostgresError) as exc:
+        except _CONNECTION_ERRORS as exc:
             log.warning("pg_listener_probe_failed", error=type(exc).__name__)
             return False
         self._next_probe = time.monotonic() + self._probe_interval
@@ -149,6 +152,6 @@ class Listener:
                 await self._connect()
                 log.info("pg_listener_reconnected")
                 delay = self._base
-            except (OSError, asyncpg.PostgresError) as exc:
+            except _CONNECTION_ERRORS as exc:
                 log.warning("pg_listener_reconnect_failed", error=type(exc).__name__)
                 delay = min(delay * 2, 10.0)
