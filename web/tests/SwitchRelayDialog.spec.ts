@@ -185,6 +185,8 @@ describe('SwitchRelayDialog', () => {
     await (wrapper.vm as unknown as { pick: (id: string) => Promise<void> }).pick('r2')
     await flushPromises()
     expect(document.body.textContent).toContain(i18n.global.t('bots.switch.backendChange'))
+    // 运行时有四种后端，提醒里写死某两种就会和实际要换的对不上。
+    expect(document.querySelector('.backend-change')!.textContent).not.toMatch(/Claude|Codex/)
     await (wrapper.vm as unknown as { checkTarget: () => Promise<void> }).checkTarget()
     await (wrapper.vm as unknown as { confirm: () => Promise<void> }).confirm()
     await flushPromises()

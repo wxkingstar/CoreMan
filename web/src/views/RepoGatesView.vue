@@ -109,13 +109,15 @@ async function submit(): Promise<void> {
   const valid = await formRef.value?.validate().catch(() => false)
   if (!valid) return
   saving.value = true
+  // 默认那一条（*）不能登记发布步骤，也不盯线上；这两栏这时不显示，之前填过的不提交。
+  const isDefault = form.repo.trim() === '*'
   try {
     // 贴的是链接时去掉站点前缀再放进路径；大小写、.git、PR 链接由后端归一。
     await api.save(form.repo.trim().replace(/^https:\/\/github\.com\//, ''), {
       kind: form.kind, approvers: form.approvers, note: form.note,
-      releases: form.releases.map(toRelease).filter((item) => item !== null)
+      releases: isDefault ? [] : form.releases.map(toRelease).filter((item) => item !== null)
         .map((item) => (form.verify || form.releases.length > 1 ? item : { ...item, verify: false })),
-      watch_live: form.repo.trim() !== '*' && form.watchLive,
+      watch_live: !isDefault && form.watchLive,
     })
     ElMessage.success(t('common.saved'))
     dialogVisible.value = false

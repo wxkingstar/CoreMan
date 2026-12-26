@@ -7,10 +7,11 @@ import { ArrowRight } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { bots as botsApi, chatLogs } from '@/api/admin'
+import { chatLogs } from '@/api/admin'
 import type { BotOut, ChatLogOut, ChatLogStats } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
 import { useCompactLayout } from '@/composables/useCompactLayout'
+import { allBots } from '@/utils/allBots'
 import { latencyOf, statusType, tokensOf, userOf } from '@/utils/chatLogs'
 import { formatClock, formatDateTime } from '@/utils/format'
 
@@ -158,6 +159,7 @@ function resetFilters() {
   paged.reset()
   range.value = null
   paged.load()
+  if (tab.value === 'stats') loadStats()
 }
 
 function onPageChange(p: number) {
@@ -174,8 +176,8 @@ function onSizeChange(size: number) {
 onMounted(async () => {
   paged.load()
   try {
-    // scope=all：对话记录本身已按可见性过滤，下拉里列出用户能看到的全部机器人即可。
-    botList.value = (await botsApi.list({ scope: 'all', per_page: 200 })).items
+    // 对话记录本身已按可见性过滤，下拉里列出用户能看到的全部机器人即可。
+    botList.value = await allBots()
   } catch (e) {
     fail(e)
   }
@@ -405,11 +407,14 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
-            prop="bot_name"
             class-name="cm-r1 log-bot"
             :label="t('chatLogs.bot')"
             width="150"
-          />
+          >
+            <template #default="{ row }: { row: ChatLogOut }">
+              {{ row.bot_name || row.bot_key }}
+            </template>
+          </el-table-column>
           <el-table-column
             class-name="cm-r1 cm-grow cm-sub"
             :label="t('chatLogs.user')"
@@ -543,9 +548,12 @@ defineExpose({ paged, openDetail })
           <el-table :data="stats?.by_bot ?? []">
             <el-table-column
               min-width="140"
-              prop="bot_name"
               :label="t('chatLogs.bot')"
-            />
+            >
+              <template #default="{ row }">
+                {{ row.bot_name || row.bot_key }}
+              </template>
+            </el-table-column>
             <el-table-column
               prop="total"
               :label="t('chatLogs.total')"

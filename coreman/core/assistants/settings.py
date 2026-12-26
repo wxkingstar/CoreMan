@@ -461,7 +461,8 @@ async def update(
         now_ignored = ignored if ignored is not None else list(row.ignored_chats_enc or [])
         now_managed = managed if managed is not None else list(row.managed_chats_enc or [])
         now_scope = chat_scope if chat_scope is not None else row.chat_scope
-        if (focus is not None or ignored is not None) and set(now_focus) & set(now_ignored):
+        # 不托管名单只在托管全部时起作用；只托管名单时页面上也看不到它，不拿来比对。
+        if now_scope == "all" and set(now_focus) & set(now_ignored):
             raise SettingsError("chat_in_both_lists")
         if now_scope == "listed" and not set(now_focus) <= set(now_managed):
             raise SettingsError("focus_not_managed")

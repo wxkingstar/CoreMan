@@ -110,6 +110,16 @@ async function searchNotifier(keyword: string): Promise<void> {
     if (request === searches) notifierOptions.value = []
   }
 }
+/** 设置里只存编号：打开页面时取一次名字，取不到（员工已删除）就仍显示编号。 */
+async function loadNotifierName(): Promise<void> {
+  const id = form.work_task_notifier_bot_id
+  if (!id) return
+  const request = ++searches
+  try {
+    const bot = await bots.get(id)
+    if (request === searches) notifierOptions.value = [{ id: bot.id, name: bot.name }]
+  } catch { /* 显示编号 */ }
+}
 
 function fail(e: unknown): void {
   // 422（设置项不能置空 / 关引导登录前先配登录应用）都是后端写好的中文，直接透传。
@@ -163,6 +173,7 @@ async function load() {
   loading.value = true; loadError.value = ''
   try {
     apply(await settings.get())
+    void loadNotifierName()
   } catch (e) {
     loadError.value = errorMessage(e)
     fail(e)

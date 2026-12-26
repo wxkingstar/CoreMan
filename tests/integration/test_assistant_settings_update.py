@@ -179,6 +179,32 @@ async def test_a_chat_cannot_be_in_both_lists_across_two_updates(
     assert caught.value.code == "chat_in_both_lists"
 
 
+async def test_the_ignore_list_only_counts_while_managing_everything(
+    db_session: AsyncSession,
+) -> None:
+    bot, _ = await keyed(db_session)
+    bot_id = bot.id  # 回滚、expire_all 之后行上的属性已过期，先取出来
+    await settings.update(db_session, bot_id, now=NOW, ignored_chats=["oc_a"])
+    # 只托管名单时不托管名单不起作用，页面上也看不到它：同一个会话可以是重点群。
+    await settings.update(
+        db_session,
+        bot_id,
+        now=NOW,
+        chat_scope="listed",
+        managed_chats=["oc_a"],
+        focus_chats=["oc_a"],
+    )
+    await db_session.commit()
+    row = await settings.get(db_session, bot_id)
+    assert row.focus_chats_enc == ["oc_a"] and row.ignored_chats_enc == ["oc_a"]
+    # 切回托管全部，两份名单重新都起作用，冲突要先解决。
+    with pytest.raises(settings.SettingsError) as caught:
+        await settings.update(db_session, bot_id, now=NOW, chat_scope="all")
+    assert caught.value.code == "chat_in_both_lists"
+    await db_session.rollback()
+    await settings.update(db_session, bot_id, now=NOW, chat_scope="all", ignored_chats=[])
+
+
 async def test_changing_the_schedule_clears_the_temporary_switch(
     db_session: AsyncSession,
 ) -> None:

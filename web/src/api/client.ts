@@ -9,7 +9,7 @@ export interface User {
   locale: string
   email: string | null
   avatar_url: string | null
-  source: 'sync' | 'bootstrap' | 'manual'
+  source: 'sync' | 'bootstrap' | 'manual' | 'service'
   team_id: string | null
 }
 
@@ -58,6 +58,7 @@ export function attachCsrf(cfg: InternalAxiosRequestConfig): InternalAxiosReques
 
 http.interceptors.request.use(attachCsrf)
 
+const LOGOUT_URL = '/api/admin/auth/logout'
 let onUnauthorized: (() => void) | null = null
 
 export function setUnauthorizedHandler(fn: (() => void) | null): void {
@@ -65,7 +66,9 @@ export function setUnauthorizedHandler(fn: (() => void) | null): void {
 }
 
 export function onResponseError(error: AxiosError): Promise<never> {
-  if (error.response?.status === 401 && onUnauthorized) onUnauthorized()
+  // 点退出时登录已过期：由退出流程自己去登录页并带上退出标记，这里不抢先跳。
+  const signingOut = error.config?.url === LOGOUT_URL
+  if (error.response?.status === 401 && onUnauthorized && !signingOut) onUnauthorized()
   return Promise.reject(error)
 }
 
@@ -119,5 +122,5 @@ export const api = {
   me: () => call<User>(http.get('/api/admin/auth/me')),
   bootstrapLogin: (username: string, password: string) =>
     call<{ user: User }>(http.post('/api/auth/bootstrap', { username, password })),
-  logout: () => call<null>(http.post('/api/admin/auth/logout')),
+  logout: () => call<null>(http.post(LOGOUT_URL)),
 }

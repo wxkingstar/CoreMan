@@ -21,3 +21,19 @@ it('removes an alert channel using the loaded version', async () => {
   await flushPromises()
   expect(alerts.save).toHaveBeenCalledWith([], 3)
 })
+
+it('cannot add a recipient before the settings are loaded', async () => {
+  let fail!: (e: Error) => void
+  vi.mocked(alerts.get).mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+  const wrapper = mount(AlertSettings, { global: { plugins: [ElementPlus, i18n] } })
+  const add = () => wrapper.findAll('button').find((button) => button.text() === i18n.global.t('alerts.add'))!
+  expect(add().attributes('disabled')).toBeDefined()
+  fail(new Error('unavailable'))
+  await flushPromises()
+  expect(add().attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+  const loaded = mount(AlertSettings, { global: { plugins: [ElementPlus, i18n] } })
+  await flushPromises()
+  expect(loaded.findAll('button').find((button) => button.text() === i18n.global.t('alerts.add'))!.attributes('disabled')).toBeUndefined()
+  loaded.unmount()
+})

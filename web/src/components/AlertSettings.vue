@@ -94,7 +94,7 @@ async function save() {
         :image-size="45"
       />
       <el-button
-        :disabled="channels.length >= 20"
+        :disabled="!loaded || saving || channels.length >= 20"
         @click="channels.push({ platform_app_id: '', user_id: '' })"
       >
         {{ t('alerts.add') }}

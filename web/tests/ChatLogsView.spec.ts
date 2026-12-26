@@ -235,4 +235,22 @@ describe('ChatLogsView', () => {
     expect(document.querySelector('[data-test="content-locked"]')).not.toBeNull()
     wrapper.unmount()
   })
+
+  // 员工删除后对话记录还在，名字取不到：列表、详情和按员工统计都显示它的标识，不留空白。
+  it('names a deleted bot by its key', async () => {
+    const gone = { ...log, bot_name: null }
+    vi.mocked(chatLogs.list).mockResolvedValueOnce({ items: [gone], total: 1, page: 1, per_page: 50 } as never)
+    vi.mocked(chatLogs.get).mockResolvedValueOnce({ ...DETAIL, bot_name: null })
+    vi.mocked(chatLogs.stats).mockResolvedValueOnce({ total: 1, by_status: {}, avg_latency_ms: null, tokens: { input: 0, output: 0, cache_read: 0, cache_creation: 0 }, by_bot: [{ bot_id: 'b1', bot_key: 'sales_bot', bot_name: null, total: 1, success: 1, error: 0, avg_latency_ms: 1 }] } as never)
+    const wrapper = mount(ChatLogsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.get('#pane-logs').text()).toContain('sales_bot')
+    await (wrapper.vm as unknown as { openDetail: (id: number) => Promise<void> }).openDetail(9)
+    await flushPromises()
+    expect(drawerText()).toContain('sales_bot')
+    await wrapper.get('#tab-stats').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#pane-stats').text()).toContain('sales_bot')
+    wrapper.unmount()
+  })
 })

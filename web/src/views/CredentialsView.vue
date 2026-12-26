@@ -8,8 +8,9 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { credentials, type ApiClient, type ApiClientGroupRoute, type GroupRouteOptions, type JwtKey, type SilentWriteOption } from '@/api/infrastructure'
-import { bots as botsApi, users as usersApi } from '@/api/admin'
+import { users as usersApi } from '@/api/admin'
 import type { UserOut } from '@/api/types'
+import { allBots } from '@/utils/allBots'
 import { formatDateTime } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 const { t } = useI18n()
@@ -94,8 +95,7 @@ const groupForm = reactive({ bot_id: '', silent_only: false, chat_id: '', servic
 const groupBusy = ref(false)
 async function loadBotOptions() {
   if (botOptions.value.length) return
-  const data = await botsApi.list({ scope: 'all', per_page: 200 })
-  botOptions.value = data.items.filter((b) => b.platform === 'feishu').map((b) => ({ id: b.id, label: `${b.name} (${b.bot_key})` }))
+  botOptions.value = (await allBots()).filter((b) => b.platform === 'feishu').map((b) => ({ id: b.id, label: `${b.name} (${b.bot_key})` }))
 }
 async function openGroups(row: ApiClient) {
   groupClient.value = row

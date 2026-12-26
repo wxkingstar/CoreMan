@@ -4,9 +4,10 @@ import LoadState from '@/components/LoadState.vue'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { announcements as api, bots as botsApi, relays as relaysApi } from '@/api/admin'
+import { announcements as api, relays as relaysApi } from '@/api/admin'
 import type { AnnouncementIn, AnnouncementOut, AnnouncementScope } from '@/api/types'
 import { useCompactLayout } from '@/composables/useCompactLayout'
+import { allBots } from '@/utils/allBots'
 import { formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
@@ -40,12 +41,12 @@ async function load(): Promise<void> {
 
 async function loadTargets(): Promise<void> {
   try {
-    // scope=all：公告能挂到任何一个机器人上，下拉里列出可见的全部。
+    // 公告能挂到任何一个机器人上，下拉里列出可见的全部。
     const [bots, relays] = await Promise.all([
-      botsApi.list({ scope: 'all', per_page: 200 }),
+      allBots(),
       relaysApi.list({ per_page: 200 }),
     ])
-    botOptions.value = bots.items.map((b) => ({ id: b.id, label: `${b.name} (${b.bot_key})` }))
+    botOptions.value = bots.map((b) => ({ id: b.id, label: `${b.name} (${b.bot_key})` }))
     relayOptions.value = relays.items.map((r) => ({ id: r.id, label: r.name }))
   } catch (e) {
     fail(e)

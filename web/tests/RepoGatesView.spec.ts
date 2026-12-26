@@ -161,4 +161,19 @@ describe('RepoGatesView', () => {
     expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', { kind: 'internal', approvers: ['u2', 'u1'], note: '主站', releases: ROW.releases, watch_live: true })
     wrapper.unmount()
   })
+
+  it('drops release steps typed before switching to the default entry', async () => {
+    const wrapper = mount(RepoGatesView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-test="create-repo-gate"]').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: Form }
+    Object.assign(vm.form, { repo: 'example-org/web-app', approvers: ['u1'], releases: [{ env: 'test', workflow: 'test.yml', inputs: '', migrate: '' }] })
+    await flushPromises()
+    vm.form.repo = '*'
+    await flushPromises()
+    await clickSave()
+    expect(repoGates.save).toHaveBeenCalledWith('*', expect.objectContaining({ releases: [] }))
+    wrapper.unmount()
+  })
 })

@@ -55,7 +55,7 @@ defineExpose({ open })
             {{ formatDateTime(detail.data.request_at) }}
           </el-descriptions-item>
           <el-descriptions-item :label="t('chatLogs.bot')">
-            {{ detail.data.bot_name || '—' }}
+            {{ detail.data.bot_name || detail.data.bot_key }}
           </el-descriptions-item>
           <el-descriptions-item :label="t('chatLogs.user')">
             {{ userOf(detail.data) }}

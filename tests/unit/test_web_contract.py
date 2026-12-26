@@ -191,16 +191,13 @@ class Group:
     skip: dict[str, str] = field(default_factory=dict)
 
 
-REPORTED = "现在就没有文案，已单独报为缺陷；补上文案后从这里删掉"
 BOARD = "assistant.board"
 SUCCEEDED_VIEW = "成功有单独的画面，不拼这组文案"
 WAITING_VIEW = "等待扫码有单独的画面，不拼这组文案"
 
 GROUPS: dict[str, Group] = {
     # 人与员工
-    "用户来源": Group(
-        ("users.sources.{}",), lambda: allowed("users", "source"), {"service": REPORTED}
-    ),
+    "用户来源": Group(("users.sources.{}",), lambda: allowed("users", "source")),
     "用户角色": Group(("users.roles.{}",), lambda: allowed("users", "role")),
     "用户状态": Group(("users.statuses.{}",), lambda: allowed("users", "status")),
     "平台": Group(
@@ -278,27 +275,6 @@ GROUPS: dict[str, Group] = {
     "进行中任务的类型": Group(
         ("bots.activeDialog.kinds.{}",),
         lambda: bus.TASK_KINDS,
-        dict.fromkeys(
-            (
-                "choice_submit",
-                "credential_resume",
-                "credential_deliver",
-                "approval_resume",
-                "relay_switch",
-                "escalation_media",
-                "skill_install",
-                "assistant_approval_execute",
-                "assistant_approval_result",
-                "assistant_handover",
-                "assistant_job_result",
-                "assistant_compile",
-                "assistant_bot_help",
-                "assistant_cold_start",
-                "background_control",
-                "background_handback",
-            ),
-            REPORTED,
-        ),
     ),
     "进行中任务的会话类型": Group(
         ("bots.activeDialog.{}",), lambda: allowed("inbound_events", "chat_type")
@@ -315,16 +291,6 @@ GROUPS: dict[str, Group] = {
             | assigned("runtime/worker/group_observe.py", "outcome")
             | assigned("runtime/worker/chat/finalize.py", "outcome")
             | assigned("core/chat/alert_sources.py", "outcome")
-        ),
-        dict.fromkeys(
-            (
-                "alert_intervene",
-                "would_intervene",
-                "alert_duplicate",
-                "dispatch_stop",
-                "dispatch_status",
-            ),
-            REPORTED,
         ),
     ),
     "旁听里说话人的类型": Group(
@@ -349,7 +315,6 @@ GROUPS: dict[str, Group] = {
     "定时执行的触发方式": Group(
         ("cron.{}",),
         lambda: keyword("trigger_kind"),
-        {"approval": REPORTED, "collaboration": REPORTED},
     ),
     "定时执行状态": Group(
         ("cron.status.{}", "selfReminders.scheduleStatus.{}"),
@@ -377,22 +342,6 @@ GROUPS: dict[str, Group] = {
     "任务开工的触发原因": Group(
         ("workTasks.triggers.{}",),
         lambda: execute.TRIGGERS,
-        dict.fromkeys(
-            (
-                "patrol",
-                "ci",
-                "github",
-                "quota",
-                "retry",
-                "runtime",
-                "credential",
-                "approved",
-                "approval",
-                "feishu",
-                "watch",
-            ),
-            REPORTED,
-        ),
     ),
     "任务总览的状态": Group(
         ("workTasks.overview.states.{}",),

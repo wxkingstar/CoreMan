@@ -5,7 +5,7 @@ export type Platform = 'wecom' | 'feishu'
 export interface UserOut {
   id: string; login_name: string | null; display_name: string
   avatar_url: string | null; status: 'active' | 'disabled'; locale: 'zh' | 'ja' | 'en'; role: Role
-  source: 'sync' | 'bootstrap' | 'manual'; team_id: string | null; team_name: string | null
+  source: 'sync' | 'bootstrap' | 'manual' | 'service'; team_id: string | null; team_name: string | null
   // 明细字段只对 ai_committee / platform_admin 下发；列表、详情与 PATCH 回显都按操作者角色裁剪。
   email?: string | null; mobile?: string | null
   position?: string | null; skills?: string | null; bot_accessible?: boolean; manual_fields?: string[]

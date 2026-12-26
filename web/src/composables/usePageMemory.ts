@@ -57,6 +57,11 @@ export function installPageMemory(router: Router): void {
     returning = popped
     popped = false
     entry = entryOf(to.fullPath)
+    // 到了登录页就是没人登录了：记下的内容（任务标题等）是上一个人的，不留给下一个人。
+    // 放在到达之后清：离开页面那一刻还会再写一次，早清会被写回来。
+    if (to.name === 'login') {
+      try { sessionStorage.removeItem(STORE_KEY) } catch { /* 存储不可用：本来就没记 */ }
+    }
   })
 }
 

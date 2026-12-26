@@ -48,11 +48,13 @@ export const MENU: readonly MenuItem[] = [
 import AdminNav from './AdminNav.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { Menu as MenuIcon, SwitchButton, Moon, Search } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { auth as authApi } from '@/api/admin'
 import { workTasks } from '@/api/workTasks'
 import { getLocale, setLocale, type Locale } from '@/i18n'
+import { errorMessage } from '@/utils/errors'
 import { DISPLAY_ZONES, displayZone, setDisplayZone } from '@/utils/displayZone'
 import { taskJumpOpen } from '@/utils/taskJump'
 import { useAuthStore } from '@/stores/auth'
@@ -91,7 +93,15 @@ const title = computed(() => t('menu.' + (MENU.find(item => item.path === active
 watch(() => route.path, () => { mobileOpen.value = false; void loadNeedsMe() })
 function toggleDark() { dark.value = !dark.value; document.documentElement.classList.toggle('dark', dark.value); try { localStorage.setItem('coreman.dark', dark.value ? '1' : '0') } catch { /* unavailable storage */ } }
 // 带 logout 标记：只剩统一登录时登录页会自动跳 SSO，退出后不能被静默登录回去。
-async function logout() { await auth.logout(); await router.push({ name: 'login', query: { logout: '1' } }) }
+async function logout() {
+  try {
+    await auth.logout()
+  } catch (e) {
+    ElMessage.error(t('layout.logoutFailed', { why: errorMessage(e) }))
+    return
+  }
+  await router.push({ name: 'login', query: { logout: '1' } })
+}
 </script>
 <template>
   <el-container class="layout">
