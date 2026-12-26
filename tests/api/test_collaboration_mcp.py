@@ -49,15 +49,34 @@ async def test_mcp_lifecycle_discovery_and_auth(client, app, db_session, monkeyp
     assert (await client.get(url, headers=auth)).status_code == 405
 
 
-async def test_legacy_endpoint_and_mcp_share_failed_call_budget(client, app, db_session):
+async def test_only_the_mcp_entry_accepts_help_requests(client, app, db_session):
+    auth, task, peer = await headers(app, db_session)
+    response = await client.post(
+        "/api/runtime/bot-help",
+        headers=auth,
+        json={"target_bot_key": peer.bot_key, "question": "test"},
+    )
+    # 没有这个入口：同前缀下有别的 GET 路由时框架回 405。
+    assert response.status_code in (404, 405)
+
+
+async def test_failed_calls_share_one_budget_across_tools(client, app, db_session):
     auth, task, peer = await headers(app, db_session)
     for n in range(2):
         response = await client.post(
-            "/api/runtime/bot-help",
+            "/api/runtime/collaboration/mcp",
             headers=auth,
-            json={"target_bot_key": f"unknown-{n}", "question": "test"},
+            json={
+                "jsonrpc": "2.0",
+                "id": n,
+                "method": "tools/call",
+                "params": {
+                    "name": "request_collaboration",
+                    "arguments": {"collaborator_id": f"unknown-{n}", "question": "test"},
+                },
+            },
         )
-        assert response.status_code == 409
+        assert response.json()["result"]["isError"] is True
     response = await client.post(
         "/api/runtime/collaboration/mcp",
         headers=auth,
@@ -75,7 +94,7 @@ async def test_legacy_endpoint_and_mcp_share_failed_call_budget(client, app, db_
     assert task.cancel_requested_at is not None
 
 
-async def test_legacy_long_question_remains_supported(client, app, db_session, monkeypatch):
+async def test_long_question_is_accepted(client, app, db_session, monkeypatch):
     from unittest.mock import AsyncMock
 
     from coreman.core.chat import collaboration_setup
@@ -85,11 +104,20 @@ async def test_legacy_long_question_remains_supported(client, app, db_session, m
     monkeypatch.setattr(collaboration_setup, "begin_runtime", AsyncMock())
     auth, task, peer = await headers(app, db_session)
     response = await client.post(
-        "/api/runtime/bot-help",
+        "/api/runtime/collaboration/mcp",
         headers=auth,
-        json={"target_bot_key": peer.bot_key, "question": "查" * 4000},
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "request_collaboration",
+                "arguments": {"collaborator_id": peer.bot_key, "question": "查" * 4000},
+            },
+        },
     )
     assert response.status_code == 200
+    assert response.json()["result"]["isError"] is False
 
 
 async def test_foreign_actor_cannot_discover(client, app, db_session):
