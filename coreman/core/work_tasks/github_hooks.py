@@ -1323,13 +1323,14 @@ async def _merge_questions(
             WorkTask.ask.is_not(None),
             cast(WorkTask.ask["merge"], Text).ilike(_like(repo, number)),
         )
-        .order_by(WorkTask.id)
+        # 由下往上锁，见 handover.lock_below。
+        .order_by(WorkTask.id.desc())
         .execution_options(populate_existing=True)
     )
-    rows = await session.scalars(stmt.with_for_update() if lock else stmt)
+    found = (await session.scalars(stmt.with_for_update() if lock else stmt)).all()
     return [
         r
-        for r in rows
+        for r in reversed(found)
         if any(
             parse_pr(card.get("pr_url")) == (repo, number)
             for card in merge_review.each(_merge_of(r))

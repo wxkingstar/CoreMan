@@ -418,11 +418,13 @@ async def check_now(session: AsyncSession, root_id: int, now: datetime) -> list[
                 WorkTask.status == "waiting",
                 WorkTask.waiting_on["kind"].astext == service.APPROVAL,
             )
-            .order_by(WorkTask.id)
             # 锁住再改：人同时点了暂停的，别把他的暂停盖回等审批。
+            # 由下往上锁，见 handover.lock_below。
+            .order_by(WorkTask.id.desc())
             .with_for_update()
         )
     )
+    rows.reverse()
     for row in rows:
         waiting = dict(row.waiting_on or {})
         approval = dict(waiting.get("approval") or {})
@@ -457,10 +459,12 @@ async def decided(
                 WorkTask.status == "waiting",
                 WorkTask.waiting_on["kind"].astext == service.APPROVAL,
             )
-            .order_by(WorkTask.id)
+            # 由下往上锁，见 handover.lock_below。
+            .order_by(WorkTask.id.desc())
             .with_for_update()
         )
     )
+    rows.reverse()
     if not rows:
         return 0
     key = _ref(ref)

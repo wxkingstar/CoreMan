@@ -196,10 +196,11 @@ async def _look(session: AsyncSession, job: _Job, row: WorkTask) -> Later | Done
         text = f"合并后等了 {int(LIMIT.total_seconds() // 60)} 分钟，没有等到测试环境的复测结论"
         return _failed(text, {"commits": commits, "passed": None})
     if given is None and not memo.get("picked"):
-        # 平台做到一半时这件可能刚被取消、暂停：锁住再看一眼。和取消同一个先后锁，先上级再它。
+        # 平台做到一半时这件可能刚被取消、暂停：锁住再看一眼。由下往上锁，先它再上级，和点卡、
+        # 取消同一个顺序（见 handover.lock_below）。
+        await session.refresh(row, with_for_update=True)
         if row.parent_id is not None:
             await session.get(WorkTask, row.parent_id, with_for_update=True)
-        await session.refresh(row, with_for_update=True)
         if not progress.shipping(row) or "paused" in (row.waiting_on or {}):
             return Later(POLL)
         memo["picked"] = True
