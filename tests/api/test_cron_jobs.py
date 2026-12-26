@@ -442,3 +442,60 @@ async def test_save_uses_same_unique_notification_app_rules_as_delivery(client, 
         not delivery["outbox_ids"]
         and "no_private_chat_or_unambiguous_notification_app" in delivery["errors"].values()
     )
+
+
+async def test_private_run_content_is_withheld_from_bot_tokens(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch
+) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from coreman.core.db.models import CronRun, User
+    from tests.api.my_assistant_helpers import as_bot_token
+
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    db_session.add(UserIdentity(user_id=creator.id, platform="wecom", platform_user_id="owner"))
+    db_session.add(UserReached(bot_id=bot.id, user_id=creator.id, platform_chat_id="private"))
+    await db_session.commit()
+    await login_existing(client, db_session, creator)
+    path = "/api/admin/cron-jobs"
+    created = await client.post(
+        path,
+        json={
+            "bot_id": str(bot.id),
+            "name": "Daily",
+            "cron_expression": "0 9 * * *",
+            "prompt": "report",
+        },
+    )
+    assert created.status_code == 201, created.text
+    job_id = created.json()["data"]["id"]
+    for private in (True, False):
+        db_session.add(
+            CronRun(
+                cron_job_id=UUID(job_id),
+                bot_id=bot.id,
+                job_name="Daily",
+                prompt="指令原文",
+                reply="回复原文",
+                status="success",
+                started_at=datetime.now(UTC),
+                executed_by=creator.id,
+                private=private,
+            )
+        )
+    await db_session.commit()
+
+    async def contents() -> dict[bool, tuple[str, str | None]]:
+        response = await client.get(f"{path}/{job_id}/runs")
+        assert response.status_code == 200, response.text
+        return {
+            row["private"]: (row["prompt"], row["reply"])
+            for row in response.json()["data"]["items"]
+        }
+
+    full = ("指令原文", "回复原文")
+    assert await contents() == {True: full, False: full}
+    as_bot_token(client, monkeypatch, creator)
+    assert await contents() == {True: ("", None), False: full}
