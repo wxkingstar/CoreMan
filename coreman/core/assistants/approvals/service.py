@@ -51,6 +51,7 @@ from coreman.core.db.models import (
     UserIdentity,
 )
 from coreman.core.db.models.storage import StoredObject
+from coreman.core.feishu_personal.errors import UNKNOWN_CODES
 from coreman.core.feishu_personal.files import FileRelay
 from coreman.core.feishu_personal.policy import Scope
 from coreman.core.feishu_personal.service import PersonalError
@@ -1096,6 +1097,26 @@ def _opinion(row: AssistantApproval) -> str:
     )
 
 
+# 执行了、但不知道有没有生效的原因代码：绝不能叫助理直接再提交一次。
+UNCERTAIN = UNKNOWN_CODES | {"execution_interrupted", "execution_error", "aliyun_unreachable"}
+
+
+def uncertain(code: str | None, result: Any = None) -> bool:
+    """这次执行的结果是不是未知。业务系统没响应时由结果里的 `maybe_sent` 说明请求发没发出。"""
+    return code in UNCERTAIN or (isinstance(result, dict) and result.get("maybe_sent") is True)
+
+
+def _partly_done(row: AssistantApproval) -> str:
+    """一项发给多个会话、做到一半停下时，说清前面几个已经发了。"""
+    stored = row.result_enc if isinstance(row.result_enc, dict) else {}
+    results = stored.get("results")
+    done = results.get("done") if isinstance(results, dict) else None
+    count = len(done) if isinstance(done, list) else stored.get("done_count")
+    if not count:
+        return ""
+    return f"这一项里前 {count} 个会话已经执行成功，不要对它们再提交。"
+
+
 def result_text(row: AssistantApproval, *, with_opinion: bool = True) -> str:
     """结果回合的用户消息：系统写好的成品文本。审批人的话按不可信文本单独标注。"""
     stored = row.args_enc if isinstance(row.args_enc, dict) else {}
@@ -1142,18 +1163,36 @@ def result_text(row: AssistantApproval, *, with_opinion: bool = True) -> str:
             "这一项本身没有问题，需要时重新提交。"
         )
     if row.error_code == SKIPPED:
-        return f"{what}{topic}已批准，但同一张单里前面的一项执行失败，平台已停下，这一项没有执行。"
+        return (
+            f"{what}{topic}已批准，但同一张单里前面的一项没有成功或结果未知，平台已停下，"
+            "这一项没有执行。"
+        )
     if row.error_code == "execution_not_started":
         return (
             f"{what}{topic}已批准，但平台没能开始执行（execution_not_started），没有执行任何操作。{note}\n"
             "确认没有别的问题后，可以重新提交。"
         )
     result = _fenced(row.result_enc)
+    partly = _partly_done(row)
+    if uncertain(row.error_code, (row.result_enc or {}).get("results")):
+        return (
+            f"{what}{topic}已批准，平台已经开始执行，但结果未知（{row.error_code}），"
+            f"操作可能已经生效。{note}\n"
+            f"<execution_result>\n{result}\n</execution_result>\n"
+            f"{partly}先用读工具核对实际有没有生效，再告诉所有者；不要直接再提交一次，"
+            "核对清楚确实没有生效、仍然需要时才再提交。"
+        )
+    if row.error_code == "upstream_unavailable" and row.tool not in catalog.PROXIED:
+        return (
+            f"{what}{topic}已批准，但没有发出：没能连上飞书，或请求没有被受理"
+            f"（upstream_unavailable），操作没有执行。{note}\n"
+            f"<execution_result>\n{result}\n</execution_result>\n"
+            f"平台不会自动重试。{partly}仍然需要时重新调用原工具提交。"
+        )
     return (
         f"{what}{topic}已批准，但执行失败（{row.error_code or 'failed'}）。{note}\n"
         f"<execution_result>\n{result}\n</execution_result>\n"
-        "平台不会自动重试。确认问题、改好之后重新调用原工具提交；"
-        "error 为 execution_interrupted 时操作可能已经生效，先核对再决定。"
+        f"平台不会自动重试。{partly}确认问题、改好之后重新调用原工具提交。"
     )
 
 

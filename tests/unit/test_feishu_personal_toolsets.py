@@ -543,6 +543,21 @@ async def test_mail_resend_that_fails_is_unconfirmed_not_retried(upstream):
     assert [p for _, p, _ in calls(upstream)].count("/mail/v1/user_mailboxes/me/drafts") == 1
 
 
+@pytest.mark.parametrize(
+    ("lost", "code"), [("/send", "mail_send_unconfirmed"), ("/drafts", "upstream_unavailable")]
+)
+async def test_mail_lost_reply_is_unconfirmed_only_once_it_was_being_sent(upstream, lost, code):
+    async def reply_lost(session, cipher, scope, method, path, **kwargs):
+        if path.endswith(lost):
+            raise service.PersonalError("outcome_unknown")
+        return _upstream(method, path)
+
+    upstream.side_effect = reply_lost
+    with pytest.raises(service.PersonalError) as caught:
+        await invoke("feishu_mail_send", {**SAMPLES["feishu_mail_send"], "uuid": "lost" + code})
+    assert caught.value.code == code
+
+
 async def test_mail_read_decodes_the_body_and_list_fetches_summaries(upstream):
     out = await invoke("feishu_mail_read", {"message_id": "TWFpbA==", "text_limit": 3})
     assert out["message"]["body_plain_text"] == "hel" and "body_html" not in out["message"]

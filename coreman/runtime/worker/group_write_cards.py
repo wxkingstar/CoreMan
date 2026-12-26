@@ -15,6 +15,7 @@ from coreman.core.db.models import Bot, FeishuGroupAction, InboundEvent, Interac
 from coreman.core.feishu_docs import access, confirm, resume, write_tools
 from coreman.core.feishu_docs import write_policy as wp
 from coreman.core.feishu_docs.policy import DocsScope
+from coreman.core.feishu_personal.errors import UNKNOWN_CODES
 from coreman.core.feishu_personal.files import FileRelay
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call
@@ -130,9 +131,42 @@ async def handle(
         relay = FileRelay(get_settings(), ctx.cipher)
         await item.run(args, Call(session, ctx.cipher, requester.scope, relay))
     except PersonalError as exc:
+        unknown = exc.code in UNKNOWN_CODES
+        status = "unknown" if unknown else "failed"
         write_tools.record(
-            session, docs_scope, name, "confirm", target, "failed", digest, exc.upstream_code
+            session, docs_scope, name, "confirm", target, status, digest, exc.upstream_code
         )
+        if unknown:
+            await _update(
+                session,
+                bot,
+                inbound,
+                "结果未知：请求已经发给飞书，但没有等到答复，可能已经生效。请先到飞书里核对，"
+                "不要直接再做一次。",
+            )
+            await _resume(
+                session,
+                origin,
+                state,
+                "用户已确认，请求已经发给飞书，但没有等到答复，结果未知、可能已经生效："
+                + str(exc.payload()),
+            )
+            return "feishu_group_write_unknown"
+        if exc.code == "upstream_unavailable":
+            await _update(
+                session,
+                bot,
+                inbound,
+                "没有发出：没能连上飞书，或请求没有被受理，这项操作没有执行。",
+            )
+            await _resume(
+                session,
+                origin,
+                state,
+                "用户已确认，但请求没有发出（没能连上飞书，或请求没有被受理），操作没有执行："
+                + str(exc.payload()),
+            )
+            return "feishu_group_write_failed"
         await _update(session, bot, inbound, "执行失败，飞书返回了错误。")
         await _resume(session, origin, state, "确认后执行失败：" + str(exc.payload()))
         return "feishu_group_write_failed"

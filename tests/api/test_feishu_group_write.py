@@ -726,6 +726,61 @@ async def test_upstream_failure_is_audited_and_reported(client, app, db_session,
 
 
 @pytest.mark.parametrize(
+    "network",
+    [
+        {"side_effect": httpx.ReadTimeout("")},
+        {"side_effect": httpx.ReadError("")},
+        {"return_value": httpx.Response(502, text="bad gateway")},
+    ],
+)
+async def test_lost_reply_after_confirming_says_it_may_be_done(
+    client, app, db_session, db_engine, network
+):
+    bot, user, task, state = await pending_delete(client, app, db_session)
+    pressed = await press(db_session, bot, task, state.id)
+    with respx.mock as mock:
+        route = mock.delete(url__regex=DELETE_URL).mock(**network)
+        assert await run_click(db_session, db_engine, pressed) == "feishu_group_write_unknown"
+    assert route.call_count == 1
+    assert await statuses(db_session) == ["pending_confirmation", "unknown"]
+    shown = await last_update(db_session)
+    assert "结果未知" in shown and "可能已经生效" in shown and "核对" in shown
+    assert "失败" not in shown and "没有执行" not in shown
+    [resume] = await resumes(db_session)
+    note = resume.payload[confirm.RESULT_KEY]
+    assert "结果未知" in note and "先用读工具核对" in note and "不要直接重做" in note
+
+
+@pytest.mark.parametrize("error", [httpx.ConnectError, httpx.ConnectTimeout])
+async def test_confirmed_write_that_never_connected_says_not_sent(
+    client, app, db_session, db_engine, error
+):
+    bot, user, task, state = await pending_delete(client, app, db_session)
+    pressed = await press(db_session, bot, task, state.id)
+    with respx.mock as mock:
+        mock.delete(url__regex=DELETE_URL).mock(side_effect=error(""))
+        assert await run_click(db_session, db_engine, pressed) == "feishu_group_write_failed"
+    assert await statuses(db_session) == ["failed", "pending_confirmation"]
+    shown = await last_update(db_session)
+    assert "没有发出" in shown and "可能已经生效" not in shown
+    [resume] = await resumes(db_session)
+    assert "没有发出" in resume.payload[confirm.RESULT_KEY]
+
+
+async def test_lost_reply_of_a_direct_write_tells_the_model_to_check(client, app, db_session):
+    bot, user, task = await group(db_session, app, f"写到 {DOC}")
+    await connected(db_session, app, bot, user)
+    with respx.mock as mock:
+        mock.post(f"{OPEN}/docx/v1/documents/DocToken1234/blocks/DocToken1234/children").mock(
+            side_effect=httpx.ReadTimeout("")
+        )
+        out = await call(client, app, task, "feishu_append_document", BLOCKS)
+    assert out["error"] == "outcome_unknown"
+    assert "可能已经生效" in out["hint"] and "不要直接重做" in out["hint"]
+    assert await statuses(db_session) == ["unknown"]
+
+
+@pytest.mark.parametrize(
     ("tool", "arguments"),
     [
         ("feishu_mail_search", {}),

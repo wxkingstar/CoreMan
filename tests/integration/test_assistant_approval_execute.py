@@ -6,17 +6,21 @@ import json
 from datetime import timedelta
 from typing import Any
 
+import httpx
 import pytest
+import respx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.assistants import approvals, keys
-from coreman.core.assistants.approvals import execute, tower
+from coreman.core.assistants.approvals import execute, service, tower
 from coreman.core.assistants.kinds import APPROVAL_EXECUTE_KIND, APPROVAL_RESULT_KIND
 from coreman.core.bus import tasks
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import AssistantApproval, Task
 from coreman.core.db.session import make_session_factory
+from coreman.core.feishu_personal import endpoints
+from coreman.core.feishu_personal import service as personal
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker.assistant_approvals import AssistantApprovalExecuteHandler
 from tests.integration.approval_helpers import (
@@ -198,6 +202,85 @@ async def test_feishu_failure_is_recorded_and_not_retried(
     assert await run(db_engine, row, task) == "failed" and feishu.writes == []
 
 
+def over_the_network(monkeypatch: pytest.MonkeyPatch, feishu: FakeFeishu, real: Any) -> None:
+    """读接口照旧用准备好的会话，写接口走真的 `api_request`，由 respx 决定网络上发生什么。"""
+
+    async def request(session: Any, cipher: Any, scope: Any, method: str, path: str, **kw: Any):
+        endpoint = endpoints.match(method, path)
+        assert endpoint is not None
+        return await (feishu if endpoint.kind == "read" else real)(
+            session, cipher, scope, method, path, **kw
+        )
+
+    async def authorized(session: Any, cipher: Any, scope: Any, method: str, path: str) -> Any:
+        return endpoints.match(method, path), None, "secret", {"access_token": "token"}
+
+    async def unguarded(*_: Any) -> None:
+        return None
+
+    # 令牌与会话限制不是这里要测的：直接给一份能用的，只看请求发出之后。
+    monkeypatch.setattr(personal, "_authorize", authorized)
+    monkeypatch.setattr(personal, "_guard", unguarded)
+    monkeypatch.setattr(personal, "api_request", request)
+
+
+@pytest.mark.parametrize(
+    ("network", "code"),
+    [
+        ({"side_effect": httpx.ReadTimeout("")}, "outcome_unknown"),
+        ({"side_effect": httpx.RemoteProtocolError("")}, "outcome_unknown"),
+        ({"return_value": httpx.Response(504, text="gateway timeout")}, "outcome_unknown"),
+        ({"return_value": httpx.Response(200, text="not json")}, "outcome_unknown"),
+        ({"side_effect": httpx.ConnectTimeout("")}, "upstream_unavailable"),
+        ({"side_effect": httpx.ConnectError("")}, "upstream_unavailable"),
+        ({"return_value": httpx.Response(403, text="refused")}, "upstream_unavailable"),
+    ],
+)
+async def test_lost_reply_is_not_reported_as_not_sent(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    network: dict[str, Any],
+    code: str,
+) -> None:
+    real = personal.api_request
+    row, task, feishu, fake = await approved(db_session, monkeypatch)
+    over_the_network(monkeypatch, feishu, real)
+    with respx.mock as mock:
+        route = mock.post(personal.BASE + REPLY_PATH).mock(**network)
+        assert await run(db_engine, row, task) == "failed"
+    assert route.call_count == 1
+    row = await reload(db_session, row)
+    assert row.error_code == code and fake.reported == [(row.approval_id, "failed", code)]
+    told = service.result_text(row)
+    if code == "outcome_unknown":
+        # 飞书可能已经收下：先核对，不能叫它重新提交。
+        assert "结果未知" in told and "可能已经生效" in told and "核对" in told
+        assert "重新调用原工具" not in told and "重新提交" not in told
+        assert "没有发出" not in told and "没有执行" not in told
+    else:
+        assert "没有发出" in told and "没有执行" in told and "可能已经生效" not in told
+
+
+async def test_merged_send_stopped_halfway_says_which_ones_went_out(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """发给两个会话，第二个没连上：不能笼统说没有发出、叫它整项重新提交。"""
+    real = personal.api_request
+    row, task, feishu = await merged(db_session, monkeypatch)
+    over_the_network(monkeypatch, feishu, real)
+    with respx.mock as mock:
+        mock.post(url__startswith=personal.BASE + "/im/v1/messages").mock(
+            side_effect=[
+                httpx.Response(200, json={"code": 0, "data": {"message_id": "om_9"}}),
+                httpx.ConnectError(""),
+            ]
+        )
+        assert await run(db_engine, row, task) == "failed"
+    told = service.result_text(await reload(db_session, row))
+    assert "没有发出" in told and "前 1 个会话已经执行成功，不要对它们再提交" in told
+
+
 async def test_changed_arguments_cannot_use_the_approval(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -276,9 +359,10 @@ async def test_destroyed_key_cannot_execute_and_does_not_raise(
     assert await queued(db_session, APPROVAL_RESULT_KIND) == []
 
 
-async def test_merged_sends_run_one_by_one(
-    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def merged(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> tuple[AssistantApproval, Task, FakeFeishu]:
+    """一张已批准的单，同一段话发给两个会话。"""
     feishu, _ = install(monkeypatch)
     _, _, scope = await assistant_turn(db_session)
     arguments = {
@@ -306,7 +390,13 @@ async def test_merged_sends_run_one_by_one(
     row = await db_session.get(AssistantApproval, out["approval_id"])
     assert row is not None
     await decided(db_session, row)
-    task = (await queued(db_session, APPROVAL_EXECUTE_KIND))[0]
+    return row, (await queued(db_session, APPROVAL_EXECUTE_KIND))[0], feishu
+
+
+async def test_merged_sends_run_one_by_one(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row, task, feishu = await merged(db_session, monkeypatch)
     assert await run(db_engine, row, task) == "executed"
     assert [(w[2]["receive_id"], w[2]["uuid"]) for w in feishu.writes] == [
         ("oc_li", "a"),
@@ -389,6 +479,32 @@ async def test_approved_file_write_uploads_the_staged_bytes(
     # 执行路径不碰桶里的对象：有了结论之后由 scheduler 清理（Task 15）。
     assert len(bucket.objects) == 1 and bucket.deleted == []
     assert (await reload(db_session, row)).has_files
+
+
+@pytest.mark.parametrize(
+    ("path", "code"),
+    [
+        # 传给飞书备用的附件：消息那一步还没走到，别人什么都看不到。
+        ("/im/v1/files", "upstream_unavailable"),
+        ("/im/v1/images", "upstream_unavailable"),
+        # 存进云空间的文件本身就是结果，可能已经在那里了。
+        ("/drive/v1/files/upload_all", "outcome_unknown"),
+    ],
+)
+async def test_lost_upload_reply_only_matters_when_the_file_itself_is_the_result(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, path: str, code: str
+) -> None:
+    real = personal.api_request
+    feishu, _ = install(monkeypatch)
+    over_the_network(monkeypatch, feishu, real)
+    _, _, scope = await assistant_turn(db_session)
+    with respx.mock as mock:
+        mock.post(personal.BASE + path).mock(side_effect=httpx.ReadTimeout(""))
+        with pytest.raises(personal.PersonalError) as caught:
+            await personal.api_request(
+                db_session, Cipher(MASTER), scope, "POST", path, data={}, files={"file": b"x"}
+            )
+    assert caught.value.code == code
 
 
 async def test_missing_or_altered_attachment_is_never_sent(

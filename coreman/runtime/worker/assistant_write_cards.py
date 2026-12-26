@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import feedback
-from coreman.core.assistants.approvals import batch
+from coreman.core.assistants.approvals import batch, service
 from coreman.core.assistants.records import inactive_assistant, is_assistant
 from coreman.core.bus import outbox, tasks
 from coreman.core.cloud_proxy.resume import clean_reason
@@ -208,7 +208,7 @@ async def handle(
         return "assistant_write_refused"
     lines: list[str] = []
     notes: list[str] = []
-    failed = False
+    failed = unknown = False
     for index, (item, done) in enumerate(zip(items, ran, strict=True), 1):
         label = _label(index, item)
         if done is None:
@@ -217,11 +217,22 @@ async def handle(
             continue
         results, failure = done
         ok = failure is None
-        lines.append(f"{'✅' if ok else '❌'} {label}")
+        error = str(failure.get("error")) if failure is not None else None
+        # 一项发给多个会话时，停下之前已经发了的几个要说清楚。
+        partly = f"，前 {len(results)} 个会话已执行成功" if results and not ok else ""
+        if service.uncertain(error):
+            unknown = True
+            mark, outcome = "❓", f"结果未知，可能已经生效，请先核对{partly}"
+        elif error == "upstream_unavailable":
+            mark, outcome = "❌", f"没有发出{partly}"
+        else:
+            mark, outcome = ("✅", "成功") if ok else ("❌", f"失败{partly}")
+        lines.append(
+            f"{mark} {label}" + (f"（{outcome}）" if outcome not in ("成功", "失败") else "")
+        )
         shown = results if ok else {"done": results, "failure": failure}
         notes.append(
-            f"{label}：{'成功' if ok else '失败'}\n<execution_result>\n{_fenced(shown)}\n"
-            "</execution_result>"
+            f"{label}：{outcome}\n<execution_result>\n{_fenced(shown)}\n</execution_result>"
         )
         failed = failed or not ok
     await _update(session, bot, inbound, "\n".join(["已确认并执行：", *lines]))
@@ -236,6 +247,7 @@ async def handle(
             "\n读回核对后如实汇报。"
             if not failed
             else "\n遇到失败已停止，失败和未执行的项不要自行重试，先告诉所有者。"
+            + ("结果未知的那一项先用读工具核对实际有没有生效，不要直接重做。" if unknown else "")
         ),
     )
     return "assistant_write_failed" if failed else "assistant_write_done"

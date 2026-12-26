@@ -538,6 +538,33 @@ async def test_a_failure_stops_the_rest(
     assert note is not None and "2. " in note and "未执行" in note and "不要自行重试" in note
 
 
+@pytest.mark.parametrize(
+    ("code", "said"),
+    [
+        ("outcome_unknown", "❓ 1. {}（结果未知，可能已经生效，请先核对）"),
+        ("upstream_unavailable", "❌ 1. {}（没有发出）"),
+    ],
+)
+async def test_the_card_tells_a_lost_reply_from_a_request_never_sent(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    said: str,
+) -> None:
+    bot, scope, state, feishu, _ = await staged_and_sent(db_session, db_engine, monkeypatch)
+    abstract = " ".join(str(state.state["items"][0]["abstract"]).split())
+    feishu.fail = code
+    pressed = await press(db_session, bot, scope.task, state.id)
+    assert await click(db_session, db_engine, pressed) == "assistant_write_failed"
+    assert body_text(await last_update(db_session)).splitlines()[1] == said.format(abstract)
+    note = await resumed(db_session, state)
+    assert note is not None
+    unknown = code == "outcome_unknown"
+    assert ("先用读工具核对实际有没有生效" in note) is unknown
+    assert ("没有发出" in note) is not unknown
+
+
 async def test_a_stopped_assistant_does_not_execute(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

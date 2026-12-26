@@ -142,7 +142,22 @@ def test_not_started_failure_says_nothing_ran_and_can_be_resubmitted() -> None:
     text = service.result_text(_row(bot_id, "failed", error_code="execution_not_started"))
     assert "没有执行" in text and "可以重新提交" in text and "可能已经生效" not in text
     started = service.result_text(_row(bot_id, "failed", error_code="execution_interrupted"))
-    assert "可能已经生效" in started
+    assert "可能已经生效" in started and "重新调用原工具" not in started
+
+
+@pytest.mark.parametrize("maybe_sent", [True, False])
+def test_business_system_that_never_answered_is_not_resubmitted(maybe_sent: bool) -> None:
+    text = service.result_text(
+        _row(
+            uuid.uuid4(),
+            "failed",
+            tool="systems_call",
+            error_code="system_unreachable",
+            result_enc={"results": {"error": "system_unreachable", "maybe_sent": maybe_sent}},
+        )
+    )
+    assert ("可能已经生效" in text) is maybe_sent
+    assert ("重新调用原工具提交" in text) is not maybe_sent
 
 
 def test_truncated_failed_run_keeps_the_failure() -> None:

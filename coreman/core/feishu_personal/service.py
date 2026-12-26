@@ -27,6 +27,7 @@ from coreman.core.feishu_personal import endpoints, permissions, ratelimit, revo
 from coreman.core.feishu_personal.errors import PersonalError as PersonalError
 from coreman.core.feishu_personal.policy import Scope, app_credentials
 from coreman.core.logging import get_logger
+from coreman.core.write_outcome import NOT_SENT, OUTCOME_UNKNOWN, answered_for_sure
 
 log = get_logger(__name__)
 BASE = "https://open.feishu.cn/open-apis"
@@ -104,7 +105,7 @@ async def _http(method: str, url: str, *, seconds: float = 20, **kwargs: Any) ->
                 async for chunk in response.aiter_bytes():
                     chunks.extend(chunk)
                     if len(chunks) > 8_000_000:
-                        raise PersonalError("response_too_large")
+                        raise PersonalError("response_too_large", maybe_done=True)
                 try:
                     data = jsonlib.loads(chunks)
                 except ValueError:
@@ -114,13 +115,16 @@ async def _http(method: str, url: str, *, seconds: float = 20, **kwargs: Any) ->
                 limited = ratelimit.detect(response.status_code, data, response.headers)
                 if limited is not None:
                     raise limited
+                maybe_done = not answered_for_sure(response.status_code)
                 if not isinstance(data, dict):
-                    raise PersonalError("upstream_unavailable")
+                    raise PersonalError("upstream_unavailable", maybe_done=maybe_done)
                 if response.status_code >= 400 and not data.get("error"):
-                    raise PersonalError("upstream_unavailable")
+                    raise PersonalError("upstream_unavailable", maybe_done=maybe_done)
                 return data
     except (httpx.HTTPError, ValueError) as exc:
-        raise PersonalError("upstream_unavailable") from exc
+        raise PersonalError(
+            "upstream_unavailable", maybe_done=not isinstance(exc, NOT_SENT)
+        ) from exc
 
 
 async def lock(session: AsyncSession, bot_id: uuid.UUID, user_id: uuid.UUID) -> None:
@@ -683,6 +687,10 @@ def _failure(row: FeishuPersonalGrant, endpoint: endpoints.Endpoint, code: Any) 
     return PersonalError(failed, upstream_code=code if isinstance(code, int) else None)
 
 
+# 只把文件传给飞书备用，别人看不到、本身不算发出：没等到结果也等于什么都没做。
+_STAGING = frozenset(endpoints.ENDPOINTS[key].path for key in ("im.upload_file", "im.upload_image"))
+
+
 async def api_request(
     session: AsyncSession,
     cipher: Cipher,
@@ -695,7 +703,10 @@ async def api_request(
     data: Any = None,
     files: Any = None,
 ) -> dict[str, Any]:
-    """Call a registered endpoint as the owner. `data`/`files` send a multipart upload."""
+    """Call a registered endpoint as the owner. `data`/`files` send a multipart upload.
+
+    写操作发出之后没拿到结果时报 `outcome_unknown`；报 `upstream_unavailable` 的写操作肯定没有执行。
+    """
     endpoint, row, secret, tokens = await _authorize(session, cipher, scope, method, path)
     guarded = await _guard(session, scope, row, endpoint, path, tokens, params, json)
     # 助理共用一个应用，飞书按应用限频：列会话与读历史各记一笔用量，盯消息的循环据此拉长
@@ -715,6 +726,10 @@ async def api_request(
         )
     except ratelimit.RateLimited as exc:
         exc.category = category
+        raise
+    except PersonalError as exc:
+        if exc.maybe_done and endpoint.kind != "read" and endpoint.path not in _STAGING:
+            raise PersonalError(OUTCOME_UNKNOWN) from exc
         raise
     code = response.get("code")
     if code != 0:

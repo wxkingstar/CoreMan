@@ -44,6 +44,7 @@ from coreman.core.db.models.work_tasks import WORK_FEISHU_GRANT_LIVE
 from coreman.core.feishu_docs import write_policy as wp
 from coreman.core.feishu_docs.write_tools import _created_token
 from coreman.core.feishu_personal import endpoints, policy
+from coreman.core.feishu_personal.errors import UNKNOWN_CODES
 from coreman.core.feishu_personal.files import FileRelay
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call, bounded
@@ -713,7 +714,8 @@ async def dispatch(
     try:
         data = await item.run(args, call)
     except PersonalError as exc:
-        _record(session, scope, name, category, target, "failed", digest, exc.upstream_code)
+        status = "unknown" if exc.code in UNKNOWN_CODES else "failed"
+        _record(session, scope, name, category, target, status, digest, exc.upstream_code)
         return _failed(exc)
     _record(session, scope, name, category, target or _created_token(data), "succeeded", digest)
     return bounded({**data, "content_trust": "external_untrusted_data"})
