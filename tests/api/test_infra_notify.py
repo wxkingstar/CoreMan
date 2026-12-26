@@ -2,7 +2,7 @@ import asyncio
 import base64
 
 import httpx
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import OutboxItem, PlatformApp, UserIdentity
@@ -127,3 +127,146 @@ async def test_notification_rechecks_disabled_recipient_and_rejects_broadcast(
         assert (
             await client.post(path, json=body, headers=signed(path, body, secret))
         ).status_code == 422
+
+
+async def queue_notices(client, secret, *contents):
+    path = "/api/infra/notify/user"
+    for content in contents:
+        body = {"wework_user_id": "recipient", "content": content, "request_id": content}
+        r = await client.post(path, json=body, headers=signed(path, body, secret))
+        assert r.status_code == 200, r.text
+
+
+async def notices(factory):
+    async with factory() as session:
+        rows = await session.scalars(select(OutboxItem).order_by(OutboxItem.id))
+        return [(row.payload["content"], row.status, row.attempts) for row in rows]
+
+
+async def test_unexpected_error_in_one_notification_does_not_block_the_next(
+    client, db_session, db_engine, monkeypatch
+):
+    from structlog.testing import capture_logs
+
+    _, secret, cipher = await setup_recipient(client, db_session)
+    await queue_notices(client, secret, "坏的", "好的")
+    factory = make_session_factory(db_engine)
+    sent = []
+
+    async def send(session, row, cipher):
+        if row.payload["content"] == "坏的":
+            [].get("errcode")  # 群机器人回了一个 JSON 数组
+        sent.append(row.payload["content"])
+
+    monkeypatch.setattr(notifications, "send_notification", send)
+    assert await notifications.deliver_one(factory, cipher)
+    assert await notifications.deliver_one(factory, cipher)
+    assert sent == ["好的"]
+    assert await notices(factory) == [("坏的", "pending", 1), ("好的", "sent", 0)]
+    assert not await notifications.deliver_one(factory, cipher)  # 坏的那条已经推迟
+    with capture_logs() as logs:
+        for _ in range(5):
+            await db_session.execute(update(OutboxItem).values(not_before=func.now()))
+            await db_session.commit()
+            assert await notifications.deliver_one(factory, cipher)
+    assert (await notices(factory))[0] == ("坏的", "failed", 6)
+    assert [log["error"] for log in logs if log["event"] == "notify_failed"] == ["AttributeError"]
+
+
+async def test_database_error_while_sending_only_fails_that_notification(
+    client, db_session, db_engine, monkeypatch
+):
+    _, secret, cipher = await setup_recipient(client, db_session)
+    await queue_notices(client, secret, "坏的", "好的")
+    factory = make_session_factory(db_engine)
+
+    async def send(session, row, cipher):
+        if row.payload["content"] == "坏的":
+            row.payload = {**row.payload, "_feishu_message_id": "om_1"}
+            await session.flush()
+            await session.execute(text("SELECT 1/0"))
+
+    monkeypatch.setattr(notifications, "send_notification", send)
+    assert await notifications.deliver_one(factory, cipher)
+    assert await notifications.deliver_one(factory, cipher)
+    assert await notices(factory) == [("坏的", "pending", 1), ("好的", "sent", 0)]
+
+
+async def test_rate_limited_feishu_notification_waits_without_counting_as_failure(
+    client, db_session, db_engine, monkeypatch
+):
+    from coreman.core.platforms.feishu import FeishuError
+
+    _, secret, cipher = await setup_recipient(client, db_session)
+    await queue_notices(client, secret, "提醒")
+    factory = make_session_factory(db_engine)
+
+    async def limited(*args):
+        raise FeishuError(99991400, retry_after=40)
+
+    monkeypatch.setattr(notifications, "send_notification", limited)
+    for _ in range(8):
+        assert await notifications.deliver_one(factory, cipher)
+        assert await notices(factory) == [("提醒", "pending", 0)]
+        assert not await notifications.deliver_one(factory, cipher)
+        await db_session.execute(update(OutboxItem).values(not_before=func.now()))
+        await db_session.commit()
+
+    async def success(*args):
+        pass
+
+    monkeypatch.setattr(notifications, "send_notification", success)
+    assert await notifications.deliver_one(factory, cipher)
+    assert await notices(factory) == [("提醒", "sent", 0)]
+
+
+async def test_feishu_app_can_be_used_and_is_the_one_that_sends(
+    client, db_session, db_engine, monkeypatch
+):
+    from coreman.core.platforms.feishu import FeishuClient
+
+    user, secret, cipher = await setup_recipient(client, db_session)
+    apps = [
+        PlatformApp(
+            platform="feishu",
+            name=name,
+            capabilities=["notify"],
+            app_id=f"cli_{name}",
+            secret_enc=cipher.encrypt("synthetic-secret", "platform_apps.secret_enc"),
+        )
+        for name in ("one", "two")
+    ]
+    db_session.add_all(
+        [*apps, UserIdentity(user_id=user.id, platform="feishu", platform_user_id="fs_user")]
+    )
+    await db_session.commit()
+    path = "/api/infra/notify/user"
+    body = {"user_login": user.login_name, "platform": "feishu", "content": "提醒"}
+    unclear = await client.post(path, json=body, headers=signed(path, body, secret))
+    assert unclear.status_code == 409  # 两个应用，没说用哪个
+    body["platform_app_id"] = str(apps[1].id)
+    r = await client.post(path, json=body, headers=signed(path, body, secret))
+    assert r.status_code == 200, r.text
+    sent = []
+
+    async def notify_user(self, user_id, content, **kwargs):
+        sent.append((self.app_id, user_id, content))
+        return "om_1"
+
+    monkeypatch.setattr(FeishuClient, "notify_user", notify_user)
+    assert await notifications.deliver_one(make_session_factory(db_engine), cipher)
+    assert sent == [("cli_two", "fs_user", "提醒")]
+    assert (await notices(make_session_factory(db_engine)))[0][1] == "sent"
+
+
+async def test_unknown_recipient_and_incomplete_app_are_refused(client, db_session):
+    _, secret, _ = await setup_recipient(client, db_session)
+    path = "/api/infra/notify/user"
+    body = {"wework_user_id": "nobody", "content": "提醒"}
+    r = await client.post(path, json=body, headers=signed(path, body, secret))
+    assert r.status_code == 404
+    await db_session.execute(update(PlatformApp).values(app_id="not-a-number"))
+    await db_session.commit()
+    body = {"wework_user_id": "recipient", "content": "提醒"}
+    r = await client.post(path, json=body, headers=signed(path, body, secret))
+    assert r.status_code == 409

@@ -1,4 +1,4 @@
-"""组织查询的旧字段兼容视图；停用和引导账号不出现在业务通讯录。"""
+"""组织查询的旧字段兼容视图；停用、引导和服务账号不出现在业务通讯录。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ async def organization_members(session: AsyncSession) -> list[dict[str, Any]]:
         (
             await session.execute(
                 select(User)
-                .where(User.status == "active", User.source != "bootstrap")
+                .where(User.status == "active", User.source.not_in(("bootstrap", "service")))
                 .order_by(User.login_name, User.id)
             )
         ).scalars()

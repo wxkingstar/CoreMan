@@ -137,7 +137,7 @@ async def verify_csrf(request: Request) -> None:
             pass
     cookie = request.cookies.get(CSRF_COOKIE)
     header = request.headers.get(CSRF_HEADER)
-    if not cookie or not header or not secrets.compare_digest(cookie, header):
+    if not cookie or not header or not secrets.compare_digest(cookie.encode(), header.encode()):
         raise ApiError(403, 403, "CSRF 校验失败")
 
 

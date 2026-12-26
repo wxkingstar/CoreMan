@@ -4,7 +4,15 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from coreman.core.contacts.sync import DISABLE_LIMIT, ContactSyncService, SyncAborted
 from coreman.core.contacts.types import Directory, DirectoryDept, DirectoryUser
-from coreman.core.db.models import Department, Team, TeamRule, User, UserDepartment, UserIdentity
+from coreman.core.db.models import (
+    Department,
+    PlatformApp,
+    Team,
+    TeamRule,
+    User,
+    UserDepartment,
+    UserIdentity,
+)
 from coreman.core.db.session import make_session_factory
 
 
@@ -391,3 +399,146 @@ async def test_sync_never_touches_service_users(db_engine: AsyncEngine) -> None:
         assert service.display_name == "服务"
         idents = await s.execute(select(UserIdentity).where(UserIdentity.user_id == service.id))
         assert idents.first() is None
+
+
+async def _both_platforms(factory) -> None:
+    async with factory() as s:
+        for platform in ("wecom", "feishu"):
+            s.add(
+                PlatformApp(
+                    platform=platform,
+                    name=platform,
+                    capabilities=["contact_sync"],
+                    secret_enc="unused",
+                )
+            )
+        await s.commit()
+
+
+def _on(platform: str, *names: str, **kw: object) -> Directory:
+    users = [_user(f"{platform}-{n}", n, "2", email=f"{n}@example.com", **kw) for n in names]
+    return Directory(platform, DEPTS, users)
+
+
+async def _status(factory, name: str) -> str:
+    async with factory() as s:
+        return (await s.execute(select(User.status).where(User.display_name == name))).scalar_one()
+
+
+@pytest.mark.parametrize("how", ["removed", "inactive"])
+async def test_person_gone_from_one_platform_stays_active_until_gone_from_both(
+    db_engine: AsyncEngine, how: str
+) -> None:
+    factory = make_session_factory(db_engine)
+    await _both_platforms(factory)
+    svc = ContactSyncService(factory)
+    await svc.apply(_on("wecom", "ann", "bob"))
+    await svc.apply(_on("feishu", "ann", "bob"))
+
+    def without_ann(platform: str) -> Directory:
+        directory = _on(platform, "bob")
+        if how == "inactive":
+            directory.users.extend(_on(platform, "ann", active=False).users)
+        return directory
+
+    for _ in range(2):
+        stats = await svc.apply(without_ann("wecom"))
+        assert (stats.disabled, await _status(factory, "ann")) == (0, "active")
+        stats = await svc.apply(_on("feishu", "ann", "bob"))
+        assert (stats.reactivated, await _status(factory, "ann")) == (0, "active")
+    stats = await svc.apply(without_ann("feishu"))
+    assert (stats.disabled, await _status(factory, "ann")) == (1, "disabled")
+    stats = await svc.apply(without_ann("wecom"))
+    assert (stats.reactivated, await _status(factory, "ann")) == (0, "disabled")
+    assert await _status(factory, "bob") == "active"
+    await svc.apply(_on("wecom", "ann", "bob"))
+    assert await _status(factory, "ann") == "active"
+
+
+async def test_platform_that_no_longer_syncs_does_not_keep_leavers_active(
+    db_engine: AsyncEngine,
+) -> None:
+    factory = make_session_factory(db_engine)
+    await _both_platforms(factory)
+    svc = ContactSyncService(factory)
+    await svc.apply(_on("wecom", "ann", "bob"))
+    await svc.apply(_on("feishu", "ann", "bob"))
+    async with factory() as s:
+        app = (
+            await s.execute(select(PlatformApp).where(PlatformApp.platform == "wecom"))
+        ).scalar_one()
+        app.enabled = False
+        await s.commit()
+    await svc.apply(_on("feishu", "bob"))
+    assert await _status(factory, "ann") == "disabled"
+
+
+async def test_person_gone_from_one_platform_leaves_its_departments(db_engine: AsyncEngine) -> None:
+    factory = make_session_factory(db_engine)
+    await _both_platforms(factory)
+    svc = ContactSyncService(factory)
+    await svc.apply(_on("wecom", "ann", "bob"))
+    await svc.apply(_on("feishu", "ann", "bob"))
+    await svc.apply(_on("wecom", "bob"))
+    async with factory() as s:
+        platforms = await s.scalars(
+            select(Department.platform)
+            .join(UserDepartment, UserDepartment.department_id == Department.id)
+            .join(User, User.id == UserDepartment.user_id)
+            .where(User.display_name == "ann")
+        )
+        assert list(platforms) == ["feishu"]
+
+
+async def test_renamed_moved_and_removed_departments(db_engine: AsyncEngine) -> None:
+    factory = make_session_factory(db_engine)
+    svc = ContactSyncService(factory)
+    await svc.apply(_dir([_user("ann", "ann", "3"), _user("bob", "bob", "2")]))
+    await svc.apply(Directory("feishu", DEPTS, [_user("fs", "fs", "3")]))
+    moved = [
+        DirectoryDept("1", None, "公司", 100),
+        DirectoryDept("2", "1", "研发", 90),
+        DirectoryDept("3", "1", "后端", 80),
+    ]
+    await svc.apply(Directory("wecom", moved, [_user("ann", "ann", "3"), _user("bob", "bob", "2")]))
+
+    async def departments(platform: str) -> dict[str, str]:
+        async with factory() as s:
+            rows = await s.execute(
+                select(Department.platform_dept_id, Department.path).where(
+                    Department.platform == platform
+                )
+            )
+            return {dept_id: path for dept_id, path in rows}
+
+    assert await departments("wecom") == {"1": "公司", "2": "公司/研发", "3": "公司/后端"}
+
+    # 撤掉「研发」，它下面留着的部门挂到公司；ann 所在的「后端」一并撤掉，人并到新部门
+    merged = [DirectoryDept("1", None, "公司", 100), DirectoryDept("4", "1", "平台", 70)]
+    await svc.apply(
+        Directory("wecom", merged, [_user("ann", "ann", "4"), _user("bob", "bob", "4")])
+    )
+    assert await departments("wecom") == {"1": "公司", "4": "公司/平台"}
+    assert len(await departments("feishu")) == 3  # 另一个平台的部门不受影响
+    async with factory() as s:
+        links = await s.execute(
+            select(User.display_name, Department.path)
+            .join(UserDepartment, UserDepartment.user_id == User.id)
+            .join(Department, Department.id == UserDepartment.department_id)
+            .where(Department.platform == "wecom")
+            .order_by(User.display_name)
+        )
+        assert [tuple(row) for row in links] == [("ann", "公司/平台"), ("bob", "公司/平台")]
+
+
+async def test_department_survives_when_only_its_parent_is_removed(db_engine: AsyncEngine) -> None:
+    factory = make_session_factory(db_engine)
+    svc = ContactSyncService(factory)
+    await svc.apply(_dir([_user("ann", "ann", "3")]))
+    # 可见范围收窄：目录里只剩「服务端」，它的上级已经读不到
+    await svc.apply(
+        Directory("wecom", [DirectoryDept("3", "2", "服务端", 80)], [_user("ann", "ann", "3")])
+    )
+    async with factory() as s:
+        (left,) = await s.scalars(select(Department))
+        assert (left.platform_dept_id, left.path, left.parent_id) == ("3", "服务端", None)

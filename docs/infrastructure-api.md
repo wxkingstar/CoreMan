@@ -23,7 +23,7 @@
 
 头：`X-App-Key`、`X-Timestamp`（秒，±600 秒）、`X-Signature`。算法是 SHA256(`METHOD + path + params + timestamp + app_key + app_secret`)；path 去掉前导 `/`，query 与 body 合并排序，PHP urlencode 编码标量键值，标量数组展开 `key[0]=value`，嵌套结构跳过。签名兼容旧规则，业务字段仍单独验证。密钥轮换即时使旧签名失效。
 
-推送正文 `{bot_key, chat_id, content, request_id?}`，当前只接受 markdown。通知正文 `{user_login | platform_user_id, content, msgtype?, platform_app_id?, request_id?}`，旧入口可用 `wework_user_id`；只允许单个已绑定的启用用户，不能传 `@all` 或 `|` 广播。当前通知平台为企微，正文上限 2048 UTF-8 字节；机器人推送上限 20480 字节。多个通知应用时必须指定一个应用 ID。
+推送正文 `{bot_key, chat_id, content, request_id?}`，当前只接受 markdown。通知正文 `{user_login | platform_user_id, content, msgtype?, platform?, platform_app_id?, request_id?}`，旧入口可用 `wework_user_id`；只允许单个已绑定的启用用户，不能传 `@all` 或 `|` 广播。`platform` 可选 `wecom`（默认）或 `feishu`，接收人须绑定该平台，正文上限 2048 UTF-8 字节；机器人推送上限 20480 字节。多个通知应用时必须指定一个应用 ID。
 
 **返回成功表示已入队，不表示平台已送达。** `data.outbox_id` 可在运行状态页查询和重试。提供签名正文里的 request_id 后，同一调用方用同一编号和相同内容重试不会新增出站项；同编号换内容返回 409。不提供编号时每次视作新请求。企微应用侧启用 1800 秒重复消息检查，窗口内同收件人同正文也可能被平台合并；不承诺跨无限时间窗口的恰好一次送达。
 

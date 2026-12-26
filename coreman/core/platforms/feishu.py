@@ -6,7 +6,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from typing import Any
 from urllib.parse import urlencode
 
@@ -14,11 +14,36 @@ import httpx
 
 BASE_URL = "https://open.feishu.cn"
 _SEND_SLOTS: dict[str, float] = {}
+# 限流的错误码（官方「频控策略」「通用错误码」与消息接口文档）：HTTP 429、接口调用过快 99991400、
+# 向同一用户 / 群发送过快 230020、消息创建的系统级与单会话限流 11232 / 11233、请求触发频控 11247、
+# 单接口与应用级限流 1000004 / 1000005。月度用量用完（99991403）等不来，不算。
+RATE_LIMIT_CODES = frozenset({429, 99991400, 230020, 11232, 11233, 11247, 1000004, 1000005})
+# 应答头里的等待秒数：飞书网关的头在前，标准的 Retry-After 兜底。
+_RETRY_HEADERS = ("x-ogw-ratelimit-reset", "retry-after")
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    for name in _RETRY_HEADERS:
+        raw = headers.get(name, "")
+        if raw.isdecimal() and int(raw) > 0:
+            return float(raw)
+    return None
 
 
 class FeishuError(Exception):
-    def __init__(self, code: int, reason: str = "API request failed") -> None:
+    """`rate_limited`：被限流，过一会儿再发就好；`retry_after`：飞书要求等的秒数，可能没给。"""
+
+    def __init__(
+        self,
+        code: int,
+        reason: str = "API request failed",
+        *,
+        rate_limited: bool = False,
+        retry_after: float | None = None,
+    ) -> None:
         self.code = code
+        self.rate_limited = rate_limited or code in RATE_LIMIT_CODES
+        self.retry_after = retry_after
         super().__init__(f"Feishu {code}: {reason}")
 
 
@@ -74,13 +99,18 @@ class FeishuClient:
                             error_code = api_code
                     except (ValueError, TypeError, AttributeError):
                         pass
-                    raise FeishuError(error_code, "HTTP failure")
+                    raise FeishuError(
+                        error_code,
+                        "HTTP failure",
+                        rate_limited=response.status_code == 429,
+                        retry_after=_retry_after(response.headers),
+                    )
                 body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError
             code = int(body.get("code", -2))
             if code:
-                raise FeishuError(code)
+                raise FeishuError(code, retry_after=_retry_after(response.headers))
             return body
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             raise FeishuError(-1, "transport or response failure") from exc

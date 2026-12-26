@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy import update as sa_update
@@ -21,7 +23,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.db.session import make_session_factory
-from coreman.core.platforms.feishu import FeishuError
+from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.runtime.gateway_feishu.transport import FeishuTransport, LeaseLost, api_id
 
 # 消息流卡片的跳转链接用平台公网地址（get_settings）。
@@ -2750,3 +2752,229 @@ async def test_dispatcher_group_reply_hides_the_thinking(db_session, db_engine):
     sent = json.dumps([b for _, _, b in api.calls], ensure_ascii=False)
     assert "wait_for" not in sent and "session_link" not in sent
     assert HIDDEN_THINKING in sent
+
+
+class LimitedFeishu:
+    """假飞书（HTTP 层）：`limited` 打开时，除发令牌外的每个请求都回限流。"""
+
+    def __init__(self, status=429, code=99991400, headers=None):
+        self.limited = True
+        self.reply = (status, code, {"x-ogw-ratelimit-reset": "40"} if headers is None else headers)
+        self.refused = 0
+        self.requests = []
+
+    def __call__(self, request):
+        path = request.url.path
+        if path.endswith("/tenant_access_token/internal"):
+            return httpx.Response(
+                200, json={"code": 0, "tenant_access_token": "test-token", "expire": 7200}
+            )
+        if self.limited:
+            self.refused += 1
+            status, code, headers = self.reply
+            return httpx.Response(status, json={"code": code, "msg": "limit"}, headers=headers)
+        body = json.loads(request.content) if request.content else {}
+        self.requests.append((request.method, path, body))
+        data = {"card_id": "card1", "message_id": "om_1", "reaction_id": "r1"}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    def sent(self):
+        return [
+            body
+            for method, path, body in self.requests
+            if method == "POST" and (path.endswith("/reply") or path == "/open-apis/im/v1/messages")
+        ]
+
+
+@contextlib.asynccontextmanager
+async def limited_transport(db_engine, bot, generation, server):
+    async with httpx.AsyncClient(
+        base_url="https://open.feishu.cn", transport=httpx.MockTransport(server)
+    ) as http:
+        yield FeishuTransport(
+            make_session_factory(db_engine),
+            FeishuClient("cli_test", "synthetic-secret", http=http),
+            bot_id=bot.id,
+            instance_id="old",
+            generation=generation,
+        )
+
+
+async def add_notice(session, bot):
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key="notice",
+        target={"chat_id": "oc1"},
+        payload={"text": "任务做完了"},
+    )
+    await session.commit()
+
+
+async def outbox_due(factory):
+    """等待时间过去了：不真的等。返回之前还差多少秒到点。"""
+    async with factory() as session:
+        item = await session.scalar(select(OutboxItem))
+        left = (item.not_before - datetime.now(UTC)).total_seconds()
+        item.not_before = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+        return left
+
+
+@pytest.mark.parametrize(
+    "status,code,headers,wait",
+    [
+        (429, 99991400, {"x-ogw-ratelimit-reset": "40"}, 40),
+        (400, 99991400, {"x-ogw-ratelimit-reset": "40"}, 40),
+        (429, 0, {"Retry-After": "40"}, 40),
+        (400, 230020, {}, 2),
+        (200, 11232, {}, 2),
+        (429, 99991400, {"x-ogw-ratelimit-reset": "86400"}, 600),
+    ],
+)
+async def test_rate_limited_outbox_waits_and_is_sent_after_recovery(
+    db_session, db_engine, status, code, headers, wait
+):
+    bot, row, generation = await seed(db_session)
+    await streams.mark_finish_pushed(db_session, row.task_id)
+    await add_notice(db_session, bot)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu(status, code, headers)
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        for attempt in range(8):
+            await transport.round()
+            assert server.refused == attempt + 1
+            async with factory() as session:
+                item = await session.scalar(select(OutboxItem))
+                assert (item.status, item.attempts) == ("pending", 0)
+            if wait >= 40:
+                # 没到飞书给的时间不再去试。
+                await transport.round()
+                assert server.refused == attempt + 1
+            assert wait - 20 < await outbox_due(factory) <= wait + 20
+        server.limited = False
+        await transport.round()
+    assert len(server.sent()) == 1 and "任务做完了" in server.sent()[0]["content"]
+    async with factory() as session:
+        item = await session.scalar(select(OutboxItem))
+        assert (item.status, item.attempts) == ("sent", 0)
+
+
+async def test_endless_rate_limit_gives_up_and_a_manual_retry_starts_over(db_session, db_engine):
+    from structlog.testing import capture_logs
+
+    bot, row, generation = await seed(db_session)
+    await streams.mark_finish_pushed(db_session, row.task_id)
+    await add_notice(db_session, bot)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu()
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        await transport.round()
+        await outbox_due(factory)
+        async with factory() as session:
+            item = await session.scalar(select(OutboxItem))
+            since = item.payload[outbox.LIMITED_SINCE] - outbox.RATE_LIMIT_GIVE_UP.total_seconds()
+            item.payload = {**item.payload, outbox.LIMITED_SINCE: since}
+            await session.commit()
+        with capture_logs() as logs:
+            await transport.round()
+        async with factory() as session:
+            item = await session.scalar(select(OutboxItem))
+            assert item.status == "failed"
+            assert "99991400" in item.last_error and "持续限流" in item.last_error
+            assert await outbox.retry(session, item.id)
+            await session.commit()
+        assert [e["code"] for e in logs if e["event"] == "feishu_outbox_failed"] == [99991400]
+        # 人工重投后又被限流：重新开始等，不会马上判失败。
+        await transport.round()
+        async with factory() as session:
+            assert (await session.scalar(select(OutboxItem))).status == "pending"
+
+
+async def make_push_due(factory, task_id):
+    async with factory() as session:
+        delivery = await session.get(FeishuDelivery, task_id)
+        assert (delivery.failures, delivery.fallback) == (0, False)
+        left = (delivery.retry_at - datetime.now(UTC)).total_seconds()
+        delivery.retry_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+        return left
+
+
+async def test_rate_limited_reply_finishes_on_its_own_card(db_session, db_engine):
+    bot, row, generation = await seed(db_session)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu()
+    server.limited = False
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        await transport.round()
+        async with factory() as session:
+            await streams.complete(session, row.task_id, final_text="最终回答")
+            await session.commit()
+        server.limited = True
+        for _ in range(8):
+            await transport.round()
+            assert 20 < await make_push_due(factory, row.task_id) <= 40
+        server.limited = False
+        await transport.round()
+    cards = [
+        body
+        for method, path, body in server.requests
+        if method == "PUT" and path == "/open-apis/cardkit/v1/cards/card1"
+    ]
+    assert len(cards) == 1 and "最终回答" in cards[0]["card"]["data"]
+    assert len(server.sent()) == 1  # 只有最初那张卡，没有另发普通消息
+    async with factory() as session:
+        assert (await session.get(TaskStream, row.task_id)).finish_pushed_at is not None
+        assert await session.scalar(select(OutboxItem)) is None
+
+
+async def test_reply_card_limited_past_the_deadline_falls_back_to_a_message(db_session, db_engine):
+    bot, row, generation = await seed(db_session)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu()
+    server.limited = False
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        await transport.round()
+        async with factory() as session:
+            await streams.complete(session, row.task_id, final_text="最终回答")
+            await session.commit()
+        server.limited = True
+        await transport.round()
+        await make_push_due(factory, row.task_id)
+        async with factory() as session:
+            delivery = await session.get(FeishuDelivery, row.task_id)
+            since = delivery.layout[outbox.LIMITED_SINCE]
+            since -= outbox.RATE_LIMIT_GIVE_UP.total_seconds()
+            delivery.layout = {**delivery.layout, outbox.LIMITED_SINCE: since}
+            await session.commit()
+        await transport.round()
+        server.limited = False
+        await transport.round()
+    assert any("最终回答" in body["content"] for body in server.sent())
+
+
+async def test_a_new_rate_limit_after_a_successful_push_gets_its_own_deadline(
+    db_session, db_engine
+):
+    bot, row, generation = await seed(db_session)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu()
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        await transport.round()
+        async with factory() as session:
+            # 上一段限流发生在很久以前。
+            delivery = await session.get(FeishuDelivery, row.task_id)
+            delivery.layout = {**delivery.layout, outbox.LIMITED_SINCE: 1.0}
+            await session.commit()
+        server.limited = False
+        await make_push_due(factory, row.task_id)
+        await transport.round()
+        async with factory() as session:
+            await streams.complete(session, row.task_id, final_text="最终回答")
+            await session.commit()
+        server.limited = True
+        await transport.round()
+        await make_push_due(factory, row.task_id)  # 里面断言没有退成普通消息

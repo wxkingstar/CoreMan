@@ -364,6 +364,9 @@ class FeishuTransport:
                             delivery.retry_at = datetime.now(UTC) + timedelta(seconds=2)
                             await session.commit()
                             continue
+                        if isinstance(exc, FeishuError) and self._wait_out_limit(delivery, exc):
+                            await session.commit()
+                            continue
                         if code == 300317:
                             # 本地序号落后于飞书（接管、回滚）：一次抬高，下一轮就能继续。
                             delivery.sequence += 1000
@@ -376,7 +379,9 @@ class FeishuTransport:
                         delivery.retry_at = datetime.now(UTC) + timedelta(
                             seconds=min(120, 2 ** min(delivery.failures, 7))
                         )
-                        if delivery.failures >= 6 or code in {230013, -2}:
+                        # 走到这里的限流已经推迟满上限：卡片更新不动，改发普通消息。
+                        limited = isinstance(exc, FeishuError) and exc.rate_limited
+                        if delivery.failures >= 6 or limited or code in {230013, -2}:
                             delivery.fallback = True
                         await session.commit()
             await clean_finished(self)
@@ -386,6 +391,33 @@ class FeishuTransport:
             return True
         finally:
             self._round_fenced = False
+
+    def _wait_out_limit(self, delivery: FeishuDelivery, exc: FeishuError) -> bool:
+        """飞书说调得太快：推迟到它给的时间再推，不计失败。不是限流、或推迟满上限返回 False。"""
+        if not exc.rate_limited:
+            return False
+        now = datetime.now(UTC)
+        layout = dict(delivery.layout or {})
+        since = float(layout.get(outbox.LIMITED_SINCE) or 0)
+        if (
+            not since
+            or delivery.retry_at is None
+            or now - delivery.retry_at > outbox.RATE_LIMIT_GIVE_UP
+        ):
+            # 推送成功会清空 retry_at：上一段限流已经过去，这是新的一段。
+            since = now.timestamp()
+        wait = outbox.rate_limit_wait(since, now.timestamp(), exc.retry_after)
+        if wait is None:
+            return False
+        delivery.layout = {**layout, outbox.LIMITED_SINCE: since}
+        delivery.retry_at = now + timedelta(seconds=wait)
+        log.info(
+            "feishu_push_rate_limited",
+            task_id=delivery.task_id,
+            code=exc.code,
+            wait_s=round(wait, 2),
+        )
+        return True
 
     async def sequence(self, task_id: int) -> int:
         async with self.factory() as session:
@@ -1283,7 +1315,9 @@ class FeishuTransport:
                 await session.flush()
                 await outbox.mark_sent(session, item.id)
             except FeishuError as exc:
-                if exc.code in {230013, -2}:
+                if exc.rate_limited:
+                    status = await outbox.rate_limited(session, item, str(exc), exc.retry_after)
+                elif exc.code in {230013, -2}:
                     await outbox.fail(session, item.id, str(exc))
                     status = "failed"
                 else:
