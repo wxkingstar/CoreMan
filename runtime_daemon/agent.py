@@ -1240,8 +1240,10 @@ class Agent:
         for directory in assigned:
             try:
                 worktree.refresh(self.workspace(directory))
-            except OperationError as exc:
-                event = {"event": "worktree_refresh_failed", "message": operation_message(exc)}
+            except (OperationError, OSError) as exc:
+                event = {"event": "worktree_refresh_failed", "error": type(exc).__name__}
+                if isinstance(exc, OperationError):
+                    event["message"] = operation_message(exc)
                 print(json.dumps(event, ensure_ascii=False), flush=True)
         self.park_worktrees(assigned)
         self.clean_stale_worktrees(assigned)
@@ -1264,10 +1266,15 @@ class Agent:
                 return
             try:
                 path = self.workspace(directory)
+                found = parking.session_trees(path)
             except OperationError:
                 continue
+            except OSError as exc:
+                event = {"event": "worktree_parking_failed", "message": type(exc).__name__}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+                continue
             count = freed = 0
-            for repo, trees in parking.session_trees(path):
+            for repo, trees in found:
                 for tree in trees:
                     if tree.name in busy:
                         continue
@@ -1439,6 +1446,9 @@ class Agent:
             try:
                 if not marker_data(path).get("syncing"):
                     worktree.clean_idle(path)
+            except OSError as exc:
+                event = {"event": "stale_worktree_cleanup_failed", "error": type(exc).__name__}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
             finally:
                 self.lock.release()
 
