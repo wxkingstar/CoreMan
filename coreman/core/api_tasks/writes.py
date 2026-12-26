@@ -176,8 +176,8 @@ async def group_origin(session: AsyncSession, origin: Task) -> bool:
     return row is not None and groups.is_group_row(row)
 
 
-# 单个写操作在 API 查询里的状态。
-_ITEM = {"ok": "succeeded", "failed": "failed", "unknown": "unknown", "sending": "unknown"}
+# 单个写操作在 API 查询里的状态；正在发送（sending）的算执行中，执行的进程没了时收尾会改成 unknown。
+_ITEM = {"ok": "succeeded", "failed": "failed", "unknown": "unknown"}
 # 不经确认卡的写操作（业务系统调用记录的结果）在 API 查询里的状态：名单外被拒，或静默执行。
 _DIRECT = {
     "not_allowed": "not_allowed",
@@ -190,6 +190,15 @@ _DIRECT = {
     "system_approval_http_error": "failed",
     "system_approval_unreachable": "unknown",
 }
+
+
+def _direct_status(call: SystemCall) -> str:
+    from coreman.core.systems_catalog.proxy import GATEWAY_LOST
+
+    if call.outcome.endswith("_http_error") and call.status_code in GATEWAY_LOST:
+        # 网关代报的没等到响应：和连接中断一样，业务系统可能已经处理了。
+        return "unknown"
+    return _DIRECT[call.outcome]
 
 
 def _batch_status(state: InteractionState, now: Any) -> str:
@@ -251,7 +260,7 @@ async def view(session: AsyncSession, row: ApiTask) -> list[dict[str, Any]]:
                 {
                     "system": call.system_key,
                     "operation": call.operation_id,
-                    "status": _DIRECT[call.outcome],
+                    "status": _direct_status(call),
                     **({"silent": True} if call.outcome.startswith("silent_") else {}),
                 }
             ],

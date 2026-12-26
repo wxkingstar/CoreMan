@@ -154,7 +154,7 @@ async def _item(session: AsyncSession, bot: Bot, raw: Any, label: str) -> dict[s
         "headers": headers or None,
         "body": args.body,
         "digest": _digest(system.key, args.operation_id, str(url), args.body, headers),
-        "op_digest": confirm.op_digest(op),
+        "op_digest": confirm.op_digest(op, proxy.defs_of(loaded)),
     }
     return {**item, "lines": _lines(item, op, label)}
 
@@ -202,7 +202,7 @@ async def take(ctx: Context, p: proxy.Prepared) -> tuple[WorkTaskEvent, dict[str
         return None
     wanted = (
         _digest(p.system.key, p.operation_id, str(p.url), p.body, p.headers),
-        confirm.op_digest(p.op),
+        confirm.op_digest(p.op, p.defs),
     )
     if await _find(session, row, member.user.id, *wanted) is None:
         return None

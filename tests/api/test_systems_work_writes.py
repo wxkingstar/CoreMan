@@ -31,6 +31,7 @@ from coreman.core.systems_catalog import confirm, proxy, work_writes
 from coreman.core.timeutils import utcnow
 from coreman.core.wecom.messages import InboundMessage, Sender
 from coreman.runtime.gateway_feishu import reply_buttons
+from coreman.runtime.gateway_feishu.channel import card_toast
 from coreman.runtime.worker.chat import work
 from coreman.runtime.worker.systems_write_cards import staged_by
 from tests.api import test_systems_write_confirm as single
@@ -270,6 +271,62 @@ async def test_the_click_toast_knows_who_the_group_card_waits_for(
     assert await clicked(lead.id, "other") is False
     # 没发过这张卡的员工不认。
     assert await clicked(uuid.uuid4(), "human") is None
+
+
+async def test_a_click_that_no_longer_counts_is_not_answered_with_confirmed(
+    client, app, db_session, db_engine, fake
+) -> None:
+    _, lead, _, task, root, row = await _work(db_session, app)
+    bob = await _person(db_session, "bob", "bob")
+    root.reviewer_user_id = bob.id
+    db_session.add(
+        InboundEvent(
+            bot_id=lead.id,
+            platform="feishu",
+            platform_msg_id=uuid.uuid4().hex,
+            kind="message",
+            chat_type="group",
+            chat_id="oc_group",
+            sender_platform_user_id="bob",
+            sender_open_id="ou_bob",
+            reply_context={},
+            payload={},
+        )
+    )
+    await _borrow(db_session, row, task, bob)
+    await stage(client, app, task, bob, draft("SKU-1"))
+    assert await release(app, task)
+    state = await batch(db_session)
+
+    async def toast(pid: str) -> str:
+        message = InboundMessage(
+            platform="feishu",
+            bot_id=lead.id,
+            kind="card_action",
+            chat_type="group",
+            chat_id="oc_group",
+            sender=Sender(platform_user_id=pid),
+            message_id=uuid.uuid4().hex,
+            card_action={
+                "task_id": f"personal:{task.id}",
+                "event_key": confirm.CARD_EVENT,
+                "level": f"confirm:{state.id}",
+            },
+        )
+        outcome = await reply_buttons.admit(db_session, lead, message, lease_generation=1)
+        await db_session.commit()
+        return card_toast(outcome)["content"]
+
+    assert await toast("bob") == "已确认，正在执行…"
+    # 发卡之后验收人换成了别人：他只剩当初那句补充，不能再以他的身份写。
+    root.reviewer_user_id = None
+    await db_session.commit()
+    assert "不由你确认" in await toast("bob") and "没有执行" in await toast("bob")
+    assert await toast("someone") == "只有发起人可以确认"
+    pressed = await press(
+        db_session, lead, task, state.id, chat_type="group", user_id="bob", open_id="ou_bob"
+    )
+    assert await run_click(db_session, db_engine, pressed) == "ignored" and posts(fake) == []
 
 
 async def test_a_batch_in_the_group_shows_no_detail_and_runs(

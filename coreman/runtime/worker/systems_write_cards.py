@@ -248,7 +248,7 @@ async def _recheck(
         p = await proxy.prepare(pctx, args)
         if isinstance(p, dict):
             return index, str(p.get("message") or p.get("error") or "检查未通过")
-        changed = confirm.op_digest(p.op) != item["op_digest"]
+        changed = confirm.op_digest(p.op, p.defs) != item["op_digest"]
         if p.op["risk"] not in proxy.CONFIRMED_RISKS or changed:
             return index, "业务系统的操作定义已经变化"
         prepared.append(p)
@@ -396,6 +396,7 @@ async def handle(
     if pctx is None:
         await _update(session, bot, inbound, "无法以你的身份调用业务系统，没有执行。")
         await _resume(session, origin, state, "确认后无法以提问人身份调用业务系统，都没有执行。")
+        state.state = confirm.not_run(staged, len(items))
         return "systems_write_unavailable"
     checked = await _recheck(pctx, items)
     if isinstance(checked, tuple):
@@ -409,6 +410,7 @@ async def handle(
             state,
             f"确认时第 {index} 项已不能执行：{reason}。整批都没有执行，不要自行重试。",
         )
+        state.state = confirm.not_run(staged, len(items))
         return "systems_write_refused"
     ids = (state.id, bot.id, inbound.id, origin.id)
 

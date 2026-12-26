@@ -725,6 +725,38 @@ async def test_a_timeout_is_unknown_and_a_refused_connection_is_a_failure(
     assert "可能已经处理" in note and "先用读操作逐项核对" in note
 
 
+async def test_a_gateway_error_is_unknown_and_never_sent_again(
+    client, app, db_session, db_engine, fake
+) -> None:
+    """网关代报没等到后端的响应时，后端可能已经处理完：不算失败，点重试也不再发。
+
+    500、503 是业务系统自己答的「没做成」，仍可以重试。"""
+    codes = {"BAD-GATEWAY": 502, "GATEWAY-TIMEOUT": 504, "CDN-TIMEOUT": 524}
+    codes |= {"ERROR": 500, "BUSY": 503}
+
+    def create(request: httpx.Request) -> httpx.Response:
+        sku = json.loads(request.content)["sku"]
+        fake.sent.append({"sku": sku})  # type: ignore[attr-defined]
+        return httpx.Response(codes[sku], html="<h1>gateway</h1>")
+
+    fake.routes[("POST", "/api/stock/documents")] = create
+    bot, task, state = await confirmed(client, app, db_session, db_engine, *codes)
+    await run_all(db_session, db_engine)
+    assert await statuses(db_session) == ["unknown"] * 3 + ["http_error"] * 2
+    final = (await updates(db_session))[-1]
+    text = text_of(final)
+    assert "成功 0，失败 2，结果未知 3" in text
+    assert "结果未知（504）" in text and "请先到业务系统核对，不要直接重做" in text
+    assert buttons(final) == {"重试失败的 2 项": batch.RETRY}
+    (follow,) = await resumed(db_session)
+    assert "先用读操作逐项核对" in follow.payload[confirm.RESULT_KEY]
+
+    fake.sent.clear()  # type: ignore[attr-defined]
+    await click(db_session, db_engine, bot, task, state.id, batch.RETRY)
+    await run_all(db_session, db_engine)
+    assert [one["sku"] for one in fake.sent] == ["ERROR", "BUSY"]  # type: ignore[attr-defined]
+
+
 async def test_a_batch_that_keeps_losing_its_run_task_is_finished_not_left_running(
     client, app, db_session, db_engine, fake
 ) -> None:

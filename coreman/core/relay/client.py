@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from coreman.core.db.models import RelayServer
-from coreman.core.relay.sse import SseEvent, SseParser
+from coreman.core.relay.sse import SseEvent, SseParser, aiter_lines
 from coreman.core.runtime_nodes.transport import (
     NODE_ERRORS,
     NODE_UNAVAILABLE,
@@ -376,7 +376,7 @@ class RelayClient:
                     elif resp.status_code == 503 and _error_code(body) == CREDENTIAL_EXPIRING:
                         refused.unavailable = CREDENTIAL_EXPIRING
                     raise refused
-                lines = resp.aiter_lines()
+                lines = aiter_lines(resp)
                 while not parser.done:
                     line = await _next_line(lines, deadline)
                     if line is None:
@@ -435,7 +435,7 @@ class RelayClient:
                 if resp.status_code != 200:
                     body = (await resp.aread())[:500].decode(errors="replace")
                     raise RelayError(f"HTTP {resp.status_code}: {body}")
-                lines = resp.aiter_lines()
+                lines = aiter_lines(resp)
                 while not parser.done:
                     line = await _next_line(lines, deadline)
                     if line is None:

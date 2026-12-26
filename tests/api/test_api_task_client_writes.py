@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import uuid
 
+import httpx
+import pytest
 from sqlalchemy import select
 
 from coreman.core.api_tasks import service
@@ -167,6 +169,26 @@ async def test_silent_task_runs_listed_writes_at_once_without_a_card(
     assert writes == [
         {"system": "stock", "operation": "createDraft", "status": "succeeded", "silent": True}
     ]
+
+
+@pytest.mark.parametrize(("code", "status"), [(504, "unknown"), (500, "failed")])
+async def test_a_silent_write_behind_a_gateway_error_is_reported_unknown(
+    client,
+    app,
+    db_session,
+    fake,  # noqa: F811
+    code,
+    status,
+) -> None:
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: httpx.Response(
+        code, json={"code": code}
+    )
+    _, user, task, row = await api_turn(
+        db_session, app, silent=True, allowed_writes=["stock.createDraft"]
+    )
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert ("先用读操作核对" in out.get("message", "")) is (status == "unknown")
+    assert [one["status"] for one in (await service.view(db_session, row))["writes"]] == [status]
 
 
 async def test_silent_task_refuses_writes_it_did_not_list(

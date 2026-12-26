@@ -12,6 +12,7 @@ from typing import Any
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
 from coreman.admin_cli.client import AdminClient, CliError, one, parse
+from coreman.core.relay.sse import aiter_lines
 
 NODES = "/api/admin/runtime-nodes"
 RELAYS = "/api/admin/relay-servers"
@@ -1053,7 +1054,7 @@ async def session_events(c: AdminClient, args: argparse.Namespace) -> int:
             payload = parse(resp) or {}
             raise CliError(payload.get("message") or f"HTTP {resp.status_code}")
         event = ""
-        async for line in resp.aiter_lines():
+        async for line in aiter_lines(resp):
             if line.startswith("event:"):
                 event = line[6:].strip()
             elif line.startswith("data:"):

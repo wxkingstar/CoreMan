@@ -229,7 +229,10 @@ async def check(session: AsyncSession, ctx: TaskContext, state: InteractionState
     )
     if isinstance(p, dict):
         reason: str | None = str(p.get("message") or p.get("error") or "检查未通过")
-    elif p.op["risk"] not in proxy.CONFIRMED_RISKS or confirm.op_digest(p.op) != item["op_digest"]:
+    elif (
+        p.op["risk"] not in proxy.CONFIRMED_RISKS
+        or confirm.op_digest(p.op, p.defs) != item["op_digest"]
+    ):
         reason = "业务系统的操作定义已经变化"
     else:
         reason = None

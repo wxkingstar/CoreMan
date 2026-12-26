@@ -47,6 +47,10 @@ TTL = timedelta(minutes=60)
 # A sent batch is kept this long after its first card: an expired card can be sent again with the
 # same staged content until then; afterwards the content is purged (`sweep`).
 KEEP = timedelta(hours=24)
+# A business system asks what became of the writes of a task it started for as long as the task is
+# kept: past `KEEP` such a batch loses its content but keeps its outcome this much longer.
+OUTCOME_KEEP = timedelta(days=90)
+OUTCOME_ONLY = "outcome_only"
 # Receipt lookup only. Neither website nor card approval is extended.
 FILE_RECEIPT_GRACE = timedelta(minutes=2)
 # The confirmation cards that share expiry, resending and purging. Each kind is also its card's
@@ -163,9 +167,29 @@ def unseal(cipher: Cipher, task_id: int, state: dict[str, Any]) -> list[dict[str
     return items
 
 
-def op_digest(op: dict[str, Any]) -> str:
-    """What the member confirms: a catalog refresh that changes any of this voids the card."""
+def _referenced(schema: Any, defs: dict[str, Any]) -> dict[str, Any]:
+    """The shared definitions a schema reaches through `$ref`, directly or through another one."""
+    used: dict[str, Any] = {}
+    stack = [schema]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            ref = value.get("$ref")
+            if isinstance(ref, str) and ref in defs and ref not in used:
+                used[ref] = defs[ref]
+                stack.append(defs[ref])
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return used
+
+
+def op_digest(op: dict[str, Any], defs: dict[str, Any]) -> str:
+    """What the member confirms: a catalog refresh that changes any of this voids the card.
+    `defs` are the catalog's shared definitions; those the operation refers to count too."""
     basis = {k: op.get(k) for k in ("method", "path", "risk", "validate")}
+    if used := _referenced(op.get("validate"), defs):
+        basis["defs"] = used
     return hashlib.sha256(
         json.dumps(basis, sort_keys=True, ensure_ascii=False, default=str).encode()
     ).hexdigest()
@@ -419,7 +443,7 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
             "method": p.op["method"],
             "path": p.op["path"],
             "risk": p.op["risk"],
-            "op_digest": op_digest(p.op),
+            "op_digest": op_digest(p.op, p.defs),
             "path_params": args.path_params,
             "query": args.query,
             "headers": p.headers or None,
@@ -891,6 +915,11 @@ async def mark(session: AsyncSession, state_id: uuid.UUID, index: int, status: s
     return True
 
 
+def not_run(staged: dict[str, Any], count: int) -> dict[str, Any]:
+    """The state of a batch that was confirmed but refused before anything was sent."""
+    return {**staged, RUN: {"progress": ["pending"] * count, "finished": True}}
+
+
 def outcome_lines(items: list[dict[str, Any]], progress: list[str]) -> list[str]:
     """One line per item for the result card."""
     numbered = len(items) > 1
@@ -1308,6 +1337,9 @@ async def sweep(session: AsyncSession, now: datetime) -> int:
     )
     await sealed.open_rows(session, rows)
     for state in rows:
+        if state.state.get(OUTCOME_ONLY):
+            await session.delete(state)
+            continue
         until = keep_until(state)
         key = str(state.state.get("card_key") or state.id)
         if state.kind == "browser_file":
@@ -1339,6 +1371,9 @@ async def sweep(session: AsyncSession, now: datetime) -> int:
                 if state.status == "open":
                     state.status = "expired"
                 state.expires_at = None
+                continue
+            if await _reported(session, state):
+                _keep_outcome(state, now)
                 continue
             await purge(session, state)
         elif state.status in ("cancelled", "submitted"):
@@ -1466,6 +1501,31 @@ async def undelivered(session: AsyncSession, now: datetime) -> int:
         state.expires_at = keep_until(state) or now
         handled += 1
     return handled
+
+
+async def _reported(session: AsyncSession, state: InteractionState) -> bool:
+    """A business system can still ask about this batch (`api_tasks.writes.view`)."""
+    from coreman.core.api_tasks import writes
+    from coreman.core.assistants import sealed
+
+    if state.kind != KIND or sealed.is_locked(state):
+        return False
+    task = await session.get(Task, int(state.scope_key))
+    return task is not None and await writes.client_task(session, task) is not None
+
+
+def _keep_outcome(state: InteractionState, now: datetime) -> None:
+    """Drop the staged content of a batch, keep what became of it. Nothing can act on it again."""
+    kept: dict[str, Any] = {OUTCOME_ONLY: True, "sent": bool(state.state.get("sent"))}
+    if state.status == "submitted":
+        run = state.state.get(RUN) or {}
+        progress = settled([str(status) for status in run.get("progress") or []])
+        kept[RUN] = {"progress": progress, "finished": True}
+    elif state.status == "open":
+        # 那一轮没正常结束，卡没发出过。
+        state.status = "cancelled"
+    state.state = kept
+    state.expires_at = now + OUTCOME_KEEP
 
 
 async def purge(session: AsyncSession, state: InteractionState) -> None:

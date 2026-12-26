@@ -30,7 +30,8 @@ from tests.api.conftest import login_as
 from tests.api.test_assistant_admin import _assistant
 from tests.api.test_assistant_approval_gate import listed, owner_turn
 from tests.api.test_assistant_tool_groups import call, platform_turn
-from tests.api.test_feishu_personal import headers
+from tests.api.test_feishu_personal import URL as PERSONAL_URL
+from tests.api.test_feishu_personal import headers, rpc
 
 ROOT = "/api/admin/assistants/extensions"
 SETTINGS = "/api/admin/settings"
@@ -351,6 +352,41 @@ async def test_approved_pool_calls_and_revocation(client, app, db_session, monke
     assert (await client.delete(ROOT + "/" + row["id"])).status_code == 200
     assert "error" in await call(client, auth, extension_tools.CALL, args)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["error", "isError", "revision", None])
+async def test_a_failed_pool_read_is_flagged_as_an_error(
+    client, app, db_session, monkeypatch, failure
+):
+    _, _, _, auth, prepare = await owner_scope(client, app, db_session)
+    admin = await login_as(client, db_session, role="platform_admin")
+    skill = await pool_skill(app, db_session, admin)
+
+    async def answer(*args, **kwargs):
+        if args[4] == "tools/list":
+            return {"result": LISTING}
+        if failure == "error":
+            return {"error": {"code": -32000, "message": "HTTP 500"}}
+        return {"result": {"content": [], "isError": failure == "isError"}}
+
+    monkeypatch.setattr(mcp_pool, "call", answer)
+    row = await publish(
+        client, {"skill_id": str(skill.id), "revision": skill.revision, "tools": [TOOL]}
+    )
+    await prepare()
+    if failure == "revision":
+        # 核对之后、真正去调之前技能又改了版本：平台自己拒绝，也不是外部工具的结果。
+        monkeypatch.setattr(extension_tools, "invoke", _refuse)
+    args = {"release_id": row["id"], "tool": "get_stock", "arguments": {"sku": "abc"}}
+    response = await client.post(PERSONAL_URL, headers=auth, json=rpc(extension_tools.CALL, args))
+    result = response.json()["result"]
+    value = json.loads(result["content"][0]["text"])
+    assert result["isError"] is (failure is not None), value
+    assert ("error" in value, "notice" in value) == (failure is not None, failure is None)
+
+
+async def _refuse(*_args, **_kwargs):
+    return extension_tools.INVALID
 
 
 @pytest.mark.parametrize("revoke", [False, True])

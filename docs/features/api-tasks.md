@@ -94,7 +94,7 @@ POST /api/infra/tasks/run
 | `rejected` | 员工点了取消，或这一轮没正常结束、没发卡 |
 | `expired` | 确认卡过期没点 |
 | `succeeded` / `failed` / `unknown` | 确认后平台执行的结果；`unknown` 表示可能已经生效，要到业务系统核对 |
-| `running` / `not_run` | 执行中 / 前面一项失败后没有执行 |
+| `running` / `not_run` | 执行中 / 确认了但没有执行（前面一项失败，或执行前复查没通过） |
 
 批量写操作是一条，带 `"batch": true`，确认后带 `items`（各状态的项数）。任务 `succeeded` 只表示 AI 员工这一轮做完了，数据有没有写进业务系统看 `writes`，或者直接看业务系统里的数据。
 

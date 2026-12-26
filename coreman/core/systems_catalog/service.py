@@ -80,7 +80,9 @@ class Loaded:
     index: SearchIndex
 
 
-_cache: OrderedDict[tuple[str, str, int], Loaded] = OrderedDict()
+# Keyed by the description URL too: a moved system often serves the same description, and
+# the compiled server address follows the description's URL.
+_cache: OrderedDict[tuple[str, str, str, int], Loaded] = OrderedDict()
 
 
 def usable(status: str | None, has_compiled: bool) -> bool:
@@ -258,13 +260,14 @@ async def load(session: AsyncSession, system_key: str) -> Loaded | None:
                 SystemCatalog.spec_sha256,
                 SystemCatalog.compiler_version,
                 SystemCatalog.compiled.is_not(None),
+                SystemCatalog.spec_url,
             ).where(SystemCatalog.system_key == system_key)
         )
     ).first()
     if head is None or not usable(head[0], bool(head[3])) or not head[1]:
         return None
     status, sha, version = head[0], str(head[1]), int(head[2])
-    key = (system_key, sha, version)
+    key = (system_key, str(head[4]), sha, version)
     cached = _cache.get(key)
     if cached is not None:
         _cache.move_to_end(key)

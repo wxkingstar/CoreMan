@@ -24,7 +24,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.prompting.system_prompt import Speaker
-from coreman.core.systems_catalog import policy
+from coreman.core.systems_catalog import fetch, policy
 from coreman.core.systems_catalog.compiler import COMPILER_VERSION
 from tests.api.conftest import login_as
 from tests.api.test_bots import _bot_body
@@ -380,3 +380,59 @@ async def test_catalog_from_an_old_system_url_is_not_used(
     result = await call(client, auth, "systems_call", {"system": "stock", "operation_id": "getMe"})
     assert result["error"] == "catalog_unavailable"
     assert len(fake.requests) == before
+
+
+async def test_a_moved_system_with_the_same_description_is_called_at_its_new_address(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_session: AsyncSession,
+    fake: FakeBusinessSystem,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 描述里不写 servers：地址只来自系统登记，换域名时描述一字不变。
+    fake.spec.pop("servers", None)
+    monkeypatch.setattr(fetch, "transport_factory", lambda url: fake.transport())
+    _, member, task = await proxied_turn(db_session)
+    auth = bearer(app, task, member)
+    args = {"system": "stock", "operation_id": "getMe"}
+    assert (await call(client, auth, "systems_call", args))["ok"] is True
+    system = await db_session.get(BusinessSystem, "stock")
+    assert system is not None
+    system.base_url = "https://stock-new.example.com"
+    system.openapi_url = "https://stock-new.example.com/openapi.yaml"
+    await db_session.commit()
+
+    result = await call(client, auth, "systems_call", args)
+    assert result.get("ok") is True, result
+    assert fake.requests[-1].url.host == "stock-new.example.com"
+    assert fake.requests[-1].url.path == "/api/stock/me"
+
+
+async def test_a_query_too_long_for_a_url_is_explained(
+    client: httpx.AsyncClient, app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    ids = {"type": "array", "items": {"type": "string"}}
+    fake.spec["paths"]["/api/stock/lookup"] = {
+        "get": {
+            "operationId": "lookup",
+            "tags": ["documents"],
+            "summary": "按编号批量查询",
+            "x-permission": "none",
+            "parameters": [{"name": "ids", "in": "query", "required": True, "schema": ids}],
+            "responses": {"200": {"description": "OK"}},
+        }
+    }
+    _, member, task = await proxied_turn(db_session)
+    result = await call(
+        client,
+        bearer(app, task, member),
+        "systems_call",
+        {
+            "system": "stock",
+            "operation_id": "lookup",
+            "query": {"ids": [f"SKU-{n:06d}" for n in range(5000)]},
+        },
+    )
+    assert result["error"] == "invalid_arguments"
+    assert "too long" in result["invalid"][0] and "several calls" in result["invalid"][0]
+    assert not [r for r in fake.requests if r.url.path == "/api/stock/lookup"]

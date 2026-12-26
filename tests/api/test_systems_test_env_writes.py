@@ -217,6 +217,19 @@ async def test_a_failed_write_is_noted_as_failed(client, app, db_session, fake) 
     assert "1 项没有成功" in event.human_text and "没有成功" in event.agent_detail["text"]
 
 
+async def test_a_gateway_error_is_noted_as_unknown(client, app, db_session, fake) -> None:
+    import httpx
+
+    _, _, user, task, _, row = await _work(db_session, app)
+    await _env(db_session)
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: httpx.Response(
+        504, html="<h1>gateway</h1>"
+    )
+    await stage(client, app, task, user, draft("SKU-1"))
+    (event,) = await _notes(db_session, row)
+    assert "结果未知，可能已经生效" in event.agent_detail["text"]
+
+
 async def test_the_catalog_says_which_writes_run_at_once(client, app, db_session, fake) -> None:
     _, _, user, task, _, _ = await _work(db_session, app)
     await _env(db_session)

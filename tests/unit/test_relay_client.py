@@ -144,3 +144,35 @@ async def test_steer_tells_accepted_from_refused() -> None:
     assert await client.steer("s-1", "42", "x") is False
     with pytest.raises(RelayError):
         await client.steer("s-1", "42", "x")
+
+
+async def _in_pieces(raw: bytes, size: int):  # type: ignore[no-untyped-def]
+    for at in range(0, len(raw), size):
+        yield raw[at : at + size]
+
+
+@pytest.mark.parametrize("attach", [False, True])
+@pytest.mark.parametrize("size", [1, 7, 100_000])
+async def test_text_with_line_separators_reaches_the_reader_whole(attach: bool, size: int) -> None:
+    said = "上\u0085中\u2028下\u2029完"
+    chunk = {"choices": [{"delta": {"content": said}, "finish_reason": None}]}
+    end = 'data: {"choices": [{"delta": {}, "finish_reason": "stop"}]}'
+    # 三种行尾都认，包括恰好被切在两段之间的 \r\n。
+    first = f"data: {json.dumps(chunk, ensure_ascii=False)}"
+    raw = f": hi\r\n{first}\r\n\r\n{end}\n\ndata: [DONE]\r\r".encode()
+    headers = {"content-type": "text/event-stream"}
+    client = _client(lambda _: httpx.Response(200, headers=headers, content=_in_pieces(raw, size)))
+    if attach:
+        stream = client.live_attach("s1", total_timeout=5)
+    else:
+        request = ChatRequest(
+            model="m",
+            system_prompt="s",
+            user_content="你好",
+            working_dir="/d",
+            session_id="s1",
+            backend="claude",
+        )
+        stream = client.chat_stream(request, total_timeout=5)
+    events = [event async for event in stream]
+    assert "".join(getattr(event, "text", "") for event in events) == said
