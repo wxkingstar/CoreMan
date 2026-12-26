@@ -7,10 +7,11 @@ import { ArrowRight } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { bots as botsApi, chatLogs } from '@/api/admin'
+import { chatLogs } from '@/api/admin'
 import type { BotOut, ChatLogOut, ChatLogStats } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
 import { useCompactLayout } from '@/composables/useCompactLayout'
+import { allBots } from '@/utils/allBots'
 import { latencyOf, statusType, tokensOf, userOf } from '@/utils/chatLogs'
 import { formatClock, formatDateTime } from '@/utils/format'
 
@@ -175,8 +176,8 @@ function onSizeChange(size: number) {
 onMounted(async () => {
   paged.load()
   try {
-    // scope=all：对话记录本身已按可见性过滤，下拉里列出用户能看到的全部机器人即可。
-    botList.value = (await botsApi.list({ scope: 'all', per_page: 200 })).items
+    // 对话记录本身已按可见性过滤，下拉里列出用户能看到的全部机器人即可。
+    botList.value = await allBots()
   } catch (e) {
     fail(e)
   }
