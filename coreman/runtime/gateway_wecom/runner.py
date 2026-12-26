@@ -68,8 +68,12 @@ def fingerprint(secret: str) -> str:
 
 async def load_bot_info(session: AsyncSession, cipher: Cipher, bot_id: uuid.UUID) -> BotInfo | None:
     """读一行 bot 并解密凭证；不存在 / 已停用 / 非企微 / 凭证不可用都返回 None。"""
+    return bot_info(cipher, await session.get(Bot, bot_id, populate_existing=True))
+
+
+def bot_info(cipher: Cipher, bot: Bot | None) -> BotInfo | None:
+    """一行 bot 的运行期快照；用不了的返回 None（见 `load_bot_info`）。"""
     log = get_logger(__name__)
-    bot = await session.get(Bot, bot_id, populate_existing=True)
     if bot is None or not bot.enabled or bot.platform != "wecom":
         return None
     try:
@@ -141,6 +145,10 @@ class BotRunner:
         """凭证变了：旧连接必须断。熔断过的客户端是一次性的，所以整只换新。"""
         # 换连接期间不能有别的协程正拿着旧的 self.ws 发帧，所以整段在锁里做。
         async with self.lock:
+            if bot and bot.credentials_fingerprint == self.bot.credentials_fingerprint:
+                # 通知和扫描同时发现了这次变更，前一个已经换好：不再多断一次。
+                self.bot = bot
+                return
             await self.ws.stop()
             if bot is not None:
                 self.bot = bot
