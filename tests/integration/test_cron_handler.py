@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -6,13 +7,27 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, tasks
-from coreman.core.db.models import Bot, ChatLog, CronRun, OutboxItem, Task, User, UserReached
+from coreman.core.crypto import Cipher
+from coreman.core.db.models import (
+    Bot,
+    ChatLog,
+    CronRun,
+    ModelProvider,
+    OutboxItem,
+    RelayProviderBinding,
+    RelayServer,
+    RuntimeNode,
+    Task,
+    User,
+    UserReached,
+)
 from coreman.core.db.session import make_session_factory
+from coreman.core.relay.custom_providers import encrypt_api_key
 from coreman.runtime.scheduler.cron import recover_runs, run_tick
 from coreman.runtime.worker.cron_handler import CronRunHandler
 from tests.fakes.fake_relay import FakeRelay
 from tests.integration.test_cron_scheduler import job
-from tests.integration.worker_helpers import build_ctx
+from tests.integration.worker_helpers import MASTER, build_ctx
 
 
 async def claim(session: AsyncSession) -> Task:
@@ -1044,3 +1059,118 @@ async def test_skipped_run_writes_no_chat_log(
     run = await db_session.scalar(select(CronRun))
     assert run is not None and run.status == "skipped"
     assert await db_session.scalar(select(ChatLog)) is None
+
+
+async def _attach_external_model(
+    session: AsyncSession, bot_id: uuid.UUID, *, slug: str = "gw"
+) -> str:
+    bot = await session.get(Bot, bot_id)
+    assert bot is not None and bot.relay_server_id is not None
+    relay = await session.get(RelayServer, bot.relay_server_id)
+    assert relay is not None and relay.runtime_node_id is not None
+    node = await session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    # 当前仅 OpenCode 支持外部模型供应商。
+    relay.model_provider = "opencode"
+    caps = dict(node.capabilities or {})
+    cap = dict(caps.get("opencode") or {})
+    cap["installed"] = True
+    cap["login"] = "ready"
+    cap["custom_provider_v1"] = True
+    caps["opencode"] = cap
+    node.capabilities = caps
+    ext_model = f"opencode/ext/{slug}/claude-sonnet-4-6"
+    bot.model = ext_model
+    provider = ModelProvider(
+        slug=slug,
+        display_name="测试网关",
+        endpoints={"openai_chat": "https://gw.example.com/v1"},
+        api_key_enc=encrypt_api_key(Cipher(MASTER), "sk-cron-secret"),
+        models=[
+            {
+                "id": "claude-sonnet-4-6",
+                "display_name": "Sonnet 4.6",
+                "supports_xhigh": False,
+                "supports_max": False,
+            }
+        ],
+        is_active=True,
+    )
+    session.add(provider)
+    await session.flush()
+    binding = RelayProviderBinding(
+        relay_server_id=relay.id,
+        provider_id=provider.id,
+        protocol="openai_chat",
+        allowed_models=["claude-sonnet-4-6"],
+        is_active=True,
+    )
+    binding.provider = provider
+    session.add(binding)
+    await session.commit()
+    return ext_model
+
+
+async def test_cron_external_model_dispatches_provider_config(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    now = datetime.now(UTC)
+    row = await job(db_session, now, target_chats=["test-group"])
+    ext_model = await _attach_external_model(db_session, row.bot_id)
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    fake = FakeRelay("normal")
+    ctx = build_ctx(db_engine, task, relay_client_factory=lambda _: fake.client())
+    await CronRunHandler().run(ctx)
+    run = await db_session.scalar(select(CronRun))
+    assert run is not None and run.status == "success"
+    assert len(fake.requests) == 1
+    assert fake.requests[0]["model"] == ext_model
+    assert fake.requests[0]["provider_config"] == {
+        "slug": "gw",
+        "protocol": "openai_chat",
+        "base_url": "https://gw.example.com/v1",
+        "api_key": "sk-cron-secret",
+        "model_id": "claude-sonnet-4-6",
+        "allowed_models": ["claude-sonnet-4-6"],
+        "extra_headers": {},
+    }
+
+
+async def test_cron_external_model_unavailable_fails_without_fallback(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    now = datetime.now(UTC)
+    row = await job(db_session, now, target_chats=["test-group"])
+    bot = await db_session.get(Bot, row.bot_id)
+    assert bot is not None and bot.relay_server_id is not None
+    relay = await db_session.get(RelayServer, bot.relay_server_id)
+    assert relay is not None and relay.runtime_node_id is not None
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    relay.model_provider = "opencode"
+    caps = dict(node.capabilities or {})
+    caps["opencode"] = {
+        **(caps.get("opencode") or {}),
+        "installed": True,
+        "login": "ready",
+        "custom_provider_v1": True,
+    }
+    node.capabilities = caps
+    bot.model = "opencode/ext/gw/missing-model"
+    await db_session.commit()
+
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    fake = FakeRelay("normal")
+    ctx = build_ctx(db_engine, task, relay_client_factory=lambda _: fake.client())
+    await CronRunHandler().run(ctx)
+    assert fake.requests == []
+    run = await db_session.scalar(
+        select(CronRun).execution_options(populate_existing=True).order_by(CronRun.id.desc())
+    )
+    assert run is not None and run.status == "failed"
+    assert run.error_message is not None
+    assert run.error_message.startswith("external_provider_unavailable:")
+    refreshed = await db_session.get(Task, task.id, populate_existing=True)
+    assert refreshed is not None and refreshed.status == "failed"

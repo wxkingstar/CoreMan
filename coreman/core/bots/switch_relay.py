@@ -46,6 +46,7 @@ from coreman.core.errors import VERSION_CONFLICT, ApiError
 from coreman.core.knowledge import memory_transfer
 from coreman.core.knowledge.installation import reinstall_after_switch
 from coreman.core.relay.agent_client import waiting_for_nodes
+from coreman.core.relay.custom_providers import is_ext_model, load_bindings_for_relay
 from coreman.core.relay.models import (
     backend_of,
     effective_models,
@@ -156,6 +157,10 @@ async def validate_switch(
             if stale_copies.covering(left, target.runtime_node_id, directory):
                 raise SwitchError(409, LEFT_BEHIND_MESSAGE)
     catalog = await load_catalog(session)
+    target_bindings = await load_bindings_for_relay(session, target.id)
+    target_node = (
+        await session.get(RuntimeNode, target.runtime_node_id) if target.runtime_node_id else None
+    )
     if not same_relay:
         try:
             await validate_backend_ready(session, target)
@@ -183,11 +188,18 @@ async def validate_switch(
             # 领域服务对外只抛 SwitchError：worker 不该认识 API 的异常类型。
             raise SwitchError(exc.status_code, exc.message) from exc
         new_model = model
-    elif bot.model in effective_models(target, catalog):
+    elif bot.model in effective_models(target, catalog, target_bindings, node=target_node):
         new_model = bot.model
     else:
         # 跨 provider 换机（claude ↔ codex）时原模型必然落空，退回目标 provider 的默认模型。
-        picked = relay_default_model(target, catalog)
+        # 订阅模型的自动切换（unattended）绝不改写成外部付费模型。
+        picked = relay_default_model(
+            target,
+            catalog,
+            target_bindings,
+            node=target_node,
+            include_external=is_ext_model(bot.model) or not unattended,
+        )
         if picked is None:
             raise SwitchError(422, "目标运行时没有可用模型")
         new_model = picked
@@ -264,12 +276,13 @@ async def rebind_bound(
         # 目录被别的员工占着、项目主目录正在改：原来的流程会报出同样的原因。
         return None
     catalog = await load_catalog(session)
+    target_bindings = await load_bindings_for_relay(session, target.id)
     old_model, old_effort, old_directory = bot.model, bot.effort_level, bot.working_dir
     # 以下只改内存里的行，由调用方一次提交。
     bot.working_dir = ready.directory
     bot.relay_server_id, bot.model = target.id, new_model
     if bot.effort_level:
-        bot.effort_level = fit_effort(new_model, bot.effort_level, catalog)
+        bot.effort_level = fit_effort(new_model, bot.effort_level, catalog, target_bindings)
     # 还在后台阶段的会话不关：进程留在原实例上跑完，观察与控制按那一段自己记的实例走。
     total, kept = await rebind.carry_sessions(session, bot, old.model_provider, ready)
     await record_audit(
@@ -371,6 +384,7 @@ async def switch_relay(
         raise SwitchError(422, "目标运行时未注册或不可用")
     same_relay = target.id == bot.relay_server_id
     catalog = await load_catalog(session)
+    target_bindings = await load_bindings_for_relay(session, target.id)
     expected_version = bot.version
     await session.refresh(bot, with_for_update=True)
     if bot.version != expected_version:
@@ -511,7 +525,7 @@ async def switch_relay(
         )
     if bot.effort_level:
         # 自动换来的模型不支持 xhigh / max 时降到它支持的最高档，否则下发给 relay 的就是非法档位。
-        bot.effort_level = fit_effort(new_model, bot.effort_level, catalog)
+        bot.effort_level = fit_effort(new_model, bot.effort_level, catalog, target_bindings)
     # 还在后台阶段的会话先关掉：进程在旧运行时上，带着旧模型与旧凭据。
     from coreman.core.chat import background_runs
 

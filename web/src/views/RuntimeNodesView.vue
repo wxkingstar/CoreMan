@@ -6,7 +6,8 @@ import { MoreFilled, Refresh, WarningFilled } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { runtimeNodes, type RuntimeNode, type InstallInput, type InstallLink } from '@/api/runtimeNodes'
 import { relays, teams } from '@/api/admin'
-import type { TeamOut, RelayOut, Visibility } from '@/api/types'
+import { modelProviders } from '@/api/modelProviders'
+import type { TeamOut, RelayOut, Visibility, ModelProviderOut } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import ProviderBadge from '@/components/ProviderBadge.vue'
 import RelayLiveStatus from '@/components/RelayLiveStatus.vue'
@@ -21,10 +22,11 @@ import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
 import RuntimeRebalanceDialog from '@/components/RuntimeRebalanceDialog.vue'
 import WorkspaceUsageDialog from '@/components/WorkspaceUsageDialog.vue'
 import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
+import RuntimeProviderBindings from '@/components/RuntimeProviderBindings.vue'
 import RuntimeAccountStats from '@/components/RuntimeAccountStats.vue'
 import LoadState from '@/components/LoadState.vue'
 import { formatDateTime } from '@/utils/format'
-import { BACKENDS, providerLabel } from '@/utils/models'
+import { BACKENDS, providerLabel, hasValidProviderBinding } from '@/utils/models'
 const { t } = useI18n()
 const auth = useAuthStore()
 const canManage = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
@@ -45,6 +47,8 @@ const boundBots = (node: RuntimeNode) => node.backends.reduce((sum, backend) => 
 const botsTarget = ref<{ relayIds: string[]; title: string } | null>(null)
 const nodes = ref<RuntimeNode[]>([])
 const teamList = ref<TeamOut[]>([])
+/** 管理员可选的启用中外部模型供应商；供节点展开后的实例绑定区块选择。 */
+const externalProviders = ref<ModelProviderOut[]>([])
 const query = ref('')
 const tab = ref('nodes')
 const loading = ref(false)
@@ -237,6 +241,9 @@ function capabilityState(node: RuntimeNode, provider: string) {
   if (!cap?.installed) return t('runtimeNodes.notInstalled')
   if (!node.online) return t('runtimeNodes.offline')
   if (cap.login === 'ready' && authFailed(node, provider)) return t('runtimeNodes.login.failed')
+  if (cap.login !== 'ready' && cap.custom_provider_v1 === true && hasValidProviderBinding(backendOf(node, provider))) {
+    return t('runtimeBindings.externalOnly')
+  }
   return t(`runtimeNodes.login.${cap.login}`)
 }
 /** 装了 Claude、心跳却没声明后台阶段：后台任务仍由 CLI 等 10 分钟后停掉，提示升级驱动。 */
@@ -251,6 +258,13 @@ function backendOf(node: RuntimeNode, provider: string) {
 function authFailed(node: RuntimeNode, provider: string) {
   const backend = backendOf(node, provider)
   return modelHealth(backend?.model_health) === 'auth_fail' || backend?.health_status === 'auth_fail'
+}
+/** 没登录订阅账号、但已有有效外部供应商绑定的实例（纯外部 API 节点）：照常展示模型并可选。 */
+function externalOnly(node: RuntimeNode, provider: string) {
+  const cap = node.capabilities[provider]
+  const backend = backendOf(node, provider)
+  return !!cap?.installed && cap.custom_provider_v1 === true && node.online && !!backend
+    && cap.login !== 'ready' && hasValidProviderBinding(backend)
 }
 /** 版本号只留数字部分：列头已标明是哪个 CLI，「2.1.310 (Claude Code)」「codex-cli 0.164.0」不用再重复。 */
 function shortVersion(version?: string | null) {
@@ -292,6 +306,7 @@ onMounted(async () => {
   await refresh()
   if (canManage.value) {
     try { teamList.value = await teams.list() } catch { /* node list remains usable */ }
+    try { externalProviders.value = await modelProviders.list() } catch { /* bindings stay read-only until providers load */ }
   }
   timer = setInterval(() => { void refresh(true) }, 10000)
 })
@@ -525,6 +540,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                     {{ backend.effective_models.join(', ') || t('runtimeNodes.noModels') }}
                   </div>
                   <small>{{ row.capabilities[backend.model_provider]?.detail || backend.health_detail }}</small>
+                  <RuntimeProviderBindings
+                    v-if="canManage && (row.capabilities[backend.model_provider]?.installed || (backend.provider_bindings?.length ?? 0) > 0)"
+                    :backend="backend"
+                    :node="row"
+                    :providers="externalProviders"
+                    @changed="refresh(true)"
+                  />
                 </div>
               </div>
             </template>
@@ -572,7 +594,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                   :provider="provider"
                   class="cell-provider"
                 /><span
-                  v-if="row.online && authFailed(row, provider)"
+                  v-if="row.online && authFailed(row, provider) && !externalOnly(row, provider)"
                   class="auth-failed"
                 >{{ capabilityState(row, provider) }}<el-popover
                   trigger="hover"
@@ -609,7 +631,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                     </div>
                   </div>
                 </el-popover></span><span
-                  v-else-if="loginReady(row, provider)"
+                  v-else-if="loginReady(row, provider) || externalOnly(row, provider)"
                   :class="['state-ok', 'ellipsis', { 'state-paused': activeSeatPaused(row, provider) }]"
                   :title="activeSeatPaused(row, provider) ? t('runtimeSeats.statePaused') : row.capabilities[provider]?.account || capabilityState(row, provider)"
                   :data-test="activeSeatPaused(row, provider) ? 'seat-paused-dot' : undefined"

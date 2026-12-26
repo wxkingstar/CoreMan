@@ -21,7 +21,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from coreman.core.db.models import Bot, RelayServer
+from coreman.core.db.models import Bot, RelayServer, RuntimeNode
 from coreman.core.logging import get_logger
 from coreman.core.relay import probe
 from coreman.core.relay.agent_client import AgentError, call_agent
@@ -79,6 +79,7 @@ async def pick(
     current = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
     if current is None or current.runtime_node_id is None:
         return None, "承接员工没有分配运行时"
+    node = await session.get(RuntimeNode, current.runtime_node_id)
     relays = (
         (
             await session.execute(
@@ -105,7 +106,7 @@ async def pick(
             if not within_quota(relay, quota, now):
                 reasons.append(f"{relay.name} 额度超过阈值")
                 continue
-            models = effective_models(relay, catalog)
+            models = effective_models(relay, catalog, node=node)
             preferred = default_model(provider, catalog)
             model = preferred if preferred in models else (models[0] if models else None)
             if model is None:

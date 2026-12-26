@@ -138,6 +138,7 @@ DRIVER_CAPABILITIES = {
         "session_fork_v1",
         "turn_steer_v1",
         "turn_steer_media_v1",
+        "custom_provider_v1",
     ),
     "antigravity": (
         "feishu_personal_tools_v1",
@@ -219,6 +220,23 @@ def redact_proxy_url(url: str) -> str:
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[1]
     return scheme + sep + netloc + slash + path
+
+
+def redact_provider_config(data: dict) -> dict:
+    """A log-safe copy of a chat request: provider_config secrets are masked.
+
+    The daemon only forwards provider_config to the Go driver (never logs request
+    bodies), but any future diagnostic log must go through this helper so a real
+    API key or custom auth header can never reach the node log.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("provider_config"), dict):
+        return data
+    config = dict(data["provider_config"])
+    if "api_key" in config:
+        config["api_key"] = "[REDACTED]"
+    if "extra_headers" in config:
+        config["extra_headers"] = "[REDACTED]"
+    return {**data, "provider_config": config}
 
 
 # 运行时控制类环境变量黑名单，与 coreman/core/bots/env_policy.py 逐项一致（守护进程是独立包，
@@ -1852,6 +1870,10 @@ class Daemon:
                         agent.start_schedules()
                 if provider in self.agents:
                     self.agents[provider].model = (cap["models"] or [""])[0]
+            if self.assistant_only:
+                # Personal-assistant sandboxes must never receive external
+                # provider credentials or report the capability.
+                cap["custom_provider_v1"] = False
             if self.seats.active(provider) != metadata_seat:
                 for key in ("plan_type", "account_verified"):
                     cap.pop(key, None)
@@ -1903,6 +1925,18 @@ class Daemon:
         if len(raw) > 64 * 1024 * 1024:
             raise ValueError("请求过大")
         data = json.loads(raw) if raw else {}
+        if isinstance(data, dict) and data.get("provider_config") is not None:
+            if path != "/v1/chat/completions" or not isinstance(data["provider_config"], dict):
+                raise ValueError("provider_config 无效")
+            if self.assistant_only or data.get("sandbox") is True:
+                raise ValueError("个人助理沙箱不支持自定义模型供应商")
+            if provider != "opencode":
+                raise ValueError("该实例不支持自定义模型供应商")
+            # Only an external-provider turn carries the node's merged trust
+            # chain, and it travels with the request (never in driver/CLI env),
+            # so nodes without external providers behave exactly as before.
+            if self.trust_file:
+                data["provider_config"]["ca_file"] = str(self.trust_file)
         if self.assistant_only:
             refused = assistant_only_refusal(
                 method, path, data, Path(self.config["workspace_root"])

@@ -355,7 +355,15 @@ async def _restore_model(
     if event is None or not event.lossy or event.target_relay_id != bot.relay_server_id:
         return None
     before, _ = _models(event)
-    return before if before and before in effective_models(target, catalog) else None
+    from coreman.core.relay.custom_providers import load_bindings_for_relay
+
+    if not before:
+        return None
+    bindings = await load_bindings_for_relay(session, target.id)
+    node = (
+        await session.get(RuntimeNode, target.runtime_node_id) if target.runtime_node_id else None
+    )
+    return before if before in effective_models(target, catalog, bindings, node=node) else None
 
 
 async def _busy(session: AsyncSession, bot: Bot) -> bool:

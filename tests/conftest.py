@@ -113,6 +113,8 @@ BUSINESS_TABLES = [
     "bot_allowed_users",
     "bot_members",
     "bots",
+    "relay_provider_bindings",
+    "model_providers",
     "relay_servers",
     "runtime_account_readings",
     "runtime_accounts",

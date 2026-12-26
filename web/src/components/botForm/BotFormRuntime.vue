@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n'
 import type { EffortLevel } from '@/api/types'
 import { useBotFormContext } from '@/components/botForm/context'
 import { EFFORT_LEVELS } from '@/utils/effort'
-import { providerLabel } from '@/utils/models'
+import { providerLabel, relayUnavailable } from '@/utils/models'
 
 /** part：新建时整块收在「更多设置」里（运行时已自动挑好）；编辑时不传，整块展示。 */
 defineProps<{ part?: 'essential' | 'extra' }>()
@@ -60,8 +60,8 @@ const {
           v-for="backend in runtimeBackends"
           :key="backend.id"
           :value="backend.id"
-          :label="`${providerLabel(backend.model_provider)}${backend.unavailable_reason !== null ? ' · ' + t('runtimeNodes.unavailable.' + (backend.unavailable_reason ?? 'unknown')) : ''}`"
-          :disabled="backend.unavailable_reason !== null || !backend.effective_models.length"
+          :label="`${providerLabel(backend.model_provider)}${relayUnavailable(backend) ? ' · ' + t('runtimeNodes.unavailable.' + (backend.unavailable_reason ?? 'unknown')) : ''}`"
+          :disabled="relayUnavailable(backend) || !backend.effective_models.length"
         />
       </el-select>
     </div>
@@ -77,9 +77,9 @@ const {
       <el-option
         v-for="r in relayList"
         :key="r.id"
-        :label="`${r.name} · ${r.model_provider} · ${r.team_name ?? t('bots.publicPool')}${r.unavailable_reason !== null ? ' · ' + t('runtimeNodes.unavailable.' + (r.unavailable_reason ?? 'unknown')) : ''}`"
+        :label="`${r.name} · ${r.model_provider} · ${r.team_name ?? t('bots.publicPool')}${relayUnavailable(r) ? ' · ' + t('runtimeNodes.unavailable.' + (r.unavailable_reason ?? 'unknown')) : ''}`"
         :value="r.id"
-        :disabled="r.unavailable_reason !== null || !r.effective_models.length"
+        :disabled="relayUnavailable(r) || !r.effective_models.length"
       />
     </el-select>
     <div
