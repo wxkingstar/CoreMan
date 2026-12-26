@@ -72,6 +72,13 @@ def _view_up_to(row: TaskStream, offset: int) -> StreamView:
     return view
 
 
+def render_handover(row: TaskStream, now: datetime) -> str:
+    """worker 已切后台的流，收尾那一帧的内容：交接位置之前的正文 + 它给的尾巴。"""
+    state = row.background_state or {}
+    view = _view_up_to(row, streams.offset_of(state))
+    return render_wecom_stream(view, now, suffix=str(state.get("finish_suffix") or ""))
+
+
 class StreamPusher:
     """一个 bot 的流推送器。
 
@@ -261,10 +268,7 @@ class StreamPusher:
             await self._takeover(session, row)
             return True
         if row.delivery_mode == "proactive":
-            state = row.background_state or {}
-            suffix = str(state.get("finish_suffix") or "")
-            view = _view_up_to(row, streams.offset_of(state))
-            return await self._finish(session, row, render_wecom_stream(view, now, suffix=suffix))
+            return await self._finish(session, row, render_handover(row, now))
         if row.is_complete:
             return await self._finish(
                 session, row, render_wecom_stream(StreamView.from_row(row), now)
@@ -284,6 +288,10 @@ class StreamPusher:
 
     async def _takeover(self, session: AsyncSession, row: TaskStream) -> None:
         """上一任建的流：推不了，转交 worker 的 outbox（`_push_if_proactive` 会补终稿）。"""
+        if row.delivery_mode == "proactive":
+            # worker 早就切了后台：交接位置以它记的为准，网关只补它不会再推的前面那一段。
+            await self.hand_off(session, row, reason="stream_taken_over")
+            return
         # offset=0：上一任的连接早就断了，这条流上一个字都没真的送到用户眼前。
         state = {
             **(row.background_state or {}),
