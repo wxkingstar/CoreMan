@@ -605,9 +605,11 @@ async def test_reading_the_source_messages_does_not_hold_the_task(
     await db_session.commit()
     row_id = row.id
     read: list[str] = []
+    # 几条是一起读的：各自试锁时排队，免得两个试锁互相撞上，被当成核对占着锁。
+    trying = asyncio.Lock()
 
     async def probe(bot: Any, cipher: Any, message_id: str, clients: Any) -> sources.Probe:
-        async with make_session_factory(db_engine)() as other:
+        async with trying, make_session_factory(db_engine)() as other:
             free = select(WorkTask.id).where(WorkTask.id == row_id).with_for_update(nowait=True)
             assert await other.scalar(free) == row_id
         read.append(message_id)
