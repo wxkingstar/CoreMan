@@ -42,7 +42,7 @@ from coreman.runtime.worker.chat.converse import ConverseStage
 from coreman.runtime.worker.chat.finalize import FinalizeStage
 from coreman.runtime.worker.chat.intake import IntakeStage
 from coreman.runtime.worker.chat.models import Intake, Prepared
-from coreman.runtime.worker.chat.opening import OpenStage, ReboundPending
+from coreman.runtime.worker.chat.opening import OpenStage, ReboundPending, TurnCancelled
 from coreman.runtime.worker.chat.session_switch import SessionSwitchStage
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.replies import reply_once
@@ -91,7 +91,11 @@ class ChatTaskHandler(
             for _ in range(self.LIVE_RETRIES):
                 if outcome.live_conflict is None or ctx.cancel_event.is_set():
                     break
-                pre = await self._resend_live(ctx, pre, outcome.live_conflict)
+                try:
+                    pre = await self._resend_live(ctx, pre, outcome.live_conflict)
+                except TurnCancelled:
+                    # 流已经开着：交给收尾，它按库里的取消原因写终态。
+                    break
                 outcome = await self._converse(ctx, pre)
             await self._finalize(ctx, _with_steered(pre, outcome.steered), outcome)
         finally:
@@ -328,7 +332,13 @@ class ChatTaskHandler(
         if ctx.cancel_event.is_set():
             await self._cancelled_before_open(ctx)
             return None
-        pre = await self._open_turn(ctx, intake, relay, started)
+        try:
+            pre = await self._open_turn(ctx, intake, relay, started)
+        except TurnCancelled as exc:
+            # 等员工那一行的锁时被停或被替代，取消通知可能还没到：原因以库里的为准。
+            ctx.cancel_reason = ctx.cancel_reason or exc.reason
+            await self._cancelled_before_open(ctx)
+            return None
         # 首帧必须等流建好并提交之后再写：flush 走的是另一个事务，看不见未提交的那一行。
         await pre.writer.flush(force=True)
         if self._needs_content():

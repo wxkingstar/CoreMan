@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks import reply_to
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import topics
+from coreman.core.chat.bot_collaboration import origin_message
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     Bot,
@@ -327,7 +328,7 @@ async def send_ask(session: AsyncSession, row: HumanCollaboration) -> None:
         )
         target = {
             "chat_id": row.origin_chat_id,
-            "message_id": reply_to(origin.platform_msg_id) if origin else None,
+            "message_id": origin_message(origin) if origin else None,
         }
         payload["_mention_user_id"] = row.helper_platform_user_id
         payload["markdown"] = (

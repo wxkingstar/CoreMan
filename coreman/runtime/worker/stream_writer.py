@@ -212,30 +212,39 @@ class StreamWriter:
         返回收尾那一刻的投递状态（`delivery_mode` / `offset`）：网关的 drain / takeover 与
         这次收尾谁先谁后由行锁定夺，调用方据此决定终稿还要不要自己推。
         """
-        async with self.ctx.session_factory() as session:
-            text, boundaries = self.visible()
-            await streams.update(
-                session,
-                self.ctx.task.id,
-                bot_id=self.ctx.task.bot_id,
-                thinking_md=self.thinking_md(),
-                pending_text=text,
-                segment_boundaries=boundaries,
-                plan=self.plan,
-            )
-            activity = {k: v for k, v in self._activity().items() if k not in ("until", "stuck")}
-            if self.interrupted:
-                activity["interrupted"] = self.interrupted
-            done = await streams.complete(
-                session,
-                self.ctx.task.id,
-                final_text=self.ctx.redact(final_text) or "",
-                pending_card=pending_card,
-                activity=activity,
-                bot_id=self.ctx.task.bot_id,
-            )
-            await session.commit()
-        return done
+
+        self.ctx.final_text = final_text
+
+        async def write() -> streams.Completion:
+            async with self.ctx.session_factory() as session:
+                text, boundaries = self.visible()
+                await streams.update(
+                    session,
+                    self.ctx.task.id,
+                    bot_id=self.ctx.task.bot_id,
+                    thinking_md=self.thinking_md(),
+                    pending_text=text,
+                    segment_boundaries=boundaries,
+                    plan=self.plan,
+                )
+                activity = {
+                    k: v for k, v in self._activity().items() if k not in ("until", "stuck")
+                }
+                if self.interrupted:
+                    activity["interrupted"] = self.interrupted
+                done = await streams.complete(
+                    session,
+                    self.ctx.task.id,
+                    final_text=self.ctx.redact(final_text) or "",
+                    pending_card=pending_card,
+                    activity=activity,
+                    bot_id=self.ctx.task.bot_id,
+                )
+                await session.commit()
+            return done
+
+        # 写的是整份终稿，库短暂不可用时等它恢复再写同一份；已经推过 finish 的流网关不会再推。
+        return await outage.settle(write, what="stream_complete")
 
 
 # 节点把工具参数、工具开始回显成思考的固定前缀（relay 驱动里写死的）。

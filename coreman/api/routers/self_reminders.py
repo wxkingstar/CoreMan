@@ -211,6 +211,9 @@ async def delete(
     job = await _own(session, job_id, actor, schedules.MODE)
     # 运行中的一轮先请求取消；运行记录保留（cron_job_id 置空），结果不再投递给别人。
     await _stop_running(session, job)
+    from coreman.core.chat.human_collaboration import cancel_for_job
+
+    await cancel_for_job(session, job.id, "定时任务已删除")
     await session.delete(job)
     await session.commit()
     return {"code": 0, "data": None}

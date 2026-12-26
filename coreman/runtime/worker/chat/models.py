@@ -105,6 +105,8 @@ class Outcome:
     saw_event: bool = False
     finish_reason: str | None = None
     relay_error: bool = False
+    # 驱动报错的原话：健康记录按里面的诊断码归类（登录过期、账号受限等）。
+    relay_error_text: str = ""
     ask_user: bool = False
     questions: list[dict[str, Any]] = field(default_factory=list)
     cancelled: bool = False

@@ -35,6 +35,7 @@ from coreman.core.cron import outcome
 from coreman.core.cron.access import require_operator
 from coreman.core.cron.delivery import enqueue_result
 from coreman.core.cron.precheck import PrecheckError, PrecheckResult, run_precheck_in_thread
+from coreman.core.db import outage
 from coreman.core.db.models import (
     CHAT_LOG_RUNNING,
     Bot,
@@ -638,19 +639,23 @@ class CronRunHandler:
             detail = ctx.redact(str(exc))
         except Exception as exc:
             status, error = "failed", type(exc).__name__
-        limit_recorded = await self._finish(
-            ctx,
-            status,
-            reply,
-            error,
-            meta,
-            usage,
-            tools,
-            session_id,
-            execution_model,
-            execution_relay_id,
-            detail=detail,
-            seat_id=execution_seat_id,
+        # 一个事务写完全部收尾，写过的由任务与执行的状态挡住：库短暂不可用时等它恢复再写。
+        limit_recorded = await outage.settle(
+            lambda: self._finish(
+                ctx,
+                status,
+                reply,
+                error,
+                meta,
+                usage,
+                tools,
+                session_id,
+                execution_model,
+                execution_relay_id,
+                detail=detail,
+                seat_id=execution_seat_id,
+            ),
+            what="cron_finish",
         )
         if limit_recorded and execution_relay_id is not None:
             await self._after_limit_hit(ctx, execution_relay_id, execution_seat_id)

@@ -299,7 +299,7 @@ async def send_message(
     if response and (request_item is None or not request_item.payload.get("_feishu_message_id")):
         raise ValueError("request delivery not confirmed")
     reply_mid = (
-        str(request_item.payload["_feishu_message_id"]) if request_item else _origin_message(origin)
+        str(request_item.payload["_feishu_message_id"]) if request_item else origin_message(origin)
     )
     mention = route.source_open_id if response else route.target_open_id
     text = (row.response if response else row.question) or ""
@@ -331,7 +331,7 @@ async def send_message(
             row.request_outbox_id, row.status = item.id, "waiting_helper"
 
 
-def _origin_message(origin: InboundEvent) -> str | None:
+def origin_message(origin: InboundEvent) -> str | None:
     """求助消息回复在哪条消息下面。
 
     求助那一轮可能是点卡片按钮引出的：那条入站事件的 id 是合成的（`action:…`），飞书不认，
@@ -344,9 +344,27 @@ def _origin_message(origin: InboundEvent) -> str | None:
     return card if isinstance(card, str) and card and not card.startswith("action:") else None
 
 
+# 复核没通过的英文原因是给工具返回看的；协作因此停下时，群里和记录里写成中文。
+_STOP_REASONS = {
+    "original human identity changed": "提问人的身份已变更",
+    "original human cannot use peer": "提问人不在参与协作的 AI 员工的可用名单里",
+    "collaboration bot disabled": "参与协作的 AI 员工已停用",
+    "collaboration bot missing": "参与协作的 AI 员工已不存在",
+    "peer does not accept help requests": "对方已关闭「允许其他 AI 员工求助」",
+    "collaboration route disabled": "这两位 AI 员工在本群的协作已关闭",
+    "collaboration verification missing": "协作消息身份暂时无法验证",
+    "request delivery not confirmed": "求助消息没有确认送达",
+}
+
+
+def stop_reason(error: str) -> str:
+    return _STOP_REASONS.get(error, error)
+
+
 async def close(session: AsyncSession, row: BotCollaboration, status: str, error: str) -> None:
     if row.status not in ACTIVE:
         return
+    error = stop_reason(error)
     row.status, row.error = status, error
     for tid in (row.source_task_id, row.helper_task_id, row.resume_task_id):
         if tid:

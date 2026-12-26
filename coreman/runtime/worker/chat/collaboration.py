@@ -291,5 +291,9 @@ async def final_transition(
             task.result = {"collaboration_id": str(row.id), "status": row.status}
     except ValueError as exc:
         await service.close(session, row, "failed", str(exc))
-        verdict = replace(verdict, final_text=f"本次协作未完成：{exc}", log_status="error")
+        verdict = replace(
+            verdict,
+            final_text=f"本次协作未完成：{service.stop_reason(str(exc))}",
+            log_status="error",
+        )
     return verdict, ctx.task.payload.get("collaboration_phase") == "helper"

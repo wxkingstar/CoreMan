@@ -26,8 +26,8 @@ log = get_logger(__name__)
 DESIGN_SECONDS = 60
 # worker 每一处等库恢复的上限：设计目标加上心跳、续期、退避的间隔。
 WAIT_SECONDS = 90.0
-# 记一个任务失败（终态、对话记录、给用户的说明）最多等这么久；这期间任务仍在本进程里心跳，
-# 不会被看护当成失联收走。
+# 收尾（终态、对话记录、终稿或给用户的说明）的每一处写库最多等这么久：活已经干完，结果只在内存
+# 里，值得多等；这期间任务仍在本进程里心跳，不会被看护当成失联收走。
 FAIL_RECORD_SECONDS = 300.0
 ERROR_CODE = "database_unavailable"
 # 两个事务互相等、被数据库挑中退出的那个：另一个已经走完，重跑一遍就行，最多这么多遍。
@@ -48,6 +48,8 @@ _SERVER_ERRORS = (
     asyncpg.CannotConnectNowError,
     asyncpg.TooManyConnectionsError,
 )
+# 事务中途断开、断开的那个异常被里层（保存点）吞掉之后，同一事务再往下用时 SQLAlchemy 报的代号。
+_LOST_IN_TRANSACTION = "8s2b"
 _DRIVER_DIRS = ("/asyncpg/", "/sqlalchemy/")
 
 
@@ -79,6 +81,8 @@ def _connection_error(exc: BaseException) -> bool:
         return True
     if isinstance(exc, (sa_exc.DisconnectionError, sa_exc.TimeoutError, *_SERVER_ERRORS)):
         # sa_exc.TimeoutError 是连接池借不到连接（都卡在建连上）。
+        return True
+    if isinstance(exc, sa_exc.PendingRollbackError) and exc.code == _LOST_IN_TRANSACTION:
         return True
     if isinstance(exc, asyncpg.InterfaceError) and "connection is closed" in str(exc):
         return True
@@ -131,3 +135,11 @@ async def retry_deadlock[T](op: Callable[[], Awaitable[T]], *, what: str) -> T:
                 raise
             log.warning("db_deadlock_retry", what=what, left=left)
     raise AssertionError("unreachable")
+
+
+async def settle[T](op: Callable[[], Awaitable[T]], *, what: str) -> T:
+    """一轮收尾时的写库：库暂时连不上就等它恢复（最多 `FAIL_RECORD_SECONDS`），撞上死锁就重跑。
+
+    对 `op` 的要求同 `retry`。提交时断开分不清写没写进去，`op` 重跑时要认得出自己已经写过。
+    """
+    return await retry_deadlock(lambda: retry(op, what=what, wait=FAIL_RECORD_SECONDS), what=what)
