@@ -176,8 +176,8 @@ async def group_origin(session: AsyncSession, origin: Task) -> bool:
     return row is not None and groups.is_group_row(row)
 
 
-# 单个写操作在 API 查询里的状态。
-_ITEM = {"ok": "succeeded", "failed": "failed", "unknown": "unknown", "sending": "unknown"}
+# 单个写操作在 API 查询里的状态；正在发送（sending）的算执行中，执行的进程没了时收尾会改成 unknown。
+_ITEM = {"ok": "succeeded", "failed": "failed", "unknown": "unknown"}
 # 不经确认卡的写操作（业务系统调用记录的结果）在 API 查询里的状态：名单外被拒，或静默执行。
 _DIRECT = {
     "not_allowed": "not_allowed",

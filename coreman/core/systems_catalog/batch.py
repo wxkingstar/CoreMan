@@ -1809,6 +1809,15 @@ async def admin_stop(
 RESULT_HEADER = [*DETAIL_HEADER, "结果", "状态码", "摘要"]
 
 
+async def skip_rest(session: AsyncSession, batch_id: uuid.UUID, now: datetime) -> None:
+    """The items still waiting will not be run."""
+    await session.execute(
+        update(SystemBatchItem)
+        .where(SystemBatchItem.batch_id == batch_id, SystemBatchItem.status == "pending")
+        .values(status="skipped", finished_at=now)
+    )
+
+
 async def finish(
     session: AsyncSession,
     cipher: Cipher,
@@ -1826,11 +1835,7 @@ async def finish(
     if not _current(locked, chunk, paused_too=True):
         return None
     assert locked is not None
-    await session.execute(
-        update(SystemBatchItem)
-        .where(SystemBatchItem.batch_id == locked.id, SystemBatchItem.status == "pending")
-        .values(status="skipped", finished_at=now)
-    )
+    await skip_rest(session, locked.id, now)
     # 记了「正在发送」却没有结果的，可能已经发出：结果未知，绝不能写成没有执行。
     await session.execute(
         update(SystemBatchItem)

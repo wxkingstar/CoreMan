@@ -395,6 +395,7 @@ async def handle(
     if pctx is None:
         await _update(session, bot, inbound, "无法以你的身份调用业务系统，没有执行。")
         await _resume(session, origin, state, "确认后无法以提问人身份调用业务系统，都没有执行。")
+        state.state = confirm.not_run(staged, len(items))
         return "systems_write_unavailable"
     checked = await _recheck(pctx, items)
     if isinstance(checked, tuple):
@@ -408,6 +409,7 @@ async def handle(
             state,
             f"确认时第 {index} 项已不能执行：{reason}。整批都没有执行，不要自行重试。",
         )
+        state.state = confirm.not_run(staged, len(items))
         return "systems_write_refused"
     ids = (state.id, bot.id, inbound.id, origin.id)
 
