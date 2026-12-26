@@ -406,3 +406,33 @@ async def test_a_moved_system_with_the_same_description_is_called_at_its_new_add
     assert result.get("ok") is True, result
     assert fake.requests[-1].url.host == "stock-new.example.com"
     assert fake.requests[-1].url.path == "/api/stock/me"
+
+
+async def test_a_query_too_long_for_a_url_is_explained(
+    client: httpx.AsyncClient, app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    ids = {"type": "array", "items": {"type": "string"}}
+    fake.spec["paths"]["/api/stock/lookup"] = {
+        "get": {
+            "operationId": "lookup",
+            "tags": ["documents"],
+            "summary": "按编号批量查询",
+            "x-permission": "none",
+            "parameters": [{"name": "ids", "in": "query", "required": True, "schema": ids}],
+            "responses": {"200": {"description": "OK"}},
+        }
+    }
+    _, member, task = await proxied_turn(db_session)
+    result = await call(
+        client,
+        bearer(app, task, member),
+        "systems_call",
+        {
+            "system": "stock",
+            "operation_id": "lookup",
+            "query": {"ids": [f"SKU-{n:06d}" for n in range(5000)]},
+        },
+    )
+    assert result["error"] == "invalid_arguments"
+    assert "too long" in result["invalid"][0] and "several calls" in result["invalid"][0]
+    assert not [r for r in fake.requests if r.url.path == "/api/stock/lookup"]

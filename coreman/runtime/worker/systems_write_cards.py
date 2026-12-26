@@ -248,7 +248,7 @@ async def _recheck(
         p = await proxy.prepare(pctx, args)
         if isinstance(p, dict):
             return index, str(p.get("message") or p.get("error") or "检查未通过")
-        changed = confirm.op_digest(p.op) != item["op_digest"]
+        changed = confirm.op_digest(p.op, p.defs) != item["op_digest"]
         if p.op["risk"] not in proxy.CONFIRMED_RISKS or changed:
             return index, "业务系统的操作定义已经变化"
         prepared.append(p)

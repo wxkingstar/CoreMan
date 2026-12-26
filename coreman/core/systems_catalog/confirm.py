@@ -167,9 +167,29 @@ def unseal(cipher: Cipher, task_id: int, state: dict[str, Any]) -> list[dict[str
     return items
 
 
-def op_digest(op: dict[str, Any]) -> str:
-    """What the member confirms: a catalog refresh that changes any of this voids the card."""
+def _referenced(schema: Any, defs: dict[str, Any]) -> dict[str, Any]:
+    """The shared definitions a schema reaches through `$ref`, directly or through another one."""
+    used: dict[str, Any] = {}
+    stack = [schema]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            ref = value.get("$ref")
+            if isinstance(ref, str) and ref in defs and ref not in used:
+                used[ref] = defs[ref]
+                stack.append(defs[ref])
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return used
+
+
+def op_digest(op: dict[str, Any], defs: dict[str, Any]) -> str:
+    """What the member confirms: a catalog refresh that changes any of this voids the card.
+    `defs` are the catalog's shared definitions; those the operation refers to count too."""
     basis = {k: op.get(k) for k in ("method", "path", "risk", "validate")}
+    if used := _referenced(op.get("validate"), defs):
+        basis["defs"] = used
     return hashlib.sha256(
         json.dumps(basis, sort_keys=True, ensure_ascii=False, default=str).encode()
     ).hexdigest()
@@ -423,7 +443,7 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
             "method": p.op["method"],
             "path": p.op["path"],
             "risk": p.op["risk"],
-            "op_digest": op_digest(p.op),
+            "op_digest": op_digest(p.op, p.defs),
             "path_params": args.path_params,
             "query": args.query,
             "headers": p.headers or None,

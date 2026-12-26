@@ -114,7 +114,7 @@ async def target(ctx: Context, spec: DeliverSpec) -> Target | dict[str, Any]:
 
 def argument_problems(found: Target, spec: DeliverSpec) -> list[str]:
     """除密钥字段之外的参数是否符合操作定义（发起索取时用，密钥用占位值代替）。"""
-    defs = found.loaded.compiled.get("defs") or {}
+    defs = proxy.defs_of(found.loaded)
     args = _call(spec, PLACEHOLDER)
     _, _, _, problems = proxy.build_request(found.op, defs, args)
     _, header_problems = proxy.build_headers(found.op, defs, args)
@@ -139,7 +139,7 @@ def stored(
         **spec.model_dump(exclude_none=True),
         "system_name": found.system.name or found.system.key,
         "summary": found.op.get("summary") or spec.operation_id,
-        "op_digest": confirm.op_digest(found.op),
+        "op_digest": confirm.op_digest(found.op, proxy.defs_of(found.loaded)),
         "server": found.server,
         "caller_writes": sorted(caller_writes) if caller_writes is not None else None,
         "owner_absent": owner_absent,
@@ -177,7 +177,7 @@ async def check(ctx: Context, row_deliver: dict[str, Any]) -> Target | dict[str,
     found = await target(ctx, spec_of(row_deliver))
     if isinstance(found, dict):
         return found
-    if confirm.op_digest(found.op) != row_deliver.get(
+    if confirm.op_digest(found.op, proxy.defs_of(found.loaded)) != row_deliver.get(
         "op_digest"
     ) or found.server != row_deliver.get("server"):
         return _error(CHANGED, "业务系统的操作定义或地址在你确认之后变了，没有提交。请重新发起。")

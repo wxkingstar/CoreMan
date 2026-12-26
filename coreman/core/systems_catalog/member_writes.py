@@ -259,7 +259,7 @@ async def propose(ctx: Context, p: proxy.Prepared, args: proxy.Call) -> dict[str
         "path": p.op["path"],
         "risk": p.op["risk"],
         "env": tower_text.env_of(p.system.base_url, p.system.environment),
-        "op_digest": confirm.op_digest(p.op),
+        "op_digest": confirm.op_digest(p.op, p.defs),
         "path_params": args.path_params,
         "query": args.query,
         "headers": p.headers or None,

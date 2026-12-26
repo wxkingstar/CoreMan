@@ -104,6 +104,8 @@ Outcome = Literal[
     "switch_wait",
     # 确认卡（写操作、定时任务）由发起人以外的人点了。
     "not_initiator",
+    # 确认卡发出后，这一轮的身份变了（换了验收人、代表人等）：他点了也不算数。
+    "write_lapsed",
     # 提问卡上往上翻出来的旧题目：这一题已经答过，不会再记一次。
     "choice_answered",
     # 流式卡片上的「停止」：已收下、不是提问人、这条已经结束。
@@ -369,6 +371,18 @@ async def _initiator_clicked(
     return event.sender_platform_user_id == message.sender.platform_user_id
 
 
+async def _write_lapsed(session: AsyncSession, message: InboundMessage) -> bool:
+    """任务里的写操作确认卡：等的是他，但发卡之后身份变了，worker 不会执行也不改卡。"""
+    action = message.card_action or {}
+    if action.get("event_key") not in ("systems_write", "systems_batch"):
+        return False
+    raw_id = str(action.get("task_id") or "").partition(":")[2]
+    origin = await session.get(Task, int(raw_id)) if raw_id.isdigit() else None
+    if origin is None or origin.user_id is None or not (origin.payload or {}).get("work_task_id"):
+        return False
+    return not await work_writes.may_confirm(session, origin, origin.user_id, {})
+
+
 # 只认本人点的卡：「上一条还在处理」卡认发那条排队消息的人，其余认那一轮的提问人。
 _REQUESTER_ONLY = (
     _BUSY_KEYS | _QUIET_KEYS | {"choice_submit", "choice_other", "switch_runtime", "switch_wait"}
@@ -507,6 +521,8 @@ async def admit(
                 return None  # 认不出发起人：不说「已确认」，只回兜底的「已收到」
             if not initiator:
                 return "not_initiator"
+            if await _write_lapsed(session, message):
+                return "write_lapsed"
         if outcome in _REQUESTER_ONLY:
             return await _requester_click(session, bot.id, message) or outcome
         return outcome

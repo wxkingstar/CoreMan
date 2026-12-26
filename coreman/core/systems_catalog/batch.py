@@ -468,7 +468,7 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         "path": op["path"],
         "server": _server(system, loaded),
         "risk": op["risk"],
-        "op_digest": confirm.op_digest(op),
+        "op_digest": confirm.op_digest(op, proxy.defs_of(loaded)),
         "count": len(items),
     }
     # 卡片放不下就当场说，不等飞书拒收之后才让用户知道。
@@ -1216,7 +1216,10 @@ async def checked(pctx: Context, state: InteractionState) -> tuple[Any, Any, dic
     denied = proxy.policy_error(pctx, system, op)
     if denied is not None:
         raise Halt(proxy.DENIALS.get(denied, denied))
-    if op["risk"] != meta["risk"] or confirm.op_digest(op) != meta["op_digest"]:
+    if (
+        op["risk"] != meta["risk"]
+        or confirm.op_digest(op, proxy.defs_of(loaded)) != meta["op_digest"]
+    ):
         raise Halt("业务系统的操作定义已经变化")
     # 确认的是「这个地址下的这个操作」：目录里的服务器前缀变了，请求就会发到别处。
     if "server" in meta and _server(system, loaded) != meta["server"]:

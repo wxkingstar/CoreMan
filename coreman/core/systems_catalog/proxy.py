@@ -204,6 +204,13 @@ class Prepared:
     files: list[tuple[str, StoredObject]] = field(default_factory=list)
     # Header parameters the operation declares, as given (e.g. If-Match).
     headers: dict[str, str] = field(default_factory=dict)
+    # The catalog's shared definitions the operation's schemas may refer to.
+    defs: dict[str, Any] = field(default_factory=dict)
+
+
+def defs_of(loaded: Any) -> dict[str, Any]:
+    """The shared definitions (`$ref` targets) of a loaded catalog."""
+    return loaded.compiled.get("defs") or {}
 
 
 def _text(value: Scalar) -> str:
@@ -747,20 +754,30 @@ async def prepare(ctx: Context, args: Call) -> Prepared | dict[str, Any]:
     return await build(ctx, system, loaded, op, args)
 
 
+URL_TOO_LONG = (
+    "path/query: too long to send in a URL; split the values over several calls, or use an "
+    "operation that takes them in the request body"
+)
+
+
 def request_of(
     system: BusinessSystem, loaded: Any, op: dict[str, Any], args: Call
 ) -> tuple[httpx.URL | None, dict[str, str], list[str]]:
     """(URL with the query, headers, problems); no URL when there are problems, or when the
     catalog predates a change of the system URL: the old origin is never called."""
-    defs = loaded.compiled.get("defs") or {}
+    defs = defs_of(loaded)
     path, pairs, _, problems = build_request(op, defs, args)
     headers, header_problems = build_headers(op, defs, args)
     problems += header_problems
     target = str(loaded.compiled.get("server") or system.base_url or "") + path
     if problems or not same_origin(target, system.base_url or ""):
         return None, headers, problems
-    url = httpx.URL(target)
-    return (url.copy_with(params=pairs) if pairs else url), headers, []
+    try:
+        url = httpx.URL(target)
+        return (url.copy_with(params=pairs) if pairs else url), headers, []
+    except httpx.InvalidURL:
+        # 取值都已转义：只会是超过了 httpx 对地址长度的上限。
+        return None, headers, [URL_TOO_LONG]
 
 
 async def build(
@@ -797,7 +814,15 @@ async def build(
             }
         files.append((name, row))
     return Prepared(
-        system, args.operation_id, op, url, body, idempotency_headers(op), files, headers
+        system,
+        args.operation_id,
+        op,
+        url,
+        body,
+        idempotency_headers(op),
+        files,
+        headers,
+        defs_of(loaded),
     )
 
 
