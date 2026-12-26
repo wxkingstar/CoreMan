@@ -36,7 +36,8 @@ async def require_admin(
 ) -> Bot:
     query = select(Bot).where(Bot.id == identity)
     if lock:
-        query = query.with_for_update()
+        # 等锁期间可能刚被改过：重读，不用这次请求里先前读到的。
+        query = query.with_for_update().execution_options(populate_existing=True)
     bot = await session.scalar(query)
     if bot is None:
         raise not_found("记忆或机器人不存在")
