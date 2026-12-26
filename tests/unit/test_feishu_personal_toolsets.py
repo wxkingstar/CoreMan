@@ -499,6 +499,16 @@ async def test_mail_is_sent_from_the_owner_mailbox_as_a_draft_first(upstream):
     assert out["sent"] is True and out["draft_id"] == "d1"
 
 
+async def test_mail_names_the_malformed_recipient_field(upstream):
+    for bad in ("reader@[192.0.2.1", "(reader):a@example.com"):
+        result = await invoke(
+            "feishu_mail_create_draft", {"to": [bad], "subject": "Hi", "body": "Hello"}
+        )
+        assert result["error"] == "invalid_tool_or_arguments"
+        assert result["invalid"][0].startswith("to.0")
+    assert calls(upstream) == []
+
+
 async def test_mail_retry_with_the_same_uuid_never_sends_twice(upstream):
     args = SAMPLES["feishu_mail_send"]
 

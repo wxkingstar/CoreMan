@@ -16,6 +16,7 @@ from coreman.api.security import verify_csrf
 from coreman.api.versioning import require_if_match
 from coreman.core.audit import record_audit
 from coreman.core.db.models import Setting, User
+from coreman.core.notification_channels import valid_email
 from coreman.core.relay.safe_transport import validate_host
 
 router = APIRouter(
@@ -45,7 +46,7 @@ class SmtpIn(BaseModel):
     @field_validator("sender")
     @classmethod
     def sender_allowed(cls, value: str) -> str:
-        if value.count("@") != 1 or any(c in value for c in "\r\n<> ,;\x00"):
+        if not valid_email(value):
             raise ValueError("请输入单一邮件地址")
         return value
 

@@ -6,6 +6,7 @@ import asyncio
 import html
 import socket
 from email.message import EmailMessage
+from email.policy import default as email_policy
 from urllib.parse import parse_qs, urlsplit
 
 import aiosmtplib
@@ -40,6 +41,17 @@ def validate_wecom_webhook(url: str) -> str:
     if not valid:
         raise ValueError("请输入有效的企业微信群机器人 Webhook 地址（含 key）")
     return url
+
+
+def valid_email(value: str) -> bool:
+    """发信时按 To/From 头解析出来的地址和填的一致才算有效，免得保存成功、发信时才出错。"""
+    if "@" not in value or any(c in value for c in "\r\n<> ,;\x00"):
+        return False
+    try:
+        addresses = email_policy.header_factory("To", value).addresses
+    except Exception:  # noqa: BLE001 标准库遇到残缺地址会抛 AttributeError、IndexError 等
+        return False
+    return [address.addr_spec for address in addresses] == [value]
 
 
 async def send_webhook(item: OutboxItem, cipher: Cipher) -> None:

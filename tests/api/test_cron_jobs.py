@@ -61,6 +61,67 @@ async def test_cron_creator_edit_manual_actor_and_version(
     ).status_code == 409
 
 
+BAD_EMAILS = [
+    "reader@[192.0.2.1",
+    "(reader):a@example.com",
+    "a@b@example.com",
+    "@example.com",
+    "reader@",
+    "reader@example..com",
+    '"reader@example.com',
+    "reader@example.com(",
+    "reader",
+]
+
+
+async def test_cron_rejects_malformed_notify_email(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    from coreman.core.db.models import User
+
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    db_session.add(UserIdentity(user_id=creator.id, platform="wecom", platform_user_id="creator"))
+    await db_session.commit()
+    await login_existing(client, db_session, creator)
+    path = "/api/admin/cron-jobs"
+    body = {
+        "bot_id": str(bot.id),
+        "name": "Daily",
+        "cron_expression": "0 9 * * *",
+        "prompt": "report",
+    }
+    good = ["reader@example.com", "a.b+c@mail.example.com", "reader@[192.0.2.1]"]
+    result = await client.post(path, json={**body, "notify_emails": good})
+    assert result.status_code == 201, result.text
+    job = result.json()["data"]
+    assert job["notify_emails"] == good
+    for bad in BAD_EMAILS:
+        emails = {**body, "notify_emails": ["reader@example.com", bad]}
+        created = await client.post(path, json=emails)
+        updated = await client.put(
+            f"{path}/{job['id']}", json=emails, headers={"If-Match": f'"{job["version"]}"'}
+        )
+        for result in (created, updated):
+            assert result.status_code == 422, bad
+            assert bad in result.json()["message"]  # 说清是哪一个写错了
+    items = (await client.get(path)).json()["data"]["items"]
+    assert [item["notify_emails"] for item in items] == [good]
+
+
+async def test_notification_sender_rejects_malformed_address(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    path = "/api/admin/notification-settings"
+    body = {"enabled": True, "host": "smtp.example.com", "sender": "bot@example.com"}
+    for bad in BAD_EMAILS:
+        result = await client.put(path, json={**body, "sender": bad}, headers={"If-Match": '"0"'})
+        assert result.status_code == 422, bad
+    result = await client.put(path, json=body, headers={"If-Match": '"0"'})
+    assert result.status_code == 200, result.text
+
+
 async def test_precheck_endpoint_rejects_execution(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
