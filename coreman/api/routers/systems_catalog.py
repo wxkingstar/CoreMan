@@ -460,7 +460,8 @@ async def public_mcp(request: Request, session: AsyncSession = Depends(get_sessi
         "coreman-systems",
         extensions={mcp_rpc.TASKS_EXTENSION: {}},
         instructions=tools.INSTRUCTIONS
-        + ("" if member is None else "\n" + member_tools.INSTRUCTIONS),
+        if member is None
+        else f"{member_tools.LEAD}{tools.INSTRUCTIONS}\n{member_tools.INSTRUCTIONS}",
         skills=True,
     )
     if hello is not None:
