@@ -379,15 +379,36 @@ with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
     if "build" in args:
         revision = os.environ.get("COREMAN_RUNTIME_BUNDLE_REVISION", "")
         log.write(f"bundle-revision={revision}\n")
-fail_on = os.environ.get("FAKE_DOCKER_FAIL_ON", "")
-if fail_on and fail_on in line:
-    sys.exit(1)
 state_path = os.environ["FAKE_DOCKER_STATE"]
 state = json.load(open(state_path)) if os.path.exists(state_path) else {}
 
 
 def save():
     json.dump(state, open(state_path, "w"))
+
+
+def instance(flag):  # --prefix worker-a:<hostname>: → worker-a 的状态
+    return state.get(args[args.index(flag) + 1].split(":")[0], {})
+
+
+def is_ready(svc):  # 与 coreman.operations.ready 同一条件：在运行且没有被要求排空
+    return svc.get("running", False) and not svc.get("draining", False)
+
+
+if "coreman.operations" in args:
+    if "drain" in args:
+        if not is_ready(instance("--replacement")):
+            sys.exit(1)
+        instance("--prefix")["draining"] = True  # 请求先落库，之后等待超时也不撤销
+        save()
+    elif not is_ready(instance("--prefix")):
+        sys.exit(1)
+fail_on = os.environ.get("FAKE_DOCKER_FAIL_ON", "")
+if fail_on and fail_on in line:
+    sys.exit(1)
+if "coreman.operations" in args and "drain" in args:
+    instance("--prefix")["running"] = False  # 排空完成的进程自行退出
+    save()
 
 
 def image_for(service):
@@ -584,6 +605,32 @@ def test_failed_upgrade_keeps_pending_and_reports_running_tags(stack: FakeStack)
     assert "coreman upgrade all v2" in err and "coreman rollback v1" in err
     # worker-b 已关闭自动重启但仍在运行，需要提示恢复方法
     assert "worker-b" in err and "docker update --restart=unless-stopped" in err
+
+
+@pytest.mark.parametrize("old_side", ["仍在排空", "排空完已退出"])
+@pytest.mark.parametrize("command", [("upgrade", "all", "v2"), ("rollback", "v1")])
+@pytest.mark.parametrize("stuck", ["worker-a", "gateway-wecom-a"])
+def test_unfinished_upgrade_can_be_rerun_or_rolled_back(
+    stack: FakeStack, stuck: str, command: tuple[str, ...], old_side: str
+) -> None:
+    """后换的那一侧排空超时后，照失败提示重跑或回退都要能走完。"""
+    stack.seed("v1")
+    first = stack.run("upgrade", "all", "v2", FAKE_DOCKER_FAIL_ON=f"drain --prefix {stuck}")
+    assert first.returncode != 0
+    assert stack.services()[stuck]["draining"] is True
+    if old_side == "排空完已退出":
+        state = stack.services()
+        state[stuck]["running"] = False
+        stack.docker_state.write_text(json.dumps(state))
+    r = stack.run(*command)
+    assert r.returncode == 0, r.stderr
+    tag = command[-1]
+    assert stack.tag_file() == tag and stack.tag_file(".pending") is None
+    running = {name: svc["image"] for name, svc in stack.services().items() if svc["running"]}
+    assert running["worker-a"] == running["worker-b"] == f"coreman-runtime:{tag}"
+    gateways = {name: image for name, image in running.items() if name.startswith("gateway-")}
+    assert len(gateways) == 2  # 每个平台只剩一侧
+    assert set(gateways.values()) == {f"coreman-runtime:{tag}"}
 
 
 @pytest.mark.parametrize("command", [("upgrade", "all", "v9"), ("rollback", "v9")])

@@ -589,9 +589,18 @@ upgrade_scheduler() {
   wait_healthy scheduler
 }
 
+stranded() {  # stranded <service> <peer>：service 在排空中或已退出，而 peer 就绪（上次停在后换的那一侧）
+  local prefix peer
+  peer="$(managed_prefix "$2")" || return 1
+  if prefix="$(managed_prefix "$1")" && runtime_op ready --prefix "$prefix" --timeout 10 >/dev/null; then return 1; fi
+  runtime_op ready --prefix "$peer" --timeout 10 >/dev/null
+}
+
 upgrade_worker() {
-  local side other prefix replacement
-  for side in b a; do
+  local side other prefix replacement order=(b a)
+  # 被要求排空的实例不会再就绪，不能当接手方：先把它重建好，再换另一侧。
+  if stranded worker-a worker-b; then order=(a b); fi
+  for side in "${order[@]}"; do
     [[ "$side" == b ]] && other=a || other=b
     replacement="$(managed_prefix "worker-$other")"
     runtime_op ready --prefix "$replacement" --timeout 180
@@ -607,10 +616,14 @@ upgrade_worker() {
 }
 
 upgrade_gateway() {  # 在非活跃侧重建新网关，排空活跃侧后切换，并记录新的活跃侧
-  local platform="$1" source target prefix replacement
+  local platform="$1" source target side prefix replacement
   [[ "$platform" == wecom || "$platform" == feishu ]] || { echo "平台须为 wecom 或 feishu" >&2; return 2; }
   source="$(active_side "$platform")"
   if [[ "$source" == a ]]; then target=b; else target=a; fi
+  # 上次停在排空活跃侧：连接已由新一侧接手，把它当活跃侧，先收尾并重建旧的一侧。
+  if stranded "gateway-$platform-$source" "gateway-$platform-$target"; then
+    side="$source"; source="$target"; target="$side"
+  fi
   if prefix="$(managed_prefix "gateway-$platform-$target")"; then
     replacement="$(managed_prefix "gateway-$platform-$source")"
     runtime_op ready --prefix "$replacement" --timeout 180
