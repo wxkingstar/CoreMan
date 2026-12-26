@@ -315,3 +315,15 @@ async def test_assistant_mcp_login_is_refused_without_touching_the_node(
     assert calls == []
     row = await db_session.get(BotSkill, (bot_id, skill_id))
     assert row.mcp_authorized_at is None
+
+
+async def test_backends_that_authorize_on_the_node_are_not_told_to_upgrade(
+    client, db_session, monkeypatch
+):
+    bot, skill, _ = await prepare(client, db_session)
+    calls = fake_node(monkeypatch, ping={"success": True, "mcp_oauth": 0})
+    url = f"/api/admin/bots/{bot.id}/skills/{skill.id}/mcp-login"
+    for response in (await client.post(url), await client.delete(url)):
+        assert response.status_code == 422
+        assert "/mcp 面板" in response.json()["message"]
+    assert {operation for operation, _ in calls} == {"ping"}

@@ -24,6 +24,7 @@ Claude 席位还可以用长期令牌登录（`claude setup-token`，有效 1 �
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
@@ -329,8 +330,15 @@ class Seats:
         with self.lock:
             target = self.antigravity_token(seat_id)
             target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-            shutil.move(str(source), str(target))
-            target.chmod(0o600)
+            # 跨文件系统时 move 边建边写：先写在旁边再换名，写到一半失败不碰原来的令牌。
+            fresh = target.with_name(target.name + ".new")
+            try:
+                shutil.move(str(source), str(fresh))
+                fresh.chmod(0o600)
+                fresh.replace(target)
+            except OSError:
+                fresh.unlink(missing_ok=True)
+                raise
         forget_antigravity_usage()
 
     def swap_antigravity_token(self, seat_id: str) -> None:
@@ -340,20 +348,26 @@ class Seats:
         store = self.antigravity_home(seat_id) / ANTIGRAVITY_TOKEN
         if not store.is_file():
             raise OperationError("该席位未登录，请先登录")
-        parked = False
+        parked = placing = False
         try:
             if real.is_file() or real.is_symlink():
                 park.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
                 shutil.move(str(real), str(park))
                 parked = True
             real.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            placing = True
             shutil.move(str(store), str(real))
         except OSError:
-            if parked and not real.exists():
-                try:
-                    shutil.move(str(park), str(real))
-                except OSError:
-                    pass
+            # 跨文件系统时 move 边建边写：只写了一半的先清掉，才放得回原来的令牌，也免得下次切换
+            # 把它当成令牌收走、盖掉收着的那份。
+            with contextlib.suppress(OSError):
+                if placing:
+                    real.unlink(missing_ok=True)
+                if parked:
+                    try:
+                        shutil.move(str(park), str(real))
+                    except OSError:
+                        real.unlink(missing_ok=True)
             raise OperationError("无法切换 Antigravity 的登录令牌") from None
         forget_antigravity_usage()
 
@@ -547,9 +561,11 @@ class SeatLogins:
         return ESCAPES.sub("", session.output.decode(errors="replace"))
 
     def send(self, session: LoginSession, text: str) -> None:
+        """写进 CLI 的终端。CLI 已经退出时 macOS 上会写失败：不在这里报，随后读输出就能看出来。"""
         with session.io:
             if not session.closed:
-                os.write(session.master, text.encode())
+                with contextlib.suppress(OSError):
+                    os.write(session.master, text.encode())
 
     def start_key_login(self, seat_id: str, env: dict[str, str]) -> dict:
         now = time.monotonic()

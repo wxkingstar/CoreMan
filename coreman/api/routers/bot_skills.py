@@ -450,7 +450,13 @@ async def mcp_call(
 ) -> dict[str, Any]:
     cipher = request.app.state.cipher
     try:
-        if (await call_agent(relay, cipher, "ping")).get("mcp_oauth") != 1:
+        supported = (await call_agent(relay, cipher, "ping")).get("mcp_oauth")
+        if supported == 0:
+            # 节点明确报 0（老节点没有这一项）：这种 AI 只能在它自己的交互面板里授权，升级没有用。
+            raise ApiError(
+                422, 422, "Antigravity 的 MCP 授权需要在运行时所在机器上用 agy 的 /mcp 面板完成"
+            )
+        if supported != 1:
             raise ApiError(409, 409, "请先升级运行时节点，再授权 MCP 技能")
         return await call_agent(relay, cipher, operation, payload)
     except AgentError as exc:

@@ -4,6 +4,7 @@ CLI 用假脚本：Claude 打印授权链接后从终端读认证码，Codex 打
 """
 
 import base64
+import errno
 import json
 import os
 import shutil
@@ -1090,4 +1091,90 @@ def test_browser_login_rejects_token_without_consuming_code(tmp_path, cli):
         logins.complete(started["session_id"], "claude", DEFAULT, TOKEN)
     assert logins.complete(started["session_id"], "claude", DEFAULT, "good-code-123#state")[
         "success"
+    ]
+
+
+def install_script(tmp_path, monkeypatch, name, body):
+    path = tmp_path / "short-bin" / name
+    path.parent.mkdir()
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{path.parent}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_antigravity_that_cannot_start_is_reported(tmp_path, monkeypatch):
+    # macOS 上往对端已经退出的终端里写会报错，Linux 上写得进去；提示都要说得清。
+    install_script(tmp_path, monkeypatch, "agy", "echo 'cannot start'\nexit 1")
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("antigravity", "B")
+    logins = SeatLogins()
+    with pytest.raises(OperationError, match="没有给出登录链接"):
+        logins.start("antigravity", seat, seats.env("antigravity", seat), tmp_path)
+    assert logins.sessions == {}
+
+
+def test_a_code_for_a_cli_that_has_exited_is_reported(tmp_path, monkeypatch):
+    link = "https://claude.example/oauth/authorize?x=1"
+    install_script(tmp_path, monkeypatch, "claude", f"echo '{link}'\nexit 1")
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("claude", "B")
+    logins = SeatLogins()
+    started = logins.start("claude", seat, seats.env("claude", seat), tmp_path)
+    logins.sessions[started["session_id"]].proc.wait(10)
+    with pytest.raises(OperationError, match="未能完成登录"):
+        logins.complete(started["session_id"], "claude", seat, "good-code-123#state")
+    assert logins.sessions == {}
+
+
+@pytest.fixture
+def full_disk(monkeypatch):
+    """跨文件系统的 move：先建目标文件、写到一半磁盘满。返回登记哪些来源会这样的集合。"""
+    sources: set[Path] = set()
+    move = shutil.move
+
+    def half(source, target):
+        if Path(source) in sources:
+            Path(target).write_text("")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return move(source, target)
+
+    monkeypatch.setattr(seats_module.shutil, "move", half)
+    return sources
+
+
+@pytest.mark.parametrize("restorable", [True, False])
+def test_a_half_written_antigravity_switch_loses_no_token(tmp_path, full_disk, restorable):
+    seats, _ = make_seats(tmp_path)
+    home = {"HOME": str(tmp_path / "home")}
+    write_token(agy_token(tmp_path / "home"), "a@example.com")
+    spare = seats.create("antigravity", "B")
+    write_token(seats.antigravity_token(spare), "b@example.com")
+    parked = agy_token(seats.antigravity_home(DEFAULT))
+    full_disk.add(seats.antigravity_token(spare))
+    if not restorable:
+        full_disk.add(parked)
+    with pytest.raises(OperationError, match="无法切换"):
+        seats.activate("antigravity", spare)
+    assert seats.active("antigravity") == DEFAULT
+    if restorable:
+        assert module.antigravity_account(home) == "a@example.com"
+    # 磁盘恢复后切过去再切回来，两份令牌都在。
+    full_disk.clear()
+    seats.activate("antigravity", spare)
+    assert module.antigravity_account(home) == "b@example.com"
+    seats.activate("antigravity", DEFAULT)
+    assert module.antigravity_account(home) == "a@example.com"
+
+
+def test_a_new_antigravity_login_that_cannot_be_saved_keeps_the_old_token(tmp_path, full_disk):
+    seats, _ = make_seats(tmp_path)
+    write_token(agy_token(tmp_path / "home"), "a@example.com")
+    fresh = tmp_path / "scratch-token"
+    write_token(fresh, "new@example.com")
+    full_disk.add(fresh)
+    with pytest.raises(OSError):
+        seats.save_antigravity_token(DEFAULT, fresh)
+    assert module.antigravity_account({"HOME": str(tmp_path / "home")}) == "a@example.com"
+    assert [p.name for p in agy_token(tmp_path / "home").parent.iterdir()] == [
+        "antigravity-oauth-token"
     ]
