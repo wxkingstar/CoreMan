@@ -33,6 +33,16 @@ class CliError(Exception):
     """命令失败：消息原样给用户看，进程以 1 退出。"""
 
 
+def parse(resp: httpx.Response) -> Any:
+    """应答的 JSON；没有内容时是 None。收到网页（反向代理的错误页、别的网站）时说清状态码。"""
+    if not resp.content:
+        return None
+    try:
+        return resp.json()
+    except ValueError:
+        raise CliError(f"服务没有按接口格式应答：HTTP {resp.status_code}") from None
+
+
 def is_uuid(value: str) -> bool:
     try:
         uuid.UUID(value)
@@ -59,7 +69,7 @@ class AdminClient:
         headers = {"If-Match": f'"{version}"'} if version is not None else None
         query = {k: v for k, v in (params or {}).items() if v is not None}
         resp = await self.http.request(method, path, params=query, json=body, headers=headers)
-        payload = resp.json() if resp.content else None
+        payload = parse(resp)
         if resp.status_code >= 400 or (isinstance(payload, dict) and payload.get("code", 0) != 0):
             message = payload.get("message") if isinstance(payload, dict) else None
             detail = [
@@ -192,7 +202,7 @@ async def connect(actor_login: str | None) -> AsyncIterator[AdminClient]:
         except remote.RemoteError as exc:
             raise CliError(str(exc)) from None
         except httpx.HTTPError as exc:
-            raise CliError(f"连不上 {creds.server}：{exc}") from None
+            raise CliError(f"连不上 {creds.server}：{str(exc) or type(exc).__name__}") from None
         return
     async with _in_process(login) as client:
         yield client

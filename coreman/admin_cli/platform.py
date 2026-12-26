@@ -16,7 +16,7 @@ from uuid import UUID
 
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
-from coreman.admin_cli.client import PAGE_SIZE, AdminClient, CliError, one
+from coreman.admin_cli.client import PAGE_SIZE, AdminClient, CliError, one, parse
 from coreman.core.db.models import (
     CAPABILITIES,
     REPO_GATE_KINDS,
@@ -1877,7 +1877,7 @@ async def tasks_attachments(c: AdminClient, args: argparse.Namespace) -> int:
 async def tasks_attachments_download(c: AdminClient, args: argparse.Namespace) -> int:
     resp = await c.http.get(f"{TASKS}/{args.code}/attachments/{args.id}/download")
     if resp.status_code >= 400:
-        payload = resp.json() if resp.content else None
+        payload = parse(resp)
         message = payload.get("message") if isinstance(payload, dict) else None
         raise CliError(message or f"HTTP {resp.status_code}")
     if args.output:
@@ -1897,7 +1897,7 @@ async def tasks_attachments_upload(c: AdminClient, args: argparse.Namespace) -> 
     resp = await c.http.post(
         f"{TASKS}/{args.code}/attachments", files={"file": (path.name, content, media)}
     )
-    payload = resp.json() if resp.content else None
+    payload = parse(resp)
     if resp.status_code >= 400 or (isinstance(payload, dict) and payload.get("code", 0) != 0):
         message = payload.get("message") if isinstance(payload, dict) else None
         raise CliError(message or f"HTTP {resp.status_code}")

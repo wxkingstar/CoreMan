@@ -27,7 +27,7 @@ from coreman.admin_cli.base import (
     read_text,
     require_yes,
 )
-from coreman.admin_cli.client import AdminClient, CliError, one
+from coreman.admin_cli.client import AdminClient, CliError, one, parse
 
 BOTS = "/api/admin/bots"
 RELAYS = "/api/admin/relay-servers"
@@ -58,7 +58,7 @@ def _bot_arg(p: argparse.ArgumentParser) -> None:
 
 def _data(resp: httpx.Response) -> Any:
     """不经 AdminClient.request 发的请求（上传文件、流式输出）按同一口径取 data、报错。"""
-    payload = resp.json() if resp.content else None
+    payload = parse(resp)
     if resp.status_code >= 400 or (isinstance(payload, dict) and payload.get("code", 0) != 0):
         message = payload.get("message") if isinstance(payload, dict) else None
         raise CliError(message or resp.text or f"HTTP {resp.status_code}")

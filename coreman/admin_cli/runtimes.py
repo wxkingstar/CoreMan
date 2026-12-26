@@ -11,7 +11,7 @@ from typing import Any
 
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
-from coreman.admin_cli.client import AdminClient, CliError, one
+from coreman.admin_cli.client import AdminClient, CliError, one, parse
 
 NODES = "/api/admin/runtime-nodes"
 RELAYS = "/api/admin/relay-servers"
@@ -1039,7 +1039,7 @@ async def session_events(c: AdminClient, args: argparse.Namespace) -> int:
     async with c.http.stream("GET", path, headers={"Accept": "text/event-stream"}) as resp:
         if resp.status_code >= 400:
             await resp.aread()
-            payload = resp.json() if resp.content else {}
+            payload = parse(resp) or {}
             raise CliError(payload.get("message") or f"HTTP {resp.status_code}")
         event = ""
         async for line in resp.aiter_lines():
