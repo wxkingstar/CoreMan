@@ -188,7 +188,18 @@ services:
     image: caddy:2
     restart: unless-stopped
     logging: *logging
-    command: ["caddy", "reverse-proxy", "--from", ":80", "--to", "api:8000"]
+    # 本文件单独分发，配置就写在这里。/metrics 不要求登录，不对外提供。
+    command:
+      - /bin/sh
+      - -c
+      - |
+        cat > /etc/caddy/Caddyfile <<'EOF'
+        :80
+        @privateMetrics path /metrics*
+        respond @privateMetrics 404
+        reverse_proxy api:8000
+        EOF
+        exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     ports: ["${COREMAN_PORT:-8080}:80"]
     volumes: [caddy_data:/data, caddy_config:/config]
     depends_on: [api]

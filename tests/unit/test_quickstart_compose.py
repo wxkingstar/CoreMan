@@ -43,6 +43,18 @@ def test_only_caddy_publishes_ports():
     assert doc["services"]["caddy"]["ports"] == ["${COREMAN_PORT:-8080}:80"]
 
 
+def test_caddy_does_not_expose_metrics():
+    """/metrics 本身不要求登录，和生产部署一样由 Caddy 对外返回 404，其余路径照常转发。"""
+    _, doc = _render()
+    script = doc["services"]["caddy"]["command"][-1]
+    lines = [line.strip() for line in script.splitlines()]
+    production = (ROOT / "deploy/Caddyfile").read_text(encoding="utf-8").splitlines()
+    rules = [line for line in production if "@privateMetrics" in line]
+    assert len(rules) == 2
+    assert set(rules) <= set(lines)
+    assert "reverse_proxy api:8000" in lines
+
+
 def test_no_local_builds():
     _, doc = _render()
     assert all("build" not in svc for svc in doc["services"].values())

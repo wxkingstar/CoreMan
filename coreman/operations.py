@@ -71,9 +71,15 @@ async def drain(
                 )
             )
         )
-        bots = list(
-            await session.scalars(select(BotLease.bot_id).where(BotLease.holder_instance.in_(old)))
-        )
+        # 每个机器人在旧侧连没连上：本来就连不上的（例如密钥失效）换到新侧也连不上，不能等它。
+        connected = {
+            bot_id: state == "subscribed"
+            for bot_id, state in await session.execute(
+                select(BotLease.bot_id, BotLease.connection_state).where(
+                    BotLease.holder_instance.in_(old)
+                )
+            )
+        }
         for identity in old:
             await instances.request_drain(session, identity)
         await session.commit()
@@ -94,14 +100,16 @@ async def drain(
                 select(BotLease.bot_id).where(BotLease.holder_instance.in_(old)).limit(1)
             )
             pending = False
-            if replacement and bots:
-                for holder, state in await session.execute(
-                    select(BotLease.holder_instance, BotLease.connection_state)
+            if replacement and connected:
+                for bot_id, holder, state in await session.execute(
+                    select(BotLease.bot_id, BotLease.holder_instance, BotLease.connection_state)
                     .join(Bot, Bot.id == BotLease.bot_id)
-                    .where(BotLease.bot_id.in_(bots), Bot.enabled)
+                    .where(BotLease.bot_id.in_(connected), Bot.enabled)
                 ):
                     pending |= (
-                        not holder or not holder.startswith(replacement) or state != "subscribed"
+                        not holder
+                        or not holder.startswith(replacement)
+                        or (connected[bot_id] and state != "subscribed")
                     )
             if not alive and not task and not held and not pending:
                 if replacement and not await ready(factory, replacement):

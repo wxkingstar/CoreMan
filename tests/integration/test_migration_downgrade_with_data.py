@@ -280,7 +280,11 @@ STEPS: list[tuple[str, str, set[Any] | dict[Any, Any]]] = [
         },
     ),
     ("0087", MEMBERS, {"member-plain": True}),
-    ("0083", "SELECT login_name FROM users WHERE login_name LIKE 'walk-%'", {"walk-manual"}),
+    (
+        "0083",
+        "SELECT login_name, source FROM users WHERE login_name LIKE 'walk-%'",
+        {"walk-manual": "manual", "walk-service": "manual"},
+    ),
     ("0082", *_kinds(*KINDS[5:])),
     (
         "0079",

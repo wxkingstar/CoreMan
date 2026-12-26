@@ -16,6 +16,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute("DELETE FROM users WHERE source = 'service'")
+    # 旧版本没有这种来源；账号可能建过机器人等，删不掉也不该删，改记为手动创建。
+    op.execute("UPDATE users SET source = 'manual' WHERE source = 'service'")
     op.drop_constraint(op.f("ck_users_source"), "users", type_="check")
     op.create_check_constraint("source", "users", "source IN ('sync','bootstrap','manual')")

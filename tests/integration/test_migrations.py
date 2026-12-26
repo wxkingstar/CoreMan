@@ -1,10 +1,15 @@
+import asyncio
 import logging
+import os
+import subprocess
+import sys
 
 from alembic import command
 from sqlalchemy import inspect, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.conftest import alembic_config
+from tests.conftest import ROOT, alembic_config
 
 EXPECTED_TABLES = {
     "teams",
@@ -57,3 +62,32 @@ def test_running_migrations_keeps_existing_loggers_enabled(migrated_database: st
     logger = logging.getLogger("tests.migrations.existing")
     command.upgrade(alembic_config(migrated_database), "head")
     assert not logger.disabled
+
+
+async def test_migrations_accept_a_database_password_that_needs_escaping(
+    db_engine: AsyncEngine, migrated_database: str
+) -> None:
+    """密码含 @、/、% 时连接串里是 %40 这类写法，迁移要能照常连库。"""
+    role, password = "mig_escaped_password", "p@ss/w%rd"
+    url = make_url(migrated_database).set(username=role, password=password)
+    rendered = url.render_as_string(hide_password=False)
+    assert "%40" in rendered
+    async with db_engine.begin() as conn:
+        await conn.execute(text(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'"))
+        await conn.execute(text(f"GRANT SELECT ON alembic_version TO {role}"))
+    try:
+        r = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-m", "alembic", "current"],
+            cwd=ROOT,
+            env={**os.environ, "DATABASE_URL": rendered},
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        async with db_engine.begin() as conn:
+            await conn.execute(text(f"DROP OWNED BY {role}"))
+            await conn.execute(text(f"DROP ROLE {role}"))
+    # 失败时也不把子进程输出带进断言信息：里面可能有连接串。
+    assert r.returncode == 0
+    assert "(head)" in r.stdout
