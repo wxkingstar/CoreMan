@@ -28,15 +28,23 @@ def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _same(token: Any, expected: str) -> bool:
+    """按字节比：compare_digest 遇到非 ASCII 字符串会报错，JSON 里还可能有落单的代理字符。"""
+    given = str(token or "").encode("utf-8", "surrogatepass")
+    return hmac.compare_digest(given, expected.encode())
+
+
 @router.post(PATH)
 async def link_preview(request: Request, session: AsyncSession = Depends(get_session)) -> Any:
     cfg = request.app.state.settings
     token = cfg.feishu_preview_verification_token
     if not cfg.feishu_preview_app_id or token is None or not token.get_secret_value():
         return {}
-    raw = await request.body()
-    if len(raw) > MAX_BODY:
-        return JSONResponse({"error": "too_large"}, status_code=413)
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > MAX_BODY:
+            return JSONResponse({"error": "too_large"}, status_code=413)
     try:
         body = json.loads(raw)
         if isinstance(body, dict) and "encrypt" in body:
@@ -44,19 +52,19 @@ async def link_preview(request: Request, session: AsyncSession = Depends(get_ses
             if key is None or not key.get_secret_value():
                 raise PreviewError("no_key")
             body = decrypt(key.get_secret_value(), str(body["encrypt"]))
-    except (ValueError, PreviewError):
+    except (ValueError, RecursionError, PreviewError):
         return JSONResponse({"error": "bad_request"}, status_code=400)
     if not isinstance(body, dict):
         return JSONResponse({"error": "bad_request"}, status_code=400)
     expected = token.get_secret_value()
     if body.get("type") == "url_verification":
         # 开发者后台配置回调地址时的校验。
-        if not hmac.compare_digest(str(body.get("token") or ""), expected):
+        if not _same(body.get("token"), expected):
             return JSONResponse({"error": "forbidden"}, status_code=403)
         return {"challenge": body.get("challenge")}
     header = _dict(body.get("header"))
     if (
-        not hmac.compare_digest(str(header.get("token") or ""), expected)
+        not _same(header.get("token"), expected)
         or header.get("app_id") != cfg.feishu_preview_app_id
     ):
         return JSONResponse({"error": "forbidden"}, status_code=403)

@@ -188,6 +188,19 @@ async def refresh(cipher: Cipher, row: FeishuAppRegistration) -> int | None:
     return None
 
 
+async def expire_secrets(session: AsyncSession) -> None:
+    """清掉到期还没被员工使用的应用密钥；从卡片发起的除外，它们要经 refresh 顺带更新卡片。"""
+    await session.execute(
+        update(FeishuAppRegistration)
+        .where(
+            FeishuAppRegistration.status == "succeeded",
+            FeishuAppRegistration.expires_at <= _now(),
+            FeishuAppRegistration.notify_card.is_(None),
+        )
+        .values(status="expired", secret_enc=None, error="secret_expired")
+    )
+
+
 def pending_url(cipher: Cipher, row: FeishuAppRegistration) -> str | None:
     if row.status != "pending" or not row.pending_enc:
         return None

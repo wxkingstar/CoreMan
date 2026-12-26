@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -134,3 +135,52 @@ async def test_task_link_shows_title_to_members(
     assert member.json() == {"inline": {"title": f"任务 {task.code} · 整理上周退款 · 进行中"}}
     stranger = await client.post(PATH, json=event(url, user_id="fs_nobody"))
     assert stranger.json() == {"inline": {"title": f"CoreMan 任务 {task.code}"}}
+
+
+async def test_oversized_body_is_refused_without_reading_all_of_it(
+    client: httpx.AsyncClient, configured: None
+) -> None:
+    sent = 0
+
+    async def big() -> AsyncIterator[bytes]:
+        nonlocal sent
+        for _ in range(64):
+            sent += 1
+            yield b" " * 65_536
+
+    r = await client.post(PATH, content=big())
+    assert r.status_code == 413
+    assert sent <= 3
+
+
+@pytest.mark.parametrize("token", ["é", "\ud800"])
+@pytest.mark.parametrize("kind", ["verification", "event"])
+async def test_a_non_ascii_token_is_refused(
+    client: httpx.AsyncClient, configured: None, kind: str, token: str
+) -> None:
+    body = (
+        {"type": "url_verification", "token": token, "challenge": "c"}
+        if kind == "verification"
+        else event("http://testserver/work-tasks/T-1", token=token)
+    )
+    assert (await client.post(PATH, content=json.dumps(body))).status_code == 403
+
+
+async def test_deeply_nested_json_is_a_bad_request(
+    client: httpx.AsyncClient, configured: None
+) -> None:
+    assert (await client.post(PATH, content=b"[" * 60_000)).status_code == 400
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[",
+        f"http://testserver/api/admin/runtime-nodes/{'-' * 36}/claude/session/{'-' * 36}",
+    ],
+)
+async def test_a_malformed_link_is_left_as_it_is(
+    client: httpx.AsyncClient, configured: None, url: str
+) -> None:
+    r = await client.post(PATH, json=event(url))
+    assert (r.status_code, r.json()) == (200, {})
