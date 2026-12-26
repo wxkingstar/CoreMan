@@ -171,11 +171,11 @@ async def bot_names(c: AdminClient) -> dict[str, str]:
 
 
 def by_ref(rows: list[dict[str, Any]], ref: str, kind: str, label: Any) -> dict[str, Any]:
-    """按完整 id、id 开头几位或名称找一行。"""
+    """按完整 id、名称或 id 开头几位找一行。"""
     found = (
         [r for r in rows if r["id"] == ref]
-        or [r for r in rows if r["id"].startswith(ref)]
         or [r for r in rows if r.get("name") == ref]
+        or [r for r in rows if r["id"].startswith(ref)]
     )
     return one(found, ref, kind, label)
 
