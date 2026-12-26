@@ -16,3 +16,8 @@ const { t } = useI18n()
     <SystemBatchesPanel />
   </section>
 </template>
+
+<style scoped>
+/* 手机上不显示页面说明，首屏留给列表（与「对话日志」一致）。 */
+@media (max-width: 767px) { .cm-page-intro { display: none; } }
+</style>

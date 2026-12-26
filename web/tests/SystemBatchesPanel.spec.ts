@@ -26,7 +26,7 @@ const plugins = [ElementPlus, i18n]
 
 describe('SystemBatchesPanel', () => {
   beforeEach(() => { vi.clearAllMocks(); setActivePinia(createPinia()) })
-  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
+  afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); vi.restoreAllMocks() })
 
   it('lists batches with status, progress and non-zero result counts', async () => {
     vi.mocked(systemBatches.list).mockResolvedValue(page([base, paused, stopping, finished]))
@@ -207,6 +207,33 @@ describe('SystemBatchesPanel', () => {
     await flushPromises()
     const actions = wrapper.findAllComponents({ name: 'ElTableColumn' }).filter((c) => c.props('label') === t('common.actions'))
     expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
+    wrapper.unmount()
+  })
+
+  it('on a phone folds the row into one line of facts, hides a stop that cannot be used and labels each item section', async () => {
+    vi.stubGlobal('matchMedia', vi.fn((query: string) => ({ matches: query === '(max-width: 767px)', addEventListener: () => {}, removeEventListener: () => {} })))
+    const item: SystemBatchItem = {
+      seq: 1, target: 'SKU-1', path_params: null, query: null, body: { quantity: 3 }, before: null,
+      status: 'pending', status_code: null, brief: null, started_at: null, finished_at: null,
+    }
+    vi.mocked(systemBatches.list).mockResolvedValue(page([base, finished, paused]))
+    vi.mocked(systemBatches.items).mockResolvedValue({ items: [item], total: 1, page: 1, per_page: 50 })
+    const wrapper = mount(SystemBatchesPanel, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.get('[data-test="batch-meta-b-finished"]').text()).toMatch(/demo-bot · Alex · 12\.35\ss$/)
+    expect(wrapper.get('[data-test="batch-meta-b-paused"]').text()).toMatch(/demo-bot · Alex$/)
+    expect(wrapper.find('[data-test="stop-batch-b-running"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="stop-batch-b-finished"]').exists()).toBe(false)
+    await wrapper.get('[data-test="batch-items-b-running"]').trigger('click'); await flushPromises()
+    const cells = [...document.querySelectorAll<HTMLElement>('[data-test="batch-items-table"] td')]
+    const shown = cells.filter(cell => !cell.classList.contains('cm-off')).map(cell => cell.textContent).join(' ')
+    expect(shown).toContain(t('systemBatches.sent'))
+    // 没有内容的段整段不显示。
+    expect(shown).not.toContain(t('systemBatches.before'))
+    expect(shown).not.toContain(t('systemBatches.brief'))
+    wrapper.findAllComponents({ name: 'ElSelect' })[0].vm.$emit('update:modelValue', 'failed')
+    wrapper.findAllComponents({ name: 'ElSelect' })[0].vm.$emit('change', 'failed'); await flushPromises()
+    expect(systemBatches.items).toHaveBeenLastCalledWith('b-running', 1, 50, 'failed')
     wrapper.unmount()
   })
 })

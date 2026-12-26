@@ -4,13 +4,16 @@ import LoadState from '@/components/LoadState.vue'
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { systemBatches, type SystemBatch, type SystemBatchItem, type SystemBatchItemFilter } from '@/api/infrastructure'
-import { formatDateTime, secondsBetween } from '@/utils/format'
+import { formatClock, formatDateTime, secondsBetween } from '@/utils/format'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import DurationSeconds from '@/components/DurationSeconds.vue'
 
 // 一个批次每一项的写入参数与结果摘要；按页取、按状态筛，打开时取第一页。
 const props = defineProps<{ batch: SystemBatch | null }>()
 const visible = defineModel<boolean>({ required: true })
 const { t } = useI18n()
+// 手机宽度下表格画成紧凑列表（styles/cards.css）：没有表头，各段内容前面补上小标题，没有内容的段不显示。
+const compact = useCompactLayout()
 const PER_PAGE = 50
 const FILTERS: SystemBatchItemFilter[] = ['ok', 'failed', 'unknown', 'skipped', 'pending']
 const statusTag: Record<string, 'success' | 'danger' | 'warning' | 'info' | 'primary'> = {
@@ -53,6 +56,14 @@ function sent(item: SystemBatchItem): string {
   if (item.body !== undefined && item.body !== null) parts.body = item.body
   return Object.keys(parts).length ? JSON.stringify(parts, null, 2) : '—'
 }
+function cellClass({ row, column }: { row: SystemBatchItem; column: { label?: string } }): string {
+  const empty = column.label === t('systemBatches.sent') ? sent(row) === '—'
+    : column.label === t('systemBatches.before') ? !row.before
+      : column.label === t('systemBatches.brief') ? !row.brief
+        : column.label === t('systemBatches.duration') || column.label === t('systemBatches.finishedAt') ? !row.finished_at
+          : false
+  return empty ? 'cm-off' : ''
+}
 const before = (item: SystemBatchItem) => item.before ? JSON.stringify(item.before, null, 2) : '—'
 </script>
 
@@ -64,7 +75,27 @@ const before = (item: SystemBatchItem) => item.before ? JSON.stringify(item.befo
     data-test="batch-items-drawer"
   >
     <div class="items-toolbar">
+      <el-select
+        v-if="compact"
+        v-model="filter"
+        :aria-label="t('common.status')"
+        :empty-values="[null, undefined]"
+        data-test="batch-items-filter"
+        @change="reset"
+      >
+        <el-option
+          value=""
+          :label="t('systemBatches.allItems')"
+        />
+        <el-option
+          v-for="key in FILTERS"
+          :key="key"
+          :value="key"
+          :label="t(`systemBatches.itemFilter.${key}`)"
+        />
+      </el-select>
       <el-radio-group
+        v-else
         v-model="filter"
         size="small"
         data-test="batch-items-filter"
@@ -96,16 +127,20 @@ const before = (item: SystemBatchItem) => item.before ? JSON.stringify(item.befo
     <el-table
       v-if="!error"
       v-loading="loading"
+      class="cm-list item-list"
+      :cell-class-name="cellClass"
       :data="rows"
       :empty-text="t('systemBatches.noItems')"
       data-test="batch-items-table"
     >
       <el-table-column
+        class-name="cm-r1 cm-sub item-seq"
         width="70"
         prop="seq"
         :label="t('systemBatches.seq')"
       />
       <el-table-column
+        class-name="cm-r1 cm-grow item-target"
         min-width="140"
         :label="t('systemBatches.target')"
       >
@@ -114,22 +149,37 @@ const before = (item: SystemBatchItem) => item.before ? JSON.stringify(item.befo
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r2 item-block"
         min-width="260"
         :label="t('systemBatches.sent')"
       >
         <template #default="{ row }: { row: SystemBatchItem }">
+          <div
+            v-if="compact"
+            class="item-label"
+          >
+            {{ t('systemBatches.sent') }}
+          </div>
           <pre class="json">{{ sent(row) }}</pre>
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r2 item-block"
         min-width="160"
         :label="t('systemBatches.before')"
       >
         <template #default="{ row }: { row: SystemBatchItem }">
+          <div
+            v-if="compact"
+            class="item-label"
+          >
+            {{ t('systemBatches.before') }}
+          </div>
           <pre class="json">{{ before(row) }}</pre>
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r1 cm-end"
         width="130"
         :label="t('common.status')"
       >
@@ -144,14 +194,22 @@ const before = (item: SystemBatchItem) => item.before ? JSON.stringify(item.befo
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r2 item-block"
         min-width="220"
         :label="t('systemBatches.brief')"
       >
         <template #default="{ row }: { row: SystemBatchItem }">
+          <div
+            v-if="compact"
+            class="item-label"
+          >
+            {{ t('systemBatches.brief') }}
+          </div>
           <span class="brief">{{ row.brief || '—' }}</span>
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r3 cm-sub"
         width="100"
         align="right"
         :label="t('systemBatches.duration')"
@@ -160,15 +218,18 @@ const before = (item: SystemBatchItem) => item.before ? JSON.stringify(item.befo
           <DurationSeconds
             :data-test="'item-duration-' + row.seq"
             :value="secondsBetween(row.started_at, row.finished_at)"
-          />
+          /><template v-if="compact">
+            s
+          </template>
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r3 cm-sub cm-end"
         width="170"
         :label="t('systemBatches.finishedAt')"
       >
         <template #default="{ row }: { row: SystemBatchItem }">
-          {{ row.finished_at ? formatDateTime(row.finished_at) : '—' }}
+          {{ compact ? formatClock(row.finished_at) : formatDateTime(row.finished_at) }}
         </template>
       </el-table-column>
     </el-table>
@@ -187,4 +248,14 @@ const before = (item: SystemBatchItem) => item.before ? JSON.stringify(item.befo
 .items-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
 .json { margin: 0; max-height: 160px; overflow: auto; font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
 .brief { font-size: 12px; word-break: break-all; }
+/* 手机：序号、对象、状态一行；写入参数、修改前、结果摘要各占一段；最后一行是耗时和完成时间。 */
+@media (max-width: 767px) {
+  .items-toolbar { flex-wrap: nowrap; }
+  .items-toolbar .el-select { flex: 1; }
+  .item-list :deep(.item-target) { font-weight: 600; overflow-wrap: anywhere; }
+  .item-list :deep(.el-table__body .el-table__row > td.item-block) { flex: 0 0 100%; }
+  .item-list :deep(.item-block ~ .item-block) { margin-top: 6px; }
+  .item-label { color: var(--cm-muted); font-size: 12px; }
+  .item-list .json { padding: 8px 10px; border-radius: 6px; background: var(--el-fill-color-light); }
+}
 </style>
