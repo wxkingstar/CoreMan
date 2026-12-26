@@ -21,6 +21,12 @@ from urllib.parse import urlsplit
 from coreman.core.feishu_cards import reply_buttons, sanitize, style
 from coreman.core.feishu_cards.context import RenderContext
 from coreman.core.feishu_cards.markdown import MOBILE_TABLE_COLUMNS, normalize, records
+from coreman.core.richtext.columns import (
+    NUMERIC_COLUMNS,
+    cell_number,
+    format_numeric_column,
+    money_symbol,
+)
 from coreman.core.richtext.schema import (
     ActionsBlock,
     CalloutBlock,
@@ -762,21 +768,6 @@ def render_followups(block: FollowupsBlock, ctx: RenderContext) -> list[Element]
 # ---------------------------------------------------------------- 表格
 
 
-def _number(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return None if isinstance(value, float) and not math.isfinite(value) else float(value)
-    if isinstance(value, str):
-        text = re.sub(r"[,\s，]", "", value)
-        try:
-            number = float(text)
-        except ValueError:
-            return None
-        return number if math.isfinite(number) else None
-    return None
-
-
 def _cell_text(value: Any) -> str:
     if value is None:
         return ""
@@ -813,6 +804,14 @@ def _tag_color(text: str, seen: dict[str, str]) -> str:
     return seen[text]
 
 
+def _column_texts(column: TableColumn, values: Sequence[Any]) -> list[str]:
+    """一列每格的文字：数值列按列类型格式化，其余原样。"""
+    if column.type not in NUMERIC_COLUMNS:
+        return [_cell_text(v) for v in values]
+    texts = format_numeric_column(column, values)
+    return [_cell_text(v) if t is None else t for v, t in zip(values, texts, strict=True)]
+
+
 def _table_column(
     column: TableColumn, name: str, values: Sequence[Any], people: Mapping[str, str]
 ) -> tuple[Element, list[Any]]:
@@ -824,8 +823,9 @@ def _table_column(
     present = [v for v in values if not _blank(v)]
     cells: list[Any]
 
-    if kind in {"number", "money"} and all(_number(v) is not None for v in present):
-        symbol = (column.prefix or "$") if kind == "money" else None
+    if kind in {"number", "money"} and all(cell_number(v) is not None for v in present):
+        symbol = money_symbol(column) if kind == "money" else None
+        # 多字符货币符号（如 US$）飞书不支持，按文字列格式化。
         if symbol is None or len(symbol) == 1:
             fmt: dict[str, Any] = {"separator": True}
             if symbol:
@@ -836,33 +836,15 @@ def _table_column(
             if precision is not None:
                 fmt["precision"] = precision
             spec.update(data_type="number", format=fmt)
-            cells = [None if _blank(v) else _as_number(_number(v) or 0.0) for v in values]
+            cells = [None if _blank(v) else _as_number(cell_number(v) or 0.0) for v in values]
             return spec, cells
-        # 多字符货币符号（如 US$）飞书不支持，按文字列格式化。
-        decimals = column.decimals if column.decimals is not None else 2
-        spec["data_type"] = "lark_md"
-        spec.setdefault("horizontal_align", "right")
-        cells = [
-            "" if _blank(v) else f"{symbol}{(_number(v) or 0.0):,.{decimals}f}" for v in values
-        ]
-        return spec, cells
 
-    if kind == "percent":
-        numbers = [_number(v) for v in present if not (isinstance(v, str) and "%" in v)]
-        ratio = bool(numbers) and all(n is not None and abs(n) <= 1 for n in numbers)
-        decimals = column.decimals if column.decimals is not None else 1
+    if kind in NUMERIC_COLUMNS:
+        # 混了「-」「暂无」的数字列也走这里：数字照样格式化，文字原样保留。
         spec["data_type"] = "lark_md"
-        spec.setdefault("horizontal_align", "right")
-        cells = []
-        for v in values:
-            n = _number(str(v).replace("%", "")) if not _blank(v) else None
-            if n is None:
-                cells.append(_cell_text(v))
-                continue
-            if ratio and not (isinstance(v, str) and "%" in v):
-                n *= 100
-            cells.append(f"{n:.{decimals}f}%")
-        return spec, cells
+        if kind == "percent" or any(cell_number(v) is not None for v in present):
+            spec.setdefault("horizontal_align", "right")
+        return spec, _column_texts(column, values)
 
     if kind == "person":
         mapped = [_person_ids(v, people) for v in present]
@@ -889,7 +871,6 @@ def _table_column(
     if kind == "date":
         spec["data_type"] = "text"
         return spec, [_cell_text(v) for v in values]
-    # text，以及数据不是数字的 number / money 列。
     spec["data_type"] = "lark_md"
     return spec, [_cell_text(v) for v in values]
 
@@ -898,7 +879,8 @@ def render_table(block: TableBlock, ctx: RenderContext) -> list[dict[str, Any]]:
     """显式的 table 块 → 表格组件。名额用完（每卡 5 个）返回空列表，由调用方降级。"""
     if ctx.mobile and len(block.columns) > MOBILE_TABLE_COLUMNS:
         header = [c.title or c.key for c in block.columns]
-        cells = [[_cell_text(row.get(c.key)) for c in block.columns] for row in block.rows]
+        texts = [_column_texts(c, [row.get(c.key) for row in block.rows]) for c in block.columns]
+        cells = [list(row) for row in zip(*texts, strict=True)]
         caption = [_caption(ctx, block.title)] if block.title else []
         return [*caption, _md(ctx, records(header, cells), size=style.TEXT_BODY)]
     if not ctx.take_table():

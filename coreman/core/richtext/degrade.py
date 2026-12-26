@@ -22,6 +22,7 @@ from coreman.core.richtext.blocks import (
     parse_json,
     split,
 )
+from coreman.core.richtext.columns import NUMERIC_COLUMNS, format_numeric_column
 from coreman.core.richtext.schema import (
     CARTESIAN,
     ITEMIZED,
@@ -43,6 +44,7 @@ from coreman.core.richtext.schema import (
     RecommendBlock,
     SourcesBlock,
     TableBlock,
+    TableColumn,
     Tag,
     TimelineBlock,
 )
@@ -52,7 +54,6 @@ MAX_TABLE_ROWS = 30
 
 _LEVEL_EMOJI = {"info": "ℹ️", "success": "✅", "warning": "⚠️", "danger": "❗"}
 _STATUS_EMOJI = {"done": "✅", "current": "🔵", "warning": "⚠️", "error": "❌", "pending": "⚪"}
-_NUMERIC_COLUMNS = frozenset({"number", "money", "percent"})
 
 
 def to_markdown(text: str, *, final: bool = True) -> str:
@@ -254,14 +255,23 @@ def _chart_rows(block: ChartBlock) -> tuple[list[str], list[list[str]], list[boo
 
 def _table(block: TableBlock) -> str:
     header = [c.title or c.key for c in block.columns]
-    rows = [
-        [_cell(row.get(c.key), c.type, c.decimals, c.prefix) for c in block.columns]
-        for row in block.rows
-    ]
-    numeric = [c.type in _NUMERIC_COLUMNS for c in block.columns]
+    columns = [_column(c, [row.get(c.key) for row in block.rows]) for c in block.columns]
+    rows = list(zip(*columns, strict=True))
+    numeric = [c.type in NUMERIC_COLUMNS for c in block.columns]
     aligns = [c.align for c in block.columns]
     table = _grid(header, rows, numeric, limit=MAX_TABLE_ROWS, aligns=aligns)
     return f"**{block.title}**\n\n{table}" if block.title else table
+
+
+def _column(column: TableColumn, values: Sequence[Any]) -> list[str]:
+    """一列每格的文字；金额、百分比与飞书卡片用同一套写法。"""
+    texts: Sequence[str | None] = [None] * len(values)
+    if column.type in {"money", "percent"}:
+        texts = format_numeric_column(column, values)
+    return [
+        _cell(v, column.decimals, column.prefix) if t is None else t
+        for v, t in zip(values, texts, strict=True)
+    ]
 
 
 def _callout(block: CalloutBlock) -> str:
@@ -353,7 +363,7 @@ def _number(value: float | None, fmt: NumberFormat | None) -> str:
     return f"{sign}{prefix}{text}{unit}"
 
 
-def _cell(value: Any, kind: str, decimals: int | None, prefix: str | None) -> str:
+def _cell(value: Any, decimals: int | None, prefix: str | None) -> str:
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -361,10 +371,9 @@ def _cell(value: Any, kind: str, decimals: int | None, prefix: str | None) -> st
     if isinstance(value, (int, float)):
         text = _plain_number(float(value), 2 if decimals is None else decimals)
         sign, text = ("-", text[1:]) if text.startswith("-") else ("", text)
-        suffix = "%" if kind == "percent" else ""
-        return f"{sign}{prefix or ''}{text}{suffix}"
+        return f"{sign}{prefix or ''}{text}"
     if isinstance(value, list):
-        return "、".join(_cell(v, "text", None, None) for v in value)
+        return "、".join(_cell(v, None, None) for v in value)
     if isinstance(value, dict):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     return str(value)
