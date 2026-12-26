@@ -181,6 +181,14 @@ class ReboundPending(Exception):
         self.relay_session_id, self.origin, self.relay_id = relay_session_id, origin, relay_id
 
 
+class TurnCancelled(ValueError):
+    """等着开流时这一轮被停止、被新消息替代或已被收走：按取消收尾，不算出错。"""
+
+    def __init__(self, reason: str | None) -> None:
+        super().__init__("task cancelled before dispatch")
+        self.reason = reason
+
+
 class OpenStage(ChatStageBase):
     """开流：同会话串行、会话与提示词、task_streams 与超时看护。"""
 
@@ -575,7 +583,7 @@ class OpenStage(ChatStageBase):
             or current_task.cancel_requested_at
             or current_task.status not in tasks.ACTIVE
         ):
-            raise ValueError("task cancelled before dispatch")
+            raise TurnCancelled(current_task.cancel_reason if current_task else None)
         if ctx.task.payload.get("collaboration_id"):
             from coreman.core.db.models import BotCollaboration
 

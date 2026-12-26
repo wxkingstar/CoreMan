@@ -430,7 +430,10 @@ class GroupObserveHandler:
     async def _same_message(
         self, session: Any, row: GroupObserveDecision
     ) -> list[GroupObserveDecision]:
-        """各机器人对同一条飞书消息（message_id 全企业一致）的 on 判断，含自己这条。"""
+        """各机器人对同一条飞书消息（message_id 全企业一致）的 on 判断，含自己这条。
+
+        已经接了话的都算；还在等的，只算此刻仍开着旁听的：判断之后被关掉旁听或停用的不会再说话。
+        """
         message_id = (
             select(InboundEvent.platform_msg_id)
             .where(InboundEvent.id == row.event_id)
@@ -439,9 +442,14 @@ class GroupObserveHandler:
         stmt = (
             select(GroupObserveDecision)
             .join(InboundEvent, InboundEvent.id == GroupObserveDecision.event_id)
+            .join(Bot, Bot.id == GroupObserveDecision.bot_id)
             .where(
                 GroupObserveDecision.chat_id == row.chat_id,
                 GroupObserveDecision.mode == "on",
+                or_(
+                    GroupObserveDecision.task_id.is_not(None),
+                    Bot.enabled.is_(True) & (Bot.group_observe == "on"),
+                ),
                 GroupObserveDecision.created_at >= row.created_at - timedelta(minutes=10),
                 InboundEvent.platform_msg_id == message_id,
             )
