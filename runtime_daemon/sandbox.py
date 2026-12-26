@@ -560,7 +560,10 @@ def self_test(
             ]
             for provider in PROVIDERS:
                 mounts = inputs.clis.get(provider) or ()
-                if mounts and link_cli(layout, provider):
+                # 某一种 AI 的 CLI 卡住或起不来，只算它自己不可用，不连累另一种。
+                try:
+                    if not mounts or not link_cli(layout, provider):
+                        continue
                     result = run(provider, [provider, "--version"], mounts)
                     providers[provider] = result.returncode == 0
                     if not providers[provider]:
@@ -577,20 +580,19 @@ def self_test(
                         # 一轮跑在 app-server 里（才能中途插话），exec 只在分叉会话时用。
                         if run(provider, ["codex", "app-server", "--help"], mounts).returncode:
                             continue
-                    try:
-                        isolation = run(provider, managed_check, mounts, managed=True)
-                        if isolation.returncode or isolation.stdout.strip() != "isolated":
-                            continue
-                        for command in commands:
-                            help_result = run(provider, command, mounts, managed=True)
-                            if help_result.returncode or not all(
-                                f in help_result.stdout for f in required
-                            ):
-                                break
-                        else:
-                            extensions.add(provider)
-                    except (OSError, subprocess.SubprocessError):
+                    isolation = run(provider, managed_check, mounts, managed=True)
+                    if isolation.returncode or isolation.stdout.strip() != "isolated":
                         continue
+                    for command in commands:
+                        help_result = run(provider, command, mounts, managed=True)
+                        if help_result.returncode or not all(
+                            f in help_result.stdout for f in required
+                        ):
+                            break
+                    else:
+                        extensions.add(provider)
+                except (OSError, subprocess.SubprocessError):
+                    continue
         except ValueError as exc:
             code = "unsafe_mount" if str(exc) == "unsafe_mount" else "probe_failed"
             return SelfTestResult(dict.fromkeys(PROVIDERS, False), code)

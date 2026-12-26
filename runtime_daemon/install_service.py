@@ -464,9 +464,17 @@ def upgrade(config_path: Path, bundle: Path, sha256: str | None = None) -> None:
         print("正在停止服务并切换版本…", flush=True)
         try:
             stop_service(kind, config_path)
-        except InstallError:
+        except InstallError as exc:
+            # 停止信号已经发出，旧服务迟早会退出、没人再启动它：等它停下后重新启动。
+            print(f"旧服务没有按时停下（{exc}），放弃升级，正在恢复…", file=sys.stderr, flush=True)
+            restored = rollback(config_path, kind, old_release)
             shutil.rmtree(new_release, ignore_errors=True)
-            raise
+            if restored:
+                raise InstallError(f"升级已放弃（{exc}），{old_release.name} 已重新启动") from exc
+            hint = "请查看 runtime.log"
+            if kind == "supervised":
+                hint = f"请确认旧进程退出后运行 {supervisor_script_path(config_path)} 重新启动"
+            raise InstallError(f"升级已放弃（{exc}）；旧服务可能已停止，{hint}") from exc
         start_release(config_path, kind, old_release, new_release)
 
 

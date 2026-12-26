@@ -355,6 +355,34 @@ def test_failed_upgrade_rolls_back_to_the_previous_release(upgradable, monkeypat
     assert str(upgradable["old"]) in command and upgradable["digest"][:16] not in command
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_an_upgrade_given_up_while_stopping_brings_the_old_service_back(
+    upgradable, monkeypatch, recovers
+):
+    """停止信号已经发出：旧服务晚一点退出后没人再启动它，不能留下一台停着的节点。"""
+    events = upgradable["events"]
+
+    def stop(kind, path, *args):
+        events.append(("stop", kind))
+        if not recovers or events.count(("stop", kind)) == 1:
+            raise InstallError("Runtime 进程未能在限定时间内退出：daemon.lock")
+
+    monkeypatch.setattr(install_service, "stop_service", stop)
+    monkeypatch.setattr(install_service, "wait_online", lambda *args, **kwargs: None)
+    with pytest.raises(InstallError) as error:
+        install_service.upgrade(upgradable["config"], upgradable["bundle"], upgradable["digest"])
+    if recovers:
+        assert events[-2:] == [("write", "release-old"), ("start", "systemd")]
+        assert "release-old 已重新启动" in str(error.value)
+    else:
+        assert "旧服务可能已停止" in str(error.value)
+    assert json.loads(upgradable["config"].read_text())["release"] == str(upgradable["old"])
+    assert {p.name for p in upgradable["data"].glob("release-*")} == {
+        "release-old",
+        "release-older",
+    }
+
+
 def test_upgrade_checks_the_bundle_before_touching_the_service(upgradable):
     with pytest.raises(InstallError, match="校验失败"):
         install_service.upgrade(upgradable["config"], upgradable["bundle"], "0" * 64)

@@ -278,7 +278,9 @@ def get(client: Client, name: str, to: str | None) -> None:
             return
         raise FilesError(f"already exists, move it away or use --to: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(f".{target.name}.{data['sha256'][:12]}.part")
+    # 固定长度：带上原名会让很长的名字超过文件系统的上限。
+    short = hashlib.sha256(os.fsencode(target.name)).hexdigest()[:12]
+    partial = target.with_name(f".{short}.{data['sha256'][:12]}.part")
     download(client, data, partial)
     if data["kind"] == "file":
         os.replace(partial, target)

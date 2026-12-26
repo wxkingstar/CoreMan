@@ -232,7 +232,8 @@ def port_free(port: int) -> bool:
 
 def allocate_port(settings: Settings, state: dict, key: str) -> int:
     entry = state["previews"].get(key)
-    if entry:
+    # 自己在跑时端口是自己占着；停着时可能已被别的程序占走，那就换一个。
+    if entry and (entry.get("running", True) or port_free(int(entry["port"]))):
         return int(entry["port"])
     used = {int(e["port"]) for e in state["previews"].values()}
     low, high = settings.port_range
@@ -360,13 +361,13 @@ def probe(url: str, timeout: float) -> tuple[bool, str]:
 
 
 def stop_preview(settings: Settings, state: dict, key: str, *, remove: bool = False) -> None:
+    """没停成就抛 PreviewError，登记与运行状态都不动，留给下次再停。"""
     entry = state["previews"].get(key)
     if not entry:
         return
     pid = entry["id"]
     args = ["down", "--remove-orphans"] + (["-v", "--rmi", "local"] if remove else [])
-    with contextlib.suppress(PreviewError):
-        compose(settings, pid, *args, timeout=300)
+    compose(settings, pid, *args, timeout=300)
     (settings.proxies_dir / f"{pid}.toml").unlink(missing_ok=True)
     if remove:
         (settings.data_dir / "env" / f"{pid}.env").unlink(missing_ok=True)
@@ -401,12 +402,16 @@ def cmd_up(settings: Settings, path: str) -> int:
         ]
         for _, old in sorted(running)[: max(0, len(running) - settings.max_previews + 1)]:
             print(f"本节点开发环境已满，先停掉最久没用的 {state['previews'][old]['id']}")
-            stop_preview(settings, state, old)
+            try:
+                stop_preview(settings, state, old)
+            except PreviewError as exc:
+                print(f"没停成：{exc}", file=sys.stderr)
         state["previews"][key] = {
             "id": pid,
             "port": port,
             "tree": key,
-            "running": False,
+            # 起到一半失败时容器可能留着：先算运行中，闲置回收与节点上限才管得到。
+            "running": True,
             "last_up": time.time(),
         }
     url = url_of(settings, pid)
@@ -439,6 +444,12 @@ def cmd_up(settings: Settings, path: str) -> int:
     except PreviewError as exc:
         logs = ""
         with contextlib.suppress(PreviewError):
+            if not compose(settings, pid, "ps", "-q").strip():
+                # 一个容器都没起来（如镜像没构建成）。
+                with locked_state(settings) as state:
+                    if key in state["previews"]:
+                        state["previews"][key]["running"] = False
+        with contextlib.suppress(PreviewError):
             logs = compose(settings, pid, "logs", "--tail", "40", tree=tree, env=env)
         raise PreviewError(f"{exc}\n\n最近的容器日志：\n{logs[-6000:]}") from exc
     ok, detail = probe(f"http://127.0.0.1:{port}{path}", 60)
@@ -447,9 +458,6 @@ def cmd_up(settings: Settings, path: str) -> int:
     write_proxy(settings, pid, port)
     reload_tunnel(settings)
     ok, detail = probe(url + path, 90)
-    with locked_state(settings) as state:
-        if key in state["previews"]:
-            state["previews"][key]["running"] = True
     if not ok:
         raise PreviewError(f"本机入口正常，但经开发域名访问失败（{detail}）：{url}{path}")
     print(f"开发环境：{url}{path if path != '/' else ''}")
@@ -739,14 +747,17 @@ def reclaim(settings: Settings, now: float | None = None) -> None:
     with locked_state(settings) as state:
         for key in list(state["previews"]):
             tree = Path(key)
-            if not (tree / ".git").exists():
-                stop_preview(settings, state, key, remove=True)
-                changed = True
-            elif state["previews"][key].get("running"):
-                idle = now - max(tree.stat().st_mtime, state["previews"][key].get("last_up", 0))
-                if idle > settings.idle_hours * 3600:
-                    stop_preview(settings, state, key)
+            try:
+                if not (tree / ".git").exists():
+                    stop_preview(settings, state, key, remove=True)
                     changed = True
+                elif state["previews"][key].get("running"):
+                    idle = now - max(tree.stat().st_mtime, state["previews"][key].get("last_up", 0))
+                    if idle > settings.idle_hours * 3600:
+                        stop_preview(settings, state, key)
+                        changed = True
+            except PreviewError as exc:
+                LOG.warning("dev preview not stopped, will retry: %s", str(exc)[:300])
         due = now - float(state.get("last_prune", 0)) >= PRUNE_SECONDS
         if due:
             state["last_prune"] = now

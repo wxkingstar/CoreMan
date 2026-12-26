@@ -124,3 +124,53 @@ def test_background_fetch_resumes_after_the_source_restarts(source, tmp_path):
 def test_status_says_when_the_target_restarted_during_the_fetch(tmp_path):
     state = direct_transfer.status(tmp_path / "never-started")
     assert state["restarted"] is True and state["error"] and not state["done"]
+
+
+def test_a_connection_that_never_finishes_its_handshake_does_not_block_other_downloads(
+    source, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(direct_transfer, "FETCH_TIMEOUT", 3)
+    monkeypatch.setattr(direct_transfer, "FETCH_ATTEMPTS", 1)
+    cap = source.capability()
+    pack = pack_file(tmp_path, 1024)
+    assert source.serve(TOKEN, pack)
+    # 对端连上之后就没了动静（断网、休眠）：一个字节都没发过。
+    with socket.create_connection(("127.0.0.1", source.port)):
+        dest = tmp_path / "dest"
+        direct_transfer.fetch(cap["address"], TOKEN, cap["fingerprint"], 1024, dest)
+    assert dest.read_bytes() == pack.read_bytes()
+
+
+def test_a_silent_connection_is_closed_after_the_handshake_limit(
+    source, tmp_path, monkeypatch, capfd
+):
+    monkeypatch.setattr(direct_transfer, "HANDSHAKE_TIMEOUT", 0.1, raising=False)
+    assert source.capability() and source.serve(TOKEN, pack_file(tmp_path, 1024))
+    with socket.create_connection(("127.0.0.1", source.port), timeout=5) as silent:
+        assert silent.recv(1) == b""
+    assert capfd.readouterr().err == ""
+
+
+def test_a_connection_that_never_finishes_its_handshake_does_not_block_other_downloads(
+    source, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(direct_transfer, "FETCH_TIMEOUT", 3)
+    monkeypatch.setattr(direct_transfer, "FETCH_ATTEMPTS", 1)
+    cap = source.capability()
+    pack = pack_file(tmp_path, 1024)
+    assert source.serve(TOKEN, pack)
+    # 对端连上之后就没了动静（断网、休眠）：一个字节都没发过。
+    with socket.create_connection(("127.0.0.1", source.port)):
+        dest = tmp_path / "dest"
+        direct_transfer.fetch(cap["address"], TOKEN, cap["fingerprint"], 1024, dest)
+    assert dest.read_bytes() == pack.read_bytes()
+
+
+def test_a_silent_connection_is_closed_after_the_handshake_limit(
+    source, tmp_path, monkeypatch, capfd
+):
+    monkeypatch.setattr(direct_transfer, "HANDSHAKE_TIMEOUT", 0.1, raising=False)
+    assert source.capability() and source.serve(TOKEN, pack_file(tmp_path, 1024))
+    with socket.create_connection(("127.0.0.1", source.port), timeout=5) as silent:
+        assert silent.recv(1) == b""
+    assert capfd.readouterr().err == ""

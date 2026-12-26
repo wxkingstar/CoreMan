@@ -365,3 +365,10 @@ def test_opencode_login_registers_the_server_in_the_config_layer(agent, cli, mon
         {"type": "mcp-logout", "project_dir": str(path), "server_name": "figma-1a2b3c4d"}
     )
     assert calls(cli)[-1]["args"] == ["mcp", "logout", "skill_figma-1a2b3c4d"]
+
+
+def test_unsupported_backend_is_refused_before_a_terminal_is_opened(tmp_path, monkeypatch):
+    monkeypatch.setattr(mcp_oauth.os, "openpty", lambda: pytest.fail("opened a terminal"))
+    logins = mcp_oauth.MCPLogins("antigravity", {})
+    with pytest.raises(agent_module.OperationError, match="/mcp 面板"):
+        logins.start(tmp_path, "figma", {"type": "http", "url": "https://mcp.example.com"})
