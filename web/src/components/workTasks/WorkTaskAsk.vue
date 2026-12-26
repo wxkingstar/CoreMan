@@ -155,15 +155,16 @@ async function submitItems(): Promise<void> {
 }
 
 async function submit(option: string): Promise<void> {
+  if (busy.value) return
   const asks = props.ask.needs_text.includes(option) || props.ask.needs_assignee?.includes(option)
   if (asks && picked.value !== option) {
     pick(option)
     return
   }
-  // 点了这件事就结束的：下面没结束的会一并取消，先让他看到是哪几件。
-  if ((props.ask.closes ?? ['done']).includes(option) && !(await confirmClose(props.running ?? [], t))) return
   busy.value = true
   try {
+    // 点了这件事就结束的：下面没结束的会一并取消，先让他看到是哪几件。
+    if ((props.ask.closes ?? ['done']).includes(option) && !(await confirmClose(props.running ?? [], t))) return
     const detail = await workTasks.answer(props.code, {
       ask_id: props.ask.id,
       option,
@@ -507,6 +508,7 @@ async function submit(option: string): Promise<void> {
         :type="picked === option.key || (!picked && index === 0 && !items.length) ? 'primary' : 'default'"
         :plain="picked !== option.key"
         :loading="busy && picked === option.key"
+        :disabled="busy"
         :data-test="`ask-option-${option.key}`"
         @click="submit(option.key)"
       >

@@ -218,7 +218,7 @@ function handover(): HandoverIn {
 
 async function submitAssign(): Promise<void> {
   const d = detail.value
-  if (!d || !assignee.value) return
+  if (!d || busy.value || !assignee.value) return
   const target = assignee.value
   const start = target.type === 'bot' && assignStart.value
   if (!(await act(() => workTasks.assign(d.code, { assignee: target, note: assignNote.value.trim(), start, ...handover() })))) return
@@ -640,7 +640,7 @@ function commentKey(e: KeyboardEvent): void {
                 <el-button
                   size="small"
                   type="primary"
-                  :disabled="!assignee || handMissing"
+                  :disabled="busy || !assignee || handMissing"
                   data-test="assign-submit"
                   @click="submitAssign"
                 >

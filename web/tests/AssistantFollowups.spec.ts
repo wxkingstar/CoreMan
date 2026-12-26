@@ -75,6 +75,22 @@ describe('follow-ups', () => {
     wrapper.unmount()
   })
 
+  it('adds one item however often Enter is pressed, then accepts the next', async () => {
+    let finish!: (value: Followup) => void
+    vi.mocked(myAssistant.addFollowup).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const wrapper = render(); await flushPromises()
+    const title = wrapper.get<HTMLInputElement>('.followup-title input')
+    await title.setValue('续约')
+    await title.trigger('keyup', { key: 'Enter' }); await title.trigger('keyup', { key: 'Enter' }); await flushPromises()
+    expect(myAssistant.addFollowup).toHaveBeenCalledTimes(1)
+    finish(item({})); await flushPromises()
+    await title.setValue('报价')
+    await title.trigger('keyup', { key: 'Enter' }); await flushPromises()
+    expect(myAssistant.addFollowup).toHaveBeenCalledTimes(2)
+    expect(myAssistant.addFollowup).toHaveBeenLastCalledWith({ category: 'remind', title: '报价' })
+    wrapper.unmount()
+  })
+
   it('adds information to an item', async () => {
     const wrapper = render(); await flushPromises()
     await wrapper.get('[data-test="supplement-F003"]').trigger('click'); await flushPromises()

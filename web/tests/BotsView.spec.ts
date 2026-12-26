@@ -96,6 +96,28 @@ describe('BotsView', () => {
     confirm.mockRestore()
   })
 
+  it('flips a switch only once however often it is clicked while the request is pending', async () => {
+    vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot, enabled: false }] as never, total: 1, page: 1, per_page: 50 })
+    let finish!: (value: never) => void
+    vi.mocked(bots.toggle).mockClear().mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const control = () => wrapper.get('[data-test="toggle-b1"]')
+    void control().trigger('click')
+    void control().trigger('click')
+    await flushPromises()
+    await control().trigger('click')
+    await flushPromises()
+    expect(bots.toggle).toHaveBeenCalledTimes(1)
+    expect(control().classes()).toContain('is-disabled')
+    finish({ ...bot, enabled: true } as never)
+    await flushPromises()
+    expect(control().classes()).toContain('is-checked')
+    expect(control().classes()).not.toContain('is-disabled')
+  })
+
   it('names the employee in the delete confirmation and deletes only after it is confirmed', async () => {
     vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot }] as never, total: 1, page: 1, per_page: 50 })
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')

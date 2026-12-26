@@ -109,8 +109,20 @@ async function reload(silent = false): Promise<void> {
   }
 }
 
+const toggling = ref(false)
 /** 停用后它收不到消息也不再回复，到点的定时任务还会被一并停用，必须先确认；重新启用不需要。 */
 async function toggle(): Promise<void> {
+  // 后端每收到一次就翻转一次：上一次没回来之前不再发。
+  if (toggling.value) return
+  toggling.value = true
+  try {
+    await switchEnabled()
+  } finally {
+    toggling.value = false
+  }
+}
+
+async function switchEnabled(): Promise<void> {
   if (bot.value?.enabled) {
     try {
       await ElMessageBox.confirm(t('bots.disableConfirm', { name: bot.value.name }), t('bots.disableTitle'), {
@@ -222,7 +234,7 @@ onMounted(async () => {
           <el-switch
             data-test="toggle-bot"
             :model-value="bot.enabled"
-            :disabled="!perms?.can_toggle"
+            :disabled="!perms?.can_toggle || toggling"
             @change="toggle"
           />
           <el-button

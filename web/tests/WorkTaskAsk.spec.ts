@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus, { ElMessageBox } from 'element-plus'
+import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 
@@ -241,5 +241,25 @@ describe('WorkTaskAsk', () => {
     expect(mountIt({ ask: ask(accept) }).findComponent(AssigneePicker).exists()).toBe(true)
     expect(mountIt({ ask: ask(accept), compact: true }).findComponent(AssigneePicker).exists()).toBe(false)
     window.history.replaceState(null, '', '/')
+  })
+
+  it('连点两次只交一次，等结果时选项点不了；失败后能再点', async () => {
+    const error = vi.spyOn(ElMessage, 'error').mockReturnValue({ close: () => {} })
+    let fail!: (e: Error) => void
+    vi.mocked(workTasks.answer).mockReset().mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    const wrapper = mountIt()
+    const pass = () => wrapper.get('[data-test="ask-option-o1"]')
+    void pass().trigger('click')
+    void pass().trigger('click')
+    await flushPromises()
+    await pass().trigger('click')
+    await flushPromises()
+    expect(workTasks.answer).toHaveBeenCalledTimes(1)
+    expect(pass().attributes('disabled')).toBeDefined()
+    fail(new Error('网络不通'))
+    await flushPromises()
+    expect(error).toHaveBeenCalledWith('网络不通')
+    expect(pass().attributes('disabled')).toBeUndefined()
+    error.mockRestore()
   })
 })
