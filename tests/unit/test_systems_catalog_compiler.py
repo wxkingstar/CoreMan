@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 import yaml
+from jsonschema import Draft202012Validator
 
 from coreman.core.systems_catalog import context
 from coreman.core.systems_catalog import lint as contract
@@ -346,6 +347,65 @@ def test_each_rule_reports_its_own_problem() -> None:
     severities = [item["severity"] for item in found]
     assert severities == sorted(severities, key=lambda s: s != "error")
     assert contract.lint({"openapi": "2.0", "paths": []})[0]["rule"] == "oas3-schema"
+
+
+def flagged(spec: dict[str, Any]) -> set[str]:
+    return {item["rule"] for item in contract.lint(spec)}
+
+
+def ruleset_rule(name: str) -> dict[str, Any]:
+    rule: dict[str, Any] = yaml.safe_load(RULESET.read_text(encoding="utf-8"))["rules"][name]
+    return rule
+
+
+def json_response(schema: Any) -> dict[str, Any]:
+    ok = {"description": "OK", "content": {"application/json": {"schema": schema}}}
+    spec = minimal(x=op(responses={"200": ok}))
+    spec["components"] = {"schemas": {"Empty": {}, "Name": {"type": "string"}}}
+    return spec
+
+
+def test_empty_response_schema_is_an_error_on_both_sides() -> None:
+    steps = ruleset_rule("contract-success-schema")["then"]
+    assert {step["field"] for step in steps} == {"schema"}
+    [published] = [s["functionOptions"]["schema"] for s in steps if s["function"] == "schema"]
+    for schema, ok in (({}, False), ({"type": "string"}, True), (True, True)):
+        assert Draft202012Validator(published).is_valid(schema) is ok
+        assert ("contract-success-schema" not in flagged(json_response(schema))) is ok
+    # Spectral resolves references before checking.
+    empty, name = ({"$ref": f"#/components/schemas/{n}"} for n in ("Empty", "Name"))
+    assert "contract-success-schema" in flagged(json_response(empty))
+    assert "contract-success-schema" not in flagged(json_response(name))
+
+
+def test_optional_permission_any_is_only_checked_when_declared() -> None:
+    # Spectral's `schema` function reports a missing `field`, so the rule must select the value.
+    rule = ruleset_rule("contract-permission-any")
+    assert rule["given"] == "#Operation['x-permission-any']" and "field" not in rule["then"]
+    assert "contract-permission-any" not in flagged(minimal(x=op()))
+    assert "contract-permission-any" in flagged(minimal(x=op(**{"x-permission-any": None})))
+
+
+def test_path_level_parameters_need_a_description() -> None:
+    spec = minimal(x=op())
+    page = {"name": "page", "in": "query", "schema": {"type": "integer"}}
+    spec["paths"]["/x"]["parameters"] = [page]
+    [found] = [f for f in contract.lint(spec) if f["rule"] == "contract-parameter-description"]
+    assert found["path"] == "#/paths/~1x/parameters/0"
+    page["description"] = "页码"
+    assert "contract-parameter-description" not in flagged(spec)
+
+
+@pytest.mark.parametrize("agent", [None, {"guide": None}, {"permissions": None}])
+def test_null_root_agent_is_an_error(agent: Any) -> None:
+    assert {"contract-root-x-agent", "contract-root-permissions"} <= flagged(
+        minimal(x=op()) | {"x-agent": agent}
+    )
+    assert "contract-root-x-agent" not in flagged(minimal(x=op()))
+
+
+def test_operation_id_with_a_trailing_newline_is_an_error() -> None:
+    assert "contract-operation-id-pattern" in flagged(minimal(x=op("getThing\n")))
 
 
 def test_findings_are_capped() -> None:

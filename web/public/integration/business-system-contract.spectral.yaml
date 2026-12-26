@@ -68,9 +68,8 @@ rules:
   contract-permission-any:
     description: x-permission-any is a list of codes (one is enough) that includes the x-permission code.
     severity: error
-    given: "#Operation"
+    given: "#Operation['x-permission-any']"
     then:
-      field: x-permission-any
       function: schema
       functionOptions:
         schema:
@@ -197,8 +196,13 @@ rules:
     severity: error
     given: "#JsonSuccess"
     then:
-      field: schema
-      function: truthy
+      - field: schema
+        function: truthy
+      # An empty object passes truthy but says nothing (FastAPI emits it for untyped handlers).
+      - field: schema
+        function: schema
+        functionOptions:
+          schema: { minProperties: 1 }
 
   contract-success-not-free-form:
     description: JSON success responses should not be a bare free-form object.

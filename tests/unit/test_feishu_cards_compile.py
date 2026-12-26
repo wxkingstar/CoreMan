@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any
 
 import pytest
@@ -9,14 +10,17 @@ from coreman.core.feishu_cards.compile import (
     compile_reply,
     count_elements,
     image_urls,
+    plain_text,
     simple_cards,
     streaming_text,
     summary_of,
 )
 from coreman.core.feishu_cards.samples import SAMPLE_IMAGE_URL, SAMPLES
 from coreman.core.feishu_cards.sanitize import validate_card
+from coreman.core.feishu_cards.stream import stream_units
 from coreman.core.feishu_cards.thinking import thinking_panel
 from coreman.core.richtext.degrade import readable
+from coreman.runtime.gateway_feishu.cards import post_content, stream_card
 
 
 def tags(node: Any) -> list[str]:
@@ -268,3 +272,199 @@ def test_subtitle_repeated_as_first_body_line_is_dropped() -> None:
     # 正文第一行不一样时副标题照常显示。
     kept = compile_reply(header + "其余正文\n\n**当前模型**：甲（高推理）")
     assert kept.cards[0]["body"]["elements"][0]["tag"] == "div"
+
+
+def _block(kind: str, data: Any) -> str:
+    return f"```card:{kind}\n{json.dumps(data, ensure_ascii=False)}\n```"
+
+
+def _row_numbers(value: Any) -> list[int]:
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+    return [int(n) for n in re.findall(r"第(\d+)行", text)]
+
+
+_BIG_MD_TABLE = "| 名称 | 说明 |\n|---|---|\n" + "\n".join(
+    f"| 第{i}行 | {'字' * 80} |" for i in range(190)
+)
+_SMALL_CHART = {"chart": "bar", "x": ["华东"], "series": [{"name": "销量", "values": [31]}]}
+
+
+@pytest.mark.parametrize("title", [None, "明细"])
+def test_big_table_keeps_every_row_with_or_without_a_title(title: str | None) -> None:
+    rows = [[f"第{i}行", "字" * 80] for i in range(190)]
+    data = {"columns": ["名称", "说明"], "rows": rows, "title": title}
+    compiled = compile_reply(_block("table", data))
+    assert compiled.problems == []
+    assert _row_numbers(compiled.cards) == list(range(190))
+    # 某张卡被拒、改发文字时，每张各带自己那几行，也不能少。
+    assert [_row_numbers(t) for t in compiled.texts] == [_row_numbers(c) for c in compiled.cards]
+    shown = json.dumps(compiled.cards, ensure_ascii=False)
+    assert shown.count("**明细**") == (1 if title else 0)
+
+
+@pytest.mark.parametrize("rows", [50, 190])
+def test_sixth_table_keeps_every_row_under_a_header(rows: int) -> None:
+    small = {"columns": ["名称", "说明"], "rows": [["甲", "乙"]]}
+    big = {"columns": ["名称", "说明"], "rows": [[f"第{i}行", "字" * 80] for i in range(rows)]}
+    compiled = compile_reply("\n\n".join([_block("table", small)] * 5 + [_block("table", big)]))
+    assert compiled.problems == []
+    assert _row_numbers(compiled.cards) == list(range(rows))
+    # 太长而分成几段的 Markdown 表格，每段都要有表头，否则只显示成一行行竖线。
+    parts = [
+        e["content"]
+        for card in compiled.cards
+        for e in card["body"]["elements"]
+        if e["tag"] == "markdown"
+    ]
+    assert parts and all(p.startswith("| 名称 | 说明 |\n| --- | --- |\n| 第") for p in parts)
+
+
+def test_simple_card_keeps_every_table_row() -> None:
+    data = {"columns": ["名称"], "rows": [[f"第{i}行"] for i in range(50)]}
+    assert _row_numbers(simple_cards(_block("table", data))) == list(range(50))
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _block("columns", {"columns": [["| 渠道 | 销量 |\n|---|---|\n| 线上 | 6 |"], ["右栏"]]}),
+        "\n\n".join(
+            [_block("chart", _SMALL_CHART)] * 5
+            + [_block("columns", {"columns": [[{"type": "chart", **_SMALL_CHART}], ["右栏"]]})]
+        ),
+    ],
+    ids=["markdown_table", "sixth_chart"],
+)
+def test_table_inside_a_column_does_not_ruin_the_whole_card(reply: str) -> None:
+    compiled = compile_reply(reply)
+    assert compiled.problems == []
+    row = compiled.cards[0]["body"]["elements"][-1]
+    assert row["tag"] == "column_set"
+    shown = json.dumps(row, ensure_ascii=False)
+    assert "| 线上 | 6 |" in shown or "| 华东 | 31 |" in shown
+
+
+@pytest.mark.parametrize("kind", ["details", "columns"])
+def test_big_table_inside_a_block_is_split_to_fit(kind: str) -> None:
+    if kind == "details":
+        data: dict[str, Any] = {"title": "明细", "text": _BIG_MD_TABLE}
+    else:
+        data = {"columns": [[_BIG_MD_TABLE], ["右栏"]]}
+    compiled = compile_reply(_block(kind, data))
+    assert compiled.problems == []
+    assert _row_numbers(compiled.cards) == list(range(190))
+
+
+def test_fallback_text_of_a_split_table_is_readable() -> None:
+    columns = [
+        {"key": "n", "title": "名称|编号"},
+        {"key": "s", "type": "tag"},
+        {"key": "p", "type": "person"},
+        {"key": "m", "type": "money"},
+        "d",
+    ]
+    rows = [[f"第{i}行", "正常", "小明", 1234.5, "字" * 80] for i in range(190)]
+    data = {"columns": columns, "rows": rows}
+    compiled = compile_reply(_block("table", data), people={"小明": "ou_1"})
+    assert len(compiled.cards) > 1
+    for text in compiled.texts:
+        head, _, row, *_ = text.splitlines()
+        assert head == "| 名称\\|编号 | s | p | m | d |"
+        assert re.match(r"\| 第\d+行 \| 正常 \| 小明 \| \$1,234\.50 \| 字", row)
+
+
+def test_fallback_text_of_a_markdown_table_escapes_its_header() -> None:
+    rows = "\n".join(f"| 甲{i} | 一<br>二 |" for i in range(6))
+    compiled = compile_reply(f"| 名称\\|编号 | 说明 |\n|---|---|\n{rows}")
+    lines = compiled.texts[0].splitlines()
+    assert lines[0] == "| 名称\\|编号 | 说明 |"
+    assert lines[2:] == [f"| 甲{i} | 一 二 |" for i in range(6)]
+
+
+def test_split_native_table_shows_tags_as_text_in_fallback() -> None:
+    table = {
+        "tag": "table",
+        "columns": [
+            {"name": "n", "display_name": "名称", "data_type": "text"},
+            {"name": "s", "display_name": "状态", "data_type": "options"},
+        ],
+        "rows": [
+            {"n": f"第{i}行" + "字" * 80, "s": [{"text": "正常", "color": "green"}]}
+            for i in range(190)
+        ],
+    }
+    compiled = compile_reply(_block("raw", {"elements": [table]}))
+    assert len(compiled.cards) > 1
+    assert compiled.texts[0].splitlines()[2].endswith("字 | 正常 |")
+
+
+# ---------------------------------------------------------------- @所有人
+
+_AT_ALL = "<at id=all></at>"
+_AT_ALL_REPLIES: dict[str, str] = {
+    "prose": f"{_AT_ALL} 今晚发版",
+    "prose_quoted": '<at id="all">所有人</at> 今晚发版',
+    "prose_ids": "<at ids='all'></at> 今晚发版",
+    "header": _block("header", {"title": f"{_AT_ALL} 日报"}) + f"\n\n{_AT_ALL} 正文",
+    "callout": _block("callout", {"title": f"{_AT_ALL} 注意", "text": f"{_AT_ALL} 今晚发版"}),
+    "kpi": _block("kpi", {"items": [{"label": "订单", "value": "1", "note": _AT_ALL}]}),
+    "item": _block("item", {"title": f"{_AT_ALL} 样品", "meta": [_AT_ALL]}),
+    "timeline": _block("timeline", {"steps": [{"text": f"{_AT_ALL} 发版", "time": "09:00"}]}),
+    "timeline_overlong": _block("timeline", {"steps": [{"text": _AT_ALL + "字" * 600}]}),
+    "table": _block(
+        "table",
+        {
+            "title": f"{_AT_ALL} 排班",
+            "columns": [
+                {"key": "a", "name": "说明"},
+                {"key": "b", "name": "b", "type": "markdown"},
+            ],
+            "rows": [{"a": f"{_AT_ALL} 早班", "b": f"{_AT_ALL} 晚班"}],
+        },
+    ),
+    "note": _block("note", {"text": f"{_AT_ALL} 口径"}),
+    "recommend": _block("recommend", {"title": f"{_AT_ALL} 今晚发", "reason": f"问 {_AT_ALL}"}),
+    "details": _block("details", {"title": f"{_AT_ALL} 明细", "text": f"{_AT_ALL} 正文"}),
+    "raw": _block(
+        "raw",
+        {
+            "elements": [
+                {"tag": "markdown", "content": f"{_AT_ALL} 今晚发版"},
+                {"tag": "div", "text": {"tag": "lark_md", "content": _AT_ALL}},
+            ],
+            "fallback": f"{_AT_ALL} 今晚发版",
+        },
+    ),
+}
+
+
+def _outlets(text: str) -> dict[str, str]:
+    """同一条回复在飞书各出口实际发出去的内容。"""
+    outlets = {
+        "final": compile_reply(text).cards,
+        "streaming": [[u.text, list(u.elements)] for u in stream_units(text)],
+        "stream_card": stream_card("", text),
+        "simple": simple_cards(text),
+        "post": [post_content(t) for t in [*compile_reply(text).texts, plain_text(text)]],
+    }
+    return {name: json.dumps(sent, ensure_ascii=False) for name, sent in outlets.items()}
+
+
+@pytest.mark.parametrize("name", sorted(_AT_ALL_REPLIES))
+def test_at_all_is_sent_as_plain_text_everywhere(name: str) -> None:
+    for outlet, sent in _outlets(_AT_ALL_REPLIES[name]).items():
+        assert not re.search(r"<at\b", sent), outlet
+        assert "@所有人" in sent, outlet
+
+
+def test_at_all_in_the_thinking_panel_is_plain_text() -> None:
+    panel = json.dumps(thinking_panel(f"先提醒 {_AT_ALL}"), ensure_ascii=False)
+    assert "先提醒 @所有人" in panel and "<at" not in panel
+
+
+def test_at_all_inside_code_and_other_mentions_are_kept() -> None:
+    kept = "示例 `<at id=all></at>`，<at id=ou_1></at> 请看"
+    for outlet, sent in _outlets(kept).items():
+        assert "`<at id=all></at>`" in sent, outlet
+        assert "<at id=ou_1></at>" in sent, outlet
+        assert "@所有人" not in sent, outlet

@@ -5,13 +5,15 @@ from __future__ import annotations
 from typing import Any
 from urllib.parse import urlparse
 
+from coreman.core.richtext.degrade import at_all_as_text
+
 
 def thinking_preview(thinking: str) -> str:
     # Five logical lines; client wrapping depends on its viewport and font size.
     lines = [line for line in thinking.splitlines() if line.strip()]
     # 超长的一行只留末尾，开头补省略号，看得出前面被截掉了。
     shown = (line if len(line) <= 240 else "…" + line[-239:] for line in lines[-5:])
-    return "\n".join(shown) or "正在思考，请稍候…"
+    return at_all_as_text("\n".join(shown)) or "正在思考，请稍候…"
 
 
 def thinking_panel(
