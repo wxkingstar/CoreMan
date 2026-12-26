@@ -992,10 +992,12 @@ async def create(
     source: str = "web",
     origin_bot_id: uuid.UUID | None = None,
     via: str = "",
+    code: str | None = None,
 ) -> WorkTask:
     """人建任务（网页上，或在 AI 员工私聊里确认建立）：建的人就是发起人和代表人。
 
-    `via`：业务系统以这个人的名义建的，写明是哪个系统。"""
+    `via`：业务系统以这个人的名义建的，写明是哪个系统。
+    `code`：沿用上一次没建成时取到的编号，不给就取新的。"""
     title = _require(title, "标题", TITLE_MAX)
     summary = _require(summary, "一句话说明", SUMMARY_MAX, required=False)
     brief = _require(brief, "背景与要求", BRIEF_MAX, required=False)
@@ -1019,6 +1021,8 @@ async def create(
         due_at=due_at,
         start_mode="manual",
     )
+    if code:
+        row.code = code
     session.add(row)
     await session.flush()
     row.root_id = row.id

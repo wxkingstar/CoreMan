@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
+from datetime import timedelta
 from typing import Any
 from urllib.parse import quote
 
@@ -47,6 +48,10 @@ NEEDED_SCOPES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 # 飞书：应用没开通调这个接口要的权限。
 NO_SCOPE = 99991672
+# 飞书：同一个去重号加同一个群主，10 小时内只会建成一个群。留出余地，过了就不让再点。
+RETRY_WITHIN = timedelta(hours=9)
+# 飞书：这个群正在创建中。
+BEING_CREATED = 232068
 GROUP_NAME_MAX = 60
 GOAL_LABELS = {"operation": "操作类（做完即结束）", "development": "开发类（上线才算结束）"}
 PENDING = {
@@ -382,7 +387,13 @@ def card(
     people: list[dict[str, str]],
     roles: dict[str, Any],
     goal: str = "",
+    *,
+    notice: str = "",
+    picked: set[str] | None = None,
+    suffix: str = "",
 ) -> dict[str, Any]:
+    """`notice`：上一次点了没做完，卡片留着再点，写在最上面；`picked` 是那次还勾着的；
+    `suffix` 接在回调的卡片编号后面。"""
     card_task = f"personal:{origin_task_id}"
 
     def callback(verb: str) -> list[dict[str, Any]]:
@@ -392,7 +403,7 @@ def card(
                 "value": {
                     "task_id": card_task,
                     "event_key": chat_create.CARD_EVENT,
-                    "level": f"{verb}:{state_id}",
+                    "level": f"{verb}:{state_id}{suffix}",
                 },
             }
         ]
@@ -405,7 +416,7 @@ def card(
             "placeholder": _plain(placeholder),
             "required": False,
             "options": [{"text": _plain(i["name"]), "value": i["id"]} for i in items],
-            "selected_values": [i["id"] for i in items],
+            "selected_values": [i["id"] for i in items if picked is None or i["id"] in picked],
         }
 
     brief = draft.brief
@@ -439,7 +450,7 @@ def card(
         "点确认后建任务、建群（群名是任务标题和编号，你是群主），负责人一定进群，"
         "由我在群里牵头开工。可以去掉不要的人；要加人或换负责人直接告诉我，我再出一张卡。"
         "所有成员都能在任务页看到这件事，请确认里面没有不该公开的内容。"
-        "只有你能操作，24 小时内有效。"
+        f"只有你能操作{'' if notice else '，24 小时内有效'}。"
     )
     return {
         "schema": "2.0",
@@ -447,6 +458,7 @@ def card(
         "header": {"template": "orange", "title": _plain("确认：建任务群")},
         "body": {
             "elements": [
+                *([{"tag": "div", "text": _plain(notice)}] if notice else []),
                 # 参数来自模型、可能受对话内容影响：纯文本展示，不让其中的标记生效。
                 {"tag": "div", "text": _plain("\n".join(lines))},
                 {
@@ -474,6 +486,34 @@ def card(
             ]
         },
     }
+
+
+def retry_card(
+    state_id: uuid.UUID, state: dict[str, Any], selected: dict[str, Any], why: str
+) -> dict[str, Any]:
+    """群可能已经建好、任务没建成：同一张确认卡留着，写明再点一次就接着做。"""
+    picked = {item["id"] for part in chosen(state, selected) for item in part}
+    return card(
+        state["origin_task_id"],
+        state_id,
+        Draft.from_state(state["draft"]),
+        state["bots"],
+        state["people"],
+        state.get("roles") or {},
+        str(state.get("goal_kind") or ""),
+        notice=f"还没做完：{why}。请尽快再点一次「建群并开工」，会接着做，不会多建一个群。",
+        picked=picked,
+        suffix=chat_create.GROUP_SUFFIX if "group" in state else "",
+    )
+
+
+def leftover(state: dict[str, Any]) -> str:
+    """上一次可能留下的群：不再接着做时告诉人怎么认、怎么处理。没有就是空。"""
+    tried = state.get("tried") or {}
+    if not tried:
+        return ""
+    maybe = "有" if tried.get("chat_id") else "可能有"
+    return f"飞书里{maybe}一个名字带 {tried['code']} 的群是刚才建的，不用的话请你（群主）解散。"
 
 
 def chosen(state: dict[str, Any], selected: dict[str, Any]) -> tuple[list[dict[str, str]], ...]:
@@ -504,6 +544,17 @@ def _first_name(title: str, code: str, goal: Any) -> str:
 
 def chat_link(chat_id: str) -> str:
     return f"https://applink.feishu.cn/client/chat/open?openChatId={quote(chat_id, safe='')}"
+
+
+class GroupUnsettled(WorkTaskError):
+    """群可能（或确定）已经建好，任务却没建成：确认卡留着，再点一次接着做，不另建一个群。
+
+    `tried` 存回确认卡的暂存：上一次的任务编号（群名、任务页标签都用了它），知道群号的带上群号。
+    """
+
+    def __init__(self, message: str, tried: dict[str, str] | None = None) -> None:
+        super().__init__(502, message)
+        self.tried = tried or {}
 
 
 ClientFactory = Callable[[str, str], FeishuClient]
@@ -629,6 +680,10 @@ async def add_members(
         await client.aclose()
 
 
+def _missed_note(missed: list[str]) -> str:
+    return f"这些没拉进群，请在群里手动拉：{'、'.join(missed)}" if missed else ""
+
+
 async def open_group(
     dispatcher: Bot,
     cipher: Cipher,
@@ -642,8 +697,9 @@ async def open_group(
 ) -> tuple[str, str]:
     """以调度员的应用身份建群（先只带群主），再分批拉人和 AI 员工。
 
-    返回（群 id，没拉进来的说明）。建群本身失败抛 WorkTaskError；个别成员拉不进来只写进说明，
-    一个人有问题不拖累整个群。people / bots 是（飞书 user_id 或 app_id，名字）。
+    返回（群 id，没拉进来的说明）。建群本身失败抛 WorkTaskError，群可能已经建好的抛
+    GroupUnsettled；个别成员拉不进来只写进说明，一个人有问题不拖累整个群。
+    people / bots 是（飞书 user_id 或 app_id，名字）。
     """
     try:
         config = credentials(dispatcher, cipher)
@@ -660,10 +716,13 @@ async def open_group(
             )
         except FeishuError as exc:
             log.warning("work_task_group_create_failed", code=exc.code)
+            # 没收到飞书的明确答复（超时、断线、网关出错、答复不完整）：群可能已经建好。
+            if exc.code < 0 or 500 <= exc.code < 600 or exc.code == BEING_CREATED:
+                raise GroupUnsettled("飞书没有及时答复，群可能已经建好，任务还没建") from None
             raise WorkTaskError(502, f"建群失败：{_reason(exc)}") from None
         chat_id = str((body.get("data") or {}).get("chat_id") or "")
         if not chat_id:
-            raise WorkTaskError(502, "建群失败：飞书没有返回群号")
+            raise GroupUnsettled("飞书没有返回群号，群可能已经建好，任务还没建")
         missed = await _add(client, chat_id, "user_id", people, PEOPLE_BATCH)
         missed += await _add(client, chat_id, "app_id", bots, BOT_BATCH)
         if tab_url:
@@ -708,8 +767,7 @@ async def open_group(
                 )
             except FeishuError as exc:
                 log.warning("work_task_group_menu_failed", code=exc.code)
-        note = f"这些没拉进群，请在群里手动拉：{'、'.join(missed)}" if missed else ""
-        return chat_id, note
+        return chat_id, _missed_note(missed)
     finally:
         await client.aclose()
 
@@ -726,7 +784,8 @@ async def create(
 ) -> tuple[WorkTask, str]:
     """确认后：建任务、建群、任务归到新群并由调度员牵头开工。返回任务和卡上的结果说明。
 
-    在调用方的保存点里做：建群失败抛 WorkTaskError，任务一起回滚。
+    在调用方的保存点里做：建群失败抛 WorkTaskError，任务一起回滚。群可能已经
+    建好的抛 GroupUnsettled；调用方把 `tried` 存进暂存，再点一次时沿用编号和群。
     """
     data = state.state
     draft = Draft.from_state(data["draft"])
@@ -752,6 +811,7 @@ async def create(
             raise WorkTaskError(409, f"{item['name']}没有飞书身份，去掉这位再试")
         pids.append((pid, item["name"]))
     lines = role_lines(roles)
+    tried: dict[str, str] = data.get("tried") or {}
     row = await service.create(
         session,
         user,
@@ -762,43 +822,62 @@ async def create(
         priority=draft.priority,
         source="chat",
         origin_bot_id=dispatcher.id,
+        code=tried.get("code"),
     )
-    chat_id, note = await open_group(
-        dispatcher,
-        cipher,
-        name=_first_name(row.title, row.code, data.get("goal_kind")),
-        owner_pid=owner_pid,
-        people=pids,
-        bots=app_ids,
-        dedupe=str(state.id),
-        tab_url=task_url(base_url, row.code) if base_url else "",
-    )
-    row.platform, row.chat_id, row.tracked = "feishu", chat_id, True
-    if data.get("goal_kind") in GOAL_LABELS:
-        row.goal_kind = data["goal_kind"]
-    if roles:
-        row.owners = roles
-        service.pin_tech_owner(row)
-    row.dispatcher_bot_id = dispatcher.id
-    service.add_event(
-        session,
-        row,
-        kind="comment",
-        actor_type="human",
-        actor_id=str(user.id),
-        human_text=clip(
-            f"{name_of(user)}建了任务群，拉了"
-            + "、".join(
-                [*(b["name"] for b in bots), *(p["name"] for p in people)] or ["（没有别人）"]
+    code = row.code
+    if chat_id := tried.get("chat_id", ""):
+        note = _missed_note(
+            await add_members(dispatcher, cipher, chat_id, people=pids, bots=app_ids)
+        )
+    else:
+        try:
+            chat_id, note = await open_group(
+                dispatcher,
+                cipher,
+                name=_first_name(row.title, row.code, data.get("goal_kind")),
+                owner_pid=owner_pid,
+                people=pids,
+                bots=app_ids,
+                dedupe=str(state.id),
+                tab_url=task_url(base_url, row.code) if base_url else "",
+            )
+        except GroupUnsettled as exc:
+            exc.tried = {"code": code}
+            raise
+    try:
+        row.platform, row.chat_id, row.tracked = "feishu", chat_id, True
+        if data.get("goal_kind") in GOAL_LABELS:
+            row.goal_kind = data["goal_kind"]
+        if roles:
+            row.owners = roles
+            service.pin_tech_owner(row)
+        row.dispatcher_bot_id = dispatcher.id
+        service.add_event(
+            session,
+            row,
+            kind="comment",
+            actor_type="human",
+            actor_id=str(user.id),
+            human_text=clip(
+                f"{name_of(user)}建了任务群，拉了"
+                + "、".join(
+                    [*(b["name"] for b in bots), *(p["name"] for p in people)] or ["（没有别人）"]
+                ),
+                200,
             ),
-            200,
-        ),
-        detail={"chat_id": chat_id, "bots": bots, "people": people},
-    )
-    failed = await execute.start_now(session, row, user)
-    await flow.settle(
-        session, row, before_ask=None, before_status="", actor_id=user.id, base_url=base_url
-    )
+            detail={"chat_id": chat_id, "bots": bots, "people": people},
+        )
+        failed = await execute.start_now(session, row, user)
+        await flow.settle(
+            session, row, before_ask=None, before_status="", actor_id=user.id, base_url=base_url
+        )
+        await session.flush()
+    except Exception as exc:
+        # 群已经在飞书那边了：任务回滚，记下群号和编号，再点一次接着用这个群。
+        log.exception("work_task_group_save_failed", chat_id=chat_id)
+        raise GroupUnsettled(
+            "群已经建好，但任务没存上", {"code": code, "chat_id": chat_id}
+        ) from exc
     line = "已建好任务和群，我在群里牵头开工。"
     if failed:
         line = f"已建好任务和群，但没能开工：{failed}"
