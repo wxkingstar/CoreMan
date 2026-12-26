@@ -32,12 +32,17 @@ const links = ref<NoteLinks | null>(null)
 const candidates = ref<{ name: string; paths: string[] } | null>(null)
 const paths = computed(() => index.value?.items.map((item) => item.path) ?? [])
 const resolve = (target: string) => resolveLink(paths.value, target)
+/** 查看、编辑、新建共用右侧抽屉：只认最后一次打开的，前面迟到的页不换掉它。 */
+let opened = 0
 async function show(path: string) {
+  const request = ++opened
   try {
-    current.value = await myAssistant.page(path); editor.open = false
+    const page = await myAssistant.page(path)
+    if (request !== opened) return
+    current.value = page; editor.open = false
     candidates.value = null; links.value = null
-  } catch (e) { ElMessage.error(errorMessage(e)); return }
-  try { links.value = await myAssistant.pageLinks(path) } catch { links.value = null }
+  } catch (e) { if (request === opened) ElMessage.error(errorMessage(e)); return }
+  try { const data = await myAssistant.pageLinks(path); if (request === opened) links.value = data } catch { if (request === opened) links.value = null }
 }
 function open(entry: NoteEntry) { return show(entry.path) }
 function openLink(target: string) {
@@ -67,10 +72,12 @@ async function rename() {
   } catch (e) { ElMessage.error(errorMessage(e)) }
 }
 async function edit(entry: NoteEntry) {
-  try { const page = await myAssistant.page(entry.path); current.value = page; fill(page) }
-  catch (e) { ElMessage.error(errorMessage(e)) }
+  const request = ++opened
+  try { const page = await myAssistant.page(entry.path); if (request !== opened) return; current.value = page; fill(page) }
+  catch (e) { if (request === opened) ElMessage.error(errorMessage(e)) }
 }
 function create() {
+  opened += 1
   current.value = null
   Object.assign(editor, { open: true, isNew: true, path: '', title: '', summary: '', body: '', pinned: false, version: 0 })
 }

@@ -13,9 +13,11 @@ const notificationTestVisible = ref(false)
 const testJob = ref<CronOut | null>(null), testDeliveries = ref<CronRun['deliveries']>([])
 const testErrors = ref<Record<string, string>>({})
 
+let generation = 0
 async function refreshNotificationTests() {
   if (!testJob.value) return
-  try { testDeliveries.value = await cron.notificationTests(testJob.value.id) } catch (e) { ElMessage.error(errorMessage(e)) }
+  const request = ++generation
+  try { const data = await cron.notificationTests(testJob.value.id); if (request === generation) testDeliveries.value = data } catch (e) { if (request === generation) ElMessage.error(errorMessage(e)) }
 }
 /** 展示一次测试发送：errors 是后端当场拒绝的目标，其余投递状态点刷新再看。 */
 async function show(row: CronOut, errors: Record<string, string>) {

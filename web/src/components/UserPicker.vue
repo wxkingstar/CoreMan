@@ -35,11 +35,14 @@ function label(o: Option): string {
   return o.login_name ? `${o.display_name} (${o.login_name})` : o.display_name
 }
 
+let generation = 0
 async function search(keyword: string): Promise<void> {
   if (!keyword) return
+  const request = ++generation
   loading.value = true
   try {
     const page = await users.list({ keyword, per_page: 20, status: 'active' })
+    if (request !== generation) return
     const ex = new Set(props.exclude ?? [])
     const found = page.items
       .filter((u) => !ex.has(u.id))
@@ -47,7 +50,7 @@ async function search(keyword: string): Promise<void> {
     for (const o of found) known.value[o.id] = o
     options.value = found
   } finally {
-    loading.value = false
+    if (request === generation) loading.value = false
   }
 }
 
