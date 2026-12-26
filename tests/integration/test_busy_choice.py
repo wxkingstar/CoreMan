@@ -1,16 +1,18 @@
 """上一条还在处理时又发了一条：新消息排队，卡片让本人选停下上一条还是等它做完。"""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, tasks
 from coreman.core.chat import busy_choice, liveness
 from coreman.core.db.models import Bot, OutboxItem, Task, TaskStream
+from coreman.core.db.session import make_session_factory
 from coreman.core.i18n.messages import msg
 from coreman.core.wecom.messages import InboundMessage
 from coreman.runtime.gateway_common.inbound import enqueue_inbound
@@ -258,6 +260,35 @@ async def test_cancel_drops_the_new_message_only(
     assert (dropped.status, dropped.error_code) == ("cancelled", "user_dropped")
     assert reply is not None
     assert reply.payload["card"]["main_title"]["title"] == msg("busy_dropped_title")
+
+
+async def test_dropping_a_message_just_picked_up_says_it_has_started(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """点「放弃这条」时它正好开始处理：不能卡片说已放弃、它照样跑完再回一遍。"""
+    bot, _r, _c = await seed_bot(db_session)
+    await _say(db_session, bot, "导出上周订单")
+    second = await _say(db_session, bot, "改成导出本周")
+    factory = make_session_factory(db_engine)
+    async with factory() as worker, factory() as watcher:
+        # 认领了还没提交：点击此刻读到的仍是「排队」。
+        await worker.execute(update(Task).where(Task.id == second.id).values(status="claimed"))
+        click = asyncio.create_task(_click(db_engine, db_session, bot, second, busy_choice.CANCEL))
+        async with asyncio.timeout(10):
+            while not await watcher.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            ):
+                assert not click.done()
+                await watcher.rollback()
+                await asyncio.sleep(0.01)
+        await worker.commit()
+        reply = await click
+    assert (await _refresh(db_session, second)).status == "claimed"
+    assert reply is not None
+    assert reply.payload["card"]["main_title"]["title"] == msg("busy_late_title")
 
 
 async def test_someone_else_cannot_stop_it(

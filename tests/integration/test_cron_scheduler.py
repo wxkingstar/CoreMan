@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from coreman.core.db.models import CronJob, CronRun, Task, UserIdentity
+from coreman.core.db.models import CronJob, CronRun, Task, User, UserIdentity
 from coreman.core.db.session import make_session_factory
 from coreman.runtime.scheduler.cron import run_tick
 from tests.integration.worker_helpers import seed_bot
@@ -161,3 +161,28 @@ async def test_once_missing_next_time_initializes_without_consuming(db_engine, d
     await db_session.refresh(row)
     assert row.next_run_at == row.run_at and row.consumed_at is None
     assert await run_tick(factory, now + timedelta(minutes=2)) == 1
+
+
+async def test_run_now_by_someone_who_lost_access_keeps_a_one_off_job(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """点了「立即运行」的同事随后失去权限：只作废这一次，到点仍以创建者身份执行。"""
+    now = datetime(2026, 1, 5, 12, tzinfo=UTC)
+    due = now + timedelta(hours=1)
+    row = await job(db_session, due, schedule_kind="once", run_at=due)
+    clicker = User(login_name="clicker", display_name="clicker", status="disabled")
+    db_session.add(clicker)
+    await db_session.flush()
+    row.force_run_at, row.force_run_by = now, clicker.id
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+    assert await run_tick(factory, now) == 1
+    await db_session.refresh(row)
+    assert row.enabled and row.consumed_at is None and row.next_run_at == due
+    assert row.force_run_at is None
+    skipped = await db_session.scalar(select(CronRun))
+    assert skipped is not None
+    assert (skipped.status, skipped.trigger_kind) == ("skipped", "manual")
+    assert await run_tick(factory, due) == 1
+    task = await db_session.scalar(select(Task))
+    assert task is not None and task.user_id == row.created_by

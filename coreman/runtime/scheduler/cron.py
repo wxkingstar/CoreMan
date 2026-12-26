@@ -73,9 +73,11 @@ async def run_tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> 
                 job.force_run_by = None
                 job.last_status = "skipped"
                 if job.schedule_kind == "once":
-                    job.enabled = False
-                    job.consumed_at = now
-                    job.next_run_at = None
+                    if not force:
+                        # 只是这次立即运行作废的，原定时间不动，到点仍以创建者身份执行。
+                        job.enabled = False
+                        job.consumed_at = now
+                        job.next_run_at = None
                     session.add(
                         CronRun(
                             cron_job_id=job.id,

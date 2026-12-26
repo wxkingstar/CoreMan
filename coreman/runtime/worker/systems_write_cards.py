@@ -383,6 +383,7 @@ async def handle(
         return "systems_write_cancelled"
     # 先落库再调业务系统：中途崩溃、任务重试都不会再执行一遍。
     state.status = "submitted"
+    state.state = staged = {**staged, confirm.RUN_TASK: ctx.task.id}
     by = await _stood_in(session, origin, staged, who[0], group, "确认")
     await session.commit()
     user = await session.get(User, runs_as(staged, who[0], group))

@@ -821,6 +821,15 @@ def _card(
 # ---- running a confirmed batch: each item's outcome is kept as it happens, so a run that is cut
 # short (the worker died) can still tell the asker and the model exactly what was and was not done.
 RUN = "run"
+# The card click task that is running a confirmed batch, saved before anything is sent: only the
+# loss of that very task settles the batch (`lost_click`).
+RUN_TASK = "run_task"
+# What the member is told when that task was lost (keys of `i18n.messages`).
+LOST_UNKNOWN, LOST_NOT_RUN, LOST_DONE = (
+    "card_click_lost_unknown",
+    "card_click_lost_not_run",
+    "card_click_lost_done",
+)
 MARKS = {
     "ok": ("✅", "已完成", "成功"),
     "failed": ("❌", "没有成功", "失败"),
@@ -837,6 +846,49 @@ INTERRUPTED = (
 def settled(progress: list[str]) -> list[str]:
     """An item still marked as being sent has no known outcome."""
     return ["unknown" if status == "sending" else status for status in progress]
+
+
+def lost_message(progress: list[str]) -> str:
+    """What to tell the member about a run cut short with this (settled) progress."""
+    if all(status == "ok" for status in progress):
+        return LOST_DONE
+    return LOST_NOT_RUN if all(status == "pending" for status in progress) else LOST_UNKNOWN
+
+
+def lost_advice(progress: list[str]) -> str:
+    """What the model should do next about a run cut short with this (settled) progress."""
+    if all(status == "ok" for status in progress):
+        return "读回关键字段核对后如实汇报。"
+    return (
+        "执行中途被打断。没有执行的项不要自行重试；结果未知的项可能已经生效，"
+        "先用读操作核对实际状态，再告诉用户。"
+    )
+
+
+def begun(staged: dict[str, Any], task_id: int, labels: list[str]) -> dict[str, Any]:
+    """The state of a confirmed batch before its first item is sent, for `mark`."""
+    return {
+        **staged,
+        RUN_TASK: task_id,
+        RUN: {"progress": ["pending"] * len(labels), "labels": labels},
+    }
+
+
+async def mark(session: AsyncSession, state_id: uuid.UUID, index: int, status: str) -> bool:
+    """Save where item `index` (from 0) stands, before and after it is sent. False when the batch
+    was settled meanwhile (its task was taken for lost): nothing more may be sent. Commits."""
+    state = await session.get(
+        InteractionState, state_id, with_for_update=True, populate_existing=True
+    )
+    run = state.state.get(RUN) if state is not None else None
+    if state is None or not isinstance(run, dict) or run.get("finished"):
+        await session.commit()
+        return False
+    progress = list(run["progress"])
+    progress[index] = status
+    state.state = {**state.state, RUN: {**run, "progress": progress}}
+    await session.commit()
+    return True
 
 
 def outcome_lines(items: list[dict[str, Any]], progress: list[str]) -> list[str]:
@@ -902,22 +954,28 @@ async def resume(session: AsyncSession, origin: Task, state: InteractionState, n
     )
 
 
-async def interrupted(session: AsyncSession, cipher: Cipher, state_id: uuid.UUID) -> bool:
+async def interrupted(
+    session: AsyncSession, cipher: Cipher, state_id: uuid.UUID, task_id: int | None = None
+) -> str | None:
     """The task running a confirmed batch is gone before it finished: show each item's state on
     the card and hand it to the model, so nothing done stays unreported and nothing is assumed
-    done. Nothing is run again. True when a batch was settled this way."""
+    done. Nothing is run again. The message for the member (`lost_message`) when a batch was
+    settled this way, else None."""
     state = await session.get(InteractionState, state_id, with_for_update=True)
     if state is None or state.kind != KIND or state.status != "submitted":
-        return False
+        return None
     staged = dict(state.state)
     run = staged.get(RUN)
+    if run is None and task_id is not None and staged.get(RUN_TASK) == task_id:
+        # Confirmed, but gone while checking again: nothing was sent.
+        run = {"progress": ["pending"] * int(staged["count"])}
     if not isinstance(run, dict) or run.get("finished"):
-        return False
+        return None
     origin_id = int(staged["origin_task_id"])
     items = unseal(cipher, origin_id, staged)
     progress = settled([str(status) for status in run.get("progress") or []])
     if len(progress) != len(items):
-        return False
+        return None
     all_ok = all(status == "ok" for status in progress)
     lines = outcome_lines(items, progress)
     if staged.get("brief"):
@@ -939,29 +997,27 @@ async def interrupted(session: AsyncSession, cipher: Cipher, state_id: uuid.UUID
         note = "用户已确认，平台按确认内容执行的结果：\n" + "\n".join(
             outcome_notes(items, progress)
         )
-        note += (
-            "\n读回关键字段核对后如实汇报。"
-            if all_ok
-            else "\n执行中途被打断。没有执行的项不要自行重试；结果未知的项可能已经生效，"
-            "先用读操作核对实际状态，再告诉用户。"
-        )
+        note += "\n" + lost_advice(progress)
         await resume(session, origin, state, note)
     state.state = {**staged, RUN: {**run, "progress": progress, "finished": True}}
-    return True
+    return lost_message(progress)
 
 
-async def lost_click(session: AsyncSession, cipher: Cipher, action: Any) -> bool:
-    """A lost card click task: if it was confirming a batch of writes, settle that batch."""
+async def lost_click(
+    session: AsyncSession, cipher: Cipher, action: Any, task_id: int | None = None
+) -> str | None:
+    """A lost card click task: if it was confirming a batch of writes, settle that batch and
+    return the message for the member. The other cards: `lost_click.settle`."""
     if not isinstance(action, dict) or action.get("event_key") != CARD_EVENT:
-        return False
+        return None
     verb, _, raw_id = str(action.get("level") or "").partition(":")
     if verb != "confirm":
-        return False
+        return None
     try:
         state_id = uuid.UUID(raw_id)
     except ValueError:
-        return False
-    return await interrupted(session, cipher, state_id)
+        return None
+    return await interrupted(session, cipher, state_id, task_id)
 
 
 async def release(

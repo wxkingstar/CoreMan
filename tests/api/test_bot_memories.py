@@ -68,3 +68,30 @@ async def test_deploy_preflight_stops_old_agent_before_writes(client, db_session
     result = await client.post(f"{base}/deploy")
     assert result.status_code == 200, result.text
     assert operations == ["ping", "ping", "deploy-memory"]
+
+
+async def test_a_failed_deploy_still_records_who_started_it(client, db_session, monkeypatch):
+    """命令已经发到节点才失败：节点上可能写了文件，审计里要留下是谁发起的。"""
+    from coreman.api.routers import bot_memories
+    from coreman.core.relay.agent_client import AgentError
+
+    bot, _, _ = await prepare(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    await login_existing(client, db_session, creator)
+    base = f"/api/admin/bots/{bot.id}/memories"
+    await client.post(base, json={"file_name": "note.md", "content": "note"})
+    operations = []
+
+    async def broken_agent(relay, cipher, operation, payload=None):
+        operations.append(operation)
+        if operation == "ping":
+            return {"success": True, "memory_protocol": 2}
+        raise AgentError("连接中断")
+
+    monkeypatch.setattr(bot_memories, "call_agent", broken_agent)
+    assert (await client.post(f"{base}/deploy")).status_code == 502
+    assert operations == ["ping", "deploy-memory"]
+    rows = list(
+        await db_session.scalars(select(AuditLog).where(AuditLog.action.like("memory.deploy%")))
+    )
+    assert [(row.action, row.actor_id) for row in rows] == [("memory.deploy_requested", creator.id)]

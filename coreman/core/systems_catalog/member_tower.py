@@ -22,14 +22,14 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants.approvals import tower
 from coreman.core.bus import tasks
 from coreman.core.config import get_settings
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import InteractionState, Setting
+from coreman.core.db.models import InteractionState, Setting, Task
 from coreman.core.logging import get_logger
 from coreman.core.systems_catalog import confirm
 from coreman.core.systems_catalog import member_tower_text as text
@@ -274,6 +274,53 @@ def runnable(state: InteractionState) -> bool:
         and "sending_at" not in staged
         and "result" not in staged
     )
+
+
+async def recover_stuck(session: AsyncSession, now: datetime) -> int:
+    """Approved writes left without an outcome and without an execute task (the worker died):
+    settle them and tell Tower. Nothing is run again: one that had started may have taken effect,
+    one that had not is reported as not run. Returns how many were settled. Callers commit."""
+    from coreman.core.systems_catalog import member_writes  # member_writes 会调本模块
+
+    staged = InteractionState.state
+    alive = exists().where(
+        Task.dedupe_key == func.concat("member-write:", InteractionState.id, ":execute"),
+        Task.status.in_(tasks.OPEN),
+    )
+    rows = list(
+        await session.scalars(
+            select(InteractionState)
+            .where(
+                InteractionState.kind == KIND,
+                InteractionState.status == "submitted",
+                staged["route"].astext == "tower",
+                staged["result"].is_(None),
+                ~alive,
+            )
+            .order_by(InteractionState.updated_at)
+            .limit(FALLBACK_BATCH)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    cfg = config()
+    settled = 0
+    for state in rows:
+        sending = state.state.get("sending_at")
+        since = aware_utc(datetime.fromisoformat(str(sending or state.state["decided_at"])))
+        if now - since <= member_writes.RUN_LOST:
+            continue
+        outcome = member_writes.CUT_SHORT if sending else member_writes.NOT_STARTED
+        state.state = {**state.state, "result": dict(outcome)}
+        settled += 1
+        if cfg is None:
+            continue
+        try:
+            await tower.report(
+                cfg, str(state.state["approval_id"]), "failed", str(outcome["status"])
+            )
+        except tower.TowerError as exc:
+            log.warning("member_write_tower_report_failed", state=str(state.id), code=exc.code)
+    return settled
 
 
 async def fall_back(session: AsyncSession, now: datetime, cipher: Cipher, wait: timedelta) -> int:

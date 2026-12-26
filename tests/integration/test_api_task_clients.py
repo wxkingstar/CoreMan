@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 from sqlalchemy import select
 
 from coreman.core.api_tasks import service
 from coreman.core.api_tasks.tokens import TokenError
-from coreman.core.bus import tasks
+from coreman.core.bus import streams, tasks
 from coreman.core.db.models import (
     ApiClient,
     ApiTask,
@@ -20,6 +22,8 @@ from coreman.core.db.models import (
     UserIdentity,
     UserReached,
 )
+from coreman.core.timeutils import utcnow
+from coreman.runtime.scheduler import reaper
 from tests.integration.test_api_tasks import _claim, _run, _trigger_sent
 from tests.integration.worker_helpers import seed_bot, turn_block
 
@@ -642,3 +646,34 @@ async def test_silent_task_refused_before_run_says_nothing_in_private_chat(db_en
     assert list(await db_session.scalars(select(OutboxItem))) == []
     view = await service.view(db_session, row)
     assert view["status"] == "failed" and view["error_code"] == "api_unavailable"
+
+
+@pytest.mark.parametrize("opened", [False, True])
+async def test_a_member_is_told_when_a_task_started_for_them_is_lost(db_session, opened):
+    """执行进程没了：私聊里看到过「在某系统里发起」，也要在同一个私聊里收到「处理中断」。"""
+    _, _, client = await _setup(db_session)
+    row, _ = await _create(db_session, client)
+    await _trigger_sent(db_session, row)
+    task = await _claim(db_session)
+    now = utcnow()
+    if opened:
+        # 开了轮、流已经改成主动发消息（网关排空之后）。
+        await streams.create(
+            db_session,
+            task_id=task.id,
+            bot_id=task.bot_id,
+            platform="feishu",
+            stream_id=f"s{task.id}",
+            reply_context={"chat_id": "p2p-alice"},
+            lease_generation=1,
+            running_since=now,
+            delivery_mode="proactive",
+        )
+    task.claimed_at = task.heartbeat_at = now - timedelta(minutes=5)
+    await db_session.commit()
+    assert await reaper.reap_lost_tasks(db_session, now) == 1
+    await db_session.commit()
+    told = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"{task.id}:send:lost")
+    )
+    assert told is not None and told.target["chat_id"] == "p2p-alice"

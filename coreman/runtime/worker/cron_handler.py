@@ -8,6 +8,7 @@ import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -630,6 +631,11 @@ class CronRunHandler:
             # 进程强制取消仍尝试原子结单；事务失败则由看护补齐。
         except TimeoutError:
             status, error = "failed", "timeout"
+        except RelayError as exc:
+            # 原话说得清是超时、断线还是节点不在，留给负责人看；超时与上面的兜底时限记成同一种。
+            timed_out = isinstance(exc.__cause__, TimeoutError | httpx.TimeoutException)
+            status, error = "failed", "timeout" if timed_out else type(exc).__name__
+            detail = ctx.redact(str(exc))
         except Exception as exc:
             status, error = "failed", type(exc).__name__
         limit_recorded = await self._finish(

@@ -1,8 +1,10 @@
 import httpx
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from coreman.core.db.models import BotMember, CronJob, Setting, UserIdentity, UserReached
+from coreman.core.db.models import BotMember, CronJob, Setting, User, UserIdentity, UserReached
+from coreman.core.db.session import make_session_factory
+from coreman.runtime.scheduler.cron import run_tick
 from tests.api.conftest import login_as, login_existing
 from tests.integration.worker_helpers import seed_bot
 
@@ -442,3 +444,35 @@ async def test_save_uses_same_unique_notification_app_rules_as_delivery(client, 
         not delivery["outbox_ids"]
         and "no_private_chat_or_unambiguous_notification_app" in delivery["errors"].values()
     )
+
+
+async def test_a_scheduled_run_does_not_void_an_open_edit_page(
+    client: httpx.AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """编辑页打开着，任务按点开跑：没有人改过任务，保存应当生效。"""
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    db_session.add(UserIdentity(user_id=creator.id, platform="wecom", platform_user_id="creator"))
+    db_session.add(UserReached(bot_id=bot.id, user_id=creator.id, platform_chat_id="private"))
+    await db_session.commit()
+    await login_existing(client, db_session, creator)
+    body = {
+        "bot_id": str(bot.id),
+        "name": "Daily",
+        "cron_expression": "0 9 * * *",
+        "prompt": "report",
+    }
+    path = "/api/admin/cron-jobs"
+    opened = (await client.post(path, json=body)).json()["data"]
+    row = await db_session.scalar(select(CronJob))
+    assert await run_tick(make_session_factory(db_engine), row.next_run_at) == 1
+    headers = {"If-Match": f'"{opened["version"]}"'}
+    saved = await client.put(
+        f"{path}/{opened['id']}", json=body | {"name": "Weekly"}, headers=headers
+    )
+    assert saved.status_code == 200, saved.text
+    # 真的被改过之后，拿着旧版本再保存仍然拒绝。
+    again = await client.put(f"{path}/{opened['id']}", json=body, headers=headers)
+    assert again.status_code == 409
+    await db_session.refresh(row)
+    assert row.name == "Weekly"

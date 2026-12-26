@@ -19,6 +19,7 @@ from coreman.core.feishu_personal.files import FileRelay
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call
 from coreman.core.feishu_personal.tools import TOOLS
+from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog.context import carried
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker.context import TaskContext
@@ -124,6 +125,11 @@ async def handle(
         return "feishu_group_write_unauthorized"
     # 先落库再调飞书：调用途中崩溃、任务重试时也不会再执行一次，飞书的长调用也不占着行锁。
     state.status = "submitted"
+    label = f"飞书操作「{confirm.TITLES.get(name, name)}」"
+    begun = systems_confirm.begun(dict(draft), ctx.task.id, [label])
+    # 接下来就调飞书：从这里起进程没了，都按「可能已经生效」收口。
+    begun[systems_confirm.RUN]["progress"] = ["sending"]
+    state.state = begun
     await session.commit()
     try:
         # 存到云空间要读中转的文件；upload_id 仍按提问人当前授权校验。

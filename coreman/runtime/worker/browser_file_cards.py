@@ -136,7 +136,10 @@ async def handle(
     else:
         # Claim before the first network operation. A lost answer must never replay a side effect.
         state.status = "submitted" if decision == "allow" else "cancelled"
-        state.state = {k: v for k, v in data.items() if k != "enc"}
+        state.state = {
+            **{k: v for k, v in data.items() if k != "enc"},
+            confirm.RUN_TASK: ctx.task.id,
+        }
         await session.commit()
         outcome = "unknown"
         try:
