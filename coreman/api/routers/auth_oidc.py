@@ -135,7 +135,7 @@ async def _handle_callback(
                 .returning(AuthNonce)
             )
         ).scalar_one_or_none()
-        if state
+        if state and "\x00" not in state
         else None
     )
     await session.commit()

@@ -3,6 +3,8 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import httpx
+import pytest
+import respx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -246,3 +248,18 @@ async def test_embedded_qr_returns_panel_params_and_logs_in(
 
 async def test_embedded_qr_without_login_app(client: httpx.AsyncClient) -> None:
     assert (await client.post("/api/auth/wecom/qr")).status_code == 404
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout])
+async def test_callback_network_failure_goes_back_to_login(
+    client: httpx.AsyncClient, db_session: AsyncSession, failure: type[httpx.TransportError]
+) -> None:
+    """企业微信接口连不上或超时：回登录页提示重试，而不是停在报错页。"""
+    await _seed(db_session)
+    wecom.clear_token_cache()
+    start = await client.get("/api/auth/wecom/start", params={"mode": "qr"})
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    with respx.mock as router:
+        router.get(f"{wecom.BASE_URL}/cgi-bin/gettoken").mock(side_effect=failure("network"))
+        r = await client.get("/api/auth/wecom/callback", params={"code": "c1", "state": state})
+    assert (r.status_code, r.headers["location"]) == (302, "/login?error=wecom_error")

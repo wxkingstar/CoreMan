@@ -8,6 +8,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, select
@@ -32,7 +33,7 @@ STATE_TTL = timedelta(minutes=10)
 BIND_COOKIE = "coreman_oauth"
 BIND_PATH = "/api/auth/wecom"
 Mode = Literal["qr", "oauth"]
-_SAFE_PATH = re.compile(r"^/(?![/\\])")
+_SAFE_PATH = re.compile(r"^/(?![/\\])[^\x00]*\Z")
 
 
 def _fail(key: str) -> RedirectResponse:
@@ -40,7 +41,8 @@ def _fail(key: str) -> RedirectResponse:
 
 
 def _safe_redirect(value: str | None) -> str:
-    """只接受站内路径：单个 / 开头，且第二个字符不是 / 或 \\（浏览器会把 \\ 归一化成 /）。"""
+    """只接受站内路径：单个 / 开头，且第二个字符不是 / 或 \\（浏览器会把 \\ 归一化成 /），
+    也不含数据库存不了的空字符。"""
     return value if value and _SAFE_PATH.match(value) else "/"
 
 
@@ -209,7 +211,11 @@ async def _handle_callback(
 ) -> RedirectResponse:
     ip = client_ip(request)
     # 1) state：单次使用 + 10 分钟 TTL。取到就立即删并 commit，任何后续失败都不会让它复活。
-    nonce = await session.get(AuthNonce, {"kind": "wecom_state", "value": state}) if state else None
+    nonce = (
+        await session.get(AuthNonce, {"kind": "wecom_state", "value": state})
+        if state and "\x00" not in state
+        else None
+    )
     if nonce is None or datetime.now(UTC) - nonce.created_at > STATE_TTL:
         return _fail("invalid_state")
     payload = dict(nonce.payload)
@@ -230,6 +236,10 @@ async def _handle_callback(
         info = await client.user_info_by_code(code)
     except WeComError as exc:
         log.warning("wecom_login_failed", errcode=exc.errcode, ip=ip)
+        return _fail("wecom_error")
+    except httpx.HTTPError as exc:
+        # 只记类别：异常里带着请求地址，地址里有 secret。
+        log.warning("wecom_login_failed", error=type(exc).__name__, ip=ip)
         return _fail("wecom_error")
     finally:
         await client.aclose()

@@ -120,7 +120,10 @@ async def exchange(
     )
     if response.status_code != 200:
         raise OIDCError(f"换令牌失败：{response.status_code}")
-    token = response.json().get("id_token")
+    data = response.json()
+    if not isinstance(data, dict):
+        raise OIDCError("换令牌的响应不是 JSON 对象")
+    token = data.get("id_token")
     if not isinstance(token, str):
         raise OIDCError("换令牌的响应里没有 id_token（scope 需要包含 openid）")
     return token
