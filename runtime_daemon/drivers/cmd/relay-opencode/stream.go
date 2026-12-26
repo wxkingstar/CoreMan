@@ -586,6 +586,13 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 				return
 			}
 			current.Store(run.cmd)
+			if r.Context().Err() != nil {
+				// The watcher may already have fired for the previous child.
+				proc.KillGroup(run.cmd)
+				for range run.lines {
+				}
+				return
+			}
 			continue
 		}
 		if sawEvent || t.failed {
