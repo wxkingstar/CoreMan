@@ -2,7 +2,8 @@
 
 企业微信的能力授权按子项约 7 天到期，调用不顺延，也没有查询到期时间的接口。这里按
 「最近一次授权时间 + 7 天」估算（见 service.record），在估计到期前一天，通过本人最近用过的
-企业微信 AI 员工私聊提醒一次；本人续期后在「我的企业微信」点「我已续期」，从那时重新起算。
+企业微信 AI 员工私聊提醒，没处理就隔一段时间再提醒
+（见 REMIND_EVERY、REMIND_UNTIL）；本人续期后在「我的企业微信」点「我已续期」，从那时重新起算。
 """
 
 from __future__ import annotations
@@ -88,12 +89,14 @@ async def remind(factory: async_sessionmaker[AsyncSession], base_url: str) -> in
             target = await _target(session, row)
             if target is None:
                 continue
+            # 带上一次提醒的时刻：隔够时间的下一条不会被当成重复丢掉，同时跑的两轮仍只发一条。
+            last = int(row.reminded_at.timestamp()) if row.reminded_at else 0
             await outbox.add(
                 session,
                 bot_id=target.bot_id,
                 platform="wecom",
                 kind="send",
-                dedupe_key=f"wecom_personal:remind:{row.user_id}:{int(moment.timestamp())}",
+                dedupe_key=f"wecom_personal:remind:{row.user_id}:{int(moment.timestamp())}:{last}",
                 target={"chat_id": target.platform_chat_id},
                 payload={"markdown": message(row, moment, page)},
             )

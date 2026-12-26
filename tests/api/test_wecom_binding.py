@@ -345,3 +345,39 @@ async def test_reminders_go_to_the_latest_private_chat_once(db_session, db_engin
     await db_session.commit()
     assert await reminders.remind(factory, "https://coreman.example.com") == 0
     assert (await db_session.get(Bot, bot.id)).platform == "wecom"
+
+
+async def test_reminders_repeat_until_three_days_after_the_estimate(db_session, db_engine, app):
+    bot, _, _ = await seed_bot(db_session)
+    user = User(login_name="again", display_name="再提醒", source="sync")
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(UserReached(bot_id=bot.id, user_id=user.id, platform_chat_id="chat-again"))
+    row = await bind(db_session, app, user)
+    factory = make_session_factory(db_engine)
+
+    async def later(days):
+        """授权已过去 days 天，上一次提醒在 21 小时以前。"""
+        now = datetime.now(UTC)
+        at = (now - timedelta(days=days)).isoformat()
+        await db_session.refresh(row)
+        row.capabilities = {"todo:read": {"state": "ok", "authorized_at": at}}
+        if row.reminded_at is not None:
+            row.reminded_at = now - timedelta(hours=21)
+        await db_session.commit()
+
+    await later(6.5)
+    assert await reminders.remind(factory, "https://app.example.com") == 1
+    # 估算的到期时间没变，只是又过了 21 小时：第二条照样发得出去。
+    await db_session.refresh(row)
+    row.reminded_at -= timedelta(hours=21)
+    await db_session.commit()
+    assert await reminders.remind(factory, "https://app.example.com") == 1
+    query = select(OutboxItem).where(OutboxItem.bot_id == bot.id).order_by(OutboxItem.id)
+    assert len(list(await db_session.scalars(query))) == 2
+    await later(7.5)
+    assert await reminders.remind(factory, "https://app.example.com") == 1
+    texts = [item.payload["markdown"] for item in await db_session.scalars(query)]
+    assert "可能已经到期" in texts[-1]
+    await later(10.5)
+    assert await reminders.remind(factory, "https://app.example.com") == 0
