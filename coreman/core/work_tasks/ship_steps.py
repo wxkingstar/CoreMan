@@ -228,6 +228,7 @@ async def _pull(
             "PR 已经合并了" + (f"（提交 {commit[:7]}）" if commit else ""),
             {"commit": commit, "already_merged": True, "merged_at": pr.get("merged_at")},
         )
+    memo.pop("unanswered", None)
     if pr.get("state") == "closed":
         return Failed("PR 已经关掉了，没有合并")
     if pr.get("draft"):
@@ -451,7 +452,12 @@ async def _merge_now(
     methods = [m for m in _methods(pr) if m not in (memo.get("banned") or [])]
     if not methods:
         return Failed("合并没成功：仓库不允许合并提交、压缩、变基任何一种方式")
-    status, data = await gh.call("PUT", path, {"sha": head, "merge_method": methods[0]})
+    try:
+        status, data = await gh.call("PUT", path, {"sha": head, "merge_method": methods[0]})
+    except Unavailable as exc:
+        if not exc.unsent:
+            memo["unanswered"] = True
+        raise
     data = data if isinstance(data, dict) else {}
     if status == 200 and data.get("merged"):
         commit = str(data.get("sha") or "")
@@ -844,10 +850,12 @@ async def _mine(gh: Person, runs: str, logins: list[str]) -> list[dict[str, Any]
     ]
 
 
-def unknown(env: str) -> Failed:
+def unknown(env: str, tool: str = "") -> Failed:
+    """不知道发没发出去（`tool`：发布服务那边的原话）。带 `interrupted` 的，这次同意不再沿用
+    （见 `ship.void`）：先核对，确认没发成再请他重新点。"""
     return Failed(
         f"平台触发 {env} 的发布时中断了，结果不明：到仓库的 Actions 页面确认，没发成再重新问",
-        {"interrupted": True},
+        {"interrupted": True, **({"tool": tool} if tool else {})},
     )
 
 
@@ -912,7 +920,10 @@ async def dispatch(
         if at - tried < (ACCEPTED_WAIT if memo.get("accepted") else LOST_WAIT):
             return Later(5)
         if memo.get("accepted"):
-            return Failed(f"触发了 {env} 的发布，但一直看不到运行：到仓库的 Actions 页面看一眼")
+            return Failed(
+                f"触发了 {env} 的发布，但一直看不到运行：到仓库的 Actions 页面看一眼",
+                {"interrupted": True},
+            )
         if int(memo.get("sends") or 0) >= SENDS_MAX:
             return Failed(f"连不上 GitHub，{env} 的发布没触发成功")
         memo.pop("tried")
@@ -935,7 +946,13 @@ async def _send(
         status, reply = await gh.call(
             "POST", f"{repo}/actions/workflows/{workflow}/dispatches", body
         )
-    except Unavailable:
+    except Unavailable as exc:
+        if exc.unsent:
+            # 肯定没触发：隔一会儿重新核对会带上什么，再触发。
+            if int(memo.get("sends") or 0) >= SENDS_MAX:
+                return Failed(f"连不上 GitHub，{env} 的发布没触发成功")
+            memo.pop("checked", None)
+            return Later(LOST_WAIT.total_seconds())
         # 不知道 GitHub 收没收到：先找一会儿，确实没有再触发。
         memo["tried"] = at.isoformat()
         return Later(5)
@@ -1008,7 +1025,7 @@ async def track(
             return Failed(
                 f"{env} 的发布跑了 {int(RUN_WAIT.total_seconds() // 3600)} 小时还没完，"
                 "平台不再等：到运行记录里看卡在哪",
-                {"url": url},
+                {"url": url, "interrupted": True},
             )
         return Later(20)
     conclusion = str(run.get("conclusion") or "")

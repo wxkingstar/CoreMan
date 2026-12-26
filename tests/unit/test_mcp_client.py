@@ -227,3 +227,43 @@ async def test_unconfirmed_response_is_not_success(monkeypatch, reply):
     monkeypatch.setattr(mcp_client, "_exchange", exchange)
     with pytest.raises(mcp_client.McpError):
         await mcp_client.call_tool(URL, "test", "run", {})
+
+
+def _breaks_on_call(answer) -> httpx.AsyncClient:
+    """握手正常，到真正调工具那一步才出事。"""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"id": 1, "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+
+@pytest.mark.parametrize(
+    ("answer", "unsure"),
+    [
+        (httpx.ReadTimeout("slow"), True),
+        (httpx.RemoteProtocolError("cut"), True),
+        (httpx.Response(504), True),
+        (httpx.Response(200, text="<html>"), True),
+        (httpx.Response(200, json={"id": 2, "error": {"code": -32603, "message": "x"}}), True),
+        (httpx.ConnectError("down"), False),
+        (httpx.ConnectTimeout("down"), False),
+        (httpx.Response(403), False),
+        (httpx.Response(200, json={"id": 2, "error": {"code": -32602, "message": "x"}}), False),
+    ],
+)
+async def test_call_that_may_have_run_is_told_apart_from_one_that_did_not(answer, unsure: bool):
+    async with _breaks_on_call(answer) as http:
+        try:
+            result = await mcp_client.call_tool(URL, "test", "deploy", {}, http=http)
+        except mcp_client.McpError as exc:
+            assert exc.unsure is unsure
+        else:
+            assert not result.ok and result.unsure is unsure

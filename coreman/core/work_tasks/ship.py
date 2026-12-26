@@ -835,11 +835,18 @@ async def void(
     session: AsyncSession, given: WorkTaskEvent, *, built: bool = False, own: bool = False
 ) -> bool:
     """他这次点了同意（`given`），后来（包括沿用这次同意再做的时候）在发布服务那边拒绝了、一直
-    没确认，或平台停下来要他看过新卡再点（`reask`）：这次同意不能再用。`built`：因为主干构建没过
-    停下的，现在构建好了，不算。`own`：只问他还同不同意自己这几个 PR 上线，平台因为别的停下的
-    都不算。"""
+    没确认，或平台停下来要他看过新卡再点（`reask`），或不知道发没发出去（`interrupted`，沿用就
+    可能重复发布）：这次同意不能再用。`built`：因为主干构建没过停下的，现在构建好了，不算。`own`：
+    只问他还同不同意自己这几个 PR 上线，平台因为别的停下的都不算。"""
     stopped = WorkTaskEvent.agent_detail["reask"].astext
-    asked_again = [] if own else [stopped != "build" if built else stopped.is_not(None)]
+    asked_again = (
+        []
+        if own
+        else [
+            stopped != "build" if built else stopped.is_not(None),
+            WorkTaskEvent.agent_detail.has_key("interrupted"),
+        ]
+    )
     again = select(WorkTaskEvent.work_task_id).where(
         WorkTaskEvent.kind == "ship",
         WorkTaskEvent.agent_detail["carried"].astext == str(given.id),
@@ -1442,12 +1449,7 @@ async def _load(
     if root.status == "cancelled":
         return job, Failed("这件事已经取消了")
     if progress.is_paused(root):
-        if "mcp" in fresh:
-            # 刚记下要触发、还没去调就暂停了：没有触发过，继续后不能当成断在半路。
-            fresh.discard("mcp")
-            waiting["memo"].pop("mcp")
-        if waiting["memo"].get("sending") == at.isoformat():
-            waiting["memo"].pop("sending")
+        _untouched(waiting, at, fresh)
         return job, _paused(waiting)
     if "paused" in waiting:
         waiting["human_text"] = waiting.pop("paused")
@@ -1461,10 +1463,36 @@ async def _load(
             for key in ("checked", "extra", "unsure"):
                 job.memo.pop(key, None)
     if user is None or user.status != "active":
-        return job, Failed(f"{who}已停用，平台没法以他的身份{WORDS[job.action]}")
+        _untouched(waiting, at, fresh)
+        return job, _sent(waiting, f"{who}已停用") or Failed(
+            f"{who}已停用，平台没法以他的身份{WORDS[job.action]}"
+        )
     if waiting.get("state") == "token" and not _unsure(job.memo):
         return job, await _filled(session, job, found)
     return job, None
+
+
+def _untouched(waiting: dict[str, Any], at: datetime, fresh: set[str]) -> None:
+    """刚记下要触发、还没去调就停下了：没有触发过，不能当成断在半路。"""
+    if "mcp" in fresh:
+        fresh.discard("mcp")
+        waiting["memo"].pop("mcp")
+    if waiting["memo"].get("sending") == at.isoformat():
+        waiting["memo"].pop("sending")
+
+
+def _sent(waiting: dict[str, Any], why: str) -> Failed | None:
+    """因为 `why` 不往下做了，而这次发布已经触发、或不知道触发没触发：不能说成没有发布。"""
+    step, memo = waiting["steps"][0], waiting["memo"]
+    if step["do"] != "release":
+        return None
+    if memo.get("run"):
+        url = str(memo.get("run_url") or "")
+        shown = f"（{url}）" if url else ""
+        return Failed(f"{why}，看不到发布结果{shown}", {"url": url, "interrupted": True})
+    if _unsure(memo) or memo.get("mcp"):
+        return ship_steps.unknown(str(step["card"].get("env") or ""))
+    return None
 
 
 def _paused(waiting: dict[str, Any]) -> Later:
@@ -1530,9 +1558,10 @@ def _backoff(job: _Job) -> Later | Failed:
     job.waiting["errors"] = errors
     if errors < ERRORS_MAX:
         return Later(min(15 * 2 ** (errors - 1), 300))
-    url = str(job.memo.get("run_url") or "")
-    seen = f"，看不到发布结果（{url}）" if url else f"，没有{WORDS[job.action]}"
-    return Failed(f"GitHub 一直用不了{seen}")
+    why = "GitHub 一直用不了"
+    if job.memo.get("unanswered"):
+        return Failed(f"{why}，合并请求发出去了、不知道合上没有：到 PR 页面上看一眼")
+    return _sent(job.waiting, why) or Failed(f"{why}，没有{WORDS[job.action]}")
 
 
 async def _save(
@@ -1588,8 +1617,8 @@ async def _crashed(factory: Factory, row_id: int, at: datetime, *, base_url: str
         waiting = _state(row.waiting_on)
         waiting["crashes"] = int(waiting.get("crashes") or 0) + 1
         if waiting["crashes"] >= CRASHES_MAX:
-            failed = Failed("平台处理时一直出错，没有做完：请管理员看日志")
-            step = waiting["steps"][0]
+            why, step = "平台处理时一直出错", waiting["steps"][0]
+            failed = _sent(waiting, why) or Failed(f"{why}，没有做完：请管理员看日志")
             await _finish(session, row, waiting, step, failed, base_url=base_url)
         else:
             waiting["next_at"] = (at + CRASH_WAIT).isoformat()
@@ -1985,7 +2014,7 @@ async def _call(
             proof = _proof(job, action, got[1], said)
             return await mcp_client.call_tool(got[0], got[1], tool, args, http=http, headers=proof)
     except mcp_client.McpError as exc:
-        return mcp_client.ToolResult(False, exc.reason)
+        return mcp_client.ToolResult(False, exc.reason, unsure=exc.unsure)
 
 
 def _unconfirmed(job: _Job, result: mcp_client.ToolResult) -> Later | Failed | None:
@@ -2041,6 +2070,8 @@ async def _mcp_merge(job: _Job) -> Outcome:
     if submitted is not None:
         if job.at - submitted < QUEUED_WAIT:
             return Later(10)
+        if pr is None and job.memo.get("unanswered"):
+            return Failed("合并请求发出去了、不知道合上没有，一直读不到 PR：到 PR 页面上看一眼")
         if pr is None:
             return Done(f"平台已以{job.who}的身份合并，一直读不到 PR：不知道合并后是哪个提交")
         return Failed("合并请求提交了好一会儿，PR 还没合并：到 PR 页面上看一眼")
@@ -2058,6 +2089,10 @@ async def _mcp_merge(job: _Job) -> Outcome:
     )
     if isinstance(result, str):
         return _no_token(job, result)
+    if result.unsure:
+        # 可能已经合上了：等一会儿看 PR，不说没合并。
+        job.memo.update(submitted=job.at.isoformat(), unanswered=True)
+        return Later(10, "合并请求没等到答复，先看 PR 合上没有")
     if waiting := _unconfirmed(job, result):
         return waiting
     if not result.ok:
@@ -2111,6 +2146,9 @@ async def _mcp_release(job: _Job) -> Outcome:
         return (
             _no_token(job, result) if card.get("workflow") else Failed(f"发布没触发成功：{result}")
         )
+    if result.unsure:
+        # 可能已经触发了：不再调一次，也不请他填令牌换一条路发。
+        return ship_steps.unknown(env, result.text)
     if waiting := _unconfirmed(job, result):
         # 还没触发：下次接着调，不算断在半路；他确认可能要好一会儿，到时重新核对会带上什么。
         memo.pop("mcp")
@@ -2811,12 +2849,18 @@ def dropped(row: WorkTask, *, brief: bool = False) -> str:
 def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[str, Any]) -> str:
     """没做成：处理好之后怎么接着推，写给调度员。"""
     fix, many = "处理好上面的原因，", _several(step)
-    # 他在发布服务那边拒绝了、没确认：这次的同意不再沿用（见 `void`）。
-    again = "这次要发卡请他重新点" if detail.get("confirm") else ""
+    # 他在发布服务那边拒绝了、没确认，或不知道发没发出去：这次的同意不再沿用（见 `void`）。
+    unsure = detail.get("interrupted")
+    again = "这次要发卡请他重新点" if detail.get("confirm") or unsure else ""
     if who := detail.get("denied"):
         fix = (
             f"派做这个 PR 的员工以{who}的身份（on_behalf_of 填他）按上面的说明向发布服务申请权限，"
             "不要请他填 GitHub 令牌；批下来后"
+        )
+    elif unsure:
+        fix = (
+            "先到 GitHub 的 Actions 页面核对这次发布发没发、成没成：已经发成的不要再发，"
+            "确认没发成的，"
         )
     elif detail.get("confirm") == "declined":
         fix = "处理好他拒绝的原因（没写清楚的先问他），"
@@ -3023,7 +3067,7 @@ async def _finish(
             base_url=base_url,
             to=uuid.UUID(str(waiting["user_id"])),
         )
-    if not ok and step["do"] == "release":
+    if not ok and step["do"] == "release" and not result.detail.get("interrupted"):
         failed = str(result.detail.get("failed") or "")
         await _release_failed(session, row, step, waiting["memo"], failed)
     if waiting.get("ask_id") and base_url:

@@ -24,23 +24,30 @@ from coreman.core.relay.safe_transport import RegisteredTransport
 PROTOCOL_VERSION = "2025-06-18"
 TIMEOUT = 60.0
 TEXT_MAX = 4000
+# JSON-RPC 的「内部错误」：和 HTTP 500 一样，不知道执行到哪了。
+INTERNAL_ERROR = -32603
 
 
 class McpError(Exception):
-    """没调成（连不上、身份没通过、协议错误）：`reason` 写给人看。"""
+    """没调成（连不上、身份没通过、协议错误）：`reason` 写给人看。
 
-    def __init__(self, reason: str) -> None:
-        self.reason = reason
+    `unsure`：工具调用已经发出去了、没拿到答复，不知道执行没执行。
+    """
+
+    def __init__(self, reason: str, *, unsure: bool = False) -> None:
+        self.reason, self.unsure = reason, unsure
         super().__init__(reason)
 
 
 @dataclass(frozen=True)
 class ToolResult:
-    """工具的结果：`ok` 为假是工具自己说没做成（isError），`text` 是它的文字说明。"""
+    """工具的结果：`ok` 为假是工具自己说没做成（isError），`text` 是它的文字说明。
+    `unsure`：服务内部出错，不知道执行没执行。"""
 
     ok: bool
     text: str
     data: dict[str, Any] = field(default_factory=dict)
+    unsure: bool = False
 
 
 def make_http(url: str, *, timeout: float = TIMEOUT) -> httpx.AsyncClient:
@@ -263,18 +270,28 @@ async def _exchange(
             if not approved or approved["name"] != name:
                 raise McpError("未审核的工具")
             verify_tool(listing, approved)
-        response = await client.post(
-            url,
-            headers={**headers, **(extra or {})},
-            json={
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
-            },
-        )
-        _check(response)
-        return _message(response, 2)
+        try:
+            response = await client.post(
+                url,
+                headers={**headers, **(extra or {})},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                },
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise  # 连接没建起来：没发出去
+        except httpx.HTTPError as exc:
+            raise McpError(f"连不上 MCP 服务（{type(exc).__name__}）", unsure=True) from None
+        try:
+            _check(response)
+            return _message(response, 2)
+        except McpError as exc:
+            # 3xx、4xx 是没接这次调用；其余（服务端出错、答复读不懂）可能已经执行了。
+            refused = 300 <= response.status_code < 500
+            raise McpError(exc.reason, unsure=not refused) from None
     except httpx.HTTPError as exc:
         raise McpError(f"连不上 MCP 服务（{type(exc).__name__}）") from None
     finally:
@@ -304,10 +321,14 @@ async def call_tool(
     )
     if "error" in reply:
         error = reply["error"] or {}
-        return ToolResult(False, str(error.get("message") or "工具调用出错")[:TEXT_MAX])
+        return ToolResult(
+            False,
+            str(error.get("message") or "工具调用出错")[:TEXT_MAX],
+            unsure=error.get("code") == INTERNAL_ERROR,
+        )
     result = reply.get("result")
     if not isinstance(result, dict):
-        raise McpError("MCP 服务没有返回结果")
+        raise McpError("MCP 服务没有返回结果", unsure=True)
     data = result.get("structuredContent")
     return ToolResult(
         not bool(result.get("isError")), _text(result), data if isinstance(data, dict) else {}

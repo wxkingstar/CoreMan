@@ -36,7 +36,14 @@ class Refused(Exception):
 
 
 class Unavailable(Exception):
-    """GitHub 暂时用不了（连不上、限流、服务端出错）：过一会儿再试。"""
+    """GitHub 暂时用不了（连不上、限流、服务端出错）：过一会儿再试。
+
+    `unsent`：请求肯定没生效（连接没建起来、被限流挡下）；为假的不知道 GitHub 收没收到。
+    """
+
+    def __init__(self, message: str = "", *, unsent: bool = False) -> None:
+        super().__init__(message)
+        self.unsent = unsent
 
 
 @dataclass(frozen=True)
@@ -114,10 +121,11 @@ async def request(
             json=body,
         )
     except httpx.HTTPError as exc:
-        raise Unavailable(type(exc).__name__) from None
+        unsent = isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout)
+        raise Unavailable(type(exc).__name__, unsent=unsent) from None
     status = response.status_code
     if status >= 500 or status == 429 or (status == 403 and _limited(response)):
-        raise Unavailable(f"HTTP {status}")
+        raise Unavailable(f"HTTP {status}", unsent=status < 500)
     try:
         data = response.json() if response.content else None
     except ValueError:
