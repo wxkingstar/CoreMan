@@ -11,6 +11,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from coreman.api.routers import runtime_protocol
 from coreman.core.db.models import RuntimeCall, RuntimeNode
 from coreman.core.db.session import make_session_factory
 from coreman.core.runtime_nodes import transport
@@ -71,6 +72,106 @@ async def test_long_poll_is_woken_by_new_call_and_reports_protocol(
         endpoint = f"/api/runtime/calls/{command['id']}/frames"
         assert (await client.post(endpoint, headers=headers, json=frame)).status_code == 200
         assert (await asyncio.wait_for(pending, 5)).text == "ok"
+
+
+async def _poll_until_gone(app, headers: dict[str, str], gone: asyncio.Event) -> list[dict]:
+    """一条节点可能断掉的长轮询：`gone` 之后服务器按断线上报。返回这条连接领到的调用。"""
+    body = json.dumps({"slots": 1, "wait": 10}).encode()
+    incoming = [{"type": "http.request", "body": body, "more_body": False}]
+    sent = bytearray()
+
+    async def receive() -> dict[str, object]:
+        if incoming:
+            return incoming.pop()
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message) -> None:
+        sent.extend(message.get("body", b""))
+
+    fields = {"content-type": "application/json", **headers}
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/runtime/poll",
+        "raw_path": b"/api/runtime/poll",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in fields.items()],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+    }
+    await app(scope, receive, send)
+    return json.loads(sent)["data"]["commands"]
+
+
+@pytest.fixture
+def poll_waits(monkeypatch: pytest.MonkeyPatch) -> asyncio.Queue[None]:
+    """每当一条长轮询查完队列、开始等通知，就放入一项。"""
+    waits: asyncio.Queue[None] = asyncio.Queue()
+    original = runtime_protocol.wait_event
+
+    async def observed(event, timeout):  # noqa: ASYNC109
+        waits.put_nowait(None)
+        return await original(event, timeout)
+
+    monkeypatch.setattr(runtime_protocol, "wait_event", observed)
+    return waits
+
+
+async def test_call_is_not_handed_to_a_poll_whose_node_is_gone(
+    client, db_session, app, db_engine, notifications_only, poll_waits
+):
+    """节点断线重连后来一条消息：旧长轮询不领，由新的连接接走，且只接走一次。"""
+    _, body, headers = await enrollment(client, db_session)
+    gone = asyncio.Event()
+    dead = asyncio.create_task(_poll_until_gone(app, headers, gone))
+    await asyncio.wait_for(poll_waits.get(), 5)
+    gone.set()
+    async with _caller(app, db_engine, uuid.UUID(body["node_id"])) as caller:
+        pending = asyncio.create_task(caller.post("/v1/chat/completions", json={}))
+        assert await asyncio.wait_for(dead, 5) == []
+        command = await poll_command(client, headers)
+        assert command["path"] == "/v1/chat/completions"
+        again = await client.post("/api/runtime/poll", headers=headers, json={"slots": 1})
+        assert again.json()["data"]["commands"] == []
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_call_goes_back_to_the_queue_when_the_node_drops_while_claiming(
+    client, db_session, app, db_engine, notifications_only, poll_waits, monkeypatch
+):
+    """领取途中断线：调用退回排队，并唤醒领取期间因行被锁而跳过它的新长轮询。"""
+    _, body, headers = await enrollment(client, db_session)
+    gone = asyncio.Event()
+    reconnected: list[asyncio.Task] = []
+    original = runtime_protocol._dispatch
+
+    async def drop_while_claiming(*args) -> None:
+        await original(*args)
+        if not reconnected:
+            reconnected.append(
+                asyncio.create_task(
+                    client.post("/api/runtime/poll", headers=headers, json={"slots": 1, "wait": 10})
+                )
+            )
+            await asyncio.wait_for(poll_waits.get(), 5)
+            gone.set()
+
+    monkeypatch.setattr(runtime_protocol, "_dispatch", drop_while_claiming)
+    dead = asyncio.create_task(_poll_until_gone(app, headers, gone))
+    await asyncio.wait_for(poll_waits.get(), 5)
+    async with _caller(app, db_engine, uuid.UUID(body["node_id"])) as caller:
+        pending = asyncio.create_task(caller.post("/v1/chat/completions", json={}))
+        assert await asyncio.wait_for(dead, 10) == []
+        taken = await asyncio.wait_for(reconnected[0], 5)
+        assert [c["path"] for c in taken.json()["data"]["commands"]] == ["/v1/chat/completions"]
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 async def test_consumer_cancellation_wakes_waiting_poll(

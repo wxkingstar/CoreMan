@@ -756,20 +756,31 @@ async def poll(
         )
     for call_id in ended:
         await notify_call(session, call_id, node_id)
+    if ended:
+        await session.commit()  # 与领取分开提交：领取可能因断线整体回滚
     # 先订阅再读库：读库与等待之间写入的命令一定能唤醒本次长轮询。
     wake = subscribe_node(node_id) if body.wait else None
     loop = asyncio.get_running_loop()
     deadline = loop.time() + body.wait
+    gone = False
     try:
         while True:
             if wake is not None:
                 wake.clear()
             draining, cancelled, commands = await _collect(session, request, node_id, body)
+            if commands and await request.is_disconnected():
+                # 节点已断线，应答送不到：提交前整体回滚，调用仍在排队，节点从没见过它。
+                # 领取期间行被锁着，重连后的长轮询会跳过它，所以再唤醒一次。
+                await session.rollback()
+                await notify_node(session, node_id)
+                commands, gone = [], True
             await session.commit()  # 等待期间不占用数据库连接
             remaining = deadline - loop.time()
-            if commands or cancelled or wake is None or remaining <= 0:
+            if gone or commands or cancelled or wake is None or remaining <= 0:
                 break
             await wait_event(wake, min(poll_seconds(), remaining))
+            if await request.is_disconnected():
+                break  # 等待期间断线：不再领取，留给重连后的长轮询
     finally:
         if wake is not None:
             unsubscribe_node(node_id, wake)
