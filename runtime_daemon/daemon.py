@@ -2748,7 +2748,8 @@ class Daemon:
     async def stop_work(self) -> None:
         """关停时停下所有工作：取消在跑的请求，然后助理侧的收尾与普通驱动的终止同时进行——
         助理侧等多久（或失败）都不推迟、不跳过普通驱动的终止。"""
-        operations = self.operations & set(self.tasks)
+        calls = {identity for identity, task in self.tasks.items() if not task.done()}
+        operations = self.operations & calls
         await self.cancel_all()
         if operations:
             # 告诉平台这些操作不做了：不说的话平台要等到超时（打包、导出最多十几分钟）才知道。
@@ -2771,6 +2772,11 @@ class Daemon:
                         await asyncio.to_thread(proc.wait)
         finally:
             await assistant
+        if calls - operations:
+            # 其余的（正在答的对话等）同样告诉平台，不说的话要等到流静默超时。驱动退出前会先停掉
+            # 自己起的 CLI，所以到这里才说：不能平台已经报了中断，本机还在改文件。
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.hand_back(calls - operations), 5)
 
     async def run(self) -> None:
         self.prepare()
@@ -2835,13 +2841,16 @@ class Daemon:
                         # An API without long polling answers at once: keep the old cadence.
                         await self.pause(LEGACY_POLL_INTERVAL)
             finally:
+                # 不管为什么退出，从这里起领到的调用都只交还、不再开始。
+                self.stopping.set()
                 for watcher in (beats, lease_watch):
                     watcher.cancel()
                 await asyncio.gather(beats, lease_watch, return_exceptions=True)
                 self.write_state(False, force=True)
-                # 被顶替的长轮询可能已经领到调用：等它返回，按关停交还（见 accept_poll）。
-                await asyncio.gather(*self.late_polls, return_exceptions=True)
+                # 先停工作再等被顶替的长轮询：它最长要等一个轮询周期，服务管理器可能先强杀本进程。
                 await self.stop_work()
+                # 它可能已经领到调用：等它返回，按关停交还（见 accept_poll）。
+                await asyncio.gather(*self.late_polls, return_exceptions=True)
                 if self.dev_preview is not None:
                     self.dev_preview.stop()
                 self.log_rotator.stop()

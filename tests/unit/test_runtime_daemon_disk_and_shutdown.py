@@ -5,13 +5,14 @@ import fcntl
 import json
 import logging
 import os
+import signal
 
 import pytest
 
 import runtime_daemon.daemon as module
 from runtime_daemon import lifecycle
 from tests.unit.runtime_daemon_support import make_daemon
-from tests.unit.test_runtime_daemon_live import daemon
+from tests.unit.test_runtime_daemon_live import daemon, sleeping_process
 
 __all__ = ["daemon"]
 
@@ -116,3 +117,67 @@ async def test_the_node_stays_when_it_cannot_record_that_it_is_leaving(daemon, d
         disk["full"] = False
         assert await daemon.leave_for_switch()
     assert json.loads((daemon.data_dir / "state.json").read_text())["leaving"] is True
+
+
+# ---- 强制关停 ----
+
+
+async def test_shutdown_reports_running_conversations_once_the_driver_is_gone(
+    tmp_path, monkeypatch
+):
+    node = make_daemon(tmp_path)
+    process = node.drivers["claude"] = sleeping_process()
+    told = []
+
+    async def api(path, body, **_kwargs):
+        told.append((sorted(body["abandoned"]), process.poll()))
+        return IDLE
+
+    monkeypatch.setattr(node, "api", api)
+    node.tasks["chat"] = asyncio.create_task(asyncio.sleep(60))
+    node.tasks["finished"] = asyncio.create_task(asyncio.sleep(0))
+    await node.tasks["finished"]
+    try:
+        await asyncio.wait_for(node.stop_work(), 10)
+    finally:
+        process.kill()
+        process.wait()
+    assert told == [(["chat"], -signal.SIGTERM)]
+
+
+async def test_a_full_node_reports_its_conversations_before_the_long_poll_returns(
+    tmp_path, monkeypatch
+):
+    """满载的节点停机时有一轮长轮询还没回来：不等它，先停工作、告诉平台。"""
+    node = make_daemon(tmp_path, max_concurrent=1)
+    working, polled, answered, told = (asyncio.Event() for _ in range(4))
+    returned = []
+
+    async def api(path, body, *, retry=False, budget=None):
+        if path != "/api/runtime/poll":
+            return {}
+        if "abandoned" in body and "wait" not in body:
+            returned.extend(body["abandoned"])
+            told.set()
+            return IDLE
+        if not working.is_set():
+            return {**IDLE, "commands": [{"id": "call-1"}]}
+        polled.set()
+        await answered.wait()
+        return {**IDLE, "commands": [{"id": "late"}]}
+
+    async def execute(command):
+        working.set()
+        await asyncio.Event().wait()
+
+    runnable(node, monkeypatch, tmp_path, api, execute)
+    running = asyncio.create_task(node.run())
+    await asyncio.wait_for(polled.wait(), 5)
+    node.stopping.set()
+    try:
+        await asyncio.wait_for(told.wait(), 3)
+        assert returned == ["call-1"]
+    finally:
+        answered.set()
+        await asyncio.wait_for(running, 10)
+    assert returned == ["call-1", "late"] and not node.tasks
