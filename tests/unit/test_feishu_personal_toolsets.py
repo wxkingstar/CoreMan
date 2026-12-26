@@ -452,6 +452,15 @@ async def test_events_default_to_the_primary_calendar_in_seconds(upstream):
     ]
 
 
+async def test_clearing_the_location_is_sent_and_an_untouched_one_is_not(upstream):
+    event = {"event_id": "ev_0", "calendar_id": "cal_1"}
+    await invoke("feishu_calendar_update_event", {**event, "location": ""})
+    await invoke("feishu_calendar_update_event", {**event, "summary": "Moved"})
+    cleared, moved = (kw["json"] for _, _, kw in calls(upstream))
+    assert cleared["location"] == {"name": ""}
+    assert "location" not in moved
+
+
 async def test_created_event_invites_attendees_and_reports_a_failed_invite(upstream):
     args = {**SAMPLES["feishu_calendar_create_event"], "attendee_open_ids": ["ou_1", "ou_2"]}
     out = await invoke("feishu_calendar_create_event", args)

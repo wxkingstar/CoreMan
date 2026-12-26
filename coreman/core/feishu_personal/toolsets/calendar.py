@@ -173,6 +173,13 @@ class UpdateEvent(EventFields):
             raise ValueError("nothing to update")
         return self
 
+    def body(self) -> dict[str, Any]:
+        body = super().body()
+        if self.location == "":
+            # 给了空串就是要清空，不能当成没提。
+            body["location"] = {"name": ""}
+        return body
+
 
 class DeleteEvent(EventRef):
     need_notification: bool = True

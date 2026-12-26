@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.assistants import chat_guard, write_fuse
 from coreman.core.assistants.records import is_assistant
-from coreman.core.crypto import Cipher
+from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import Bot, FeishuPersonalGrant
 from coreman.core.feishu_personal import endpoints, permissions, ratelimit, revocation
 
@@ -93,6 +93,20 @@ def save_tokens(
         row.authorized_at = datetime.now(UTC)
 
 
+def _coded(url: str, response: httpx.Response, data: dict[str, Any]) -> bool:
+    """业务接口用 4xx 答了错误码（可以不带 error 对象）：交给调用方按错误码处理。
+
+    授权服务不算：换令牌、刷新只认明确带 error 的拒绝。
+    """
+    return (
+        response.status_code < 500
+        and url.startswith(BASE)
+        and not url.startswith(BASE + "/authen/")
+        and isinstance(data.get("code"), int)
+        and data["code"] != 0
+    )
+
+
 async def _http(method: str, url: str, *, seconds: float = 20, **kwargs: Any) -> dict[str, Any]:
     try:
         async with httpx.AsyncClient(
@@ -119,7 +133,7 @@ async def _http(method: str, url: str, *, seconds: float = 20, **kwargs: Any) ->
                 error = data.get("error")
                 # 授权服务的 error 是字符串，业务接口的是对象。授权服务 5xx（server_error、
                 # temporarily_unavailable）是对方故障，不是拒绝授权。
-                if response.status_code >= 400 and not error:
+                if response.status_code >= 400 and not error and not _coded(url, response, data):
                     raise PersonalError("upstream_unavailable")
                 if response.status_code >= 500 and isinstance(error, str):
                     raise PersonalError("upstream_unavailable")
@@ -237,17 +251,22 @@ GROUP_RETENTION_NOTICE = (
 def _state(row: FeishuPersonalGrant, cipher: Cipher) -> dict[str, Any]:
     now = datetime.now(UTC)
     refresh_available = False
+    status = row.status
     if row.status == "connected" and row.token_enc:
-        tokens = jsonlib.loads(cipher.decrypt(row.token_enc, _aad(row, "token_enc")))
-        refresh_available = bool(tokens.get("refresh_token"))
+        try:
+            tokens = jsonlib.loads(cipher.decrypt(row.token_enc, _aad(row, "token_enc")))
+            refresh_available = bool(tokens.get("refresh_token"))
+        except DecryptError:
+            # 令牌读不出来，这份授权已经用不了：显示为要重新授权，撤销照常可用。
+            status = "expired"
     return {
         "retention_notice": RETENTION_NOTICE,
         "access_token_expired": bool(row.expires_at and row.expires_at <= now)
-        if row.status == "connected"
+        if status == "connected"
         else None,
         "refresh_available": refresh_available,
         "checked_at_beijing": now.astimezone(ZoneInfo("Asia/Shanghai")).isoformat(),
-        "status": row.status,
+        "status": status,
         "scopes": row.scopes,
         "authorization_level": row.authorization_level,
         "message_range": row.message_range,

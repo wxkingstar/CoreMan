@@ -590,3 +590,21 @@ async def test_the_card_goes_to_the_task_group_when_the_employee_is_in_it(
         select(OutboxItem).where(OutboxItem.dedupe_key == f"work-feishu-grant:{grant_row.id}")
     )
     assert grant_row.chat_id == "oc_task_group" and card.target == {"chat_id": "oc_task_group"}
+
+
+async def test_an_app_that_cannot_look_up_its_own_scopes_is_explained(app, db_session, db_engine):
+    bot, _, row, turn = await scene(db_session, app)
+    await ask(db_session, app, row, bot, turn)
+    pressed = await press(db_session, bot, await only_grant(db_session), "approve")
+    with respx.mock as mock:
+        mock.post(f"{OPEN}/auth/v3/tenant_access_token/internal").mock(
+            return_value=httpx.Response(200, json={"code": 0, "tenant_access_token": "t"})
+        )
+        mock.get(f"{OPEN}/application/v6/applications/cli_test").mock(
+            return_value=httpx.Response(200, json={"code": 99991672, "msg": "no permission"})
+        )
+        assert await click(db_session, db_engine, pressed) == "work_feishu_grant_app_missing"
+    assert (await only_grant(db_session)).status == "failed"
+    # 员工被叫醒，说明里写的是真正缺的那一项。
+    (resumed,) = await queued(db_session, row)
+    assert "application:application:self_manage" in str(resumed.payload)

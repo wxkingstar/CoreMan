@@ -833,3 +833,50 @@ async def test_claude_mcp_metadata_does_not_become_tool_arguments(client, app, d
     body["params"]["_meta"] = "invalid"
     response = await client.post(URL, headers=await headers(app, task, user), json=body)
     assert response.json()["error"]["code"] == -32602
+
+
+async def test_a_dead_token_is_recognised_without_the_error_object(client, app, db_session):
+    bot, user, task = await setup(db_session, app)
+    row = await grant(db_session, app, bot, user)
+    with respx.mock as mock:
+        mock.post("https://open.feishu.cn/open-apis/im/v1/messages/search").mock(
+            return_value=httpx.Response(400, json={"code": 99991668, "msg": "Invalid access token"})
+        )
+        out = value(
+            await client.post(
+                URL,
+                headers=await headers(app, task, user),
+                json=rpc("feishu_search_messages", {"query": "x"}),
+            )
+        )
+    assert out["error"] == "authorization_required"
+    await db_session.refresh(row)
+    assert row.status == "expired"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (400, {"error": "feishu_read_failed", "upstream_code": 230001}),
+        (500, {"error": "upstream_unavailable"}),
+    ],
+)
+async def test_a_refusal_without_the_error_object_keeps_its_code(
+    client, app, db_session, status, expected
+):
+    bot, user, task = await setup(db_session, app)
+    row = await grant(db_session, app, bot, user)
+    with respx.mock as mock:
+        mock.post("https://open.feishu.cn/open-apis/im/v1/messages/search").mock(
+            return_value=httpx.Response(status, json={"code": 230001, "msg": "invalid"})
+        )
+        out = value(
+            await client.post(
+                URL,
+                headers=await headers(app, task, user),
+                json=rpc("feishu_search_messages", {"query": "x"}),
+            )
+        )
+    assert out == expected
+    await db_session.refresh(row)
+    assert row.status == "connected"
