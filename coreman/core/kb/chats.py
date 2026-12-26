@@ -320,6 +320,25 @@ async def _check(
     return out
 
 
+async def still_readable(session: AsyncSession, unit: Unit) -> bool:
+    """收集之后管理员可能拉黑了这个群（或又移了出来）：收进来的这一天现在还能不能读。
+
+    锁住群的这一行直到事务结束：同时进来的拉黑要等入库提交，再把刚入库的条目一并清掉。
+    """
+    ((chat, day),) = unit.marks.items()
+    platform, _, chat_id = chat.partition(":")
+    row = (
+        await session.execute(
+            select(KnowledgeChat)
+            .where(KnowledgeChat.platform == platform, KnowledgeChat.chat_id == chat_id)
+            .with_for_update(read=True)
+        )
+    ).scalar_one_or_none()
+    if row is None or row.manual:
+        return False
+    return row.scan_from is None or day > row.scan_from.isoformat()
+
+
 async def _render(session: AsyncSession, item: _Day, zone: ZoneInfo) -> list[str]:
     """一个群一天的对话，一行一条。没有内容返回空。"""
     start, end = _bounds(item.day, zone)
