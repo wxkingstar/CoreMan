@@ -81,7 +81,7 @@ coreman bots switch-cancel demo-bot 123                        # 开始迁移前
 - 不写 `--model` 时沿用当前模型，目标运行时须支持它。
 - 工作目录默认复制过去（`--mode copy`）；`--mode existing` 改用目标上已有的目录，`--dir` 指定目录名，默认与原目录同名。
 - 原运行时离线时，加 `--allow-stored-memory` 用平台上的记忆快照（只能配合 `--mode existing`）。
-- 目录大时建议加 `--background`：等员工手上这一轮结束再迁移，命令立即返回。`switch-job` 切换成功时退出码为 0，失败或取消时为 1。
+- 目录大时建议加 `--background`：等员工手上这一轮结束再迁移，命令立即返回。`switch-job` 切换成功时退出码为 0，失败、取消或 `--wait` 没等到结束时为 1。
 
 没有专用命令的管理台操作，用 `api` 直接调对应接口，输出返回的数据：
 

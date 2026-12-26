@@ -191,7 +191,7 @@ coreman bots switch-cancel demo-bot 123                       # 排队中或等�
 
 运行时写名称、节点名或 id；只换模型时写当前运行时。`--mode copy`（默认）把工作目录复制过去，`existing` 使用目标上已有的目录；原运行时离线时，`--allow-stored-memory` 允许用平台上的记忆快照（只能配合 `existing`）。
 
-不加 `--background` 时在这一次请求里迁移完，目录大时可能要等很久。加了之后由 worker 执行：等员工手上这一轮结束再迁移，命令立即返回作业 id；`--background --yes` 不先预览目标目录，`--dir` 不填时按原目录名。`switch-job` 结束且切换成功时退出码为 0，被规则挡下、失败或取消时为 1；开始迁移后取消不了，会跑完为止。只换模型时 `--background` 不起作用，当场完成。
+不加 `--background` 时在这一次请求里迁移完，目录大时可能要等很久。加了之后由 worker 执行：等员工手上这一轮结束再迁移，命令立即返回作业 id；`--background --yes` 不先预览目标目录，`--dir` 不填时按原目录名。`switch-job` 结束且切换成功时退出码为 0，被规则挡下、失败或取消时为 1，加了 `--wait` 却没等到结束也是 1；开始迁移后取消不了，会跑完为止。只换模型时 `--background` 不起作用，当场完成。
 
 审批人（为空表示由发起人自己确认）：
 
@@ -343,11 +343,12 @@ coreman systems set auth_test --test-write-confirm on   # 测试环境写入也�
 coreman systems create crm_test --name 'CRM（测试环境）' --environment test --base-url https://crm.test.example.com
 coreman systems enable|disable crm
 coreman systems allow crm sales_bot support_bot
+coreman systems allow crm sales_bot --yes  # 已开放给全部员工时，改成只开放给列出的员工，并收回其他员工的授权
 coreman systems disallow crm support_bot   # 同时收回该员工的授权
 coreman systems allow-all crm --yes
 coreman systems delivery [--mode env|mcp|proxy]   # 盘点：各系统的令牌下发方式和用得到它的 AI 员工
 coreman systems detach-mcp crm --bot-id <员工UUID> --if-match <系统版本> --skill-revision <技能修订号> --description '客户查询' --yes
-coreman systems refresh crm                # 以自己的身份重新拉取操作目录
+coreman systems refresh crm                # 以自己的身份重新拉取操作目录，没拉到时退出码为 1
 coreman systems test crm                   # 以自己的身份签测试令牌访问测试地址
 coreman systems delete crm --yes
 ```
@@ -843,7 +844,6 @@ coreman tasks watch T-12 --on|--off
 coreman tasks attachments T-12                       # 任务附件：群里发给这件事的、任务页上传的
 coreman tasks attachments-download T-12 3 -o 价目表.pdf  # 下载一个附件（不写 -o 时输出到标准输出）
 coreman tasks attachments-upload T-12 ./报价.pdf      # 上传一个附件
-coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理的事：勾成办了、改回没办，或建成新任务
 ```
 
 - 执行人可以是 AI 员工（标识、名称或 id）或成员（登录名、邮箱或姓名）；同一个名字两边都有时写 `bot:sales_bot` 或 `user:bob`。
@@ -854,9 +854,8 @@ coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理�
 - AI 员工牵头的事转给成员：不写 `--mode` 时，有卡在等人就只换个人点那张卡（几张卡要用 `--card` 写明哪件任务上的），
   没有就是整件事由他负责。整件事由他负责时，下面还有没结束的子任务或没答的问题要写 `--children`：`stop` 停掉，
   `keep` 继续、有了结果私聊告诉他。合并卡、发布卡只能换给放行名单里的人。
-- 指派给 AI 员工的任务不会自动开工：在飞书里对它说「做 T-12」叫它开工（`show` 的「现在」一行会提示），命令行不提供开工操作。
+- 指派给 AI 员工的任务不会自动开工：在飞书里对它说「做 T-12」叫它开工（`show` 的「现在」一行会提示），或用 `coreman tasks start T-12`；指派时加 `--start` 可以当场开工。
 - AI 员工已经开工的任务：`update` 改了标题、一句话说明、背景与要求、截止时间，`attachments-upload` 传了附件，`comment` 补了话，员工都会接着做（接连改的合成一轮）；`reopen` 当场重新开工。改派、取消时，原来那位员工正在跑的一轮会停掉。员工正有一轮以你的身份在跑时，从命令行改的当作它自己改的，不当场叫它：改的内容跟下一轮一起交，评论和附件只记在经过里；要它马上知道，在任务页上写。平台已经动手合并、触发了发布的那一刻，这件任务和它的上级不能取消；还在等构建、复测的可以。
-- `followup` 的序号见 `show` 里「还要人处理的事」，从 1 开始；所有登录成员都能勾，`--as-task` 建出的新任务发起人是你，两边互相写上编号。
 - 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和管理员（AI 委员会、平台管理员）。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。
 
 ## 仓库放行

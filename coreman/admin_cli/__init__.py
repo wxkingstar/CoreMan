@@ -87,8 +87,12 @@ def _login(args: argparse.Namespace) -> int:
         return 2
     try:
         me = asyncio.run(remote.login(args.server, open_browser=not args.no_browser))
-    except (remote.RemoteError, httpx.HTTPError) as exc:
+    except remote.RemoteError as exc:
         print(str(exc), file=sys.stderr)
+        return 1
+    except httpx.HTTPError as exc:
+        # 断开、超时这类错误常常没有文字，至少写出是哪一种。
+        print(f"连不上 {args.server}：{str(exc) or type(exc).__name__}", file=sys.stderr)
         return 1
     who = f"{me.get('display_name')}（{me.get('login_name')}）"
     print(f"已登录为 {who}，令牌保存在 {remote.config_path()}")
@@ -96,7 +100,14 @@ def _login(args: argparse.Namespace) -> int:
 
 
 def _logout(_args: argparse.Namespace) -> int:
-    print("已退出登录" if asyncio.run(remote.logout()) else "本机没有登录过")
+    try:
+        done = asyncio.run(remote.logout())
+    except remote.RemoteError:
+        # 读不出令牌就没法通知服务器吊销，本机这份照样删掉。
+        remote.forget()
+        print("本机登录信息已损坏，已删掉；没能通知服务器吊销，需要时到管理台撤销这次授权")
+        return 0
+    print("已退出登录" if done else "本机没有登录过")
     return 0
 
 

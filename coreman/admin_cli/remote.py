@@ -132,9 +132,13 @@ def _http(server: str, **kw: Any) -> httpx.AsyncClient:
 
 async def _metadata(http: httpx.AsyncClient) -> dict[str, Any]:
     r = await http.get("/.well-known/oauth-authorization-server")
-    if r.status_code != 200:
+    try:
+        # 普通网站对未知路径也可能回 200 和一段网页。
+        data = r.json() if r.status_code == 200 else None
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or "registration_endpoint" not in data:
         raise RemoteError(f"这个地址不是支持远程登录的 CoreMan（{r.status_code}）")
-    data: dict[str, Any] = r.json()
     return data
 
 
@@ -259,7 +263,13 @@ async def login(server: str, *, open_browser: bool = True) -> dict[str, Any]:
             me = await http.get(
                 "/api/admin/auth/me", headers={"Authorization": f"Bearer {creds.access_token}"}
             )
-            data: dict[str, Any] = me.json().get("data") or {}
+            try:
+                data: dict[str, Any] = me.json().get("data") or {}
+            except ValueError:
+                raise RemoteError(
+                    f"登录已保存，但读不到成员信息（HTTP {me.status_code}），"
+                    "稍后用 coreman whoami 核对"
+                ) from None
             return data
     finally:
         callback_server.close()

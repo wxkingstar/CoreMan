@@ -11,6 +11,7 @@ from sqlalchemy.orm import selectinload
 
 from coreman.api.errors import ApiError
 from coreman.api.security import (
+    CLI_SESSION_MAX_AGE,
     CSRF_COOKIE,
     SESSION_COOKIE,
     SESSION_MAX_AGE,
@@ -163,7 +164,8 @@ async def current_user(
     csrf = request.cookies.get(CSRF_COOKIE)
     if row.last_seen_at is None or now - row.last_seen_at > _RENEW_INTERVAL:
         row.last_seen_at = now
-        row.expires_at = now + timedelta(seconds=SESSION_MAX_AGE)
+        max_age = CLI_SESSION_MAX_AGE if row.auth_method == "cli" else SESSION_MAX_AGE
+        row.expires_at = now + timedelta(seconds=max_age)
         await session.commit()
         refresh_session_cookie(
             response,

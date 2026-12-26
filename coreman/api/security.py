@@ -19,6 +19,8 @@ SESSION_COOKIE = "coreman_session"
 CSRF_COOKIE = "coreman_csrf"
 CSRF_HEADER = "X-CSRF-Token"
 SESSION_MAX_AGE = 7 * 24 * 3600
+# 管理命令的会话只活一次命令；进程被杀没来得及吊销时，最多再留一小时。
+CLI_SESSION_MAX_AGE = 3600
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
