@@ -6,7 +6,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { systemBatches, type SystemBatch, type SystemBatchPhase } from '@/api/infrastructure'
 import { useCompactLayout } from '@/composables/useCompactLayout'
-import { formatDateTime } from '@/utils/format'
+import { formatClock, formatDateTime } from '@/utils/format'
 import DurationSeconds from '@/components/DurationSeconds.vue'
 import SystemBatchItemsDrawer from '@/views/SystemBatchItemsDrawer.vue'
 import BatchAlertDialog from '@/components/BatchAlertDialog.vue'
@@ -15,7 +15,7 @@ import { useAuthStore } from '@/stores/auth'
 // active：所在的 tab 是否正在显示；切走后不再定时刷新，切回来立即刷新一次。
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true })
 const { t } = useI18n()
-// 手机宽度下操作列不固定：固定列会盖住其余列。
+// 手机宽度下表格画成紧凑列表（styles/cards.css），时间、耗时用短写法，不能停止的批次不留停止按钮。
 const compact = useCompactLayout()
 // 大批量提醒的地址和密钥只有平台管理员能设。
 const isPlatformAdmin = computed(() => useAuthStore().user?.role === 'platform_admin')
@@ -132,18 +132,27 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
     <el-table
       v-if="!error"
       v-loading="loading"
+      class="cm-list batch-list"
       :data="rows"
       :empty-text="t('systemBatches.empty')"
     >
       <el-table-column
+        class-name="cm-r3 cm-grow cm-sub batch-meta"
         width="170"
         :label="t('systemBatches.createdAt')"
       >
         <template #default="{ row }: { row: SystemBatch }">
-          {{ formatDateTime(row.created_at) }}
+          <span
+            v-if="compact"
+            :data-test="'batch-meta-' + row.id"
+          >{{ formatClock(row.created_at) }} · {{ row.bot_name ?? '—' }} · {{ row.user_name ?? '—' }}<template v-if="row.duration_seconds !== null"> · <DurationSeconds :value="row.duration_seconds" />&nbsp;s</template></span>
+          <template v-else>
+            {{ formatDateTime(row.created_at) }}
+          </template>
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-off"
         min-width="120"
         :label="t('systemBatches.bot')"
       >
@@ -152,6 +161,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-off"
         min-width="100"
         :label="t('systemBatches.requester')"
       >
@@ -160,6 +170,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r1 cm-grow batch-operation"
         min-width="200"
         :label="t('systemBatches.operation')"
       >
@@ -168,6 +179,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r1 cm-end"
         min-width="150"
         :label="t('common.status')"
       >
@@ -181,12 +193,13 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r2 cm-grow batch-progress"
         min-width="170"
         :label="t('systemBatches.progress')"
       >
         <template #default="{ row }: { row: SystemBatch }">
           <div :data-test="'batch-progress-' + row.id">
-            {{ done(row) }} / {{ row.count }}
+            <span class="progress-count">{{ done(row) }} / {{ row.count }}</span>
             <el-progress
               :percentage="percent(row)"
               :show-text="false"
@@ -196,6 +209,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r2 batch-result"
         min-width="220"
         :label="t('systemBatches.result')"
       >
@@ -220,6 +234,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-off"
         width="110"
         align="right"
         :label="t('systemBatches.duration')"
@@ -232,6 +247,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-r3 cm-end batch-actions"
         width="140"
         :label="t('common.actions')"
         :fixed="compact ? false : 'right'"
@@ -244,6 +260,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
           >
             {{ t('systemBatches.items') }}
           </el-button><el-button
+            v-if="!compact || canStop(row)"
             link
             type="danger"
             :data-test="'stop-batch-' + row.id"
@@ -277,4 +294,23 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
 .panel-actions { display: flex; flex-shrink: 0; }
 .panel-hint { color: var(--el-text-color-secondary); font-size: 13px; }
 .results { display: flex; flex-wrap: wrap; gap: 4px; }
+/* 手机：操作和状态一行；进度条和各结果数一行，放不下时结果换到下一行；时间、员工、发起人、耗时一行小字，右侧是按钮。 */
+@media (max-width: 767px) {
+  .panel-hint { display: none; }
+  .panel-actions { flex: 1; }
+  /* 操作至少占半行：状态文字太长时换到下一行，不把操作挤成一列。 */
+  .batch-list :deep(.el-table__body .el-table__row > td.batch-operation) { flex-basis: 50%; font-weight: 600; overflow-wrap: anywhere; }
+  .batch-list :deep(.el-table__body .el-table__row > td.batch-meta > .cell) { white-space: normal; overflow-wrap: anywhere; }
+  .batch-list :deep(.batch-result) { margin-block: 3px; }
+  .batch-list :deep(.batch-result:has(.results:empty)) { display: none; }
+  .batch-list :deep(.el-table__body .el-table__row > td.batch-progress) { flex-basis: 130px; }
+  .batch-list :deep(.batch-progress .cell > div) { display: flex; align-items: center; gap: 10px; }
+  .batch-list :deep(.batch-progress .el-progress) { flex: 1; min-width: 40px; }
+  .progress-count { flex: none; font-variant-numeric: tabular-nums; }
+  .batch-list :deep(.batch-actions .cell) { display: flex; gap: 4px; }
+  /* 按钮的可点区域放大到 40px 高，用负外边距抵消，不撑高这一行。 */
+  .batch-list :deep(.batch-actions .el-button) { min-width: 40px; min-height: 40px; margin: -10px 0; padding: 0 6px; justify-content: center; }
+  .batch-list :deep(.batch-actions .el-button > span) { white-space: nowrap; }
+  .batch-list :deep(.batch-actions .el-button:last-child) { margin-right: -6px; }
+}
 </style>
