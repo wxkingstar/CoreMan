@@ -189,13 +189,18 @@ def atomic_write(path: Path, content: str, *, durable: bool = False) -> None:
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, delete=False
     ) as tmp:
-        tmp.write(content)
         temp_path = Path(tmp.name)
-        if durable:
+        try:
+            tmp.write(content)
             tmp.flush()
-            os.fsync(tmp.fileno())
-    os.chmod(temp_path, 0o600)
-    os.replace(temp_path, path)
+            if durable:
+                os.fsync(tmp.fileno())
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, path)
+        except OSError:
+            # 磁盘满时会反复写不成：不留下半截的临时文件。
+            temp_path.unlink(missing_ok=True)
+            raise
     if durable:
         parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:

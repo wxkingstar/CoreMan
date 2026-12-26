@@ -1340,6 +1340,7 @@ class Daemon:
         # 已决定在空闲时退出、让安装器切换版本（见 leave_for_switch）。
         self.leaving = False
         self.state_written = 0.0
+        self.state_failing = False
         self.trust_file: Path | None = None
         self.tls_context = None
         self.log_rotator = LogRotator()
@@ -2366,11 +2367,14 @@ class Daemon:
         with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
             await asyncio.wait_for(self.stopping.wait(), timeout=seconds)
 
-    def write_state(self, online: bool, *, force: bool = False) -> None:
+    def write_state(self, online: bool, *, force: bool = False) -> bool:
         """Local status for the service installer: on change, otherwise at most every 10 s.
 
         The first successful contact after start always writes (the state changes), which
         the installer compares against the service start time.
+
+        Returns whether the file is up to date. A failed write (disk full) is only logged:
+        nothing but the installer reads the file, so work and heartbeats go on.
         """
         clock = time.monotonic()
         if (
@@ -2378,21 +2382,29 @@ class Daemon:
             and online == self.state_online
             and clock - self.state_written < STATE_WRITE_SECONDS
         ):
-            return
-        atomic_write(
-            self.data_dir / "state.json",
-            json.dumps(
-                {
-                    "online": online,
-                    "updated_at": time.time(),
-                    "node_id": self.config["node_id"],
-                    # 安装器据此知道本进程会在空闲时让位（--activate）。
-                    "idle_switch": True,
-                    "leaving": self.leaving,
-                }
-            ),
-        )
+            return True
+        try:
+            atomic_write(
+                self.data_dir / "state.json",
+                json.dumps(
+                    {
+                        "online": online,
+                        "updated_at": time.time(),
+                        "node_id": self.config["node_id"],
+                        # 安装器据此知道本进程会在空闲时让位（--activate）。
+                        "idle_switch": True,
+                        "leaving": self.leaving,
+                    }
+                ),
+            )
+        except OSError as exc:
+            if not self.state_failing:
+                self.state_failing = True
+                LOG.warning("State file not written: %s", type(exc).__name__)
+            return False
+        self.state_failing = False
         self.state_online, self.state_written = online, clock
+        return True
 
     def switch_requested(self) -> bool:
         """后台进程正等着切换到准备好的版本（见 install_service.wait_to_switch）。"""
@@ -2436,7 +2448,10 @@ class Daemon:
         ):
             return False
         self.leaving = True
-        self.write_state(False, force=True)
+        if not self.write_state(False, force=True):
+            # 等着切换的进程只认这条记录：没写进去就退出，它不会来换版本。
+            self.leaving = False
+            return False
         LOG.info("Idle: exiting so the installer can switch releases")
         return True
 
@@ -2478,8 +2493,14 @@ class Daemon:
             and item.get("relay_id")
         }
         if added:
-            self.config["backends"].update(added)
-            self.save()
+            previous = self.config["backends"]
+            self.config["backends"] = {**previous, **added}
+            try:
+                self.save()
+            except OSError as exc:
+                # 没落盘就当没收到，下一次心跳再记。
+                self.config["backends"] = previous
+                LOG.warning("Added backends not saved: %s", type(exc).__name__)
 
     def apply_probe_models(self, models: object) -> None:
         """服务端给的健康检查模型（模型目录的默认模型）；旧服务端不下发时沿用驱动发现的第一个。"""
