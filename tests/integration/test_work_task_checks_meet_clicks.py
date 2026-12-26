@@ -303,19 +303,19 @@ async def test_nobody_is_sent_to_retest_what_is_being_cancelled(
 async def test_cancelling_the_goal_from_above_never_waits_for_the_retest(
     db_engine, db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    """取消整件事从上级锁到下面：平台也先等上级，等的时候不占着下面这件，两边不会互相等死。"""
+    """取消整件事由下往上锁：平台也先等下面这件，等的时候不占着上级，两边不会互相等死。"""
     case, question, pause = await _about_to_retest(db_session, monkeypatch)
 
-    async def and_below(session: AsyncSession) -> None:
+    async def and_above(session: AsyncSession) -> None:
         # 占着的话这里当场报错，不用等数据库判死锁。
-        row = await session.get(WorkTask, question.id, with_for_update={"nowait": True})
+        row = await session.get(WorkTask, case.row.id, with_for_update={"nowait": True})
         assert row is not None
         row.status, row.waiting_on = "cancelled", None
         await session.flush()
 
-    goal = changing(case.row.id, status="cancelled", waiting_on=None)
+    below = changing(question.id, status="cancelled", waiting_on=None)
     sweep = _sweep(db_engine, case)
-    await beside(db_engine, goal, sweep, at=pause, then=and_below)
+    await beside(db_engine, below, sweep, at=pause, then=and_above)
     assert await _retests(case, question) == []
     assert (await _fresh(db_session, question)).status == "cancelled"
 

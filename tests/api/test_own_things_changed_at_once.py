@@ -150,7 +150,7 @@ async def test_a_schedule_changed_twice_at_once(
 async def test_an_edit_confirmed_while_the_schedule_is_being_run_is_refused(
     app: Any, db_session: AsyncSession, db_engine: AsyncEngine
 ) -> None:
-    """本人刚点了立即运行还没落库，又确认了先前的修改：说明已被改动，不改正要跑的那一份。"""
+    """本人刚点了立即运行还没落库，又确认了先前的修改：说明正等着运行，不改正要跑的那一份。"""
     bot, user, job, _ = await own_schedule(app, db_session)
     now = datetime.now(UTC)
     draft = {
@@ -176,6 +176,6 @@ async def test_an_edit_confirmed_while_the_schedule_is_being_run_is_refused(
         await first.flush()
         with pytest.raises(schedules.ScheduleError) as refused:
             await meanwhile(db_engine, first, confirm)
-    assert refused.value.code == "changed"
+    assert refused.value.code == "busy"
     await db_session.refresh(job)
     assert job.prompt == "总结我今天的飞书未读消息"

@@ -90,7 +90,7 @@ async def test_a_batch_finishing_right_now_is_not_called_interrupted(
                 session, app.state.cipher, single.click_action(task, state_id)
             ),
         )
-    assert waited and settled is False
+    assert waited and settled is None
     assert await _rewritten(db_session) == [] and await single.resumed(db_session) == []
     done = await single.batch(db_session)
     assert done.state[confirm.RUN] == {"progress": ["ok"], "finished": True}
@@ -134,7 +134,9 @@ async def test_two_interrupted_batches_are_each_reported_once(
         for origin in (task, other):
             async with app.state.session_factory() as session:
                 action = single.click_action(origin, batches[origin.id])
-                assert await confirm.lost_click(session, app.state.cipher, action) is expected
+                assert (
+                    await confirm.lost_click(session, app.state.cipher, action) is not None
+                ) is expected
                 await session.commit()
     assert await _rewritten(db_session) == [
         (f"om_{task.id}", "没有全部完成"),
