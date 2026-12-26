@@ -294,13 +294,13 @@ processLines:
 				// The turn is over but background tasks still run: answer now
 				// and leave the process to the session's background phase.
 				p := t.proc
-				tasks, _ := p.tasks.snapshot()
+				tasks, sent := p.tasks.snapshot()
 				w.Write(runtimeFrame("background", map[string]any{"tasks": tasksOrEmpty(tasks), "deadline": live.deadline}))
 				flusher.Flush()
 				t.feed(w, flusher, line, includeUsage)
 				t.flushAggLog()
 				sessionStore.LogDone(sessionID, t.StreamUsage())
-				startLive(sessionID, p, lines, model, live)
+				startLive(sessionID, p, lines, model, live, sent)
 				fmt.Fprintf(w, "data: [DONE]\n\n")
 				flusher.Flush()
 				return
