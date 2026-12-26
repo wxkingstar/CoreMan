@@ -272,6 +272,7 @@ async def test_attachments_are_kept_90_days_after_the_task_closes(
 
     closed_at = datetime.now(UTC) - timedelta(days=1)
     row.status, row.closed_at = "done", closed_at
+    added.created_at = closed_at - timedelta(days=1)
     await db_session.commit()
     await attachments.sweep(db_session, datetime.now(UTC))
     await db_session.commit()
@@ -361,3 +362,27 @@ async def test_deleted_group_file_is_not_collected_again(
 
     assert await collect() == 0
     assert await attachments.listed(db_session, row.id) == []
+
+
+@pytest.mark.parametrize("days", [1, 100])
+async def test_files_added_after_the_task_closed_are_still_kept_90_days(
+    client: httpx.AsyncClient, db_session: AsyncSession, days: int
+) -> None:
+    """结束后补传的从传的那天算起，定期清理时也不提前。"""
+    row = await _task(db_session)
+    row.status, row.closed_at = "done", datetime.now(UTC) - timedelta(days=days)
+    await db_session.commit()
+    await login_as(client, db_session, display_name="alice")
+    before = datetime.now(UTC)
+    path = f"/api/admin/work-tasks/{row.code}/attachments"
+    sent = await client.post(path, files={"file": ("a.txt", b"aaa", "text/plain")})
+    assert sent.status_code == 200, sent.text
+    added = await db_session.get(WorkTaskAttachment, sent.json()["data"]["id"])
+    assert added is not None
+    stored = await db_session.get(StoredObject, added.object_id)
+    assert stored is not None
+    for _ in range(2):
+        assert abs(stored.expires_at - before - attachments.CLOSED_KEEP) < timedelta(minutes=1)
+        await attachments.sweep(db_session, datetime.now(UTC))
+        await db_session.commit()
+        await db_session.refresh(stored)

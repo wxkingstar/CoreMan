@@ -5,7 +5,8 @@
 - 任务页上传的。
 
 AI 员工用 `list_attachments` 看有哪些，`read_attachment` 取一个限时下载链接（`LINK_TTL`）。
-任务没结束一直留着；结束（完成或取消）后再留 `CLOSED_KEEP`，重新打开又一直留着。
+任务没结束一直留着；结束（完成或取消）后再留 `CLOSED_KEEP`，重新打开又一直留着；结束后才传的从传的
+那天算起。
 同一件事里内容相同的文件只存一份。
 
 上传的人、能管这件事的人可以删（`remove`）：附件行马上删，文件交给对象存储清理。
@@ -124,7 +125,7 @@ async def remove(
 def _keep_until(root: WorkTask, now: datetime) -> datetime:
     if root.status in WORK_TASK_OPEN or root.closed_at is None:
         return now + OPEN_KEEP
-    return root.closed_at + CLOSED_KEEP
+    return max(root.closed_at, now) + CLOSED_KEEP
 
 
 async def _chunks(data: bytes) -> AsyncIterator[bytes]:
@@ -414,19 +415,22 @@ async def note(session: AsyncSession, row: WorkTask) -> str | None:
 
 
 async def sweep(session: AsyncSession, now: datetime) -> None:
-    """附件的保留期跟着任务走：结束后再留 `CLOSED_KEEP`，重新打开又一直留着。"""
+    """附件的保留期跟着任务走：结束后再留 `CLOSED_KEEP`（结束后才传的从传的
+    那天算起），重新打开又一直留着。"""
     open_statuses = list(WORK_TASK_OPEN)
     await session.execute(
         text(
             """
             UPDATE stored_objects so
-               SET expires_at = wt.closed_at + make_interval(days => :closed_days)
+               SET expires_at = greatest(wt.closed_at, a.created_at)
+                                + make_interval(days => :closed_days)
               FROM work_task_attachments a
               JOIN work_tasks wt ON wt.id = a.work_task_id
              WHERE so.id = a.object_id
                AND wt.status <> ALL(:open_statuses)
                AND wt.closed_at IS NOT NULL
-               AND so.expires_at > wt.closed_at + make_interval(days => :closed_days)
+               AND so.expires_at > greatest(wt.closed_at, a.created_at)
+                                + make_interval(days => :closed_days)
             """
         ),
         {"closed_days": CLOSED_KEEP.days, "open_statuses": open_statuses},
