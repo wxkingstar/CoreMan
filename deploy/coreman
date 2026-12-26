@@ -418,8 +418,14 @@ check_pending() {  # 有未完成的升级时拒绝整体启动，避免把已�
 
 # ---- 命令 ----
 
+database_ahead() {  # 库的迁移号当前镜像不认识：回退过版本，数据库按设计留在新版本
+  local out
+  out="$(compose run --rm --no-deps -T migrate /app/.venv/bin/alembic current 2>&1)" && return 1
+  [[ "$out" == *"Can't locate revision identified by"* ]]
+}
+
 cmd_up() {
-  local force=0 arg platform services
+  local force=0 arg platform services up_options=()
   for arg in "$@"; do
     case "$arg" in
       --force) force=1 ;;
@@ -430,12 +436,18 @@ cmd_up() {
   check_pending "$force"
   ensure_env
   compose up -d postgres
-  compose run --rm migrate
+  if ! compose run --rm migrate; then
+    database_ahead || return 1
+    echo "注意：数据库版本比镜像 $(current_tag) 新（回退不会回退数据库），跳过迁移，直接启动。" >&2
+    # 服务依赖 migrate 成功，不跳过依赖会再跑一次而失败；存储初始化因此单独执行。
+    compose run --rm --no-deps storage-init
+    up_options=(--no-deps)
+  fi
   services=("${DEFAULT_SERVICES[@]:1}")
   for platform in "${GATEWAY_PLATFORMS[@]}"; do
     services+=("gateway-$platform-$(active_side "$platform")")
   done
-  if ! compose up -d --wait --wait-timeout "$WAIT_TIMEOUT" "${services[@]}"; then
+  if ! compose up -d --wait --wait-timeout "$WAIT_TIMEOUT" ${up_options[@]+"${up_options[@]}"} "${services[@]}"; then
     echo "部分服务未在 ${WAIT_TIMEOUT} 秒内健康：coreman status 查看状态，coreman logs <服务> 查看原因" >&2
     return 1
   fi

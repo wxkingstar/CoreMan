@@ -449,6 +449,12 @@ if args[:1] == ["compose"]:
     while rest and rest[0].startswith("-"):  # --project-directory/--env-file/-f/--profile 都带值
         rest = rest[2:]
     sub, opts = rest[0], rest[1:]
+    # 库的迁移号镜像不认识时，凡是要跑 alembic 的都失败，依赖 migrate 的服务也起不来
+    if os.environ.get("FAKE_DB_AHEAD") == "1":
+        runs_alembic = sub == "run" and "migrate" in opts and "coreman.cli" not in opts
+        if runs_alembic or (sub == "up" and "--no-deps" not in opts and opts != ["-d", "postgres"]):
+            sys.stderr.write("FAILED: Can't locate revision identified by '9999'\n")
+            sys.exit(1)
     if sub == "ps":
         names = [o for o in opts if not o.startswith("-")]
         if "-a" in opts:
@@ -775,6 +781,27 @@ def test_up_starts_recorded_gateway_side(env_file: Path, isolated_state_dir: Pat
     services = wait_line.split()
     assert "gateway-wecom-b" in services and "gateway-feishu-a" in services
     assert "gateway-wecom-a" not in services and "gateway-feishu-b" not in services
+
+
+def test_platform_can_be_started_again_after_a_rollback(stack: FakeStack) -> None:
+    """回退不回退数据库：库停在镜像不认识的迁移号，整体停过之后 up 仍要能起来，并说明跳过了迁移。"""
+    stack.seed("v2")
+    assert stack.run("rollback", "v1").returncode == 0
+    assert stack.run("down").returncode == 0
+    r = stack.run("up", FAKE_DB_AHEAD="1")
+    assert r.returncode == 0, r.stderr
+    assert "跳过迁移" in r.stderr
+    up = next(call for call in stack.calls() if "up -d --wait" in call)
+    assert all(name in up for name in ("api-1", "worker-a", "gateway-feishu-b"))
+    assert any("storage-init" in call for call in stack.calls())
+
+
+def test_up_still_stops_when_migration_fails_for_other_reasons(stack: FakeStack) -> None:
+    stack.seed("v1")
+    r = stack.run("up", FAKE_DOCKER_FAIL_ON="run --rm migrate")
+    assert r.returncode != 0
+    assert "跳过迁移" not in r.stderr
+    assert not any("up -d --wait" in call for call in stack.calls())
 
 
 def test_up_without_state_starts_side_a(env_file: Path) -> None:
