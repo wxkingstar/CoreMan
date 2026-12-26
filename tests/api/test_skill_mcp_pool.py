@@ -7,9 +7,15 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from coreman.api.routers import skill_mcp_pool
+from coreman.api.routers import skill_catalog, skill_mcp_pool
 from coreman.core.auth.system_access import MCP_MOUNTS_ENV, token_env_var
-from coreman.core.db.models import BotSkill, SkillMcpAccount, Task, User
+from coreman.core.db.models import (
+    BotSkill,
+    SkillMcpAccount,
+    SkillSource,
+    Task,
+    User,
+)
 from coreman.core.knowledge import mcp_pool
 from coreman.runtime.worker import skill_install
 from tests.api.conftest import login_as, login_existing
@@ -482,3 +488,53 @@ async def test_login_needs_a_capable_node(client, db_session, monkeypatch, upstr
     started = await client.post(f"/api/admin/skills/{skill.id}/mcp-pool/login")
     assert started.status_code == 409
     assert "Claude Code" in started.json()["message"]
+
+
+@pytest.mark.parametrize("change", ["git", "no_oauth"])
+async def test_pool_must_be_closed_before_the_skill_stops_needing_it(
+    client, db_session, db_engine, monkeypatch, upstream, change
+):
+    """改成用不了账号池的技能，页面上就没有账号池按钮了：先提示关闭账号池。"""
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    body = {"name": skill.name, "source_id": str(skill.source_id), "enabled": True}
+    body |= {"install_type": "git"} if change == "git" else {"install_type": "mcp"}
+    if change == "no_oauth":
+        body["mcp_oauth"] = False
+    path = f"/api/admin/skills/{skill.id}"
+
+    async def save():
+        await db_session.refresh(skill)
+        return await client.put(path, json=body, headers={"If-Match": str(skill.revision)})
+
+    refused = await save()
+    assert refused.status_code == 409 and "账号池" in refused.json()["message"], refused.text
+    off = await client.put(f"{path}/mcp-pool", json={"enabled": False})
+    assert off.status_code == 200, off.text
+    saved = await save()
+    assert saved.status_code == 200, saved.text
+
+
+async def test_source_sync_does_not_strand_an_open_pool(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    source = await db_session.get(SkillSource, skill.source_id)
+    entry = {"name": skill.name, "description": "", "version": "2", "mcp_config": None}
+    monkeypatch.setattr(skill_catalog, "fetch_catalog", lambda *args: [entry])
+    synced = await client.post(
+        f"/api/admin/skill-sources/{source.id}/sync", headers={"If-Match": str(source.version)}
+    )
+    assert synced.status_code == 409, synced.text
+    assert skill.name in synced.json()["message"] and "账号池" in synced.json()["message"]
+    await db_session.refresh(skill)
+    assert skill.install_type == "mcp"
+
+
+async def test_leftover_pool_of_a_git_skill_is_not_mounted(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    """以前已经改成 Git 技能、账号池还留着的：不再给员工挂必定报错的代理。"""
+    bot, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    skill.install_type, skill.mcp_oauth, skill.mcp_config_enc = "git", False, None
+    await db_session.commit()
+    assert await mounted(db_session, bot, client._transport.app.state.cipher) == {}

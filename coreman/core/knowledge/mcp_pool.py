@@ -154,6 +154,7 @@ async def mounted_skills(session: AsyncSession, bot_id: uuid.UUID) -> list[Skill
                 BotSkill.status == "installed",
                 Skill.enabled.is_(True),
                 Skill.deleted_at.is_(None),
+                Skill.install_type == "mcp",
             )
             .order_by(Skill.name)
         )

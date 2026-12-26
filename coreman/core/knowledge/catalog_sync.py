@@ -15,9 +15,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.audit import record_audit
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Skill, SkillSource, User
+from coreman.core.knowledge import mcp_pool
 from coreman.core.knowledge.git_auth import https_repository, token_git_env
 from coreman.core.knowledge.installation import MCP_AAD
 from coreman.core.knowledge.skill_policy import git_url, mcp_config, mcp_needs_oauth, name
+
+
+class CatalogPoolError(ValueError):
+    """仓库的改动会让开着的账号池关不掉，原因写给人看。"""
 
 
 class CatalogAccessError(ValueError):
@@ -247,6 +252,15 @@ async def sync_catalog(
                 )
             )
         ):
+            if (
+                not (install_type == "mcp" and oauth)
+                and mcp_pool.poolable(skill) is None
+                and await mcp_pool.pooled(session, skill.id)
+            ):
+                raise CatalogPoolError(
+                    f"技能 {skill.name} 在仓库里不再是需要 OAuth 授权的 MCP 技能，"
+                    "请先关闭它的 MCP 账号池再同步；本次同步已撤销"
+                )
             skill.description, skill.version = entry["description"] or "", entry["version"]
             skill.install_type, skill.mcp_oauth = install_type, oauth
             skill.mcp_config_enc = (
