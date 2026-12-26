@@ -132,4 +132,12 @@ describe('assistant platform settings', () => {
     expect(error).toHaveBeenCalledWith('设置项不能置空')
     wrapper.unmount()
   })
+
+  it('locks the allowed sites for platform admins too while the current settings are unknown', async () => {
+    vi.mocked(settings.get).mockRejectedValue(new Error('设置读取失败'))
+    vi.spyOn(ElMessage, 'error').mockReturnValue({ close: () => {} })
+    const wrapper = render(); await flushPromises()
+    expect(wrapper.get<HTMLTextAreaElement>('textarea').element.disabled).toBe(true)
+    wrapper.unmount()
+  })
 })

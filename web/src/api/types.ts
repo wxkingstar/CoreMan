@@ -319,6 +319,8 @@ export interface ChatLogOut {
   business_tokens?: BusinessTokenIssue[]
   /** 个人助理调度这位员工的那一轮：不是发起的所有者本人，正文、引用、附件、报错与工具清单都不下发。 */
   content_withheld?: boolean
+  /** 个人助理的内容读不出来：不是所有者本人，或所有者的数据密钥已销毁；正文为空。 */
+  content_locked?: boolean
 }
 export interface BusinessTokenIssue {
   system_key: string; provider: string; audience: string; subject: string

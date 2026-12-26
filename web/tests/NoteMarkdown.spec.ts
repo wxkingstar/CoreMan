@@ -58,4 +58,12 @@ describe('NoteMarkdown', () => {
     expect(outside?.attributes('rel')).toContain('noopener')
     expect(wrapper.findAll('a').some((link) => (link.attributes('href') ?? '').startsWith('javascript'))).toBe(false)
   })
+
+  it('opens the link an image turns into in a new window, without telling the other site where it came from', () => {
+    const wrapper = render('![图](https://example.com/a.png)\n\n![坏图](javascript:alert(1))')
+    const images = wrapper.findAll('a.note-image')
+    expect(images.map((link) => link.attributes('href'))).toEqual(['https://example.com/a.png'])
+    expect(images[0].attributes('target')).toBe('_blank')
+    expect(images[0].attributes('rel')).toBe('noopener noreferrer nofollow')
+  })
 })

@@ -96,6 +96,28 @@ describe('BotsView', () => {
     confirm.mockRestore()
   })
 
+  it('flips a switch only once however often it is clicked while the request is pending', async () => {
+    vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot, enabled: false }] as never, total: 1, page: 1, per_page: 50 })
+    let finish!: (value: never) => void
+    vi.mocked(bots.toggle).mockClear().mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const control = () => wrapper.get('[data-test="toggle-b1"]')
+    void control().trigger('click')
+    void control().trigger('click')
+    await flushPromises()
+    await control().trigger('click')
+    await flushPromises()
+    expect(bots.toggle).toHaveBeenCalledTimes(1)
+    expect(control().classes()).toContain('is-disabled')
+    finish({ ...bot, enabled: true } as never)
+    await flushPromises()
+    expect(control().classes()).toContain('is-checked')
+    expect(control().classes()).not.toContain('is-disabled')
+  })
+
   it('names the employee in the delete confirmation and deletes only after it is confirmed', async () => {
     vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot }] as never, total: 1, page: 1, per_page: 50 })
     const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
@@ -245,6 +267,27 @@ describe('BotsView', () => {
     await flushPromises()
     const actions = wrapper.findAllComponents({ name: 'ElTableColumn' }).filter((c) => c.props('label') === i18n.global.t('common.actions'))
     expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
+    wrapper.unmount()
+  })
+
+  // 下拉清空后的值是 undefined，不是 null 或空字符串。
+  it('stops counting a filter on a phone once its dropdown is cleared', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    // 前面用例筛选过的条件会从 sessionStorage 恢复。
+    sessionStorage.clear()
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} }))
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { attachTo: document.body, global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const platform = wrapper.findAllComponents({ name: 'ElSelect' }).find((s) => s.props('placeholder') === '平台')!
+    platform.vm.$emit('update:modelValue', 'feishu')
+    await flushPromises()
+    expect(wrapper.get('[data-test="filter-toggle"]').text()).toBe('筛选（已用 1 项）')
+    await platform.trigger('mouseenter')
+    await platform.get('.el-select__clear').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="filter-toggle"]').text()).toBe('筛选')
+    vi.unstubAllGlobals()
     wrapper.unmount()
   })
 })

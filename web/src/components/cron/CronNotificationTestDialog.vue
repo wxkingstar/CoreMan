@@ -49,7 +49,7 @@ defineExpose({ show })
     <el-table :data="testDeliveries">
       <el-table-column :label="t('cron.channel')">
         <template #default="{ row }">
-          {{ row.channel === 'webhook' ? t('notification.webhook') : row.platform }}
+          {{ row.channel === 'webhook' ? t('notification.webhook') : row.platform === 'wecom' || row.platform === 'feishu' ? t(`platforms.${row.platform}`) : row.platform }}
         </template>
       </el-table-column>
       <el-table-column :label="t('cron.deliveryStatus')">

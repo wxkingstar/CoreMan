@@ -766,6 +766,31 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('hands a task over once however often the button is clicked', async () => {
+    let finish!: (value: never) => void
+    vi.mocked(workTasks.assign).mockClear().mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, {
+      global: { plugins: [ElementPlus, i18n, router], stubs: { AssigneePicker: { template: '<button data-test="pick-bot" @click="$emit(\'update:modelValue\', { type: \'bot\', id: \'b1\' })" />' } } },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    await wrapper.find('[data-test="assign"]').trigger('click')
+    await wrapper.find('[data-test="pick-bot"]').trigger('click')
+    const submit = () => wrapper.find('[data-test="assign-submit"]')
+    void submit().trigger('click')
+    void submit().trigger('click')
+    await flushPromises()
+    await submit().trigger('click')
+    expect(workTasks.assign).toHaveBeenCalledTimes(1)
+    expect(submit().attributes('disabled')).toBeDefined()
+    finish(await vi.mocked(workTasks.get).getMockImplementation()!('T-7') as never)
+    await flushPromises()
+    expect(wrapper.find('[data-test="assign-box"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   // AI 牵头的事转交给人：默认只换个人点那张卡；选整件事由他负责的，没结束的要选停掉还是继续。
   async function openHandover(handover: Record<string, unknown>) {
     const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')

@@ -57,16 +57,18 @@ const callout: CoreRule = (state) => {
 }
 markdown.core.ruler.before('inline', 'callout', callout)
 
+/** 外链开新窗口时不把本站地址带给对方。 */
+const OUTSIDE_REL = 'noopener noreferrer nofollow'
 markdown.renderer.rules.image = (tokens, idx) => {
   const token = tokens[idx]
   const src = String(token.attrGet('src') ?? '')
   const alt = String(token.content || src)
-  return `<a class="note-image" href="${markdown.utils.escapeHtml(src)}">🖼 ${markdown.utils.escapeHtml(alt)}</a>`
+  return `<a class="note-image" href="${markdown.utils.escapeHtml(src)}" target="_blank" rel="${OUTSIDE_REL}">🖼 ${markdown.utils.escapeHtml(alt)}</a>`
 }
 const defaultLinkOpen = markdown.renderer.rules.link_open
 markdown.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   tokens[idx].attrSet('target', '_blank')
-  tokens[idx].attrSet('rel', 'noopener noreferrer nofollow')
+  tokens[idx].attrSet('rel', OUTSIDE_REL)
   return defaultLinkOpen ? defaultLinkOpen(tokens, idx, options, env, self) : self.renderToken(tokens, idx, options)
 }
 

@@ -270,4 +270,23 @@ describe('BotDetailView', () => {
     confirm.mockRestore()
     wrapper.unmount()
   })
+
+  it('flips the switch only once however often it is clicked while the request is pending', async () => {
+    let finish!: (value: never) => void
+    vi.mocked(bots.toggle).mockReset().mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const wrapper = await mountDetail(bot({ enabled: false }))
+    const control = () => wrapper.get('[data-test="toggle-bot"]')
+    void control().trigger('click')
+    void control().trigger('click')
+    await flushPromises()
+    await control().trigger('click')
+    await flushPromises()
+    expect(bots.toggle).toHaveBeenCalledTimes(1)
+    expect(control().classes()).toContain('is-disabled')
+    finish(bot({ enabled: true }) as never)
+    await flushPromises()
+    expect(control().classes()).toContain('is-checked')
+    expect(control().classes()).not.toContain('is-disabled')
+    wrapper.unmount()
+  })
 })

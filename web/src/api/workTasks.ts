@@ -1,4 +1,4 @@
-import { call, http } from './client'
+import { call, callRaw, http } from './client'
 
 export type WorkTaskStatus = 'shadow' | 'todo' | 'in_progress' | 'waiting' | 'review' | 'done' | 'cancelled'
 export type WorkTaskView = 'needs_me' | 'created' | 'watching' | 'all'
@@ -321,8 +321,8 @@ export const workTasks = {
   events: (code: string, before: number, limit: number) =>
     call<{ events: WorkTaskEvent[]; events_more: boolean }>(http.get(`${one(code)}/events`, { params: { before, limit } })),
   /** 给 AI 读的纯文本（Markdown）版。 */
-  markdown: async (code: string): Promise<string> =>
-    (await http.get<string>(one(code), { params: { format: 'md' }, responseType: 'text' })).data,
+  markdown: (code: string) =>
+    callRaw(http.get<string>(one(code), { params: { format: 'md' }, responseType: 'text' })),
   stats: (days = 30) => call<WorkTaskStats>(http.get(`${base}/stats`, { params: { days } })),
   create: (body: WorkTaskCreate) => call<WorkTaskDetail>(http.post(base, body)),
   assign: (code: string, body: { assignee: AssigneeIn; note?: string; review_required?: boolean | null; start?: boolean } & HandoverIn) =>

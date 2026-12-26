@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus, { ElMessageBox } from 'element-plus'
+import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 
@@ -317,6 +317,53 @@ describe('WorkTaskAttachments', () => {
     await flushPromises()
     expect(httpGet.mock.calls.map((c) => c[0])).toEqual(['/api/admin/work-tasks/T-1/attachments/4/thumbnail'])
     expect(wrapper.find('[data-test="attachment-thumb"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  const row = { id: 1, filename: '说明.txt', content_type: 'text/plain', size: 10, from: '李雷', added_at: null, can_delete: true }
+
+  it('列表取不到时写明原因、能重试，不当成没有附件', async () => {
+    api.attachments.mockRejectedValueOnce(new Error('网络不通')).mockResolvedValueOnce([row])
+    const wrapper = mountIt()
+    await flushPromises()
+    expect(wrapper.text()).toContain(i18n.global.t('common.loadFailed'))
+    expect(wrapper.text()).toContain('网络不通')
+    await wrapper.findAll('button').find((b) => b.text() === i18n.global.t('workspace.retry'))!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('说明.txt')
+    expect(wrapper.text()).not.toContain('网络不通')
+    wrapper.unmount()
+  })
+
+  it('上传后重新取列表失败，已经列出的附件还在', async () => {
+    api.attachments.mockResolvedValueOnce([row]).mockRejectedValueOnce(new Error('网络不通'))
+    api.uploadAttachment.mockResolvedValue(null)
+    vi.spyOn(ElMessage, 'success').mockReturnValueOnce({ close: () => {} })
+    const wrapper = mountIt()
+    await flushPromises()
+    const picker = wrapper.find('[data-test="attachment-picker"]')
+    Object.defineProperty(picker.element, 'files', { value: [file('新.txt')], configurable: true })
+    await picker.trigger('change')
+    await flushPromises()
+    expect(api.attachments).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('说明.txt')
+    expect(wrapper.text()).toContain('网络不通')
+    wrapper.unmount()
+  })
+
+  it('删除失败时说明原因，文件还在、还能再删', async () => {
+    api.attachments.mockResolvedValue([row])
+    api.deleteAttachment.mockRejectedValueOnce(new Error('没有权限删除'))
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const error = vi.spyOn(ElMessage, 'error').mockReturnValue({ close: () => {} })
+    const wrapper = mountIt()
+    await flushPromises()
+    await wrapper.get('[data-test="attachment-delete"]').trigger('click')
+    await flushPromises()
+    expect(error).toHaveBeenCalledWith('没有权限删除')
+    expect(wrapper.text()).toContain('说明.txt')
+    expect(wrapper.get('[data-test="attachment-delete"]').attributes('disabled')).toBeUndefined()
+    confirm.mockRestore(); error.mockRestore()
     wrapper.unmount()
   })
 })

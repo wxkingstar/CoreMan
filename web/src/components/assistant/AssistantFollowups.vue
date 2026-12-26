@@ -26,6 +26,8 @@ async function act(action: () => Promise<unknown>, done: string) {
   finally { busy.value = false }
 }
 async function add() {
+  // 标题框的回车不经过按钮，按钮转圈挡不住它。
+  if (busy.value) return
   const title = form.title.trim()
   if (!title) { ElMessage.warning(t('assistant.followups.titleRequired')); return }
   await act(async () => {

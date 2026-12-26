@@ -1119,6 +1119,7 @@ const ja = {
   },
   chatLogs: {
     contentWithheld: '内容は依頼した本人のみ閲覧できます',
+    contentLocked: '内容は暗号化されており、読み取れません',
     title: '会話ログ',
     bot: 'AI スタッフ',
     user: 'ユーザー',

@@ -79,6 +79,8 @@ async def test_hash_conflict_is_reported_without_runtime_detail(client, db_sessi
         url + "/file", json={"path": "AGENTS.md", "content": "new", "expected_hash": "a" * 64}
     )
     assert result.status_code == 409
+    # 专用业务码：页面靠它和「员工正忙、目录未就绪」这些 409 区分，只有这一种要求重新打开文件。
+    assert result.json()["code"] == 40901
     assert "private file content" not in result.text
 
 

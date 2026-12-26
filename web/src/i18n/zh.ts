@@ -1113,6 +1113,7 @@ export default {
   },
   chatLogs: {
     contentWithheld: '内容仅发起人可见',
+    contentLocked: '内容已加密，无法读取',
     title: '对话记录',
     bot: 'AI 员工',
     user: '用户',

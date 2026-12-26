@@ -195,7 +195,7 @@ defineExpose({ form, save })
           v-model="form.domains"
           type="textarea"
           :rows="3"
-          :disabled="!isPlatformAdmin"
+          :disabled="!loaded || !isPlatformAdmin"
           placeholder="docs.example.com"
           data-test="assistant-domains"
         />

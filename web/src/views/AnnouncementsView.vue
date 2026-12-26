@@ -179,12 +179,18 @@ async function save(): Promise<void> {
   }
 }
 
+const toggling = ref(false)
 async function toggle(row: AnnouncementOut): Promise<void> {
+  // 后端每收到一次就翻转一次：上一次没回来、列表没刷新之前不再发。
+  if (toggling.value) return
+  toggling.value = true
   try {
     await api.toggle(row.id)
     await load()
   } catch (e) {
     fail(e)
+  } finally {
+    toggling.value = false
   }
 }
 
@@ -339,6 +345,7 @@ defineExpose({ form, load, onScopeChange })
           </el-button>
           <el-button
             link
+            :disabled="toggling"
             :data-test="'toggle-' + row.id"
             @click="toggle(row)"
           >

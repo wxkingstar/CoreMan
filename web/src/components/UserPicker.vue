@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { users } from '@/api/admin'
+import { errorMessage } from '@/utils/errors'
 
 interface Option { id: string; display_name: string; login_name: string | null }
 
@@ -17,7 +19,8 @@ const known = ref<Record<string, Option>>(Object.fromEntries((props.initial ?? [
 
 // 已选但不在当前搜索结果里的项补到列表末尾，否则 el-select 的 tag 会退化成裸 id。
 const visibleOptions = computed<Option[]>(() => {
-  const out = [...options.value]
+  // 排除名单随时会变（刚加进去的人），每次显示时现算，不在搜索时定死。
+  const out = options.value.filter((o) => !props.exclude?.includes(o.id))
   const seen = new Set(out.map((o) => o.id))
   for (const id of props.modelValue) {
     if (!seen.has(id) && known.value[id]) out.push(known.value[id])
@@ -43,18 +46,20 @@ async function search(keyword: string): Promise<void> {
   try {
     const page = await users.list({ keyword, per_page: 20, status: 'active' })
     if (request !== generation) return
-    const ex = new Set(props.exclude ?? [])
     const found = page.items
-      .filter((u) => !ex.has(u.id))
       .map((u) => ({ id: u.id, display_name: u.display_name, login_name: u.login_name }))
     for (const o of found) known.value[o.id] = o
     options.value = found
+  } catch (e) {
+    if (request !== generation) return
+    options.value = []
+    ElMessage.error(errorMessage(e))
   } finally {
     if (request === generation) loading.value = false
   }
 }
 
-defineExpose({ search, options })
+defineExpose({ search, options: visibleOptions })
 </script>
 
 <template>

@@ -220,4 +220,19 @@ describe('ChatLogsView', () => {
     expect(wrapper.find('[data-test="keyword-all-time"]').exists()).toBe(true)
     wrapper.unmount()
   })
+
+  // 个人助理的内容读不出来（不是所有者，或密钥已销毁）：要说明原因，不能只摆两个「—」。
+  it('explains that the content is encrypted when the backend says it is locked', async () => {
+    const locked = { ...log, id: 11, message_preview: null, response_preview: null, tools_used: [], content_locked: true } as unknown as ChatLogOut
+    vi.mocked(chatLogs.list).mockResolvedValueOnce({ items: [locked], total: 1, page: 1, per_page: 50 })
+    vi.mocked(chatLogs.get).mockResolvedValueOnce({ ...locked, message_content: null, response_content: null, error_message: null })
+    const wrapper = mount(ChatLogsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.get('.log-message .preview').text()).toBe('内容已加密，无法读取')
+    await (wrapper.vm as unknown as { openDetail: (id: number) => Promise<void> }).openDetail(11)
+    await flushPromises()
+    expect(drawerText()).toContain('内容已加密，无法读取')
+    expect(document.querySelector('[data-test="content-locked"]')).not.toBeNull()
+    wrapper.unmount()
+  })
 })

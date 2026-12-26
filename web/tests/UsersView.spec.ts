@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessage } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -19,7 +19,7 @@ vi.mock('@/api/admin', () => ({
   departments: { tree: vi.fn().mockResolvedValue([]) },
 }))
 
-import { users } from '@/api/admin'
+import { departments, users } from '@/api/admin'
 import { i18n } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
 import UsersView from '@/views/UsersView.vue'
@@ -200,6 +200,52 @@ describe('UsersView', () => {
     const usersTable = wrapper.findAllComponents({ name: 'ElTable' })[0]!
     const actions = usersTable.findAllComponents({ name: 'ElTableColumn' }).filter((c) => c.props('label') === i18n.global.t('common.actions'))
     expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
+    wrapper.unmount()
+  })
+
+  const dept = (id: string, name: string, count: number, children: unknown[] = []) =>
+    ({ id, platform_dept_id: id, name, path: name, sort_order: 0, member_count: count, children }) as never
+  async function openTree(byPlatform: Record<string, never[]>) {
+    vi.mocked(departments.tree).mockReset().mockImplementation(async (platform = 'wecom') => byPlatform[platform] ?? [])
+    const wrapper = mount(UsersView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-test="dept-tree"]').trigger('click')
+    await flushPromises()
+    return { wrapper, text: document.querySelector('[data-test="dept-tree-drawer"]')?.textContent ?? '' }
+  }
+
+  it('shows the departments of a Feishu-only deployment', async () => {
+    const { wrapper, text } = await openTree({ feishu: [dept('d1', '销售部', 3, [dept('d2', '华东组', 2)])] })
+    expect(text).toContain('销售部 (3)')
+    expect(text).toContain('华东组 (2)')
+    expect(text).toContain('飞书')
+    // 没接的平台不占位置。
+    expect(text).not.toContain('企业微信')
+    wrapper.unmount()
+  })
+
+  it('lists both platforms when both are connected', async () => {
+    const { wrapper, text } = await openTree({ feishu: [dept('d1', '销售部', 3)], wecom: [dept('d3', '仓储部', 5)] })
+    for (const part of ['飞书', '销售部 (3)', '企业微信', '仓储部 (5)']) expect(text).toContain(part)
+    wrapper.unmount()
+  })
+
+  it('says there are no departments when nothing has been synced', async () => {
+    const { wrapper, text } = await openTree({})
+    expect(text).toContain('No Data')
+    wrapper.unmount()
+  })
+
+  it('reports why the departments could not be loaded', async () => {
+    const error = vi.spyOn(ElMessage, 'error').mockReturnValue({ close: () => {} })
+    const wrapper = mount(UsersView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    vi.mocked(departments.tree).mockReset().mockRejectedValue(new Error('网络不通'))
+    await wrapper.get('[data-test="dept-tree"]').trigger('click')
+    await flushPromises()
+    expect(error).toHaveBeenCalledWith('网络不通')
+    expect(document.querySelector('[data-test="dept-tree-drawer"] .el-tree')).toBeNull()
+    error.mockRestore()
     wrapper.unmount()
   })
 })

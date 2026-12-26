@@ -150,4 +150,17 @@ describe('dispatcher knowledge base (admin)', () => {
     expect(ElMessage.success).toHaveBeenCalledWith(t('knowledge.items.removed'))
     wrapper.unmount()
   })
+
+  it('stays on a later page that could not be loaded and says why', async () => {
+    vi.mocked(knowledge.runs).mockImplementation(async (query) => {
+      if (query.page === 2) throw new Error('数据库暂时连不上')
+      return { items: [run()], total: 60, page: 1, per_page: 20 }
+    })
+    const wrapper = render(); await flushPromises()
+    await open(wrapper, 'runs')
+    await wrapper.findAll('#pane-runs li.number').find((li) => li.text() === '2')!.trigger('click'); await flushPromises()
+    expect(vi.mocked(knowledge.runs).mock.calls.map(([query]) => query.page)).toEqual([1, 2])
+    expect(wrapper.get('#pane-runs').text()).toContain('数据库暂时连不上')
+    wrapper.unmount()
+  })
 })

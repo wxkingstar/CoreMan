@@ -99,7 +99,7 @@ defineExpose({ open })
           <el-switch
             :model-value="pool.enabled"
             :loading="busy && !adding"
-            :disabled="!pool.poolable && !pool.enabled"
+            :disabled="busy || (!pool.poolable && !pool.enabled)"
             data-test="mcp-pool-switch"
             @change="toggle"
           />
