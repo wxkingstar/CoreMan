@@ -256,7 +256,10 @@ def open_login(cipher: Cipher, token: str) -> dict[str, Any]:
 
 
 async def discover_token_endpoint(issuer: str, mcp_url: str) -> str:
-    """按 RFC 8414 找授权服务器的令牌端点；CLI 没记下发行者时按 MCP 地址的受保护资源元数据找。"""
+    """按 RFC 8414 与 OpenID Connect Discovery 找令牌端点。
+
+    CLI 没记下发行者时按 MCP 地址的受保护资源元数据找。
+    """
     async with client() as http:
         if not issuer:
             parsed = urlsplit(mcp_url)
@@ -269,10 +272,14 @@ async def discover_token_endpoint(issuer: str, mcp_url: str) -> str:
         if parsed.scheme != "https" or not parsed.hostname:
             raise PoolError("找不到这个服务的授权服务器")
         root, path = f"https://{parsed.netloc}", parsed.path.rstrip("/")
-        for url in (
+        urls = [
             f"{root}/.well-known/oauth-authorization-server{path}",
             f"{root}/.well-known/openid-configuration{path}",
-        ):
+        ]
+        if path:
+            # OpenID Connect Discovery 的写法：发行者的路径在前。
+            urls.append(f"{root}{path}/.well-known/openid-configuration")
+        for url in urls:
             try:
                 endpoint = str((await _json(http, url)).get("token_endpoint") or "")
             except PoolError:

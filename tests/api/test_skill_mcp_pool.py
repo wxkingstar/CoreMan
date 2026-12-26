@@ -586,3 +586,24 @@ async def test_leftover_pool_of_a_git_skill_is_not_mounted(
     skill.install_type, skill.mcp_oauth, skill.mcp_config_enc = "git", False, None
     await db_session.commit()
     assert await mounted(db_session, bot, client._transport.app.state.cipher) == {}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/.well-known/oauth-authorization-server/realms/demo",
+        "/.well-known/openid-configuration/realms/demo",
+        "/realms/demo/.well-known/openid-configuration",
+    ],
+)
+async def test_issuer_with_a_path_is_found_at_every_standard_location(monkeypatch, path):
+    def serve(request):
+        if str(request.url) == "https://auth.example.com" + path:
+            return httpx.Response(200, json={"token_endpoint": TOKEN_URL})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(mcp_pool, "transport_factory", lambda: httpx.MockTransport(serve))
+    found = await mcp_pool.discover_token_endpoint(
+        "https://auth.example.com/realms/demo", "https://mcp.example.com/mcp"
+    )
+    assert found == TOKEN_URL

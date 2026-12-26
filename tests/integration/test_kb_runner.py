@@ -1767,3 +1767,19 @@ async def test_item_purged_at_the_very_end_of_a_purge_is_still_picked_up(
 
     assert again is not None and again["purged"] == 1
     assert f"K-{by_ref['T-2'].id}）" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+
+async def test_weekly_digest_counts_each_run_once(db_engine: AsyncEngine, model) -> None:
+    store = await seed(db_engine)
+    await seed_admins(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.configure(factory, store, review="weekly")
+    start = datetime.now(UTC)
+
+    await runner.run(factory, store, start)
+    model.node.files[ALPHA_DIR]["docs/refund.md"] = "# 退款\n原路退回。\n\n## 时限\n七天内。\n"
+    await runner.run(factory, store, start + timedelta(days=7))
+
+    first, second = await notices(db_engine)
+    assert "运行 1 次" in first and "并入 Wiki 6 条" in first
+    assert "运行 1 次" in second and "并入 Wiki 1 条" in second
