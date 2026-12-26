@@ -193,7 +193,6 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	workingDir := req.WorkingDir
 	envVars := req.EnvVars
-	envVars = claudeContextEnv(envVars, req.MaxContextTokens)
 	sessionID := req.SessionID
 	sessionStore.LogRequest(sessionID, &req)
 

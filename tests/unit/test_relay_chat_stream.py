@@ -39,10 +39,11 @@ def test_to_body_claude_and_codex() -> None:
     assert "effort" not in codex and "env_vars" not in codex
 
 
-def test_to_body_sends_max_context_tokens() -> None:
-    assert "max_context_tokens" not in req().to_body()
-    assert "max_context_tokens" not in req(max_context_tokens=0).to_body()
-    assert req(max_context_tokens=400000).to_body()["max_context_tokens"] == 400000
+def test_to_body_does_not_send_max_context_tokens() -> None:
+    # The platform no longer configures drivers with a context cap; rollover is
+    # driven solely by the x_context_tokens usage each driver reports.
+    body = req().to_body()
+    assert "max_context_tokens" not in body
 
 
 async def collect(relay: FakeRelay, **kw: object) -> list[object]:

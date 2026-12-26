@@ -44,10 +44,6 @@ type ChatCompletionRequest struct {
 	LiveOwner    string `json:"live_owner,omitempty"`
 	LiveDeadline int64  `json:"live_deadline,omitempty"`
 	LiveJoin     bool   `json:"live_join,omitempty"`
-	// MaxContextTokens is the platform's context cap for this turn. Relays use
-	// it to trigger their CLI's native compaction/proactive rollover before the
-	// context grows past what the platform can keep in one model request.
-	MaxContextTokens int `json:"max_context_tokens,omitempty"`
 }
 
 type StreamOptions struct {

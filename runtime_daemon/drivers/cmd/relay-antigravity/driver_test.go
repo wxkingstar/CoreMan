@@ -62,6 +62,13 @@ for line in sys.stdin:
         err(-32602, "Unknown model ID: " + p["modelId"])
     elif method == "session/prompt":
         sid = p["sessionId"]
+        if mode == "context":
+            update(sid, {"sessionUpdate": "usage_update", "used": 111, "size": 999})
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "first"}})
+            update(sid, {"sessionUpdate": "usage_update", "used": 222, "size": 999})
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "second"}})
+            ok({"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 2, "cachedReadTokens": 0, "cachedWriteTokens": 0}})
+            continue
         if mode == "cancel":
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working"}})
             for line2 in sys.stdin:

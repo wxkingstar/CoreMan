@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -67,15 +66,15 @@ func stubCompaction(t *testing.T) (release chan struct{}, calls *int) {
 func TestEnsureCompactionOnlyAboveThreshold(t *testing.T) {
 	release, calls := stubCompaction(t)
 	writeContextRollout(t, "t-low", 300000, 475000)
-	if job := ensureCompaction("t-low", "", "", "", 0); job != nil {
+	if job := ensureCompaction("t-low", "", "", ""); job != nil {
 		t.Fatal("63% of the window must not compact")
 	}
 	writeContextRollout(t, "t-high", 400000, 475000)
-	job := ensureCompaction("t-high", "", "", "", 0)
+	job := ensureCompaction("t-high", "", "", "")
 	if job == nil {
 		t.Fatal("84% of the window must compact")
 	}
-	if again := ensureCompaction("t-high", "", "", "", 0); again != job {
+	if again := ensureCompaction("t-high", "", "", ""); again != job {
 		t.Fatal("a running compaction is shared, not started twice")
 	}
 	close(release)
@@ -83,69 +82,6 @@ func TestEnsureCompactionOnlyAboveThreshold(t *testing.T) {
 	if *calls != 1 {
 		t.Fatal(*calls)
 	}
-}
-
-func TestEnsureCompactionHonorsMaxContextTokens(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		used, window int
-		max          int
-		want         bool
-	}{
-		{"below window share but at cap", 120000, 475000, 100000, true},
-		{"below window share and cap", 90000, 475000, 100000, false},
-		{"unknown window triggers at cap", 100000, 0, 100000, true},
-		{"unknown window below cap", 90000, 0, 100000, false},
-		{"no cap keeps window rule", 300000, 475000, 0, false},
-		{"cap above window share keeps window rule", 400000, 475000, 500000, true},
-		{"no window and no cap never compacts", 500000, 0, 0, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			release, calls := stubCompaction(t)
-			threadID := "t-cap"
-			writeContextRollout(t, threadID, tc.used, tc.window)
-			job := ensureCompaction(threadID, "", "", "", tc.max)
-			if (job != nil) != tc.want {
-				t.Fatalf("compaction started = %v, want %v (used=%d window=%d max=%d)", job != nil, tc.want, tc.used, tc.window, tc.max)
-			}
-			close(release)
-			if job != nil {
-				<-job.done
-				if *calls != 1 {
-					t.Fatalf("compaction calls = %d, want 1", *calls)
-				}
-			}
-		})
-	}
-}
-
-// The request's max_context_tokens reaches the handler's pre-turn compaction
-// check: 120k is far below 80% of the 475k window but over the 100k cap.
-func TestHandlerMaxContextTokensTriggersCompactionBeforeTurn(t *testing.T) {
-	withSessionState(t)
-	dir := fakeCodex(t, appServerStub(resumeAs("t-handler-cap"), answerOn("t-handler-cap", "answer")))
-	writeContextRollout(t, "t-handler-cap", 120000, 475000)
-	if err := threads.Set("s-handler-cap", "t-handler-cap"); err != nil {
-		t.Fatal(err)
-	}
-	var calls atomic.Int32
-	old := runCompaction
-	runCompaction = func(ctx context.Context, threadID, path, workingDir, model, systemPrompt string) error {
-		calls.Add(1)
-		return nil
-	}
-	t.Cleanup(func() { runCompaction = old })
-
-	body := `{"model":"codex/gpt-6.2-sol","stream":true,"max_context_tokens":100000,"session_id":"s-handler-cap","messages":[{"role":"user","content":"hi"}]}`
-	rec := httptest.NewRecorder()
-	chatCompletionsHandler(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
-	if !strings.Contains(rec.Body.String(), "answer") {
-		t.Fatalf("turn did not finish after compaction: %s", rec.Body.String())
-	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("compactions = %d, want 1 (pre-turn at the max_context_tokens cap)", got)
-	}
-	_ = dir
 }
 
 func findUsageInSSE(t *testing.T, body string) *openai.UsageInfo {
@@ -208,13 +144,13 @@ echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens"
 func TestLeavingClientDoesNotStopCompaction(t *testing.T) {
 	release, _ := stubCompaction(t)
 	writeContextRollout(t, "t-leave", 400000, 475000)
-	job := ensureCompaction("t-leave", "", "", "", 0)
+	job := ensureCompaction("t-leave", "", "", "")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if awaitCompaction(ctx, job, nil) {
 		t.Fatal("a gone client must stop waiting")
 	}
-	if ensureCompaction("t-leave", "", "", "", 0) != job {
+	if ensureCompaction("t-leave", "", "", "") != job {
 		t.Fatal("the compaction must keep running for the next turn")
 	}
 	close(release)
@@ -266,7 +202,7 @@ func TestStreamWaitsForCompactionWithNotice(t *testing.T) {
 		t.Fatalf("a retry notice is not a failure:\n%s", body)
 	}
 	// The rollout now reports a compacted context: nothing runs after the turn.
-	if job := ensureCompaction("t-stream", dir, "", "", 0); job != nil {
+	if job := ensureCompaction("t-stream", dir, "", ""); job != nil {
 		t.Fatal("compacted thread must not compact again")
 	}
 }
@@ -367,12 +303,12 @@ func TestFailedCompactionIsNotRetriedRightAway(t *testing.T) {
 	}
 	t.Cleanup(func() { runCompaction = old })
 	writeContextRollout(t, "t-fail", 400000, 475000)
-	job := ensureCompaction("t-fail", "", "", "", 0)
+	job := ensureCompaction("t-fail", "", "", "")
 	if job == nil {
 		t.Fatal("must try once")
 	}
 	<-job.done
-	if ensureCompaction("t-fail", "", "", "", 0) != nil {
+	if ensureCompaction("t-fail", "", "", "") != nil {
 		t.Fatal("a failed thread must not make the next turn wait again")
 	}
 }
@@ -427,7 +363,7 @@ func TestCompactionLogsOmitSystemPrompt(t *testing.T) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	defer log.SetOutput(os.Stderr)
-	job := ensureCompaction("t-log", dir, "", "SYSTEM-PROMPT-MARKER", 0)
+	job := ensureCompaction("t-log", dir, "", "SYSTEM-PROMPT-MARKER")
 	if job == nil {
 		t.Fatal("84% of the window must compact")
 	}

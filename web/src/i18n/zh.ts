@@ -1246,7 +1246,7 @@ export default {
     sessionTtl: '会话有效期（小时）',
     maxContextTokens: '单会话上下文上限（Token）',
     maxContextTokensPlaceholder: '不限制（例如 400000）',
-    maxContextTokensHint: '对所有模型统一生效，超限时自动压缩或整理要点开启新会话',
+    maxContextTokensHint: '对所有模型统一生效，按运行时上报的上下文占用（x_context_tokens）判断；达到上限时在本轮安全结束后自动开启新会话',
     jwtIssuer: 'JWT issuer',
     maxConcurrent: '全局并发上限',
     fastLaneSlots: '快车道名额',

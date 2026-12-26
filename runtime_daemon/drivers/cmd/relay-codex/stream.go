@@ -50,7 +50,7 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input codexInp
 
 	// A thread being compacted (or due for it) holds the turn back; the user is
 	// told why the answer is slow, and leaving does not stop the compaction.
-	if job := ensureCompaction(resumedThread(input), workingDir, model, input.SystemPrompt, input.MaxContextTokens); job != nil && ok {
+	if job := ensureCompaction(resumedThread(input), workingDir, model, input.SystemPrompt); job != nil && ok {
 		openSSE()
 		writeTextChunk(w, flusher, chatID, created, model, compactingNotice)
 		if !awaitCompaction(r.Context(), job, func() {
@@ -475,7 +475,7 @@ processLines:
 
 	// Compact while the user reads the answer rather than at their next message.
 	if turnCompleted {
-		ensureCompaction(turnThread(), workingDir, model, input.SystemPrompt, input.MaxContextTokens)
+		ensureCompaction(turnThread(), workingDir, model, input.SystemPrompt)
 	}
 
 	_ = threadIDSeen // captured for clarity in logs above
@@ -484,7 +484,7 @@ processLines:
 // handleNonStreamResponse runs codex to completion and returns one OpenAI
 // chat.completion JSON. Failures preserve the existing session binding.
 func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codexInput, chatID string, created int64, model string, workingDir string, envVars map[string]string, sessionID string, rebuildFresh func() codexInput) {
-	if job := ensureCompaction(resumedThread(input), workingDir, model, input.SystemPrompt, input.MaxContextTokens); job != nil && !awaitCompaction(r.Context(), job, nil) {
+	if job := ensureCompaction(resumedThread(input), workingDir, model, input.SystemPrompt); job != nil && !awaitCompaction(r.Context(), job, nil) {
 		return
 	}
 	turn := beginTurnRollout(input)
@@ -639,7 +639,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 		usage.ContextTokens, _ = rolloutContextUse(rolloutPath(thread))
 	}
 	actualModel := turn.model(thread, readRolloutTail(thread))
-	ensureCompaction(threadIDSeen, workingDir, model, input.SystemPrompt, input.MaxContextTokens)
+	ensureCompaction(threadIDSeen, workingDir, model, input.SystemPrompt)
 	if rebuilt && !input.Carried {
 		body = staleThreadNotice + body
 	}

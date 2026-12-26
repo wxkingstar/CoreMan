@@ -34,7 +34,6 @@ from coreman.core.prompting.system_prompt import (
 from coreman.core.relay.client import ChatRequest, RelayClient
 from coreman.core.relay.models import backend_of
 from coreman.core.relay.sse import FinishEvent, RelayErrorEvent, TextDelta, ToolUseStart, UsageEvent
-from coreman.core.settings_schema import normalized_context_limit
 
 router = APIRouter(
     prefix="/api/admin/bots", tags=["health-report"], dependencies=[Depends(verify_csrf)]
@@ -230,9 +229,6 @@ async def health_report(
                             backend=backend,
                             env_vars=env,
                             max_turns=8,
-                            max_context_tokens=normalized_context_limit(
-                                await store.get("max_context_tokens", default=None)
-                            ),
                         )
                         bot_version = current_bot.version
                         await fresh.commit()

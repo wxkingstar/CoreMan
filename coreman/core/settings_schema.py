@@ -33,7 +33,8 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "default_verbosity_level": 4,
     "default_effort_level": None,
     "session_ttl_hours": 72,
-    # 全局「单会话上下文上限」（Token）：None 表示不限制。
+    # 全局「单会话上下文上限」（Token）：平台按驱动上报的 x_context_tokens 统一感知，达到上限后
+    # 在安全边界（本轮正常结束、无运行中后台任务）自动换新会话；None 表示不限制。
     "max_context_tokens": None,
     "jwt_issuer": "coreman",
     # 全局并发闸门：worker 同时在跑的任务上限，其中 fast 车道独占的名额。

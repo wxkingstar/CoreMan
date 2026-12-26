@@ -64,7 +64,7 @@ async def test_context_limit_rolls_over_after_success_and_next_turn_carries_cont
     await run(db_engine, await chat_task(db_session, bot, "第一问"), fake)
     body = fake.requests[0]
     assert body["session_id"] == str(old_session)
-    assert body["max_context_tokens"] == LIMIT
+    assert "max_context_tokens" not in body
 
     row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
     assert row is not None
@@ -84,7 +84,7 @@ async def test_context_limit_rolls_over_after_success_and_next_turn_carries_cont
     await run(db_engine, await chat_task(db_session, bot, "第二问"), fake2)
     body2 = fake2.requests[0]
     assert body2["session_id"] == str(row.relay_session_id)
-    assert body2["max_context_tokens"] == LIMIT
+    assert "max_context_tokens" not in body2
     block = turn_block(body2)
     assert "previous_conversation" in block and "第一问" in block
     row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
@@ -94,16 +94,16 @@ async def test_context_limit_rolls_over_after_success_and_next_turn_carries_cont
 
 
 @pytest.mark.parametrize(
-    ("scenario", "limit", "expected_sent_limit"),
+    ("scenario", "limit"),
     [
         # 累加的 prompt_tokens 很大（200000），但单次上下文占用 20000 < 上限：不滚。
-        ("context_under_limit", LIMIT, LIMIT),
+        ("context_under_limit", LIMIT),
         # 旧驱动没有 x_context_tokens：不能拿累加的 prompt_tokens 误滚。
-        ("context_unreported", LIMIT, LIMIT),
+        ("context_unreported", LIMIT),
         # 未配置上限：驱动超限也不滚。
-        ("context_limit", None, None),
+        ("context_limit", None),
         # 本轮失败：不滚。
-        ("context_limit_error", LIMIT, LIMIT),
+        ("context_limit_error", LIMIT),
     ],
 )
 async def test_context_limit_does_not_roll_when_not_exceeded_configured_or_successful(
@@ -111,7 +111,6 @@ async def test_context_limit_does_not_roll_when_not_exceeded_configured_or_succe
     db_session: AsyncSession,
     scenario: str,
     limit: int | None,
-    expected_sent_limit: int | None,
 ) -> None:
     bot, _, _ = await seed_bot(db_session)
     if limit is not None:
@@ -119,10 +118,7 @@ async def test_context_limit_does_not_roll_when_not_exceeded_configured_or_succe
     fake = FakeRelay(scenario)
     await run(db_engine, await chat_task(db_session, bot, "问一句"), fake)
     body = fake.requests[0]
-    if expected_sent_limit is None:
-        assert "max_context_tokens" not in body
-    else:
-        assert body["max_context_tokens"] == expected_sent_limit
+    assert "max_context_tokens" not in body
 
     row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
     assert row is not None
@@ -211,7 +207,8 @@ async def test_context_limit_does_not_roll_over_while_joined_turn_has_running_ba
     )
     await run_chat(db_engine, await feishu_task(db_session, bot, "现在什么进展"), joined)
     [body] = joined.bodies("/v1/chat/completions")
-    assert body["live_join"] is True and body["max_context_tokens"] == LIMIT
+    assert body["live_join"] is True
+    assert "max_context_tokens" not in body
 
     row = await db_session.get(ChatSession, (bot.id, "oc_chat"), populate_existing=True)
     assert row is not None
@@ -257,7 +254,7 @@ async def test_context_limit_does_not_roll_over_when_turn_enters_background_phas
     await run_chat(db_engine, t, live)
 
     [body] = live.bodies("/v1/chat/completions")
-    assert body["max_context_tokens"] == LIMIT
+    assert "max_context_tokens" not in body
     row = await db_session.get(ChatSession, (bot.id, "oc_chat"), populate_existing=True)
     assert row is not None and str(row.relay_session_id) == body["session_id"]
     assert row.inherited_from is None and row.lineage == []

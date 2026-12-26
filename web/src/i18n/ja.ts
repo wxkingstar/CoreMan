@@ -1252,7 +1252,7 @@ const ja = {
     sessionTtl: 'セッション有効期間（時間）',
     maxContextTokens: '1 セッションのコンテキスト上限（トークン）',
     maxContextTokensPlaceholder: '制限なし（例：400000）',
-    maxContextTokensHint: 'すべてのモデルに適用されます。上限を超えると要点を自動で圧縮・整理して新しいセッションを開始します。',
+    maxContextTokensHint: 'すべてのモデルに適用されます。ランタイムが報告するコンテキスト使用量（x_context_tokens）で判定し、上限を超えると現在のターンが安全に終了した後に新しいセッションを開始します。',
     jwtIssuer: 'JWT issuer',
     maxConcurrent: '全体の同時実行上限',
     fastLaneSlots: '高速レーン枠',
