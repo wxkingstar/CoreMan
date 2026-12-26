@@ -294,7 +294,7 @@ func lastUserMessage(messages []openai.ChatMessage, sessionDir string) (text str
 			continue
 		}
 		text = msg.ContentString()
-		files := attachments.ExtractAndSave(msg.Content, sessionDir, "codex-img", "codex-file")
+		files, lost := attachments.ExtractAndSave(msg.Content, sessionDir, "codex-img", "codex-file")
 		for _, f := range files {
 			if f.IsImage {
 				images = append(images, f.Path)
@@ -306,6 +306,9 @@ func lastUserMessage(messages []openai.ChatMessage, sessionDir string) (text str
 				}
 				text += fmt.Sprintf("[File: %s]", f.Path)
 			}
+		}
+		if lost != "" {
+			text += "\n" + lost
 		}
 		return
 	}
@@ -325,7 +328,7 @@ func flattenForFreshSession(messages []openai.ChatMessage, sessionDir string) (p
 			continue
 		case "user":
 			text := msg.ContentString()
-			files := attachments.ExtractAndSave(msg.Content, sessionDir, "codex-img", "codex-file")
+			files, lost := attachments.ExtractAndSave(msg.Content, sessionDir, "codex-img", "codex-file")
 			for _, f := range files {
 				if f.IsImage {
 					images = append(images, f.Path)
@@ -335,6 +338,9 @@ func flattenForFreshSession(messages []openai.ChatMessage, sessionDir string) (p
 					}
 					text += fmt.Sprintf("[File: %s]", f.Path)
 				}
+			}
+			if lost != "" {
+				text += "\n" + lost
 			}
 			parts = append(parts, "User: "+text)
 		case "assistant":

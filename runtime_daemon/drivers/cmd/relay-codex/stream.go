@@ -65,9 +65,9 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input codexInp
 	cmd, lines, waitErr, stderrTail, err := launchCodex(input, workingDir, envVars)
 	if err != nil {
 		if sseOpen {
-			emitCodexFailure(w, flusher, chatID, created, model, err.Error())
+			emitCodexFailure(w, flusher, chatID, created, model, sessionID, err.Error())
 		} else {
-			openai.WriteError(w, http.StatusInternalServerError, "server_error", err.Error())
+			failRequest(w, sessionID, nil, err.Error())
 		}
 		return
 	}
@@ -127,13 +127,13 @@ probe:
 				turn = beginTurnRollout(input)
 				cmd, lines, waitErr, stderrTail, err = launchCodex(input, workingDir, envVars)
 				if err != nil {
-					emitCodexFailure(w, flusher, chatID, created, model, "codex could not start a new session: "+err.Error())
+					emitCodexFailure(w, flusher, chatID, created, model, sessionID, "codex could not start a new session: "+err.Error())
 					return
 				}
 				continue
 			}
 			// Any other silent failure keeps the binding; resetting is the user's call.
-			emitCodexFailure(w, flusher, chatID, created, model, zeroOutputMessage(werr, rebuilt))
+			emitCodexFailure(w, flusher, chatID, created, model, sessionID, zeroOutputMessage(werr, rebuilt))
 			return
 		}
 	}
@@ -297,6 +297,7 @@ probe:
 			if err := rebindThread(sessionID, ev.ThreadID); err != nil {
 				turnFailed = true
 				textDelta("\n\n[codex error] session persistence failed: " + err.Error())
+				sessionStore.LogError(sessionID, "session persistence failed: "+err.Error())
 			}
 
 		case "turn.started":
@@ -393,6 +394,7 @@ probe:
 			// rollout with zero stdout (handled in the probe above), so an
 			// error event here is not evidence that the thread is gone.
 			textDelta("\n\n[codex error] " + errMsg)
+			sessionStore.LogError(sessionID, errMsg)
 			emittedAnyContent = true
 		}
 	}
@@ -439,6 +441,7 @@ processLines:
 			message += ": " + err.Error()
 		}
 		textDelta(message)
+		sessionStore.LogError(sessionID, message)
 	}
 
 	// Defensive: if no content was emitted (rare — empty turn or upstream
@@ -487,7 +490,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 	turn := beginTurnRollout(input)
 	cmd, lines, waitErr, stderrTail, err := launchCodex(input, workingDir, envVars)
 	if err != nil {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", err.Error())
+		failRequest(w, sessionID, nil, err.Error())
 		return
 	}
 
@@ -597,7 +600,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 			turn = beginTurnRollout(input)
 			cmd, lines, waitErr, stderrTail, err = launchCodex(input, workingDir, envVars)
 			if err != nil {
-				openai.WriteError(w, http.StatusInternalServerError, "server_error", "codex could not start a new session: "+err.Error())
+				failRequest(w, sessionID, nil, "codex could not start a new session: "+err.Error())
 				return
 			}
 			current.Store(cmd)
@@ -611,7 +614,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 			continue
 		}
 		// Any other silent failure keeps the binding; resetting is the user's call.
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", zeroOutputMessage(werr, rebuilt))
+		failRequest(w, sessionID, nil, zeroOutputMessage(werr, rebuilt))
 		return
 	}
 
@@ -621,11 +624,11 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 		errorMsg = "incomplete_result: codex exited without turn.completed"
 	}
 	if errorMsg != "" {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", "codex: "+errorMsg)
+		failRequest(w, sessionID, usage, "codex: "+errorMsg)
 		return
 	}
 	if body == "" {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", "Empty response from codex")
+		failRequest(w, sessionID, usage, "Empty response from codex")
 		return
 	}
 	thread := threadIDSeen
@@ -856,12 +859,21 @@ func defaultStr(s, fallback string) string {
 	return s
 }
 
+// failRequest answers a request that has no open stream with its failure.
+func failRequest(w http.ResponseWriter, sessionID string, usage *openai.UsageInfo, message string) {
+	sessionStore.LogError(sessionID, message)
+	sessionStore.LogDone(sessionID, usage)
+	openai.WriteError(w, http.StatusInternalServerError, "server_error", message)
+}
+
 // emitCodexFailure closes an already-open SSE stream with a visible failure.
 // The shape matches relay-claude's emitStreamError: an x_relay_error content
 // delta, then a finish chunk (also flagged) and [DONE]. Without the finish
 // chunk a client that gates success on finish_reason cannot tell a reported
 // failure from a truncated stream and discards the reason text.
-func emitCodexFailure(w http.ResponseWriter, f http.Flusher, id string, created int64, model, message string) {
+func emitCodexFailure(w http.ResponseWriter, f http.Flusher, id string, created int64, model, sessionID, message string) {
+	sessionStore.LogError(sessionID, message)
+	sessionStore.LogDone(sessionID, nil)
 	chunk := openai.ChatCompletionResponse{ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
 		Choices: []openai.ChatCompletionChoice{{Index: 0, Delta: openai.NewChatMessage("assistant", "\n\n[codex error] "+message)}}, XRelayError: true}
 	data, _ := json.Marshal(chunk)

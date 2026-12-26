@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"strings"
 
 	"clawrelay-api/pkg/attachments"
@@ -262,7 +263,7 @@ func buildPromptFromMessages(messages []openai.ChatMessage, sessionDir string) (
 			systemPrompt = msg.ContentString()
 		case "user":
 			text := msg.ContentString()
-			files := attachments.SaveFiles(msg.Content, sessionDir, "claude-file")
+			files, lost := attachments.SaveFiles(msg.Content, sessionDir, "claude-file")
 			for _, a := range files {
 				if sessionDir == "" {
 					tempFiles = append(tempFiles, a.Path)
@@ -278,15 +279,22 @@ func buildPromptFromMessages(messages []openai.ChatMessage, sessionDir string) (
 				}
 				text += strings.Join(refs, "\n")
 			}
+			images, broken := attachments.Images(msg.Content)
+			for _, note := range []string{lost, attachments.LostNote(slices.Repeat([]string{attachments.LostImage}, broken))} {
+				if note != "" {
+					text += "\n" + note
+				}
+			}
 			parts = append(parts, fmt.Sprintf("Human: %s", text))
-			if images := attachments.Images(msg.Content); len(images) > 0 {
+			if len(images) > 0 {
 				flush()
-				var refs []string
+				var refs, unsaved []string
 				for _, img := range images {
 					prompt = append(prompt, promptBlock{Type: "image", Source: &imageSource{Type: "base64", MediaType: img.MediaType, Data: img.Data}})
 					path, err := attachments.SaveImage(img, sessionDir, "claude-img")
 					if err != nil {
 						log.Printf("Failed to save image: %v", err)
+						unsaved = append(unsaved, attachments.LostImage)
 						continue
 					}
 					if sessionDir == "" {
@@ -296,6 +304,9 @@ func buildPromptFromMessages(messages []openai.ChatMessage, sessionDir string) (
 				}
 				if len(refs) > 0 {
 					parts = append(parts, strings.Join(refs, "\n")+"\n"+imageFileNote)
+				}
+				if note := attachments.LostNote(unsaved); note != "" {
+					parts = append(parts, note)
 				}
 			}
 		case "assistant":

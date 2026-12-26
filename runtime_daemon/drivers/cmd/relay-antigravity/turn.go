@@ -637,7 +637,8 @@ func joinSystemMessages(messages []openai.ChatMessage) string {
 func messageBlocks(prefix string, msg openai.ChatMessage, uploadDir string) []promptBlock {
 	text := prefix + msg.ContentString()
 	var imagePaths []string
-	for _, f := range attachments.ExtractAndSave(msg.Content, uploadDir, "agy-img", "agy-file") {
+	saved, lost := attachments.ExtractAndSave(msg.Content, uploadDir, "agy-img", "agy-file")
+	for _, f := range saved {
 		if f.IsImage {
 			imagePaths = append(imagePaths, f.Path)
 		} else {
@@ -647,8 +648,12 @@ func messageBlocks(prefix string, msg openai.ChatMessage, uploadDir string) []pr
 	for _, path := range imagePaths {
 		text += "\n\n[Image file: " + path + "]"
 	}
+	if lost != "" {
+		text += "\n\n" + lost
+	}
 	blocks := []promptBlock{{Type: "text", Text: text}}
-	for _, img := range attachments.Images(msg.Content) {
+	images, _ := attachments.Images(msg.Content) // a broken one is in lost
+	for _, img := range images {
 		blocks = append(blocks, promptBlock{Type: "image", MimeType: img.MediaType, Data: img.Data})
 	}
 	return blocks

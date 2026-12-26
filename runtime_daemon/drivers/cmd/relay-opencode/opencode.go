@@ -369,8 +369,12 @@ func lastUserMessage(messages []openai.ChatMessage, uploadDir string) (text stri
 			continue
 		}
 		text = messages[i].ContentString()
-		for _, f := range attachments.ExtractAndSave(messages[i].Content, uploadDir, "opencode-img", "opencode-file") {
+		saved, lost := attachments.ExtractAndSave(messages[i].Content, uploadDir, "opencode-img", "opencode-file")
+		for _, f := range saved {
 			files = append(files, f.Path)
+		}
+		if lost != "" {
+			text += "\n" + lost
 		}
 		return
 	}
@@ -386,10 +390,15 @@ func flattenForFreshSession(messages []openai.ChatMessage, uploadDir string) (pr
 		case "system":
 			continue
 		case "user":
-			for _, f := range attachments.ExtractAndSave(msg.Content, uploadDir, "opencode-img", "opencode-file") {
+			saved, lost := attachments.ExtractAndSave(msg.Content, uploadDir, "opencode-img", "opencode-file")
+			for _, f := range saved {
 				files = append(files, f.Path)
 			}
-			parts = append(parts, "User: "+msg.ContentString())
+			text := "User: " + msg.ContentString()
+			if lost != "" {
+				text += "\n" + lost
+			}
+			parts = append(parts, text)
 		case "assistant":
 			parts = append(parts, "Assistant: "+msg.ContentString())
 		case "tool":
