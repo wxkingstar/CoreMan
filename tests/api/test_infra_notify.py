@@ -218,3 +218,55 @@ async def test_rate_limited_feishu_notification_waits_without_counting_as_failur
     monkeypatch.setattr(notifications, "send_notification", success)
     assert await notifications.deliver_one(factory, cipher)
     assert await notices(factory) == [("提醒", "sent", 0)]
+
+
+async def test_feishu_app_can_be_used_and_is_the_one_that_sends(
+    client, db_session, db_engine, monkeypatch
+):
+    from coreman.core.platforms.feishu import FeishuClient
+
+    user, secret, cipher = await setup_recipient(client, db_session)
+    apps = [
+        PlatformApp(
+            platform="feishu",
+            name=name,
+            capabilities=["notify"],
+            app_id=f"cli_{name}",
+            secret_enc=cipher.encrypt("synthetic-secret", "platform_apps.secret_enc"),
+        )
+        for name in ("one", "two")
+    ]
+    db_session.add_all(
+        [*apps, UserIdentity(user_id=user.id, platform="feishu", platform_user_id="fs_user")]
+    )
+    await db_session.commit()
+    path = "/api/infra/notify/user"
+    body = {"user_login": user.login_name, "platform": "feishu", "content": "提醒"}
+    unclear = await client.post(path, json=body, headers=signed(path, body, secret))
+    assert unclear.status_code == 409  # 两个应用，没说用哪个
+    body["platform_app_id"] = str(apps[1].id)
+    r = await client.post(path, json=body, headers=signed(path, body, secret))
+    assert r.status_code == 200, r.text
+    sent = []
+
+    async def notify_user(self, user_id, content, **kwargs):
+        sent.append((self.app_id, user_id, content))
+        return "om_1"
+
+    monkeypatch.setattr(FeishuClient, "notify_user", notify_user)
+    assert await notifications.deliver_one(make_session_factory(db_engine), cipher)
+    assert sent == [("cli_two", "fs_user", "提醒")]
+    assert (await notices(make_session_factory(db_engine)))[0][1] == "sent"
+
+
+async def test_unknown_recipient_and_incomplete_app_are_refused(client, db_session):
+    _, secret, _ = await setup_recipient(client, db_session)
+    path = "/api/infra/notify/user"
+    body = {"wework_user_id": "nobody", "content": "提醒"}
+    r = await client.post(path, json=body, headers=signed(path, body, secret))
+    assert r.status_code == 404
+    await db_session.execute(update(PlatformApp).values(app_id="not-a-number"))
+    await db_session.commit()
+    body = {"wework_user_id": "recipient", "content": "提醒"}
+    r = await client.post(path, json=body, headers=signed(path, body, secret))
+    assert r.status_code == 409
