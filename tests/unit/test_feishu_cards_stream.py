@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from coreman.core.feishu_cards.compile import card_shell
+from coreman.core.feishu_cards.compile import card_shell, compile_reply
 from coreman.core.feishu_cards.samples import SAMPLES
 from coreman.core.feishu_cards.sanitize import validate_card
 from coreman.core.feishu_cards.stream import STREAM_BUDGET, plan, stream_units
@@ -151,3 +151,14 @@ def test_long_chinese_fallback_text_still_fits_the_card(kind: str) -> None:
     steps = plan(INITIAL, units, anchor="thinking_panel", shown=2_000)
     assert not steps.frozen
     assert [r["kind"] for r in steps.layout] == ["text", "block", "text"]
+
+
+def test_blocks_that_fail_validation_read_the_same_as_in_the_final_card() -> None:
+    long = "长" * 600
+    steps = json.dumps({"steps": [{"text": long}, {"text": "拍照"}]}, ensure_ascii=False)
+    kpi = '{"items": "写坏的指标"}'
+    reply = f"```card:timeline\n{steps}\n```\n\n```card:kpi\n{kpi}\n```"
+    streamed = [e["content"] for u in stream_units(reply) for e in u.elements]
+    assert streamed == [f"1. {long}\n2. 拍照", f"```json\n{kpi}\n```"]
+    final = compile_reply(reply).cards[0]["body"]["elements"]
+    assert "\n\n".join(streamed) == "\n\n".join(e["content"] for e in final)

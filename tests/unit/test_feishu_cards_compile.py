@@ -410,6 +410,7 @@ _AT_ALL_REPLIES: dict[str, str] = {
     "kpi": _block("kpi", {"items": [{"label": "订单", "value": "1", "note": _AT_ALL}]}),
     "item": _block("item", {"title": f"{_AT_ALL} 样品", "meta": [_AT_ALL]}),
     "timeline": _block("timeline", {"steps": [{"text": f"{_AT_ALL} 发版", "time": "09:00"}]}),
+    "timeline_overlong": _block("timeline", {"steps": [{"text": _AT_ALL + "字" * 600}]}),
     "table": _block(
         "table",
         {

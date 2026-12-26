@@ -31,7 +31,7 @@ from coreman.core.feishu_cards.context import RenderContext
 from coreman.core.feishu_cards.sanitize import validate_card
 from coreman.core.logging import get_logger
 from coreman.core.richtext.blocks import split
-from coreman.core.richtext.degrade import at_all_as_text
+from coreman.core.richtext.degrade import at_all_as_text, invalid_to_markdown
 from coreman.core.richtext.schema import FollowupsBlock, HeaderBlock
 
 log = get_logger(__name__)
@@ -166,7 +166,7 @@ def stream_units(text: str) -> list[StreamUnit]:
             continue
         if seg.kind == "invalid":
             flush_half()
-            content = _clip(f"```json\n{seg.text}\n```")
+            content = _clip(invalid_to_markdown(seg.block, seg.text))
             add_block([{"tag": "markdown", "element_id": "x", "content": content}])
             continue
         if (
