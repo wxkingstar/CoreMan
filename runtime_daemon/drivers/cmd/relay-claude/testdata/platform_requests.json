@@ -1,0 +1,65 @@
+{
+  "turn": {
+    "model": "claude-opus-5-6",
+    "messages": [
+      {"role": "system", "content": "Follow the team rules."},
+      {
+        "role": "user",
+        "content": [
+          {"type": "text", "text": "[SYS_TURN:t]\nAsked by a colleague.\n[/SYS_TURN:t]"},
+          {"type": "text", "text": "Summarise the report."},
+          {"type": "file_url", "file_url": {"url": "data:text/plain;base64,aGk=", "filename": "report.txt"}}
+        ]
+      }
+    ],
+    "stream": true,
+    "stream_options": {"include_usage": true},
+    "working_dir": "/node/projects/demo-bot",
+    "session_id": "topic-session",
+    "max_turns": 37,
+    "resume_fallback": "- Carried over from the group chat.",
+    "fork_session_id": "group-session",
+    "effort": "high",
+    "env_vars": {"COREMAN_BOT_KEY": "demo-bot"},
+    "live_owner": "user-1",
+    "live_deadline": 4102444800,
+    "settings": "{\"autoMemoryDirectory\": \"/node/memory\"}"
+  },
+  "joined": {
+    "model": "claude-opus-5-6",
+    "messages": [
+      {"role": "system", "content": "Follow the team rules."},
+      {"role": "user", "content": "How is it going?"}
+    ],
+    "stream": true,
+    "stream_options": {"include_usage": true},
+    "working_dir": "/node/projects/demo-bot",
+    "session_id": "topic-session",
+    "max_turns": 200,
+    "live_owner": "user-1",
+    "live_deadline": 4102444800,
+    "live_join": true
+  },
+  "assistant": {
+    "model": "claude-opus-5-6",
+    "messages": [
+      {"role": "system", "content": "Follow the team rules."},
+      {"role": "user", "content": "What is due today?"}
+    ],
+    "stream": true,
+    "stream_options": {"include_usage": true},
+    "working_dir": "/work",
+    "session_id": "assistant-session",
+    "max_turns": 37,
+    "managed_assistant": true,
+    "settings": "{\"permissions\": {\"deny\": [\"WebSearch\", \"WebFetch\"]}, \"disableAllHooks\": true, \"autoMemoryEnabled\": false}"
+  },
+  "health_probe": {
+    "stream": false,
+    "session_id": "",
+    "working_dir": "/node/projects/.coreman-health",
+    "max_turns": 1,
+    "permission_mode": "plan",
+    "messages": [{"role": "user", "content": "Reply OK. Do not use any tools."}]
+  }
+}

@@ -1,0 +1,126 @@
+{
+  "background": {
+    "x_runtime": {
+      "background": {
+        "tasks": [
+          {
+            "id": "t1",
+            "description": "task t1",
+            "kind": "agent",
+            "status": "running",
+            "started_at": 1700000000,
+            "ended_at": null,
+            "last_progress": "child step",
+            "last_progress_at": 1700000000
+          },
+          {
+            "id": "t2",
+            "description": "task t2",
+            "kind": "agent",
+            "status": "running",
+            "started_at": 1700000000,
+            "ended_at": null,
+            "last_progress": "running tests",
+            "last_progress_at": 1700000000
+          }
+        ],
+        "deadline": 4102444800
+      }
+    },
+    "choices": []
+  },
+  "background_tasks": {
+    "x_runtime": {
+      "background_tasks": [
+        {
+          "id": "t1",
+          "description": "task t1",
+          "kind": "agent",
+          "status": "running",
+          "started_at": 1700000000,
+          "ended_at": null,
+          "last_progress": "child step",
+          "last_progress_at": 1700000000
+        },
+        {
+          "id": "t2",
+          "description": "task t2",
+          "kind": "agent",
+          "status": "running",
+          "started_at": 1700000000,
+          "ended_at": null,
+          "last_progress": "running tests",
+          "last_progress_at": 1700000000
+        }
+      ]
+    },
+    "choices": []
+  },
+  "live_joined": {
+    "x_runtime": {
+      "live_joined": {
+        "tasks": [
+          {
+            "id": "t1",
+            "description": "task t1",
+            "kind": "agent",
+            "status": "running",
+            "started_at": 1700000000,
+            "ended_at": null,
+            "last_progress": "child step",
+            "last_progress_at": 1700000000
+          },
+          {
+            "id": "t2",
+            "description": "task t2",
+            "kind": "agent",
+            "status": "running",
+            "started_at": 1700000000,
+            "ended_at": null,
+            "last_progress": "running tests",
+            "last_progress_at": 1700000000
+          }
+        ]
+      }
+    },
+    "choices": []
+  },
+  "turn_end": {
+    "x_runtime": {
+      "turn_end": {
+        "merged": true
+      }
+    },
+    "choices": []
+  },
+  "background_end": {
+    "x_runtime": {
+      "background_end": {
+        "state": "finished",
+        "tasks": [
+          {
+            "id": "t1",
+            "description": "task t1",
+            "kind": "agent",
+            "status": "completed",
+            "started_at": 1700000000,
+            "ended_at": 1700000000,
+            "last_progress": "child step",
+            "last_progress_at": 1700000000
+          },
+          {
+            "id": "t2",
+            "description": "task t2",
+            "kind": "agent",
+            "status": "completed",
+            "started_at": 1700000000,
+            "ended_at": 1700000000,
+            "last_progress": "running tests",
+            "last_progress_at": 1700000000
+          }
+        ]
+      }
+    },
+    "choices": []
+  }
+}

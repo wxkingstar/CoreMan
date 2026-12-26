@@ -1,0 +1,125 @@
+{
+  "private": {
+    "env": {
+      "COREMAN_PLATFORM": "feishu",
+      "COREMAN_CHAT_TYPE": "single",
+      "COREMAN_SYSTEMS_MCP_URL": "http://localhost/api/runtime/systems/mcp",
+      "COREMAN_SYSTEMS_MCP_TOKEN": "value of COREMAN_SYSTEMS_MCP_TOKEN",
+      "COREMAN_COLLABORATION_URL": "http://localhost/api/runtime/collaboration/mcp",
+      "COREMAN_COLLABORATION_TOKEN": "value of COREMAN_COLLABORATION_TOKEN",
+      "COREMAN_FEISHU_PERSONAL_URL": "http://localhost/api/runtime/feishu-personal/mcp",
+      "COREMAN_FEISHU_PERSONAL_TOKEN": "value of COREMAN_FEISHU_PERSONAL_TOKEN",
+      "COREMAN_SYSTEM_MCPS": "[{\"key\": \"lookup\", \"url\": \"https://mcp.example.com/mcp\"}]",
+      "BOT_TOKEN_LOOKUP": "value of BOT_TOKEN_LOOKUP"
+    },
+    "mounted": {
+      "coreman_systems": {
+        "url": "http://localhost/api/runtime/systems/mcp",
+        "token": "value of COREMAN_SYSTEMS_MCP_TOKEN"
+      },
+      "coreman_collaboration": {
+        "url": "http://localhost/api/runtime/collaboration/mcp",
+        "token": "value of COREMAN_COLLABORATION_TOKEN"
+      },
+      "coreman_feishu_personal": {
+        "url": "http://localhost/api/runtime/feishu-personal/mcp",
+        "token": "value of COREMAN_FEISHU_PERSONAL_TOKEN"
+      },
+      "system_lookup": {
+        "url": "https://mcp.example.com/mcp",
+        "token": "value of BOT_TOKEN_LOOKUP"
+      }
+    }
+  },
+  "group": {
+    "env": {
+      "COREMAN_PLATFORM": "feishu",
+      "COREMAN_CHAT_TYPE": "group",
+      "COREMAN_SYSTEMS_MCP_URL": "http://localhost/api/runtime/systems/mcp",
+      "COREMAN_SYSTEMS_MCP_TOKEN": "value of COREMAN_SYSTEMS_MCP_TOKEN",
+      "COREMAN_COLLABORATION_URL": "http://localhost/api/runtime/collaboration/mcp",
+      "COREMAN_COLLABORATION_TOKEN": "value of COREMAN_COLLABORATION_TOKEN",
+      "COREMAN_FEISHU_DOCS_URL": "http://localhost/api/runtime/feishu-docs/mcp",
+      "COREMAN_FEISHU_DOCS_TOKEN": "value of COREMAN_FEISHU_DOCS_TOKEN",
+      "COREMAN_SYSTEM_MCPS": "[{\"key\": \"lookup\", \"url\": \"https://mcp.example.com/mcp\"}]",
+      "BOT_TOKEN_LOOKUP": "value of BOT_TOKEN_LOOKUP"
+    },
+    "mounted": {
+      "coreman_systems": {
+        "url": "http://localhost/api/runtime/systems/mcp",
+        "token": "value of COREMAN_SYSTEMS_MCP_TOKEN"
+      },
+      "coreman_collaboration": {
+        "url": "http://localhost/api/runtime/collaboration/mcp",
+        "token": "value of COREMAN_COLLABORATION_TOKEN"
+      },
+      "coreman_feishu_docs": {
+        "url": "http://localhost/api/runtime/feishu-docs/mcp",
+        "token": "value of COREMAN_FEISHU_DOCS_TOKEN"
+      },
+      "system_lookup": {
+        "url": "https://mcp.example.com/mcp",
+        "token": "value of BOT_TOKEN_LOOKUP"
+      }
+    }
+  },
+  "task_private": {
+    "env": {
+      "COREMAN_PLATFORM": "feishu",
+      "COREMAN_CHAT_TYPE": "single",
+      "COREMAN_FEISHU_DOCS_SCOPE": "work",
+      "COREMAN_SYSTEMS_MCP_URL": "http://localhost/api/runtime/systems/mcp",
+      "COREMAN_SYSTEMS_MCP_TOKEN": "value of COREMAN_SYSTEMS_MCP_TOKEN",
+      "COREMAN_COLLABORATION_URL": "http://localhost/api/runtime/collaboration/mcp",
+      "COREMAN_COLLABORATION_TOKEN": "value of COREMAN_COLLABORATION_TOKEN",
+      "COREMAN_FEISHU_DOCS_URL": "http://localhost/api/runtime/work-feishu/mcp",
+      "COREMAN_FEISHU_DOCS_TOKEN": "value of COREMAN_FEISHU_DOCS_TOKEN",
+      "COREMAN_SYSTEM_MCPS": "[{\"key\": \"lookup\", \"url\": \"https://mcp.example.com/mcp\"}]",
+      "BOT_TOKEN_LOOKUP": "value of BOT_TOKEN_LOOKUP"
+    },
+    "mounted": {
+      "coreman_systems": {
+        "url": "http://localhost/api/runtime/systems/mcp",
+        "token": "value of COREMAN_SYSTEMS_MCP_TOKEN"
+      },
+      "coreman_collaboration": {
+        "url": "http://localhost/api/runtime/collaboration/mcp",
+        "token": "value of COREMAN_COLLABORATION_TOKEN"
+      },
+      "coreman_feishu_docs": {
+        "url": "http://localhost/api/runtime/work-feishu/mcp",
+        "token": "value of COREMAN_FEISHU_DOCS_TOKEN"
+      },
+      "system_lookup": {
+        "url": "https://mcp.example.com/mcp",
+        "token": "value of BOT_TOKEN_LOOKUP"
+      }
+    }
+  },
+  "wecom_private": {
+    "env": {
+      "COREMAN_PLATFORM": "wecom",
+      "COREMAN_CHAT_TYPE": "single",
+      "COREMAN_SYSTEMS_MCP_URL": "http://localhost/api/runtime/systems/mcp",
+      "COREMAN_SYSTEMS_MCP_TOKEN": "value of COREMAN_SYSTEMS_MCP_TOKEN",
+      "COREMAN_WECOM_PERSONAL_URL": "http://localhost/api/runtime/wecom-personal/mcp",
+      "COREMAN_WECOM_PERSONAL_TOKEN": "value of COREMAN_WECOM_PERSONAL_TOKEN",
+      "COREMAN_SYSTEM_MCPS": "[{\"key\": \"lookup\", \"url\": \"https://mcp.example.com/mcp\"}]",
+      "BOT_TOKEN_LOOKUP": "value of BOT_TOKEN_LOOKUP"
+    },
+    "mounted": {
+      "coreman_systems": {
+        "url": "http://localhost/api/runtime/systems/mcp",
+        "token": "value of COREMAN_SYSTEMS_MCP_TOKEN"
+      },
+      "coreman_wecom_personal": {
+        "url": "http://localhost/api/runtime/wecom-personal/mcp",
+        "token": "value of COREMAN_WECOM_PERSONAL_TOKEN"
+      },
+      "system_lookup": {
+        "url": "https://mcp.example.com/mcp",
+        "token": "value of BOT_TOKEN_LOOKUP"
+      }
+    }
+  }
+}

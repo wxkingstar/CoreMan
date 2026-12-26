@@ -1,0 +1,168 @@
+{
+  "text": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1700000000,
+    "model": "demo-model",
+    "choices": [
+      {
+        "index": 0,
+        "delta": {
+          "role": "assistant",
+          "content": "The plan is ready."
+        },
+        "finish_reason": null
+      }
+    ]
+  },
+  "thinking": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1700000000,
+    "model": "demo-model",
+    "choices": [
+      {
+        "index": 0,
+        "delta": {
+          "role": "assistant",
+          "content": null,
+          "thinking": "Check the plan first."
+        },
+        "finish_reason": null
+      }
+    ]
+  },
+  "tool": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1700000000,
+    "model": "demo-model",
+    "choices": [
+      {
+        "index": 0,
+        "delta": {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "Read",
+                "arguments": "{}"
+              },
+              "x_summary": "Read the release plan",
+              "x_target": "docs/plan.md"
+            }
+          ]
+        },
+        "finish_reason": null
+      }
+    ]
+  },
+  "image": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1700000000,
+    "model": "demo-model",
+    "choices": [
+      {
+        "index": 0,
+        "delta": {
+          "role": "assistant",
+          "content": null,
+          "images": [
+            {
+              "name": "chart.png",
+              "mime_type": "image/png",
+              "alt": "Orders per day",
+              "data": "iVBORw0KGgo="
+            }
+          ]
+        },
+        "finish_reason": null
+      }
+    ]
+  },
+  "plan": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1700000000,
+    "model": "demo-model",
+    "choices": [
+      {
+        "index": 0,
+        "delta": {
+          "role": "assistant",
+          "content": null,
+          "plan": [
+            {
+              "text": "Read the plan",
+              "status": "completed"
+            },
+            {
+              "text": "Draw the chart",
+              "status": "in_progress"
+            }
+          ]
+        },
+        "finish_reason": null
+      }
+    ]
+  },
+  "finish": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1700000000,
+    "model": "demo-model",
+    "x_actual_model": "claude-opus-5-6",
+    "choices": [
+      {
+        "index": 0,
+        "delta": {
+          "role": "",
+          "content": ""
+        },
+        "finish_reason": "stop"
+      }
+    ]
+  },
+  "usage": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1700000000,
+    "model": "demo-model",
+    "choices": [],
+    "usage": {
+      "prompt_tokens": 1540,
+      "completion_tokens": 25,
+      "total_tokens": 1565,
+      "prompt_tokens_details": {
+        "cached_tokens": 1200,
+        "cache_creation_tokens": 40
+      }
+    },
+    "x_rate_limits": {
+      "five_hour": {
+        "used_percentage": 42
+      }
+    }
+  },
+  "error": {
+    "id": "chatcmpl-1",
+    "object": "chat.completion.chunk",
+    "created": 1700000000,
+    "model": "demo-model",
+    "x_relay_error": true,
+    "choices": [
+      {
+        "index": 0,
+        "delta": {
+          "role": "assistant",
+          "content": "incomplete_result: the CLI exited early"
+        },
+        "finish_reason": null
+      }
+    ]
+  }
+}
