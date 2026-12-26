@@ -875,6 +875,23 @@ def _just_sent(card: OutboxItem, gap: timedelta = REPOST_MIN_GAP) -> bool:
     return (card.sent_at or card.created_at) > datetime.now(UTC) - gap
 
 
+async def _items(session: AsyncSession, root: WorkTask) -> list[OutboxItem]:
+    """这件事的进展卡发过、更新过的每一条，先后排好；会话里有的也重读。"""
+    return list(
+        await session.scalars(
+            select(OutboxItem)
+            .where(
+                or_(
+                    OutboxItem.dedupe_key == _key(root),
+                    OutboxItem.dedupe_key.like(f"{_key(root)}:%"),
+                )
+            )
+            .order_by(OutboxItem.id)
+            .execution_options(populate_existing=True)
+        )
+    )
+
+
 async def refresh(
     session: AsyncSession, row: WorkTask, *, base_url: str, forward: bool = False
 ) -> None:
@@ -888,6 +905,28 @@ async def refresh(
     if root is None or not group_root(root):
         return
     await session.flush()
+    # 先锁住最新那张卡，再读这件事、画卡：别的子任务同时有进展的，等它写完再画，两件都在卡上。
+    # 网关发送时也锁着这一行，发完才写进消息 id、改成已发出：不锁就可能按发送前的旧内容走下面
+    # 「还没发出去」那条路，写回时把网关刚记下的消息 id 冲掉，卡片从此再不更新，卡上的按钮也认不
+    # 出来。
+    locked: int | None = None
+    while True:
+        items = await _items(session, root)
+        sends = [item for item in items if item.kind == "send"]
+        current = sends[-1] if sends else None
+        if current is None or current.id == locked:
+            break
+        # 等锁时别人可能又发了一张新的：重读，以最新的那张为准。
+        await session.refresh(current, with_for_update=True)
+        locked = current.id
+    # 会话里早先读过的不会自己变新：这件事和下面各件都重读一遍（前面已经写回）。
+    (
+        await session.scalars(
+            select(WorkTask)
+            .where(or_(WorkTask.id == root.id, WorkTask.root_id == root.id))
+            .execution_options(populate_existing=True)
+        )
+    ).all()
     rendered = await render(session, root, base_url)
     bot_id = sender_id(root)
     if rendered is None or bot_id is None:
@@ -899,22 +938,8 @@ async def refresh(
             "fallback": link_card(root, base_url),
         }
     }
-    items = list(
-        await session.scalars(
-            select(OutboxItem)
-            .where(
-                or_(
-                    OutboxItem.dedupe_key == _key(root),
-                    OutboxItem.dedupe_key.like(f"{_key(root)}:%"),
-                )
-            )
-            .order_by(OutboxItem.id)
-        )
-    )
-    sends = [item for item in items if item.kind == "send"]
-    current = sends[-1] if sends else None
 
-    async def post(key: str, previous: OutboxItem | None = None) -> None:
+    async def post(key: str, previous: OutboxItem | None = None) -> bool:
         origin = (
             await session.get(InboundEvent, root.origin_event_id) if root.origin_event_id else None
         )
@@ -935,7 +960,7 @@ async def refresh(
             # 回复在发起人的那条消息下面：一眼看出是哪件事的进展。
             target["message_id"] = message_id
             payload["_reply"] = True
-        await outbox.add(
+        added = await outbox.add(
             session,
             bot_id=current.bot_id if current is not None else bot_id,
             platform="feishu",
@@ -944,6 +969,7 @@ async def refresh(
             target=target,
             payload=payload,
         )
+        return added is not None
 
     if current is None:
         if not await session.scalar(
@@ -953,12 +979,10 @@ async def refresh(
             # 才发，之后原地更新到办完。
             if root.status != "waiting" and not root.ask and "follow" not in rendered.attn:
                 return
-        await post(_key(root))
+        if not await post(_key(root)):
+            # 别处同时发出了第一张：在它上面更新。
+            await refresh(session, root, base_url=base_url, forward=forward)
         return
-    # 锁住再重读：网关发送时锁着这一行，发完才写进消息 id、改成已发出。不锁就可能按发送前的
-    # 旧内容走下面「还没发出去」那条路，写回时把网关刚记下的消息 id 冲掉，卡片从此再不更新，
-    # 卡上的按钮也认不出来。
-    await session.refresh(current, with_for_update=True)
     if current.status == "pending":
         # 卡片还没发出去：直接换成最新的内容，发出去就是此刻的状态。
         current.payload = {**current.payload, "card": rendered.card, **meta}
