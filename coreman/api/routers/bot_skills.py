@@ -131,6 +131,12 @@ async def bot_skills(
             select(User.id, User.display_name).where(User.id.in_(authorizers))
         ):
             names[user_id] = display_name
+    cipher = request.app.state.cipher
+    data_sources = {
+        row.skill_id: await installs.last_data_source(session, cipher, bot_id, row.skill_id)
+        for row, skill in rows
+        if skill.data_sources
+    }
     return {
         "code": 0,
         "data": {
@@ -143,6 +149,8 @@ async def bot_skills(
                     "revision": row.revision,
                     "installed_at": row.installed_at,
                     "selected_env_groups": row.selected_env_groups,
+                    # 上次成功安装用的数据源，重装时默认沿用；没有记录时为 null。
+                    "data_source": data_sources.get(row.skill_id),
                     "user_env_vars": mask_dict(
                         decrypt_json(
                             request.app.state.cipher, row.user_env_vars_enc, installs.USER_ENV_AAD

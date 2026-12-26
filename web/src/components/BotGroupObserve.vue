@@ -17,8 +17,12 @@ const chatId = ref('')
 const onlySpeak = ref(true)
 const more = ref(false)
 const PAGE = 50
+let generation = 0
 
 async function load(append = false) {
+  // 正在取时不再往后翻：起点还是旧的，会重复取同一段。
+  if (append && loading.value) return
+  const request = ++generation
   loading.value = true
   loadError.value = ''
   try {
@@ -28,13 +32,14 @@ async function load(append = false) {
       before_id: append ? rows.value[rows.value.length - 1]?.id : undefined,
       limit: PAGE,
     })
+    if (request !== generation) return
     rows.value = append ? [...rows.value, ...data.items] : data.items
     chats.value = data.chats
     more.value = data.items.length === PAGE
   } catch (error) {
-    loadError.value = errorMessage(error)
+    if (request === generation) loadError.value = errorMessage(error)
   } finally {
-    loading.value = false
+    if (request === generation) loading.value = false
   }
 }
 onMounted(() => { void load() })

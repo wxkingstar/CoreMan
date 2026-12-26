@@ -15,50 +15,64 @@ const callback = ref(''), label = ref('')
 const fail = (e: unknown) => ElMessage.error(errorMessage(e))
 const accounts = computed(() => pool.value?.accounts ?? [])
 
+// 结果回来前可能已关掉、换了技能：只认当前打开的这一次。
+let generation = 0
 async function open(row: Skill) {
-  skill.value = row; pool.value = null; reset(); visible.value = true; loading.value = true
-  try { pool.value = await skills.mcpPool(row.id) } catch (e) { fail(e); visible.value = false } finally { loading.value = false }
+  const request = ++generation
+  const stale = () => request !== generation || !visible.value
+  skill.value = row; pool.value = null; reset(); visible.value = true; loading.value = true; busy.value = false; starting.value = false
+  try { const data = await skills.mcpPool(row.id); if (!stale()) pool.value = data } catch (e) { if (stale()) return; fail(e); visible.value = false } finally { if (request === generation) loading.value = false }
+}
+/** 改账号池并换上返回的清单；返回弹窗里是不是还是这个技能、改成了没有。 */
+async function change(run: () => Promise<McpPool>, done?: string): Promise<boolean> {
+  const request = generation
+  busy.value = true
+  try {
+    const data = await run()
+    if (done) ElMessage.success(done)
+    if (request !== generation) return false
+    pool.value = data
+    return true
+  } catch (e) { fail(e); return false } finally { if (request === generation) busy.value = false }
 }
 function reset() { adding.value = false; login.value = null; callback.value = ''; label.value = '' }
 async function toggle(value: boolean | string | number) {
-  if (!skill.value) return
+  const id = skill.value?.id
+  if (!id) return
   const on = Boolean(value)
   try { await ElMessageBox.confirm(t(on ? 'skillEditor.mcpPoolOnConfirm' : 'skillEditor.mcpPoolOffConfirm'), t('skillEditor.mcpPool'), { type: 'warning' }) } catch { return }
-  busy.value = true
-  try { pool.value = await skills.mcpPoolSet(skill.value.id, on); ElMessage.success(t('common.saved')) } catch (e) { fail(e) } finally { busy.value = false }
+  await change(() => skills.mcpPoolSet(id, on), t('common.saved'))
 }
 async function startLogin() {
   if (!skill.value) return
+  const request = generation
   adding.value = true; starting.value = true; login.value = null; callback.value = ''
-  try { login.value = await skills.mcpPoolLoginStart(skill.value.id) } catch (e) { fail(e); adding.value = false } finally { starting.value = false }
+  try { const data = await skills.mcpPoolLoginStart(skill.value.id); if (request === generation) login.value = data } catch (e) { if (request !== generation) return; fail(e); adding.value = false } finally { if (request === generation) starting.value = false }
 }
 async function completeLogin() {
-  if (!skill.value || !login.value || !callback.value.trim() || busy.value) return
-  busy.value = true
-  try {
-    pool.value = await skills.mcpPoolLoginComplete(skill.value.id, { login_id: login.value.login_id, callback_url: callback.value.trim(), label: label.value.trim() })
-    ElMessage.success(t('skillEditor.mcpDone')); reset()
-  } catch (e) { fail(e) } finally { busy.value = false }
+  const id = skill.value?.id
+  if (!id || !login.value || !callback.value.trim() || busy.value) return
+  const body = { login_id: login.value.login_id, callback_url: callback.value.trim(), label: label.value.trim() }
+  if (await change(() => skills.mcpPoolLoginComplete(id, body), t('skillEditor.mcpDone'))) reset()
 }
 async function setEnabled(row: McpPoolAccount, value: boolean | string | number) {
-  if (!skill.value) return
-  busy.value = true
-  try { pool.value = await skills.mcpPoolAccount(skill.value.id, row.id, { enabled: Boolean(value) }) } catch (e) { fail(e) } finally { busy.value = false }
+  const id = skill.value?.id
+  if (id) await change(() => skills.mcpPoolAccount(id, row.id, { enabled: Boolean(value) }))
 }
 async function rename(row: McpPoolAccount) {
-  if (!skill.value) return
+  const id = skill.value?.id
+  if (!id) return
   let value: string
   try {
     ({ value } = await ElMessageBox.prompt(t('skillEditor.mcpPoolLabelHint'), t('skillEditor.mcpPoolLabel'), { inputValue: row.label, inputPattern: /\S/, inputErrorMessage: t('skillEditor.mcpPoolLabelHint') }))
   } catch { return }
-  busy.value = true
-  try { pool.value = await skills.mcpPoolAccount(skill.value.id, row.id, { label: value.trim() }) } catch (e) { fail(e) } finally { busy.value = false }
+  await change(() => skills.mcpPoolAccount(id, row.id, { label: value.trim() }))
 }
 async function remove(row: McpPoolAccount) {
-  if (!skill.value) return
+  const id = skill.value?.id
+  if (!id) return
   try { await ElMessageBox.confirm(t('skillEditor.mcpPoolRemoveConfirm', { name: row.label }), t('common.delete'), { type: 'warning' }) } catch { return }
-  busy.value = true
-  try { pool.value = await skills.mcpPoolRemove(skill.value.id, row.id) } catch (e) { fail(e) } finally { busy.value = false }
+  await change(() => skills.mcpPoolRemove(id, row.id))
 }
 function state(row: McpPoolAccount): { text: string; type: 'success' | 'warning' | 'danger' | 'info' } {
   if (row.status === 'invalid') return { text: t('skillEditor.mcpPoolInvalid'), type: 'danger' }

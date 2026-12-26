@@ -135,6 +135,8 @@ const replaceFrom = ref<CatalogOut | null>(null)
 const replaceForm = reactive({ new: '', old: [] as string[], display_name: '', make_default: false, supports_xhigh: false, supports_max: false })
 const replacePlan = ref<CatalogReplacePlan | null>(null)
 const replacing = ref(false)
+// 表单每改一次加一：预览期间改过的话，返回的方案对不上现在的内容。
+let replaceEdits = 0
 const replaceCandidates = computed(() =>
   rows.value.filter((r) => r.provider === replaceFrom.value?.provider && !r.retired),
 )
@@ -149,7 +151,7 @@ function openReplace(row: CatalogOut) {
     supports_xhigh: row.supports_xhigh,
     supports_max: row.supports_max,
   })
-  replacePlan.value = null
+  onReplaceEdit()
   replaceVisible.value = true
 }
 
@@ -172,11 +174,12 @@ async function submitReplace(dryRun: boolean) {
     ElMessage.error(t('login.required', { field: t('catalog.replaceNew') }))
     return
   }
+  const edits = replaceEdits
   replacing.value = true
   try {
     const plan = await catalog.replace(replaceBody(dryRun))
     if (dryRun) {
-      replacePlan.value = plan
+      if (edits === replaceEdits) replacePlan.value = plan
       return
     }
     ElMessage.success(t('catalog.replaceDone', { bots: plan.bots.length, relays: plan.relays.length }))
@@ -191,6 +194,7 @@ async function submitReplace(dryRun: boolean) {
 
 // 改了表单就作废旧预览，确认按钮只对看过的预览生效。
 function onReplaceEdit() {
+  replaceEdits += 1
   replacePlan.value = null
 }
 

@@ -17,22 +17,27 @@ const form = reactive<{ selected_env_groups: string[]; data_source: string | nul
 const databaseOptions = computed(() => Object.entries(row.value?.selectable_env_groups ?? {}).map(([value, label]) => ({ value, label })))
 const sourceOptions = computed(() => Object.entries(row.value?.data_sources ?? {}).map(([value, label]) => ({ value, label })))
 
+// 结果回来前可能已关掉、换了技能：只认当前打开的这一次。
+let generation = 0
 async function open(target: Skill) {
+  const request = ++generation
+  loading.value = false; revealing.value = false
   row.value = target; command.value = ''; expiresAt.value = ''; exports.value = ''
   Object.assign(form, { selected_env_groups: [], data_source: target.default_data_source })
   visible.value = true
   if (target.install_type !== 'git' || !target.enabled) return
   loading.value = true
-  try { const data = await skills.localInstall(target); command.value = data.command; expiresAt.value = data.expires_at }
-  catch (e) { ElMessage.error(errorMessage(e)) }
-  finally { loading.value = false }
+  try { const data = await skills.localInstall(target); if (request !== generation || !visible.value) return; command.value = data.command; expiresAt.value = data.expires_at }
+  catch (e) { if (request === generation && visible.value) ElMessage.error(errorMessage(e)) }
+  finally { if (request === generation) loading.value = false }
 }
 async function reveal() {
   if (!row.value) return
+  const request = generation
   revealing.value = true
-  try { exports.value = (await skills.envExports(row.value, form)).text }
-  catch (e) { ElMessage.error(errorMessage(e)) }
-  finally { revealing.value = false }
+  try { const { text } = await skills.envExports(row.value, form); if (request === generation && visible.value) exports.value = text }
+  catch (e) { if (request === generation && visible.value) ElMessage.error(errorMessage(e)) }
+  finally { if (request === generation) revealing.value = false }
 }
 async function copy(text: string) {
   try { await navigator.clipboard.writeText(text); ElMessage.success(t('common.copied')) }

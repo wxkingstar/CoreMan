@@ -8,7 +8,7 @@ import { useBotFormContext } from '@/components/botForm/context'
 /** part：新建时整块收在「更多设置」里，不再显示分区标题。 */
 defineProps<{ part?: 'extra' }>()
 const { t } = useI18n()
-const { mode, form, fieldErrors, sensitiveVisible, credKeys, onEnvInvalid, manualCredentials, wecomQrEnabled } = useBotFormContext()
+const { mode, form, fieldErrors, sensitiveVisible, credKeys, onEnvChange, onEnvInvalid, manualCredentials, wecomQrEnabled } = useBotFormContext()
 /** 新建时默认扫码创建（飞书，或开了扫码开关的企微），凭证由服务端交付，不在表单里填。 */
 const scanCreates = computed(() => mode === 'create' && !manualCredentials.value
   && (form.platform === 'feishu' || (form.platform === 'wecom' && wecomQrEnabled.value)))
@@ -82,7 +82,7 @@ const scanCreates = computed(() => mode === 'create' && !manualCredentials.value
     >
       <EnvVarsEditor
         :model-value="form.env_vars"
-        @update:model-value="form.env_vars = $event"
+        @update:model-value="onEnvChange"
         @invalid="onEnvInvalid"
       />
     </el-form-item>

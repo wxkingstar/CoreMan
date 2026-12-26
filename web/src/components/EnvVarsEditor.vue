@@ -71,6 +71,8 @@ watch(() => props.modelValue, (v) => {
 function switchMode(next: Mode): void {
   syncAll(props.modelValue)
   mode.value = next
+  // 编辑区已换回当前值：告诉父组件之前报过的格式错误不再成立。
+  emit('update:modelValue', props.modelValue)
 }
 
 function commitRows(): void {

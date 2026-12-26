@@ -68,27 +68,33 @@ async function copyContractLink() {
 const listLoading = ref(false), listError = ref('')
 // tab 也写进地址栏：刷新或分享链接时停在同一个 tab。
 const tab = ref('systems')
+let generation = 0
 const env = ref<string>('production')
 const currentEnv = (): SystemEnvironment => SYSTEM_ENVIRONMENTS.find(item => item === env.value) ?? 'production'
 const { persist: persistQuery } = useListQuery({ page, tab, env }, () => { void load() })
 function switchEnv() { page.value = 1; void load() }
 async function load() {
+  const request = ++generation
   persistQuery(); listLoading.value = true; listError.value = ''
 
-  try { const data = await systems.list(page.value, currentEnv()); rows.value = data.items; total.value = data.total }
-  catch (e) { listError.value = errorMessage(e); fail(e) }
- finally { listLoading.value = false }
+  try { const data = await systems.list(page.value, currentEnv()); if (request !== generation) return; rows.value = data.items; total.value = data.total }
+  catch (e) { if (request !== generation) return; listError.value = errorMessage(e); fail(e) }
+ finally { if (request === generation) listLoading.value = false }
 }
 // 操作目录：业务系统 OpenAPI 描述的拉取与编译结果，编辑已有系统时展示
 const catalog = ref<SystemCatalog | null>(null), refreshing = ref(false)
 async function loadCatalog(key: string) {
-  try { catalog.value = await systems.catalog(key) } catch (e) { fail(e) }
+  // 等待期间可能已换去编辑别的系统，对不上就不显示。
+  try { const data = await systems.catalog(key); if (editing.value?.key === key) catalog.value = data } catch (e) { if (editing.value?.key === key) fail(e) }
 }
 async function refreshCatalog() {
   if (!editing.value || refreshing.value) return
   refreshing.value = true
   try {
-    catalog.value = await systems.refreshCatalog(editing.value.key)
+    const key = editing.value.key
+    const data = await systems.refreshCatalog(key)
+    if (editing.value?.key !== key) return
+    catalog.value = data
     if (catalog.value?.status === 'ok') ElMessage.success(t('infra.catalogRefreshed'))
     else if (catalog.value) ElMessage.warning(t('infra.catalogFailed', { error: catalog.value.error ?? '' }))
   } catch (e) { fail(e) }

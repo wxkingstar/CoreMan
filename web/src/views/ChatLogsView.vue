@@ -108,14 +108,17 @@ function chatTypeLabel(chatType: string | undefined): string {
 }
 
 
+let statsRequest = 0
 async function loadStats(): Promise<void> {
+  const request = ++statsRequest
   statsLoading.value = true
   try {
-    stats.value = await chatLogs.stats(clean(paged.filters))
+    const data = await chatLogs.stats(clean(paged.filters))
+    if (request === statsRequest) stats.value = data
   } catch (e) {
-    fail(e)
+    if (request === statsRequest) fail(e)
   } finally {
-    statsLoading.value = false
+    if (request === statsRequest) statsLoading.value = false
   }
 }
 

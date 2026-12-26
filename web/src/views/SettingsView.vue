@@ -100,12 +100,14 @@ const loading = ref(false)
 const saving = ref(false)
 const notifierOptions = ref<{ id: string; name: string }[]>([])
 
+let searches = 0
 async function searchNotifier(keyword: string): Promise<void> {
+  const request = ++searches
   try {
     const page = await bots.list({ scope: 'all', platform: 'feishu', keyword, per_page: 50 })
-    notifierOptions.value = page.items.map(b => ({ id: b.id, name: b.name }))
+    if (request === searches) notifierOptions.value = page.items.map(b => ({ id: b.id, name: b.name }))
   } catch {
-    notifierOptions.value = []
+    if (request === searches) notifierOptions.value = []
   }
 }
 

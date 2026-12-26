@@ -12,18 +12,28 @@ const { t } = useI18n()
 const KINDS: FeishuMenuKind[] = ['link', 'submenu', 'message', 'event']
 const STRATEGIES = [1, 2, 3] as const
 
-const form = reactive<{ get_started_desc: string; menu_enabled: boolean; menu_display_strategy: 1 | 2 | 3; menus: FeishuMenu[] }>({
+/** separate_mobile：手机端链接与电脑端不同（在飞书后台分别配过），两个链接分开显示、各自提交。 */
+type MenuRow = FeishuMenu & { separate_mobile?: boolean }
+
+const form = reactive<{ get_started_desc: string; menu_enabled: boolean; menu_display_strategy: 1 | 2 | 3; menus: MenuRow[] }>({
   get_started_desc: '', menu_enabled: false, menu_display_strategy: 1, menus: [],
 })
 const saving = ref(false)
 let seq = 0
+/** 上次据以填表的版本内容：读到的还是同一份就不重填。 */
+let loaded: string | null = null
 
 watch(() => props.overview, (value) => {
   // 审核中的版本比线上版本新：优先展示它，避免覆盖别人刚提交的菜单。
   const bot = value.versions.under_review?.bot ?? value.versions.online?.bot
+  // 平台只读得到线上和审核中的版本，保存后没发布的菜单不在里面：版本内容没变（或这次没读到）时保留表格，
+  // 否则刚保存的菜单会消失，再保存一次就把它冲掉。
+  const content = JSON.stringify(bot ?? null)
+  if (loaded !== null && (!bot || content === loaded)) return
+  loaded = content
   form.menu_enabled = bot?.menu_enabled ?? false
   form.menu_display_strategy = ([1, 2, 3] as const).find(s => s === bot?.menu_display_strategy) ?? 1
-  form.menus = (bot?.menus ?? []).map(menu => ({ ...menu }))
+  form.menus = (bot?.menus ?? []).map(menu => ({ ...menu, separate_mobile: !!menu.mobile_url && menu.mobile_url !== menu.pc_url }))
 }, { immediate: true })
 
 const parents = computed(() => form.menus.filter(menu => menu.kind === 'submenu' && !menu.parent_menu_id))
@@ -47,11 +57,17 @@ function onKindChange(menu: FeishuMenu): void {
   }
 }
 
+function linkInvalid(menu: MenuRow): boolean {
+  const urls = [menu.pc_url, menu.separate_mobile ? menu.mobile_url : null].filter(url => !!url)
+  return !urls.length || urls.some(url => !/^https:\/\//.test(url!))
+}
+
 function invalid(): string | null {
-  if (form.menu_enabled && !form.menus.length) return t('feishuApp.menuEmpty')
+  if (!form.menu_enabled) return null
+  if (!form.menus.length) return t('feishuApp.menuEmpty')
   for (const menu of form.menus) {
     if (!menu.name.trim()) return t('feishuApp.menuNameRequired')
-    if (menu.kind === 'link' && !/^https:\/\//.test(menu.pc_url ?? '')) return t('feishuApp.menuLinkRequired')
+    if (menu.kind === 'link' && linkInvalid(menu)) return t('feishuApp.menuLinkRequired')
     if (menu.kind === 'event' && !menu.event_key) return t('feishuApp.menuEventRequired')
   }
   return null
@@ -70,12 +86,13 @@ async function save(): Promise<void> {
       get_started_desc: form.get_started_desc.trim() || null,
       menu_enabled: form.menu_enabled,
       menu_display_strategy: form.menu_display_strategy,
-      menus: form.menus.map((menu, index) => ({
+      // 关闭菜单时后端一律清空，表格里没填完的行不必提交。
+      menus: !form.menu_enabled ? [] : form.menus.map(({ separate_mobile: separate, ...menu }, index) => ({
         ...menu,
         name: menu.name.trim(),
         sort: index,
-        pc_url: menu.kind === 'link' ? menu.pc_url : null,
-        mobile_url: menu.kind === 'link' ? menu.pc_url : null,
+        pc_url: menu.kind === 'link' ? menu.pc_url || null : null,
+        mobile_url: menu.kind === 'link' ? (separate ? menu.mobile_url : menu.pc_url) || null : null,
         event_key: menu.kind === 'event' ? menu.event_key : null,
       })),
     })
@@ -195,11 +212,28 @@ async function save(): Promise<void> {
             min-width="200"
           >
             <template #default="{ row }">
-              <el-input
-                v-if="row.kind === 'link'"
-                v-model="row.pc_url"
-                placeholder="https://"
-              />
+              <template v-if="row.kind === 'link'">
+                <el-input
+                  v-model="row.pc_url"
+                  placeholder="https://"
+                >
+                  <template
+                    v-if="row.separate_mobile"
+                    #prepend
+                  >
+                    {{ t('feishuApp.menuPcLink') }}
+                  </template>
+                </el-input>
+                <el-input
+                  v-if="row.separate_mobile"
+                  v-model="row.mobile_url"
+                  placeholder="https://"
+                >
+                  <template #prepend>
+                    {{ t('feishuApp.menuMobileLink') }}
+                  </template>
+                </el-input>
+              </template>
               <el-input
                 v-else-if="row.kind === 'event'"
                 v-model="row.event_key"

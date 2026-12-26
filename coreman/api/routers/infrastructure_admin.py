@@ -300,9 +300,13 @@ def apply_secrets_key(
 ) -> str | None:
     """写库的取密接口密钥（密文）：不传沿用，传空串清除，传值时重新加密。返回审计用的变化。
 
+    不再是 MCP 交付时一并清掉（取密接口只用于 MCP 系统）；
     地址改了而没有同时给新密钥时清掉旧密钥：免得把密钥发给一个新地址。
     """
     if "browser_secrets_key" not in body.model_fields_set:
+        if values["token_delivery"] != "mcp":
+            values["browser_secrets_key_enc"] = None
+            return "cleared" if current else None
         if current and values.get("browser_secrets_url") != current_url:
             values["browser_secrets_key_enc"] = None
             return "cleared_url_changed"
@@ -683,6 +687,9 @@ async def update_system(
     ):
         if field not in body.model_fields_set:
             values[field] = getattr(row, field)
+    # 管理台没有取密接口的字段：从 MCP 改成别的交付方式时清掉旧值，否则下面的校验会一直拦住保存。
+    if values["token_delivery"] != "mcp" and "browser_secrets_url" not in body.model_fields_set:
+        values["browser_secrets_url"] = None
     key_change = apply_secrets_key(
         request, body, key, values, row.browser_secrets_key_enc, row.browser_secrets_url
     )

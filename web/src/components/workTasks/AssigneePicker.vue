@@ -16,20 +16,24 @@ const id = computed({
   set: (value: string) => emit('update:modelValue', value ? { type: type.value, id: value } : null),
 })
 
+let generation = 0
 async function search(keyword: string): Promise<void> {
+  const request = ++generation
   loading.value = true
   try {
     if (type.value === 'bot') {
       const page = await bots.list({ scope: 'all', keyword, platform: 'feishu', enabled: true, per_page: 50 })
+      if (request !== generation) return
       options.value = page.items.map(b => ({ id: b.id, name: b.name }))
     } else {
       const page = await users.list({ keyword, status: 'active', per_page: 20 })
+      if (request !== generation) return
       options.value = page.items.map(u => ({ id: u.id, name: u.display_name || u.login_name || u.id }))
     }
   } catch {
-    options.value = []
+    if (request === generation) options.value = []
   } finally {
-    loading.value = false
+    if (request === generation) loading.value = false
   }
 }
 

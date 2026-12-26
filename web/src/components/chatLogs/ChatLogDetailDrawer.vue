@@ -16,17 +16,20 @@ const detail = reactive<{ visible: boolean; loading: boolean; data: ChatLogOut |
   data: null,
 })
 
+let generation = 0
 /** 打开详情抽屉并拉全文字段（列表项里只有预览）。 */
 async function open(id: number): Promise<void> {
+  const request = ++generation
   detail.visible = true
   detail.loading = true
   detail.data = null
   try {
-    detail.data = await chatLogs.get(id)
+    const data = await chatLogs.get(id)
+    if (request === generation) detail.data = data
   } catch (e) {
-    ElMessage.error(errorMessage(e))
+    if (request === generation) ElMessage.error(errorMessage(e))
   } finally {
-    detail.loading = false
+    if (request === generation) detail.loading = false
   }
 }
 

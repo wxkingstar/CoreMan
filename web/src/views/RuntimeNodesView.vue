@@ -289,11 +289,12 @@ function invalidGitHosts(node: RuntimeNode) {
   return (node.git_hosts ?? []).filter(host => !GIT_HOST_RE.test(host))
 }
 onMounted(async () => {
+  // 先设定时器再等列表：列表没回来就离开页面时，也清得掉。
+  timer = setInterval(() => { void refresh(true) }, 10000)
   await refresh()
   if (canManage.value) {
     try { teamList.value = await teams.list() } catch { /* node list remains usable */ }
   }
-  timer = setInterval(() => { void refresh(true) }, 10000)
 })
 onUnmounted(() => { if (timer) clearInterval(timer) })
 </script>

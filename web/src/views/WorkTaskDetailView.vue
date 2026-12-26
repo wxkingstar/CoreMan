@@ -79,17 +79,26 @@ const onWide = (e: MediaQueryListEvent): void => { wide.value = e.matches }
 wideQuery?.addEventListener?.('change', onWide)
 onBeforeUnmount(() => wideQuery?.removeEventListener?.('change', onWide))
 
+let generation = 0
 async function load(): Promise<void> {
+  const request = ++generation
   loadError.value = ''
   loading.value = true
   try {
-    if (plain.value) text.value = await workTasks.markdown(code.value)
-    else detail.value = await workTasks.get(code.value, undefined, EVENTS_FIRST)
+    if (plain.value) {
+      const data = await workTasks.markdown(code.value)
+      if (request === generation) text.value = data
+    } else {
+      const data = await workTasks.get(code.value, undefined, EVENTS_FIRST)
+      if (request === generation) detail.value = data
+    }
   } catch (e) {
-    loadError.value = errorMessage(e)
+    if (request === generation) loadError.value = errorMessage(e)
   } finally {
-    loading.value = false
+    if (request === generation) loading.value = false
   }
+  // 等待期间换了任务：这一次的结果不要了，后面那次自己收尾。
+  if (request !== generation) return
   await nextTick()
   memory.ready()
 }
@@ -159,12 +168,15 @@ async function loadOlder(): Promise<void> {
   }
 }
 
-/** 返回成没成：失败时调用方要留着已经填的内容，不能清空输入、关掉表单。 */
+/** 返回这一页改成没有：失败时调用方要留着已经填的内容，不能清空输入、关掉表单；等待期间换了任务也算没有。 */
 async function act(run: () => Promise<WorkTaskDetail>, done?: string): Promise<boolean> {
+  const current = code.value
   busy.value = true
   try {
-    detail.value = await run()
+    const data = await run()
     if (done) ElMessage.success(done)
+    if (code.value !== current) return false
+    detail.value = data
     return true
   } catch (e) {
     ElMessage.error(errorMessage(e))
@@ -261,7 +273,12 @@ async function comment(): Promise<void> {
   const d = detail.value
   if (!d || busy.value || !commentText.value.trim()) return
   const value = commentText.value.trim()
-  if (await act(() => workTasks.comment(d.code, value))) commentText.value = ''
+  await act(async () => {
+    const next = await workTasks.comment(d.code, value)
+    // 发出去了就清掉；等待期间改写过的留着。
+    if (commentText.value.trim() === value) commentText.value = ''
+    return next
+  })
 }
 
 const mine = computed(() => !!detail.value && detail.value.assignee?.type === 'human' && detail.value.assignee.id === auth.user?.id)
@@ -496,7 +513,7 @@ function commentKey(e: KeyboardEvent): void {
                 {{ t('workTasks.cancel') }}
               </el-button>
               <el-button
-                v-if="['done', 'cancelled'].includes(detail.status) && detail.can_manage && !detail.continued_in"
+                v-if="['done', 'cancelled'].includes(detail.status) && detail.can_manage && !detail.mirror && !detail.continued_in"
                 size="small"
                 data-test="reopen"
                 @click="startNote('reopen')"

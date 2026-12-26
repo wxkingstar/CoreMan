@@ -111,16 +111,19 @@ function activeDuration(since: string | null): string {
 const activeBot = ref<BotOut | null>(null)
 const activeRows = ref<BotActiveTaskOut[]>([])
 const activeLoading = ref(false)
+let activeRequest = 0
 async function openActive(row: BotOut): Promise<void> {
+  const request = ++activeRequest
   activeBot.value = row
   activeRows.value = []
   activeLoading.value = true
   try {
-    activeRows.value = await bots.activeTasks(row.id)
+    const data = await bots.activeTasks(row.id)
+    if (request === activeRequest) activeRows.value = data
   } catch (e) {
-    fail(e)
+    if (request === activeRequest) fail(e)
   } finally {
-    activeLoading.value = false
+    if (request === activeRequest) activeLoading.value = false
   }
 }
 function kindLabel(kind: string): string {
@@ -216,20 +219,25 @@ async function remove(row: BotOut): Promise<void> {
   }
 }
 
+let editRequest = 0
 function openCreate(): void {
+  editRequest += 1
   dialogMode.value = 'create'
   editingBot.value = null
   dialogVisible.value = true
 }
 
 async function openEdit(row: BotOut): Promise<void> {
+  const request = ++editRequest
   // 列表用 include_sensitive=False，提示词/凭证/环境变量都不在里面，编辑前先取完整对象。
   try {
-    editingBot.value = await bots.get(row.id)
+    const bot = await bots.get(row.id)
+    if (request !== editRequest) return
+    editingBot.value = bot
     dialogMode.value = 'edit'
     dialogVisible.value = true
   } catch (e) {
-    fail(e)
+    if (request === editRequest) fail(e)
   }
 }
 

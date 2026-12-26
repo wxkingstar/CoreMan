@@ -6,7 +6,7 @@ import json
 import re
 
 from coreman.core.crypto import Cipher
-from coreman.core.masking import is_masked, mask_secret
+from coreman.core.masking import MASK, is_masked, mask_secret
 
 CREDENTIALS_AAD = "bots.credentials_enc"
 ENV_AAD = "bots.env_vars_enc"
@@ -43,12 +43,19 @@ def has_masked(data: dict[str, str]) -> bool:
 
 
 def merge_secret_dict(current: dict[str, str], incoming: dict[str, str]) -> dict[str, str]:
-    """脱敏值 = 该键不变；键缺失 = 删除。"""
+    """完整的脱敏值 = 该键不变；键缺失 = 删除。
+
+    掩码只是「不修改」的标记：只改掉一部分的一律拒绝，否则用户以为换了新值，实际留的是旧值。
+    """
     merged: dict[str, str] = {}
     for key, value in incoming.items():
-        if is_masked(value):
-            if key not in current:
-                raise ValueError(f"键 {key} 的脱敏值没有可回退的旧值")
+        if is_masked(value) and key not in current:
+            raise ValueError(f"键 {key} 的脱敏值没有可回退的旧值")
+        if key in current and MASK[0] in value:
+            if value != mask_secret(current[key]):
+                raise ValueError(
+                    f"键 {key} 的掩码已被修改或原值已变化，请保留完整掩码，或填写完整新值"
+                )
             merged[key] = current[key]
         else:
             merged[key] = value

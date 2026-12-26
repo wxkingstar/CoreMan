@@ -12,12 +12,14 @@ const { t } = useI18n()
 const deliveryStatus = useDeliveryStatus()
 const historyVisible = ref(false), historyLoading = ref(false), history = ref<CronRun[]>([])
 const historyJob = ref<CronOut | null>(null), historyPage = ref(1), historyTotal = ref(0)
+let generation = 0
 
 async function loadHistory() {
   if (!historyJob.value) return
+  const request = ++generation
   historyLoading.value = true
-  try { const data = await cron.runs(historyJob.value.id, historyPage.value); history.value = data.items; historyTotal.value = data.total }
-  catch (e) { ElMessage.error(errorMessage(e)) } finally { historyLoading.value = false }
+  try { const data = await cron.runs(historyJob.value.id, historyPage.value); if (request !== generation) return; history.value = data.items; historyTotal.value = data.total }
+  catch (e) { if (request === generation) ElMessage.error(errorMessage(e)) } finally { if (request === generation) historyLoading.value = false }
 }
 /** 执行记录按需加载：只有打开抽屉时才请求。 */
 function open(row: CronOut) {
