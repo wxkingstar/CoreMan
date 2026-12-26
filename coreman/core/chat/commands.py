@@ -59,6 +59,13 @@ def normalize(text: str) -> str:
     return kept.strip().lower()
 
 
+def strip_mention(text: str, bot_name: str) -> str:
+    """去掉群里 @机器人 留下的名字，后面的命令匹配才认得出 `@机器人 stop`。"""
+    if not bot_name:
+        return text
+    return re.sub(rf"@{re.escape(bot_name)}\s?", "", text)
+
+
 def command_text(text: str) -> str:
     """命令匹配用的文本。飞书斜杠指令把所选指令作为普通文本「/new」发来：去掉一个前导斜杠。"""
     s = normalize(text)

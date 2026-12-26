@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from coreman.core.chat.commands import strip_mention
 from coreman.core.chat.identity import looks_like_open_userid
 from coreman.core.logging import get_logger
 from coreman.core.wecom.messages import (
@@ -77,6 +78,11 @@ def _message(
     chat_type, chat_id, sender = _chat(bot, body)
     reply_context = _with_chat(reply_context, chat_type, chat_id)
     parts = _item_parts(bot, body)
+    if chat_type == "group":
+        # 群里的正文带着「@机器人名」；与飞书一样在网关去掉，后面才认得出「停止」「到哪了」。
+        for part in parts:
+            if isinstance(part, TextPart):
+                part.text = strip_mention(part.text, bot.name).strip()
     quote = _obj(body, "quote")
     if quote:
         parts.append(_quote_part(quote))

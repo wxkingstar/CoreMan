@@ -32,7 +32,7 @@ from coreman.runtime.gateway_common.inbound import enqueue_inbound
 from coreman.runtime.gateway_wecom.correlation import PushCorrelation
 from coreman.runtime.gateway_wecom.inbound import normalize_frame
 from coreman.runtime.gateway_wecom.outbox_consumer import OutboxConsumer
-from coreman.runtime.gateway_wecom.pusher import STREAM_DEAD, StreamPusher
+from coreman.runtime.gateway_wecom.pusher import STREAM_DEAD, StreamPusher, render_handover
 from coreman.runtime.gateway_wecom.ws_client import DeliveryNotSent, WeComWsClient
 
 if TYPE_CHECKING:  # 服务持有 runner，runner 只在类型层面引用服务，运行期不成环
@@ -73,8 +73,12 @@ def fingerprint(secret: str) -> str:
 
 async def load_bot_info(session: AsyncSession, cipher: Cipher, bot_id: uuid.UUID) -> BotInfo | None:
     """读一行 bot 并解密凭证；不存在 / 已停用 / 非企微 / 凭证不可用都返回 None。"""
+    return bot_info(cipher, await session.get(Bot, bot_id, populate_existing=True))
+
+
+def bot_info(cipher: Cipher, bot: Bot | None) -> BotInfo | None:
+    """一行 bot 的运行期快照；用不了的返回 None（见 `load_bot_info`）。"""
     log = get_logger(__name__)
-    bot = await session.get(Bot, bot_id, populate_existing=True)
     if bot is None or not bot.enabled or bot.platform != "wecom":
         return None
     try:
@@ -165,6 +169,10 @@ class BotRunner:
         """凭证变了：旧连接必须断。熔断过的客户端是一次性的，所以整只换新。"""
         # 换连接期间不能有别的协程正拿着旧的 self.ws 发帧，所以整段在锁里做。
         async with self.lock:
+            if bot and bot.credentials_fingerprint == self.bot.credentials_fingerprint:
+                # 通知和扫描同时发现了这次变更，前一个已经换好：不再多断一次。
+                self.bot = bot
+                return
             await self.ws.stop()
             if bot is not None:
                 self.bot = bot
@@ -197,6 +205,8 @@ class BotRunner:
 
     async def _drain_stream(self, session: AsyncSession, row: TaskStream, now: datetime) -> bool:
         """给一条流补 finish 并记下 offset；返回是否真的把 finish 帧发了出去。"""
+        if row.delivery_mode == "proactive":
+            return await self._drain_handed_over(session, row, now)
         # 已完成的流没什么好「切换中」的（M-a）：补完那帧 finish 就收工。
         suffix = "" if row.is_complete else msg("drain_suffix")
         content = render_wecom_stream(StreamView.from_row(row), now, suffix=suffix)
@@ -229,6 +239,24 @@ class BotRunner:
         await streams.mark_finish_pushed(session, row.task_id)
         self._log.info("stream_finished_for_drain", task_id=row.task_id, offset=offset)
         return pushed
+
+    async def _drain_handed_over(
+        self, session: AsyncSession, row: TaskStream, now: datetime
+    ) -> bool:
+        """worker 已经切了后台、收尾帧还没推：只带到它记下的交接位置，offset 不改写。
+
+        worker 从自己记下的位置接着推，这里多带的会重复、改写的 offset 它也不会再看。
+        """
+        pushed = await self.pusher.send_stream(row, render_handover(row, now), finish=True)
+        if not pushed:
+            await self.pusher.hand_off(session, row, reason="stream_finished_for_drain")
+            return False
+        await streams.mark_pushed(session, row.task_id, row.version)
+        await streams.mark_finish_pushed(session, row.task_id)
+        if row.is_complete:
+            await self.pusher.queue_pending_card(session, row)
+        self._log.info("stream_finished_for_drain", task_id=row.task_id, pushed=True)
+        return True
 
     # ---- 长连接回调 -------------------------------------------------------
 

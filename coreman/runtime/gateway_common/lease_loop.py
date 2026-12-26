@@ -8,7 +8,7 @@
 | `lease_connect(bot_id, generation)` | 刚认领到租约 | 解密凭证、起 WS | 起 SDK 子进程 |
 | `lease_orphaned(bot_id)` | 租约归了别人（见下文先连后断） | 断 WS（不释放） | 停子进程（不释放） |
 | `lease_drain(bot_id)` | 停用 / 被要求排空 | 排空流、断 WS、按代次释放 | 停子进程、按代次释放 |
-| `lease_maintain(leases)` | 每轮，对仍在服务的租约 | 无 | 凭证变更重启、崩溃退避重启 |
+| `lease_maintain(leases)` | 每轮，对仍在服务的租约 | 补上漏掉的配置变更 | 凭证变更、崩溃时重启 |
 
 规则只在这里写一份：先续心跳再干活；实例排空时不认领；冷却中的 bot 不认领；持有租约却
 没有连接（启动失败、竞态）就交回去；排空中的 bot 由 `lease_drain` 自己按代次交还，扫描不碰。
@@ -155,6 +155,7 @@ class LeaseCoordinator:
         heartbeat: bool = True,
         store: LeaseStore | None = None,
         await_successor: bool = False,
+        connect_retry_seconds: float = 0.0,
     ) -> None:
         self.platform = platform
         # 每次现取：进程的实例 id 允许在构造之后才定下来（运维脚本、演练用例会改写它）。
@@ -167,6 +168,9 @@ class LeaseCoordinator:
         self.busy: set[uuid.UUID] = set()
         self._cooldown: dict[uuid.UUID, float] = {}
         self.await_successor = await_successor
+        # 连不上的 bot 隔多久再认领。扫描由 `lease_changed` 唤醒的平台必须给：认领和交还都会发这个
+        # 通知，不隔开的话一轮刚完就把自己叫醒，扫描间隔形同虚设。
+        self.connect_retry_seconds = connect_retry_seconds
         # 租约已经交出去、连接还留着的 bot：从哪一刻起算等接手方。
         self._orphaned_since: dict[uuid.UUID, float] = {}
         self._log = get_logger(__name__).bind(platform=platform)
@@ -291,4 +295,5 @@ class LeaseCoordinator:
             self._log.exception("lease_connect_failed", bot_id=str(bot_id))
             connected = False
         if not connected:
+            self.cool_down(bot_id, self.connect_retry_seconds)
             await self.release(bot_id, generation)

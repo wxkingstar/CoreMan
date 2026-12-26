@@ -8,7 +8,7 @@
 | `_instance_loop` | `heartbeat_seconds` | 实例心跳；被要求排空就顺序排空并退出 |
 | `_stream_loop` | `stream_updated` 或 `poll_interval` | 推 `task_streams` 的增量 |
 | `_outbox_loop` | `outbox_added` 或 `poll_interval` | 发 `outbox` 的主动消息 |
-| `_config_loop` | `config_changed` | bots 行变化：热更新 / 重连 / 停用 |
+| `_config_loop` | `config_changed` | bots 行变化：热更新 / 重连 / 停用；漏掉的由租约扫描补 |
 
 每个 bot 一个 `BotRunner`（一条 WS）。同一个 bot 只能被一个实例持有，靠 `bot_leases` 抢占；
 租约规则在 `gateway_common.lease_loop.LeaseCoordinator`，这里只实现「起连接 / 断连接 / 排空」
@@ -23,18 +23,19 @@ import uuid
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman import __version__
 from coreman.core.bus import instances, outbox, streams
 from coreman.core.bus.notify import Listener, asyncpg_dsn
 from coreman.core.config import get_settings
-from coreman.core.db.models import BotLease
+from coreman.core.db.models import Bot, BotLease
 from coreman.core.db.session import make_engine, make_session_factory
 from coreman.runtime.base import HEALTH_PORTS, Service
 from coreman.runtime.gateway_common import drain as drain_pacing
 from coreman.runtime.gateway_common.lease_loop import LeaseCoordinator
-from coreman.runtime.gateway_wecom.runner import BotInfo, BotRunner, load_bot_info
+from coreman.runtime.gateway_wecom.runner import BotInfo, BotRunner, bot_info, load_bot_info
 from coreman.runtime.gateway_wecom.ws_client import DEFAULT_WS_CONFIG, WsConfig
 
 PLATFORM = "wecom"
@@ -100,6 +101,7 @@ class GatewayWecomService(Service):
             instance_id=lambda: self.instance_id,
             factory=self.factory,
             hooks=self,
+            connect_retry_seconds=lease_interval,
         )
         # 踢线熔断了的 bot：下一轮扫描把它们的租约交还出去（冷却由 lease_loop 管）。
         self._fused: set[uuid.UUID] = set()
@@ -256,7 +258,19 @@ class GatewayWecomService(Service):
         await runner.stop()
 
     async def lease_maintain(self, held: list[BotLease]) -> None:
-        """企微没有额外的逐轮维护：凭证变化走 `config_changed` 热更新。"""
+        """核对配置：`config_changed` 会在 LISTEN 重连的窗口里丢，应用时也可能读库失败。
+
+        换连接要等在途的推送收尾，不在扫描里等：扫描一卡住，全部租约的心跳都会过期。
+        """
+        async with self.factory() as session:
+            rows = await session.scalars(select(Bot).where(Bot.id.in_([x.bot_id for x in held])))
+            infos = {bot.id: bot_info(self._cipher, bot) for bot in rows}
+        stale = [
+            runner
+            for bot_id, info in infos.items()
+            if (runner := self.runners.get(bot_id)) is not None and runner.bot != info
+        ]
+        self._dispatch("bot_config", stale, lambda runner: self._apply_bot_change(runner.bot.id))
 
     # ---- 租约 -------------------------------------------------------------
 

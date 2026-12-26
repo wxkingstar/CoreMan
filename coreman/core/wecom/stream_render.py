@@ -53,6 +53,18 @@ def truncate_utf8(text: str, max_bytes: int, *, keep: Literal["head", "tail"] = 
     return chunk.decode("utf-8", errors="ignore")
 
 
+def cap_message(text: str, session_url: str | None, locale: str = "zh") -> str:
+    """主动消息的正文：发出去会超过 MAX_CONTENT_BYTES 就截断，并附上「看完整内容」的链接。
+
+    按渲染后的大小算：出站时富内容块会换成 Markdown，字节数和原文不一样。没超的原样返回。
+    """
+    shown = readable(text)
+    if _nbytes(shown) <= MAX_CONTENT_BYTES:
+        return text
+    suffix = msg("truncated_suffix", locale, url=session_url) if session_url else ""
+    return truncate_utf8(shown, MAX_CONTENT_BYTES - _nbytes(suffix)) + suffix
+
+
 def render_wecom_stream(
     view: StreamView, now: datetime, locale: str = "zh", *, suffix: str = ""
 ) -> str:
