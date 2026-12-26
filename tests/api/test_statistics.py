@@ -1,16 +1,15 @@
+import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from coreman.core.chat.chat_logs import ChatLogEntry, ChatLogWriter
-from coreman.core.db.models import ChatLog, ModelPrice
+from coreman.core.db.models import Bot, ChatLog, ModelPrice
 from coreman.core.db.session import make_session_factory
 from coreman.core.pricing import estimate
 from tests.api.conftest import login_as
 
 
 async def test_statistics_platform_wide_timezone_and_missing_counts(client, db_session):
-    import uuid
-
     actor = await login_as(client, db_session, display_name="本人")
     actor.avatar_url = "https://example.com/me.png"
     other = uuid.uuid4()
@@ -317,3 +316,43 @@ async def test_statistics_single_day_groups_by_local_hour(client, db_session):
         "/api/admin/statistics", params={"start": "2026-09-01", "end": "2026-09-02"}
     )
     assert multi.json()["data"]["hourly"] == []
+
+
+async def test_bot_ranking_still_names_a_deleted_bot(client, db_session):
+    actor = await login_as(client, db_session)
+    kept = Bot(
+        bot_key="kept-bot",
+        platform="wecom",
+        name="在用员工",
+        created_by=actor.id,
+        model="demo",
+        working_dir="/srv/demo",
+        credentials_enc="x",
+    )
+    db_session.add(kept)
+    await db_session.flush()
+    # 员工是真删，对话记录留着：名字取不到时用记录里的员工标识。
+    for bot_id, key, tokens in ((kept.id, "kept-bot", 5), (uuid.uuid4(), "gone-bot", 9)):
+        db_session.add(
+            ChatLog(
+                bot_id=bot_id,
+                bot_key=key,
+                platform="wecom",
+                user_id=actor.id,
+                chat_type="single",
+                message_type="text",
+                status="success",
+                request_at=datetime(2026, 9, 1, 12, tzinfo=UTC),
+                input_tokens=tokens,
+            )
+        )
+    await db_session.commit()
+    data = (
+        await client.get(
+            "/api/admin/statistics", params={"start": "2026-09-01", "end": "2026-09-02"}
+        )
+    ).json()["data"]
+    assert [(row["name"], row["tokens"]) for row in data["by_bot"]] == [
+        ("gone-bot", 9),
+        ("在用员工", 5),
+    ]
