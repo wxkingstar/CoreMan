@@ -177,4 +177,27 @@ describe('FeishuAppPanel', () => {
     expect(broken.find('[data-test="feishu-app-update"]').exists()).toBe(true)
     broken.unmount()
   })
+
+  it('blocks menu editing when the current menus could not be read, until a retry succeeds', async () => {
+    vi.mocked(feishuApps.overview).mockResolvedValueOnce(overview({
+      versions: { online: null, under_review: null },
+      errors: { app: null, grants: null, versions: 99991400, slash_commands: null },
+    }))
+    vi.mocked(feishuApps.updateBot).mockResolvedValue({ ok: true, publish_required: true })
+    const wrapper = mountPanel()
+    await flushPromises()
+    const panel = wrapper.get('[data-test="feishu-app-bot"]')
+    expect(panel.find('[data-test="bot-save"]').exists()).toBe(false)
+    expect(panel.text()).toContain('99991400')
+
+    vi.mocked(feishuApps.overview).mockResolvedValue(overview())
+    await panel.get('.cm-state button').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="bot-save"]').trigger('click')
+    await flushPromises()
+    expect(feishuApps.updateBot).toHaveBeenCalledWith('b1', expect.objectContaining({
+      menu_enabled: true, menus: [expect.objectContaining({ menu_id: 'm1', name: '文档' })],
+    }))
+    wrapper.unmount()
+  })
 })
