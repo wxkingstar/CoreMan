@@ -43,7 +43,7 @@ function provider(over: Partial<ModelProviderOut> = {}): ModelProviderOut {
   }
 }
 
-function node(providerKey = 'claude', cap: Record<string, unknown> = {}): RuntimeNode {
+function node(providerKey = 'opencode', cap: Record<string, unknown> = {}): RuntimeNode {
   return {
     id: 'n1',
     name: 'node-1',
@@ -52,10 +52,10 @@ function node(providerKey = 'claude', cap: Record<string, unknown> = {}): Runtim
   } as unknown as RuntimeNode
 }
 
-function backend(providerKey = 'claude', over: Partial<RelayOut> = {}): RelayOut {
+function backend(providerKey = 'opencode', over: Partial<RelayOut> = {}): RelayOut {
   return {
     id: 'relay1',
-    name: 'n1/claude',
+    name: 'n1/opencode',
     model_provider: providerKey,
     allow_subscription_models: true,
     provider_bindings: [],
@@ -76,7 +76,7 @@ function binding(over: Partial<ProviderBindingOut> = {}): ProviderBindingOut {
     provider_active: true,
     protocol: 'anthropic',
     allowed_models: ['claude-x'],
-    effective_models: ['claude/ext/gateway/claude-x'],
+    effective_models: ['opencode/ext/gateway/claude-x'],
     is_active: true,
     created_at: '',
     updated_at: '',
@@ -107,8 +107,6 @@ afterEach(() => {
 
 describe('RuntimeProviderBindings', () => {
   it.each([
-    ['claude', ['anthropic'], 'anthropic'],
-    ['codex', ['openai_responses', 'openai_chat'], 'openai_responses'],
     ['opencode', ['openai_chat', 'openai_responses', 'anthropic'], 'openai_chat'],
   ] as const)('filters compatible protocols for %s', async (backendKey, expected, defaultProtocol) => {
     const wrapper = mountBindings({ backend: backend(backendKey), node: node(backendKey) })
@@ -129,8 +127,8 @@ describe('RuntimeProviderBindings', () => {
   })
 
   it('rejects a provider without a compatible protocol for the agent', async () => {
-    const anthropicOnly = provider({ id: 'p2', display_name: 'Anthropic Only', endpoints: { anthropic: 'https://a.example/v1' } })
-    const wrapper = mountBindings({ backend: backend('codex'), node: node('codex'), providers: [anthropicOnly] })
+    const chatOnly = provider({ id: 'p2', display_name: 'No Endpoints', endpoints: {} })
+    const wrapper = mountBindings({ backend: backend('opencode'), node: node('opencode'), providers: [chatOnly] })
     const vm = wrapper.vm as unknown as {
       form: { provider_id: string; protocol: string; allowed_models: string[] }
       openCreate: () => void; onProviderChange: () => void; protocolOptions: string[]
@@ -141,12 +139,12 @@ describe('RuntimeProviderBindings', () => {
     await flushPromises()
     expect(vm.protocolOptions).toEqual([])
     expect(vm.form.protocol).toBe('')
-    expect(document.body.textContent).toContain(t('runtimeBindings.noCompatibleProtocols', { backend: 'Codex / GPT' }))
+    expect(document.body.textContent).toContain(t('runtimeBindings.noCompatibleProtocols', { backend: 'OpenCode' }))
     wrapper.unmount()
   })
 
   it('tells old runtimes to upgrade and disables adding bindings', async () => {
-    const oldNode = node('claude', { custom_provider_v1: false })
+    const oldNode = node('opencode', { custom_provider_v1: false })
     const wrapper = mountBindings({ node: oldNode })
     expect(wrapper.text()).toContain(t('runtimeBindings.upgradeRequired'))
     expect(wrapper.find('[data-test="bindings-upgrade"]').exists()).toBe(true)
@@ -159,24 +157,26 @@ describe('RuntimeProviderBindings', () => {
 
   it('marks assistant nodes and antigravity as unsupported', async () => {
     const assistantNode = mountBindings({
-      backend: backend('claude', { assistant_pool: true }),
-      node: node('claude', { assistant_sandbox_v1: true }),
+      backend: backend('opencode', { assistant_pool: true }),
+      node: node('opencode', { assistant_sandbox_v1: true }),
     })
     expect(assistantNode.text()).toContain(t('runtimeBindings.assistantUnsupported'))
     expect(assistantNode.get('[data-test="binding-add"]').attributes('disabled')).toBeDefined()
     assistantNode.unmount()
 
-    const antigravity = mountBindings({ backend: backend('antigravity'), node: node('antigravity') })
-    expect(antigravity.text()).toContain(t('runtimeBindings.unsupportedBackend'))
-    expect(antigravity.get('[data-test="binding-add"]').attributes('disabled')).toBeDefined()
-    antigravity.unmount()
+    for (const unsupported of ['antigravity', 'codex', 'claude'] as const) {
+      const view = mountBindings({ backend: backend(unsupported), node: node(unsupported) })
+      expect(view.text()).toContain(t('runtimeBindings.unsupportedBackend'))
+      expect(view.get('[data-test="binding-add"]').attributes('disabled')).toBeDefined()
+      view.unmount()
+    }
   })
 
   it('shows bound provider details and enable states', async () => {
     const active = binding({ id: 'b1' })
     const inactive = binding({ id: 'b2', provider_display_name: 'Paused GW', provider_slug: 'paused', allowed_models: ['claude-y'], is_active: false })
     const providerOff = binding({ id: 'b3', provider_display_name: 'Off GW', provider_slug: 'off', allowed_models: ['claude-z'], provider_active: false })
-    const wrapper = mountBindings({ backend: backend('claude', { provider_bindings: [active, inactive, providerOff] }) })
+    const wrapper = mountBindings({ backend: backend('opencode', { provider_bindings: [active, inactive, providerOff] }) })
     expect(wrapper.text()).toContain('Gateway')
     expect(wrapper.text()).toContain('Anthropic')
     expect(wrapper.text()).toContain('claude-x')
@@ -189,7 +189,7 @@ describe('RuntimeProviderBindings', () => {
   it('disables providers already bound to this instance when adding another binding', async () => {
     const p1 = provider()
     const p2 = provider({ id: 'p2', slug: 'second', display_name: 'Second' })
-    const wrapper = mountBindings({ backend: backend('claude', { provider_bindings: [binding()] }), providers: [p1, p2] })
+    const wrapper = mountBindings({ backend: backend('opencode', { provider_bindings: [binding()] }), providers: [p1, p2] })
     const vm = wrapper.vm as unknown as {
       openCreate: () => void; openEdit: (b: ProviderBindingOut) => void; isProviderDisabled: (id: string) => boolean
     }
@@ -226,7 +226,7 @@ describe('RuntimeProviderBindings', () => {
     await vm.saveBinding()
     await flushPromises()
     expect(providerBindings.create).toHaveBeenCalledWith('relay1', {
-      provider_id: 'p1', protocol: 'anthropic', allowed_models: ['claude-x'], is_active: true,
+      provider_id: 'p1', protocol: 'openai_chat', allowed_models: ['claude-x'], is_active: true,
     })
     expect(vm.dialogVisible).toBe(false)
     expect(wrapper.emitted('changed')).toBeTruthy()
@@ -253,7 +253,7 @@ describe('RuntimeProviderBindings', () => {
   })
 
   it('toggles whether the instance exposes subscription models and reverts on failure', async () => {
-    const b = backend('claude', { allow_subscription_models: true })
+    const b = backend('opencode', { allow_subscription_models: true })
     const wrapper = mountBindings({ backend: b })
     const vm = wrapper.vm as unknown as { allowSubscription: boolean; toggleSubscription: (v: boolean) => Promise<void> }
     vi.mocked(providerBindings.setSubscriptionModels).mockResolvedValueOnce({ ...b, allow_subscription_models: false } as RelayOut)
@@ -264,7 +264,7 @@ describe('RuntimeProviderBindings', () => {
     expect(wrapper.emitted('changed')).toBeTruthy()
     wrapper.unmount()
 
-    const failing = mountBindings({ backend: backend('claude', { allow_subscription_models: true }) })
+    const failing = mountBindings({ backend: backend('opencode', { allow_subscription_models: true }) })
     const failingVm = failing.vm as unknown as { allowSubscription: boolean; toggleSubscription: (v: boolean) => Promise<void> }
     vi.spyOn(ElMessage, 'error').mockImplementation(() => ({ close: () => {} }) as never)
     vi.mocked(providerBindings.setSubscriptionModels).mockRejectedValueOnce(new ApiError(500, 500, '保存失败'))

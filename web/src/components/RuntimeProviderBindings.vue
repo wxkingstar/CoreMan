@@ -37,7 +37,7 @@ watch(() => props.backend.allow_subscription_models, (value) => {
   allowSubscription.value = value !== false
 })
 
-const backendUnsupported = computed(() => props.backend.model_provider === 'antigravity')
+const backendUnsupported = computed(() => props.backend.model_provider !== 'opencode')
 const assistantUnsupported = computed(() => {
   if (props.backend.assistant_pool || props.backend.assistant_sandbox) return true
   // 助理池节点上的任何实例都不能绑定外部供应商；节点的其它实例也会在列表里。

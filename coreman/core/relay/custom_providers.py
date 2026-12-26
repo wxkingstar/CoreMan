@@ -46,11 +46,13 @@ HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 # 各 Agent 实例允许的协议；元组顺序也是未指定协议时的默认选择顺序。
 BACKEND_PROTOCOLS: dict[str, tuple[str, ...]] = {
-    "claude": ("anthropic",),
-    "codex": ("openai_responses", "openai_chat"),
     "opencode": ("openai_chat", "openai_responses", "anthropic"),
 }
-UNSUPPORTED_BACKENDS = {"antigravity": "Antigravity 不支持自定义外部模型"}
+UNSUPPORTED_BACKENDS = {
+    "claude": "Claude Code 暂不支持自定义外部模型",
+    "codex": "Codex 暂不支持自定义外部模型",
+    "antigravity": "Antigravity 不支持自定义外部模型",
+}
 MAX_MODELS = 500
 MAX_ALLOWED_MODELS = 200
 MAX_HEADERS = 50
@@ -621,6 +623,7 @@ def build_provider_config(
         "base_url": base_url,
         "api_key": api_key,
         "model_id": model_id,
+        "allowed_models": list(binding.allowed_models or []),
         "extra_headers": extra_headers,
     }
 

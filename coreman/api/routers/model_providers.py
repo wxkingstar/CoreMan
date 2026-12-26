@@ -289,11 +289,13 @@ async def update_provider(
             if body.display_name is None or not body.display_name.strip():
                 raise CustomProviderError("显示名称不能为空")
             new_display = body.display_name.strip()
-        new_endpoints = dict(provider.endpoints or {})
+        old_endpoints = dict(provider.endpoints or {})
+        new_endpoints = old_endpoints
         if "endpoints" in fields:
             if body.endpoints is None:
                 raise CustomProviderError("endpoints 不能为空")
             new_endpoints = validate_endpoints(body.endpoints)
+        endpoints_changed = new_endpoints != old_endpoints
         new_models = list(provider.models or [])
         if "models" in fields:
             if body.models is None:
@@ -308,16 +310,35 @@ async def update_provider(
         new_headers_enc = provider.extra_headers_enc
         if "extra_headers" in fields:
             if body.extra_headers is None:
+                if endpoints_changed and _decrypt_headers(cipher, provider):
+                    raise CustomProviderError("修改协议地址后必须重新填写自定义请求头")
                 new_headers_enc = None
             else:
-                current_headers = _decrypt_headers(cipher, provider)
-                try:
-                    merged = merge_secret_dict(current_headers, dict(body.extra_headers))
-                except ValueError as exc:
-                    raise CustomProviderError(str(exc)) from exc
-                new_headers_enc = encrypt_extra_headers(cipher, merged)
+                if endpoints_changed and any(is_masked(v) for v in body.extra_headers.values()):
+                    raise CustomProviderError("修改协议地址后必须重新填写自定义请求头，不能沿用脱敏值")
+                if endpoints_changed:
+                    # New address: never merge credentials saved for the old one.
+                    headers = validate_extra_headers(dict(body.extra_headers))
+                    new_headers_enc = encrypt_extra_headers(cipher, headers)
+                else:
+                    current_headers = _decrypt_headers(cipher, provider)
+                    try:
+                        merged = merge_secret_dict(current_headers, dict(body.extra_headers))
+                    except ValueError as exc:
+                        raise CustomProviderError(str(exc)) from exc
+                    new_headers_enc = encrypt_extra_headers(cipher, merged)
         new_key_enc = provider.api_key_enc
-        if "api_key" in fields and body.api_key is not None:
+        if endpoints_changed:
+            # A changed endpoint must not receive the credential saved for the
+            # old one: require the operator to re-enter the API key.
+            if "api_key" not in fields or body.api_key is None or not body.api_key:
+                raise CustomProviderError("修改协议地址后必须重新填写 api_key")
+            if is_masked(body.api_key):
+                raise CustomProviderError("修改协议地址后必须重新填写 api_key，不能沿用脱敏值")
+            if "extra_headers" not in fields:
+                raise CustomProviderError("修改协议地址后必须重新填写自定义请求头")
+            new_key_enc = encrypt_api_key(cipher, body.api_key)
+        elif "api_key" in fields and body.api_key is not None:
             if not body.api_key:
                 raise CustomProviderError("api_key 不能为空")
             if not is_masked(body.api_key):

@@ -62,7 +62,7 @@ func TestRegisterAndForwardAnthropic(t *testing.T) {
 		t.Fatalf("unexpected nonce: %q", nonce)
 	}
 
-	body := "{\"messages\":[{\"role\":\"user\",\"content\":\"prompt-cache-body\"}]}"
+	body := "{\"model\":\"claude-sonnet-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"prompt-cache-body\"}]}"
 	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages?beta=true", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Api-Key", nonce)
@@ -137,7 +137,7 @@ func TestOpenAIProtocolAuthReplacementAndPathJoin(t *testing.T) {
 			}
 			defer cleanup()
 
-			req, _ := http.NewRequest(http.MethodPost, baseURL+tc.reqPath, strings.NewReader("{\"input\":\"hi\"}"))
+			req, _ := http.NewRequest(http.MethodPost, baseURL+tc.reqPath, strings.NewReader("{\"model\":\"gpt-5.4\",\"input\":\"hi\"}"))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", "Bearer "+nonce)
 			req.Header.Set("X-Api-Key", "stale-placeholder")
@@ -189,7 +189,7 @@ func TestAnthropicAuthFollowsClientHeader(t *testing.T) {
 	defer cleanup()
 
 	send := func(set func(*http.Request)) http.Header {
-		req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{}"))
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{\"model\":\"m\"}"))
 		set(req)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -244,7 +244,7 @@ func TestInvalidNonceReturns401(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{}"))
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{\"model\":\"m\"}"))
 			if tc.apiKey != "" {
 				req.Header.Set("X-Api-Key", tc.apiKey)
 			}
@@ -300,7 +300,7 @@ func TestSSEStreamsWithoutBuffering(t *testing.T) {
 	}
 	defer cleanup()
 
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{}"))
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{\"model\":\"m\"}"))
 	req.Header.Set("X-Api-Key", nonce)
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -354,7 +354,7 @@ func TestCleanupUnregistersOnlyItsRoute(t *testing.T) {
 	}
 
 	do := func(base, nonce string) int {
-		req, _ := http.NewRequest(http.MethodPost, base+"/v1/messages", strings.NewReader("{}"))
+		req, _ := http.NewRequest(http.MethodPost, base+"/v1/messages", strings.NewReader("{\"model\":\"m\"}"))
 		req.Header.Set("X-Api-Key", nonce)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -431,7 +431,7 @@ func TestUpstreamRedirectIsNotFollowed(t *testing.T) {
 	}
 	defer cleanup()
 
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{}"))
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader("{\"model\":\"m\"}"))
 	req.Header.Set("X-Api-Key", nonce)
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -530,7 +530,7 @@ func TestUpstreamTLSCustomCA(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer cleanup()
-			req, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader("{}"))
+			req, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader("{\"model\":\"m\"}"))
 			req.Header.Set("Authorization", "Bearer "+nonce)
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
@@ -542,5 +542,178 @@ func TestUpstreamTLSCustomCA(t *testing.T) {
 				t.Fatalf("TLS upstream failed: status=%d body=%q", resp.StatusCode, body)
 			}
 		})
+	}
+}
+
+func TestPathWhitelistRejectsArbitraryPaths(t *testing.T) {
+	var hits atomic.Int32
+	upstream, _ := startUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		allowed  []string
+		denied   []string
+	}{
+		{"anthropic", openai.ProviderProtocolAnthropic,
+			[]string{"/v1/messages", "/messages", "/v1/messages/count_tokens", "/v1/models"},
+			[]string{"/v1/organizations/admins", "/v1/files", "/v1/messages/../../admin", "/", "/v1/messages/extra"}},
+		{"openai_chat", openai.ProviderProtocolOpenAIChat,
+			[]string{"/v1/chat/completions", "/chat/completions", "/v1/models"},
+			[]string{"/v1/files", "/v1/fine_tuning/jobs", "/v1/admin/users", "/"}},
+		{"openai_responses", openai.ProviderProtocolOpenAIResponses,
+			[]string{"/v1/responses", "/responses", "/v1/models"},
+			[]string{"/v1/vector_stores", "/v1/threads", "/v1/files", "/"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseURL, nonce, cleanup, err := Register(openai.ProviderConfig{
+				Protocol: tc.protocol,
+				BaseURL:  upstream.URL,
+				APIKey:   "sk-real",
+				ModelID:  "m",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			before := hits.Load()
+			for _, path := range tc.denied {
+				req, _ := http.NewRequest(http.MethodPost, baseURL+path, strings.NewReader(`{"model":"m"}`))
+				req.Header.Set("Authorization", "Bearer "+nonce)
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusForbidden {
+					t.Fatalf("path %q status = %d, want 403", path, resp.StatusCode)
+				}
+			}
+			if hits.Load() != before {
+				t.Fatalf("denied paths reached upstream %d times", hits.Load()-before)
+			}
+			// Allowed paths still work (GET model list has no body).
+			req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/models", nil)
+			req.Header.Set("Authorization", "Bearer "+nonce)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("allowed GET /v1/models status = %d", resp.StatusCode)
+			}
+			if len(tc.allowed) == 0 || hits.Load() != before+1 {
+				t.Fatalf("unexpected upstream hits = %d", hits.Load())
+			}
+		})
+	}
+}
+
+func TestModelAllowlistValidation(t *testing.T) {
+	var hits atomic.Int32
+	upstream, captured := startUpstream(t, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	baseURL, nonce, cleanup, err := Register(openai.ProviderConfig{
+		Protocol:      openai.ProviderProtocolAnthropic,
+		BaseURL:       upstream.URL,
+		APIKey:        "sk-real",
+		ModelID:       "claude-sonnet-4-6",
+		AllowedModels: []string{"claude-sonnet-4-6", "claude-opus-5-6"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	post := func(body string) int {
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/messages", strings.NewReader(body))
+		req.Header.Set("X-Api-Key", nonce)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := post(`{"model":"claude-opus-5-6"}`); got != http.StatusOK {
+		t.Fatalf("allowed model = %d", got)
+	}
+	if got := post(`{"model":"gpt-4o"}`); got != http.StatusForbidden {
+		t.Fatalf("model outside allowlist = %d, want 403", got)
+	}
+	if got := post(`{"messages":[]}`); got != http.StatusBadRequest {
+		t.Fatalf("missing model = %d, want 400", got)
+	}
+	if got := post(`not-json`); got != http.StatusBadRequest {
+		t.Fatalf("malformed body = %d, want 400", got)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("upstream hits = %d, want 1", hits.Load())
+	}
+	got := <-captured
+	if !strings.Contains(got.body, `"claude-opus-5-6"`) {
+		t.Fatalf("forwarded body = %q", got.body)
+	}
+}
+
+func TestModelAllowlistDefaultsToBoundModel(t *testing.T) {
+	upstream, _ := startUpstream(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	baseURL, nonce, cleanup, err := Register(openai.ProviderConfig{
+		Protocol: openai.ProviderProtocolOpenAIResponses,
+		BaseURL:  upstream.URL,
+		APIKey:   "sk-real",
+		ModelID:  "gpt-5.4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/v1/responses", strings.NewReader(`{"model":"gpt-4o"}`))
+	req.Header.Set("Authorization", "Bearer "+nonce)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("default allowlist must reject other models, got %d", resp.StatusCode)
+	}
+}
+
+func TestUpstreamTLSCustomCAFromConfig(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("tls-ok"))
+	}))
+	defer upstream.Close()
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: upstream.Certificate().Raw})
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pemBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	baseURL, nonce, cleanup, err := Register(openai.ProviderConfig{
+		Protocol: openai.ProviderProtocolOpenAIChat,
+		BaseURL:  upstream.URL + "/v1",
+		APIKey:   "sk-real",
+		ModelID:  "m",
+		CAFile:   caFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Authorization", "Bearer "+nonce)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "tls-ok" {
+		t.Fatalf("TLS upstream via ca_file failed: status=%d body=%q", resp.StatusCode, body)
 	}
 }

@@ -622,3 +622,31 @@ func TestStreamedImageLinkIsReassembledAcrossChunks(t *testing.T) {
 		t.Fatalf("got %q images=%d", got, images)
 	}
 }
+
+// Antigravity never supports external providers; its CLI env must be the
+// pre-provider baseline and must never inherit COREMAN_CA_FILE.
+func TestAntigravityUnconfiguredProviderLeavesCliEnvironmentUnchanged(t *testing.T) {
+	t.Setenv("COREMAN_CA_FILE", "/data/trust.pem")
+	t.Setenv("COREMAN_COLLABORATION_TOKEN", "secret")
+	t.Setenv("COREMAN_USER_LOGIN", "alice")
+	var want []string
+	for _, e := range os.Environ() {
+		if strings.HasPrefix(e, "COREMAN_CA_FILE=") || strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") {
+			continue
+		}
+		want = append(want, e)
+	}
+	want = append(want, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
+	got := cleanEnv(map[string]string{})
+	joined := strings.Join(got, "\n")
+	if strings.Contains(joined, "COREMAN_CA_FILE") || strings.Contains(joined, "trust.pem") {
+		t.Fatalf("COREMAN_CA_FILE reached agy: %s", joined)
+	}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("unconfigured cleanEnv changed:\ngot:  %v\nwant: %v", got, want)
+	}
+	withExtra := strings.Join(cleanEnv(map[string]string{"COREMAN_CA_FILE": "/evil", "OK": "1"}), "\n")
+	if strings.Contains(withExtra, "COREMAN_CA_FILE") || !strings.Contains(withExtra, "OK=1") {
+		t.Fatalf("extra CA file not stripped: %s", withExtra)
+	}
+}

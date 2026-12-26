@@ -547,15 +547,15 @@ it('keeps the rows and flags the failure when a timed refresh fails, until one s
 })
 // 纯外部 API 节点（没有登录官方订阅）只要有有效的外部供应商绑定，就照常展示模型、不当作「待登录」灰掉。
 it('shows a pure external API runtime as available with its models and bindings', async () => {
-  const binding = { id: 'b1', provider_id: 'p1', provider_slug: 'deepseek', provider_display_name: 'DeepSeek', provider_active: true, protocol: 'anthropic', allowed_models: ['deepseek-chat'], effective_models: ['claude/ext/deepseek/deepseek-chat'], is_active: true }
-  const backend = { id: 'relay1', name: 'n1/claude', model_provider: 'claude', health_status: 'unknown', effective_models: ['claude/ext/deepseek/deepseek-chat'], default_model: 'claude/ext/deepseek/deepseek-chat', provider_bindings: [binding], allow_subscription_models: false, bot_count: 0, unavailable_reason: null, is_active: true }
+  const binding = { id: 'b1', provider_id: 'p1', provider_slug: 'deepseek', provider_display_name: 'DeepSeek', provider_active: true, protocol: 'openai_chat', allowed_models: ['deepseek-chat'], effective_models: ['opencode/ext/deepseek/deepseek-chat'], is_active: true }
+  const backend = { id: 'relay1', name: 'n1/opencode', model_provider: 'opencode', health_status: 'unknown', effective_models: ['opencode/ext/deepseek/deepseek-chat'], default_model: 'opencode/ext/deepseek/deepseek-chat', provider_bindings: [binding], allow_subscription_models: false, bot_count: 0, unavailable_reason: null, is_active: true }
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ id: 'node1', name: 'External AI', team_id: null, team_name: null, visibility: 'all', can_manage: true, online: true, is_active: true, draining: false,
-    capabilities: { claude: { installed: true, version: 'v1', login: 'required', custom_provider_v1: true, detail: 'AI 未登录' } }, backends: [backend] }] as never)
+    capabilities: { opencode: { installed: true, version: 'v1', login: 'required', custom_provider_v1: true, detail: 'AI 未登录' } }, backends: [backend] }] as never)
   const wrapper = mountPage('platform_admin'); await flushPromises()
   expect(wrapper.text()).toContain(i18n.global.t('runtimeBindings.externalOnly'))
   expect(wrapper.text()).not.toContain(i18n.global.t('runtimeNodes.login.required'))
   await wrapper.get('.el-table__expand-icon').trigger('click'); await flushPromises()
-  expect(wrapper.text()).toContain('claude/ext/deepseek/deepseek-chat')
+  expect(wrapper.text()).toContain('opencode/ext/deepseek/deepseek-chat')
   expect(wrapper.find('[data-test="provider-bindings"]').exists()).toBe(true)
   expect(wrapper.text()).toContain('DeepSeek')
   expect(wrapper.text()).toContain(i18n.global.t('runtimeBindings.subscriptionModels'))

@@ -44,7 +44,7 @@ func cleanEnv(extra map[string]string) []string {
 	for _, e := range os.Environ() {
 		// Filter codex-internal vars that would otherwise inherit and
 		// potentially conflict with the child's own session bookkeeping.
-		if strings.HasPrefix(e, "CODEX_RUN_ID=") || strings.HasPrefix(e, "CODEX_SESSION_ID=") || strings.HasPrefix(e, "COREMAN_CA_FILE=") || strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") || strings.HasPrefix(e, "COREMAN_EXT_API_KEY=") {
+		if strings.HasPrefix(e, "CODEX_RUN_ID=") || strings.HasPrefix(e, "CODEX_SESSION_ID=") || strings.HasPrefix(e, "COREMAN_CA_FILE=") || strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") {
 			continue
 		}
 		env = append(env, e)
@@ -63,8 +63,8 @@ func turnEnv(extra map[string]string) map[string]string {
 	docs := openai.FeishuDocsEnabled(extra)
 	env := make(map[string]string, len(extra))
 	for k, v := range extra {
-		if k == "COREMAN_EXT_API_KEY" || k == "COREMAN_CA_FILE" {
-			continue // only the per-turn provider proxy / driver env owns these
+		if k == "COREMAN_CA_FILE" {
+			continue
 		}
 		if (strings.HasPrefix(k, "COREMAN_FEISHU_PERSONAL_") && !feishu) || (strings.HasPrefix(k, "COREMAN_WECOM_PERSONAL_") && !wecom) || (strings.HasPrefix(k, "COREMAN_FEISHU_DOCS_") && !docs) {
 			continue
@@ -112,14 +112,9 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 	// keeps codex from refusing to run when the working dir isn't a repo.
 	out.Args = append(out.Args, "--json", "--skip-git-repo-check")
 
-	if req.ProviderConfig != nil && req.ProviderConfig.ModelID != "" {
-		out.Args = append(out.Args, "--model", req.ProviderConfig.ModelID)
-	} else if model != "" {
+	if model != "" {
 		bare := stripPrefix(model)
 		out.Args = append(out.Args, "--model", bare)
-	}
-	if req.ProviderConfig != nil {
-		out.Args = append(out.Args, codexProviderArgs(req.ProviderConfig)...)
 	}
 
 	// Sandbox mapping. `codex exec resume` only accepts the convenience
@@ -195,14 +190,6 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 		out.Args = append(out.Args, projectMCPArgs(skills)...)
 		out.Env = literals
 		out.App = newAppTurn(req, model, threadID, mounts, skills, literals)
-	}
-	if env := codexProviderEnv(req.ProviderConfig); len(env) > 0 {
-		if out.Env == nil {
-			out.Env = map[string]string{}
-		}
-		for k, v := range env {
-			out.Env[k] = v
-		}
 	}
 
 	// Image attachments via codex's native `-i FILE` mechanism. This is

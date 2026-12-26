@@ -112,7 +112,6 @@ DRIVER_CAPABILITIES = {
         "tool_trace_v1",
         "turn_steer_v1",
         "turn_steer_media_v1",
-        "custom_provider_v1",
     ),
     "codex": (
         "feishu_personal_tools_v1",
@@ -126,7 +125,6 @@ DRIVER_CAPABILITIES = {
         "session_fork_v1",
         "turn_steer_v1",
         "turn_steer_media_v1",
-        "custom_provider_v1",
     ),
     "opencode": (
         "feishu_personal_tools_v1",
@@ -1629,11 +1627,6 @@ class Daemon:
         log_path = self.data_dir / (provider + ".log")
         rotate_copytruncate(log_path)
         env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
-        if self.trust_file:
-            # The Go loopback provider proxy reads the node's merged trust
-            # chain (system roots + private ca_file) from this driver-only
-            # variable; cleanEnv strips it before spawning CLI children.
-            env["COREMAN_CA_FILE"] = str(self.trust_file)
         # The driver appends to this file for its whole life. A pipe would kill it with
         # SIGPIPE before it reaps its CLI process groups if the daemon died first, so the
         # rotator copy-truncates the O_APPEND file on a timer instead.
@@ -1937,8 +1930,13 @@ class Daemon:
                 raise ValueError("provider_config 无效")
             if self.assistant_only or data.get("sandbox") is True:
                 raise ValueError("个人助理沙箱不支持自定义模型供应商")
-            if provider == "antigravity":
+            if provider != "opencode":
                 raise ValueError("该实例不支持自定义模型供应商")
+            # Only an external-provider turn carries the node's merged trust
+            # chain, and it travels with the request (never in driver/CLI env),
+            # so nodes without external providers behave exactly as before.
+            if self.trust_file:
+                data["provider_config"]["ca_file"] = str(self.trust_file)
         if self.assistant_only:
             refused = assistant_only_refusal(
                 method, path, data, Path(self.config["workspace_root"])

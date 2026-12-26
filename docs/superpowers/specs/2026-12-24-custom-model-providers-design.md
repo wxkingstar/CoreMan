@@ -17,7 +17,7 @@
 ### 核心目标
 
 - **双轨共存**：保留现有 Runtime 本地订阅席位绑定机制不变，同时支持在平台侧集中配置「外部模型供应商」（地址、密钥、协议、模型列表），并显式绑定到指定 Runtime 节点下的指定 Agent 实例（`RelayServer`）。
-- **聚焦三大主力 Agent**：完整支持 `claude`（Claude Code）、`codex`（Codex CLI）、`opencode`（OpenCode CLI）；`antigravity`（`agy`）明确不支持自定义外部模型。
+- **一期仅开放 OpenCode**：当前 PR 只支持 `opencode`（OpenCode CLI）接入自定义外部模型；`claude`（Claude Code）、`codex`（Codex CLI）、`antigravity`（`agy`）暂不支持，绑定接口直接拒绝（返回 422），对应驱动不接入 `provider_config`，后续可再按驱动分别开放。
 - **平台权威、节点零落盘**：外部供应商配置与密钥仅存平台加密库，按轮随请求下发，Go 驱动通过本机 `127.0.0.1` 透明反代注入真实密钥，不修改节点本地配置文件，CLI 子进程不接触真实 API Key。
 - **权限严格受控、默认不开放**：仅平台管理员可管理外部供应商与实例绑定；新供应商默认不对任何 Runtime 开放，且不参与订阅限流的自动切换兜底。
 - **用量解耦**：外部 API 的额度控制、计费与限流交由外部网关/供应商后台处理，CoreMan 不重复建设外部 API 用量计费系统。
@@ -112,7 +112,7 @@ Go 驱动是**被动、无状态的执行器**，不是由 Go 主动去拉取平
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `id` | `UUID` PK | 绑定 ID |
-| `relay_server_id` | `UUID` FK → `relay_servers.id` | 目标 Runtime 下的具体 Agent 实例（`claude` / `codex` / `opencode`） |
+| `relay_server_id` | `UUID` FK → `relay_servers.id` | 目标 Runtime 下的具体 Agent 实例（当前仅允许 `opencode`） |
 | `provider_id` | `UUID` FK → `model_providers.id` | 绑定的外部供应商 |
 | `protocol` | `Text` CHECK | 本实例使用该供应商的哪一种协议（`anthropic` / `openai_responses` / `openai_chat`），必须存在于 `provider.endpoints` 中且与实例 Agent 兼容 |
 | `allowed_models` | `ARRAY(Text)` | 该实例放行的模型 ID 白名单（须为 `provider.models` 的子集，非空） |
@@ -130,9 +130,9 @@ Go 驱动是**被动、无状态的执行器**，不是由 Go 主动去拉取平
 
 | Agent 实例 (`relay_servers.model_provider`) | 允许选用的协议（须已在 `provider.endpoints` 中配置地址） | 默认自动选择顺序 |
 |---|---|---|
-| `claude` | `anthropic` | `anthropic` |
-| `codex` | `openai_responses`、`openai_chat` | `openai_responses` → `openai_chat` |
 | `opencode` | `anthropic`、`openai_responses`、`openai_chat` | `openai_chat` → `openai_responses` → `anthropic`（绑定时管理员可切换） |
+| `claude` | **禁止绑定（返回 422，暂不支持）** | — |
+| `codex` | **禁止绑定（返回 422，暂不支持）** | — |
 | `antigravity` | **禁止绑定（返回 422）** | — |
 
 ---
@@ -143,9 +143,8 @@ Go 驱动是**被动、无状态的执行器**，不是由 Go 主动去拉取平
 
 - 订阅模型：沿用现有格式，如 `claude-opus-5-6`、`codex/gpt-6.2-sol`、`opencode/opencode-go/kimi-k3`。
 - 外部绑定模型：统一使用 `<backend>/ext/<provider_slug>/<model_id>`（加 `ext/` 命名空间避免与原生模型名或 `opencode-go/` 冲突）：
-  - Claude：`claude/ext/my-gw/claude-sonnet-4-6`（`backend_of` 走 `claude`）
-  - Codex：`codex/ext/newapi/gpt-5.4`（`backend_of` 走 `codex`）
-  - OpenCode：`opencode/ext/deepseek/deepseek-v3`（`backend_of` 走 `opencode`）
+  - 当前仅开放：`opencode/ext/deepseek/deepseek-v3`（`backend_of` 走 `opencode`）
+  - `claude/ext/...`、`codex/ext/...` 命名空间保留但暂不开放绑定
 
 `effective_models(relay, catalog, bindings)` 计算逻辑：
 1. 若 `relay.allow_subscription_models` 为 `true` 且节点对应 CLI 已登录订阅（`cap.login != "required"`），纳入原生订阅可用模型。
@@ -164,7 +163,7 @@ Go 驱动是**被动、无状态的执行器**，不是由 Go 主动去拉取平
 
 ```json
 {
-  "model": "claude/ext/my-gw/claude-sonnet-4-6",
+  "model": "opencode/ext/my-gw/claude-sonnet-4-6",
   "provider_config": {
     "slug": "my-gw",
     "protocol": "anthropic",
@@ -223,7 +222,7 @@ Go 驱动是**被动、无状态的执行器**，不是由 Go 主动去拉取平
 | 4 | **旧版 Runtime 节点忽略 `provider_config`** | `runtime_daemon/drivers/pkg/openai/types.go` | 旧节点收到带 `provider_config` 的请求会悄悄忽略并扣官方订阅额度 | 心跳新增 `custom_provider_v1` 能力位；未声明的旧节点禁止绑定外部供应商、禁止派发外部模型请求 |
 | 5 | **限流自动切换 / Rebalance 误切到外部付费实例** | `coreman/core/bots/auto_switch.py:341`、`coreman/core/bots/rebalance.py` | 订阅限流时若自动切到外部 API 实例，会导致意外账单暴涨 | 订阅模型自动切换候选过滤显式排除外部模型，且禁止把订阅模型自动改写成 `ext/` 模型 |
 | 6 | **个人助理沙箱（bubblewrap）网络白名单** | `runtime_daemon/README.md` 沙箱章节 | 助理沙箱网络只放行固定官方域名与平台地址，私有/自定义域名会被拦截 | 一期明确 `assistant_only` 节点禁止绑定外部供应商（后端返回 422），后续按需再扩展沙箱放行 |
-| 7 | **Claude Code 本地 OAuth 登录态与自定义 Key 优先级** | `runtime_daemon/drivers/cmd/relay-claude/process.go` | 若节点同时存在 `~/.claude` OAuth 登录态和 `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`，需确认 CLI 不会优先走本地 OAuth | 动手前先在目标版本 Claude Code CLI 上做最小实测验证（验证 `CLAUDE_CODE_OAUTH_TOKEN` 剥离 + `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` 在 `--resume` 下的真实行为） |
+| 7 | **Claude Code / Codex CLI 适配风险** | `relay-claude`、`relay-codex` | 两家 CLI 的行为无法在开发环境本地验证，若强行接入会引入上游合并风险 | 一期不开放；`relay-claude` / `relay-codex` 不注入外部供应商逻辑，后续在目标版本 CLI 实测后再分别开放 |
 | 8 | **会话中途跨协议/跨供应商切换失败** | `relay-codex`、`relay-claude` | 同一个进行中的会话从官方订阅硬切到第三方网关时，可能因加密 reasoning / thinking signature 不兼容报错 | 属于预期边界：提示用户新开会话，或触发已有 `resume_fallback` 兜底；同时日志中严禁打印 `api_key` 明文 |
 
 ---
@@ -231,10 +230,9 @@ Go 驱动是**被动、无状态的执行器**，不是由 Go 主动去拉取平
 ## 6. 分阶段开发计划（开发前准备）
 
 ### Phase 0：CLI 行为实测验证（编码前必做）
-- 在本机实测目标版本的 3 个 CLI 在「已有订阅登录态 + 保留历史会话目录」前提下，按轮切到 `127.0.0.1` 代理端点的实际行为：
-  1. `claude --resume <sid> --model <m>` + `ANTHROPIC_BASE_URL` + `ANTHROPIC_AUTH_TOKEN`
-  2. `codex exec resume <tid> -c model_provider=... --model <m>`（分别测 `responses` 与 `chat`）
-  3. `opencode run --session <sid> --model coreman_ext/<m>` + `OPENCODE_CONFIG_CONTENT`
+- 在本机实测目标版本的 OpenCode CLI 在「已有订阅登录态 + 保留历史会话目录」前提下，按轮切到 `127.0.0.1` 代理端点的实际行为：
+  1. `opencode run --session <sid> --model coreman_ext/<m>` + `OPENCODE_CONFIG_CONTENT`
+  （Claude Code / Codex CLI 暂不开放，对应适配不在本期范围。）
 
 ### Phase 1：数据层与管理 API（CoreMan 服务端）
 - Alembic 迁移：新建 `model_providers`、`relay_provider_bindings`，`relay_servers` 新增 `allow_subscription_models`。
@@ -245,10 +243,10 @@ Go 驱动是**被动、无状态的执行器**，不是由 Go 主动去拉取平
 ### Phase 2：Go 驱动与守护进程（Runtime Daemon）
 - 新增 `runtime_daemon/drivers/pkg/extproxy`（`127.0.0.1` 单轮透明反代 + 请求日志脱敏）。
 - 扩展 `pkg/openai/types.go` 的 `ChatCompletionRequest`（增加 `ProviderConfig`）。
-- 分别接入 `relay-opencode` → `relay-codex` → `relay-claude`，并在心跳中上报 `custom_provider_v1: true`。
+- 仅接入 `relay-opencode`，并在其心跳中上报 `custom_provider_v1: true`；`relay-claude` / `relay-codex` / `relay-antigravity` 保持原样，不注入外部供应商逻辑。
 - 补充 Go 单元测试与模拟上游集成测试（验证不落盘、Key 不进 CLI env、会话续接、Prompt Cache 头透传）。
 
 ### Phase 3：管理台前端与回归测试
 - 管理台新增「外部模型供应商」管理页（仅管理员可见）。
-- 「运行时管理」节点实例展开页支持绑定外部供应商、勾选放行模型、开关「保留订阅模型」。
+- 「运行时管理」节点实例展开页支持为 OpenCode 实例绑定外部供应商、勾选放行模型、开关「保留订阅模型」。
 - 覆盖端到端回归：纯外部 API 节点、订阅+外部共存节点、停用/改 Key 即时生效、旧节点拦截、自动切换不跨界。

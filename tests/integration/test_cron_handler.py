@@ -1070,17 +1070,21 @@ async def _attach_external_model(
     assert relay is not None and relay.runtime_node_id is not None
     node = await session.get(RuntimeNode, relay.runtime_node_id)
     assert node is not None
+    # 当前仅 OpenCode 支持外部模型供应商。
+    relay.model_provider = "opencode"
     caps = dict(node.capabilities or {})
-    cap = dict(caps.get(relay.model_provider) or {})
+    cap = dict(caps.get("opencode") or {})
+    cap["installed"] = True
+    cap["login"] = "ready"
     cap["custom_provider_v1"] = True
-    caps[relay.model_provider] = cap
+    caps["opencode"] = cap
     node.capabilities = caps
-    ext_model = f"{relay.model_provider}/ext/{slug}/claude-sonnet-4-6"
+    ext_model = f"opencode/ext/{slug}/claude-sonnet-4-6"
     bot.model = ext_model
     provider = ModelProvider(
         slug=slug,
         display_name="测试网关",
-        endpoints={"anthropic": "https://gw.example.com/anthropic"},
+        endpoints={"openai_chat": "https://gw.example.com/v1"},
         api_key_enc=encrypt_api_key(Cipher(MASTER), "sk-cron-secret"),
         models=[
             {
@@ -1097,7 +1101,7 @@ async def _attach_external_model(
     binding = RelayProviderBinding(
         relay_server_id=relay.id,
         provider_id=provider.id,
-        protocol="anthropic",
+        protocol="openai_chat",
         allowed_models=["claude-sonnet-4-6"],
         is_active=True,
     )
@@ -1124,10 +1128,11 @@ async def test_cron_external_model_dispatches_provider_config(
     assert fake.requests[0]["model"] == ext_model
     assert fake.requests[0]["provider_config"] == {
         "slug": "gw",
-        "protocol": "anthropic",
-        "base_url": "https://gw.example.com/anthropic",
+        "protocol": "openai_chat",
+        "base_url": "https://gw.example.com/v1",
         "api_key": "sk-cron-secret",
         "model_id": "claude-sonnet-4-6",
+        "allowed_models": ["claude-sonnet-4-6"],
         "extra_headers": {},
     }
 
@@ -1143,13 +1148,16 @@ async def test_cron_external_model_unavailable_fails_without_fallback(
     assert relay is not None and relay.runtime_node_id is not None
     node = await db_session.get(RuntimeNode, relay.runtime_node_id)
     assert node is not None
+    relay.model_provider = "opencode"
     caps = dict(node.capabilities or {})
-    caps[relay.model_provider] = {
-        **(caps.get(relay.model_provider) or {}),
+    caps["opencode"] = {
+        **(caps.get("opencode") or {}),
+        "installed": True,
+        "login": "ready",
         "custom_provider_v1": True,
     }
     node.capabilities = caps
-    bot.model = "claude/ext/gw/missing-model"
+    bot.model = "opencode/ext/gw/missing-model"
     await db_session.commit()
 
     await run_tick(make_session_factory(db_engine), now)

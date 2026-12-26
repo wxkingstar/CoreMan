@@ -29,8 +29,6 @@ export function providerIcon(provider: string): string {
 
 /** 各 Agent 实例支持的外部供应商协议；与后端 `BACKEND_PROTOCOLS`（含默认顺序）保持一致。 */
 export const BACKEND_PROTOCOLS: Record<string, readonly ProviderProtocol[]> = {
-  claude: ['anthropic'],
-  codex: ['openai_responses', 'openai_chat'],
   opencode: ['openai_chat', 'openai_responses', 'anthropic'],
 }
 
