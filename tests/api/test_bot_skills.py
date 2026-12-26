@@ -623,3 +623,36 @@ async def test_every_queue_path_refuses_an_assistant(client, db_session):
     data = result.json()["data"]
     assert data["queued"] == [] and ASSISTANT_REFUSED in data["skipped"][0]["reason"]
     assert await db_session.scalar(select(Task.id)) is None
+
+
+async def test_partial_mask_is_refused(client, db_session):
+    bot, _skill, _cipher = await prepare(client, db_session)
+    url = f"/api/admin/bots/{bot.id}"
+    shown = (await client.get(url)).json()["data"]
+    masked = shown["env_vars"]["MANUAL_KEY"]
+    r = await client.patch(
+        url,
+        json={"env_vars": {"MANUAL_KEY": "newvalue" + masked[2:]}},
+        headers={"If-Match": f'"{shown["version"]}"'},
+    )
+    assert r.status_code == 422
+    assert "MANUAL_KEY" in r.json()["message"]
+
+
+async def test_installed_skill_reports_its_data_source(client, db_session, db_engine, monkeypatch):
+    bot, skill, _cipher = await prepare(client, db_session)
+    skill.data_sources = {"mysql": "MySQL", "doris": "Doris"}
+    skill.default_data_source = "mysql"
+    skill.user_env_vars = {}
+    await db_session.commit()
+
+    async def agent(relay, cipher, operation, payload):
+        return {"success": True}
+
+    monkeypatch.setattr(skill_install, "call_agent", agent)
+    url = f"/api/admin/bots/{bot.id}/skills"
+    r = await client.post(f"{url}/{skill.id}/install", json={"data_source": "doris"})
+    task = await execute(db_session, db_engine, r.json()["data"]["task_id"])
+    assert task.status == "succeeded", task.error_message
+    item = (await client.get(url)).json()["data"]["items"][0]
+    assert item["data_source"] == "doris"
