@@ -1,6 +1,8 @@
 """MCP 技能的账号池：平台保存、续期令牌，员工经平台代理调用，被限流时换账号。"""
 
 import json
+import re
+import uuid
 from datetime import timedelta
 
 import httpx
@@ -11,7 +13,9 @@ from coreman.api.routers import skill_catalog, skill_mcp_pool
 from coreman.core.auth.system_access import MCP_MOUNTS_ENV, token_env_var
 from coreman.core.db.models import (
     BotSkill,
+    Skill,
     SkillMcpAccount,
+    SkillMcpPool,
     SkillSource,
     Task,
     User,
@@ -488,6 +492,50 @@ async def test_login_needs_a_capable_node(client, db_session, monkeypatch, upstr
     started = await client.post(f"/api/admin/skills/{skill.id}/mcp-pool/login")
     assert started.status_code == 409
     assert "Claude Code" in started.json()["message"]
+
+
+async def test_skills_with_similar_names_get_their_own_mounts(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    """名字只差连字符、大小写或前 40 个字符相同的技能，各挂各的，令牌各归各的。"""
+    bot, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    cipher = client._transport.app.state.cipher
+    names = ["a-b", "a_b", "A-B", "x" * 45 + "1", "x" * 45 + "2"]
+    ids = {str(skill.id)}
+    for name in names:
+        other = Skill(
+            name=name,
+            source_id=skill.source_id,
+            enabled=True,
+            install_type="mcp",
+            mcp_oauth=True,
+            mcp_config_enc=skill.mcp_config_enc,
+        )
+        db_session.add(other)
+        await db_session.flush()
+        ids.add(str(other.id))
+        db_session.add_all(
+            [
+                SkillMcpPool(skill_id=other.id, set_by=bot.created_by),
+                BotSkill(bot_id=bot.id, skill_id=other.id, status="installed"),
+            ]
+        )
+    await db_session.commit()
+
+    env = await mounted(db_session, bot, cipher)
+    mounts = json.loads(env[MCP_MOUNTS_ENV])
+    keys = [m["key"] for m in mounts]
+    assert len(set(keys)) == len(names) + 1
+    # 驱动只认这个格式的名字（runtime_daemon/drivers/pkg/openai/system_mcp.go）。
+    assert all(re.fullmatch(r"[a-z][a-z0-9_]{0,49}", key) for key in keys)
+    assert "skill_figma" in keys and "skill_a_b" in keys
+    assert {m["url"].rsplit("/", 1)[1] for m in mounts} == ids
+    for mount in mounts:
+        skill_id = uuid.UUID(mount["url"].rsplit("/", 1)[1])
+        _, granted = await mcp_pool.caller_scope(
+            db_session, cipher, env[token_env_var(mount["key"])], skill_id
+        )
+        assert granted.id == skill_id
 
 
 @pytest.mark.parametrize("change", ["git", "no_oauth"])

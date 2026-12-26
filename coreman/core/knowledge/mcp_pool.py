@@ -130,6 +130,17 @@ def mount_key(skill: Skill) -> str:
     return MOUNT_PREFIX + (name or skill.id.hex[:12])
 
 
+def mount_keys(skills: list[Skill]) -> list[tuple[str, Skill]]:
+    """各技能的挂载名。换下划线、截断后重名的（a-b 与 a_b），后面的带上技能标识区分。"""
+    out: dict[str, Skill] = {}
+    for skill in skills:
+        key = mount_key(skill)
+        if key in out:
+            key = f"{key[: len(MOUNT_PREFIX) + 27]}_{skill.id.hex[:12]}"
+        out[key] = skill
+    return list(out.items())
+
+
 def issue_capability(cipher: Cipher, *, bot_id: uuid.UUID, skill_id: uuid.UUID) -> str:
     claims = {"bot": str(bot_id), "skill": str(skill_id), "exp": time.time() + CAPABILITY_TTL}
     return cipher.encrypt(json.dumps(claims), CAPABILITY_AAD)
@@ -178,15 +189,15 @@ async def mount(
         return
     from coreman.core.auth.system_access import MCP_MOUNTS_ENV, token_env_var
 
-    keys = {mount_key(skill) for skill in skills}
+    keyed = mount_keys(skills)
+    keys = {key for key, _ in keyed}
     mounts = [
         m
         for m in json.loads(env.get(MCP_MOUNTS_ENV) or "[]")
         if isinstance(m, dict) and m.get("key") not in keys
     ]
     base = public_base_url.rstrip("/") + API_PATH
-    for skill in skills:
-        key = mount_key(skill)
+    for key, skill in keyed:
         mounts.append({"key": key, "url": f"{base}{skill.id}"})
         env[token_env_var(key)] = issue_capability(cipher, bot_id=bot.id, skill_id=skill.id)
     env[MCP_MOUNTS_ENV] = json.dumps(mounts)
