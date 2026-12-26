@@ -757,7 +757,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "properties": {"type": {"type": "string", "enum": ["bot", "human"]}, "id": _STR},
                 "required": ["type", "id"],
             },
-            "due_at": {"type": "string", "description": "ISO 8601，可选"},
+            "due_at": {"type": "string", "description": "带时区的 ISO 8601，可选"},
             "phase": {"type": "string", "description": "这一步属于哪个阶段，可选"},
             **tiers.CREATE_SCHEMA,
             "verifies": {
@@ -915,7 +915,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "human_text": _STR,
             "plan": {"type": "array", "items": _STR},
             "goal_kind": {"type": "string", "enum": ["operation", "development"]},
-            "due_at": {"type": "string", "description": "截止时间，ISO 8601，可选"},
+            "due_at": {"type": "string", "description": "截止时间，带时区的 ISO 8601，可选"},
             "tech_owner_id": {"type": "string", "description": "换技术负责人时填同事 id，可选"},
             "requirement_owner_ids": {
                 "type": "array",
@@ -1516,6 +1516,8 @@ async def create_task(
             due_at = datetime.fromisoformat(str(args["due_at"]))
         except ValueError:
             raise Invalid("due_at 要是 ISO 8601 时间") from None
+        if due_at.tzinfo is None:
+            raise Invalid("due_at 要带时区，例如 2026-12-05T18:00:00+08:00")
     tested = await _to_retest(session, row, args.get("verifies"), kind)
     watching = args.get("watch") is not None
     if watching:

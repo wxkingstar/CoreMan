@@ -37,6 +37,8 @@ REASON_MAX = 200
 COMMENT_MAX = 4000
 BRIEF_MAX = 20000
 ANSWER_MAX = 2000
+# 还没人接的任务，经过里写执行人的地方用它。
+UNASSIGNED = "未指派"
 MANAGER_ROLES = ("ai_committee", "platform_admin")
 # 人类执行人「待我处理」里算还在手上的状态。
 HELD = ("todo", "in_progress", "waiting")
@@ -212,7 +214,7 @@ async def assignee_name(session: AsyncSession, row: WorkTask) -> str:
         return bot.name if bot else "已删除的员工"
     if row.assignee_user_id:
         return name_of(await session.get(User, row.assignee_user_id))
-    return "未指派"
+    return UNASSIGNED
 
 
 # ---- 待选择事项 ----------------------------------------------------------------------------
@@ -1141,7 +1143,7 @@ async def assign(
                 row.ask["passed_by"] = str(user.id)
         after = name_of(person)
     # 两种写法都写明是谁做的：「张三把这件事交给 X」「张三：甲 → 乙」。
-    text = f"{by}：{before} → {after}" if before != "未指派" else f"{by}交给{after}"
+    text = f"{by}：{before} → {after}" if before != UNASSIGNED else f"{by}交给{after}"
     if note:
         text += f"：{note}"
     human_event(

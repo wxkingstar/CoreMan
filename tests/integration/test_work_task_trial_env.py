@@ -410,3 +410,15 @@ async def test_a_discussion_turn_is_not_told_to_clean_up(db_session) -> None:
         speaker=SimpleNamespace(user_id=alice.id),
     )
     assert trial_env.MADE_HEAD not in (await work.note(db_session, ctx, intake) or "")
+
+
+async def test_many_small_records_are_not_cut_silently(db_session) -> None:
+    lead, _, alice, root = await _setup(db_session)
+    for n in range(70):
+        args = {"detail": "造数", "created": [f"测试单据 D-{n + 1}"]}
+        assert (await _tool(db_session, root, lead, "update_task", args))["ok"]
+    assert "测试单据 D-1\n" in await _note(db_session, root, lead, alice.id)
+    args = {"detail": "收尾", "cleaned": ["测试单据 D-1"]}
+    assert "unknown" not in await _tool(db_session, root, lead, "update_task", args)
+    note = await _note(db_session, root, lead, alice.id)
+    assert "测试单据 D-1\n" not in note and "测试单据 D-2\n" in note

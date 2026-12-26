@@ -1820,3 +1820,14 @@ async def test_saying_he_need_not_choose_is_refused(db_session):
         )
         assert made.get("error"), extra
     assert "合计最多 15 条" in made["message"]
+
+
+async def test_a_deadline_without_a_time_zone_is_sent_back(db_session):
+    lead, helper, _, root = await _setup(db_session)
+    work = {**_subtask(helper, "核对退货单"), "due_at": "2026-12-30T18:00:00"}
+    refused = await _tool(db_session, root, lead, "create_task", work)
+    assert refused["error"] == "invalid_arguments" and "时区" in refused["message"]
+    work["due_at"] += "+08:00"
+    made = await _tool(db_session, root, lead, "create_task", work)
+    row = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    assert row.due_at == datetime(2026, 12, 30, 10, tzinfo=UTC)
