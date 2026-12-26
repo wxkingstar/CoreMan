@@ -73,15 +73,17 @@ func ContentPreview(text string, max int) string {
 	return fmt.Sprintf("len=%d content=%q", len(text), Truncate(text, max))
 }
 
+// platformToken reports a variable that carries a credential the platform
+// issued for this turn, e.g. COREMAN_COLLABORATION_TOKEN.
+func platformToken(key string) bool {
+	return strings.HasPrefix(key, SpeakerTokenPrefix) ||
+		(strings.HasPrefix(key, "COREMAN_") && strings.HasSuffix(key, "_TOKEN"))
+}
+
 // RedactCollaborationToken prevents CLI diagnostics echoing task credentials.
 func RedactCollaborationToken(text string, env map[string]string) string {
-	for _, key := range []string{"COREMAN_COLLABORATION_TOKEN", "COREMAN_FEISHU_PERSONAL_TOKEN", "COREMAN_WECOM_PERSONAL_TOKEN", "COREMAN_SYSTEMS_MCP_TOKEN"} {
-		if token := env[key]; token != "" {
-			text = strings.ReplaceAll(text, token, "[REDACTED]")
-		}
-	}
 	for key, token := range env {
-		if strings.HasPrefix(key, SpeakerTokenPrefix) && token != "" {
+		if platformToken(key) && token != "" {
 			text = strings.ReplaceAll(text, token, "[REDACTED]")
 		}
 	}
