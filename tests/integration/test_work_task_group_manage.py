@@ -329,6 +329,36 @@ async def test_stage_change_renames_the_group_and_the_lead_reads_the_board(
     assert text == "目标\n需求负责人：alice"
 
 
+def _text_block(*elements: dict[str, Any]) -> dict[str, Any]:
+    return {"block_id": "b", "block_type": 2, "text": {"elements": list(elements)}}
+
+
+@pytest.mark.parametrize(
+    ("blocks", "more", "read"),
+    [
+        ([], False, ""),
+        ([_text_block({"text_run": {"content": " "}})], False, ""),
+        ([{"block_id": "b", "block_type": 27, "image": {"token": "img"}}], False, None),
+        ([_text_block({"mention_user": {"user_id": "ou_bob"}})], False, None),
+        ([], True, None),
+    ],
+    ids=["nothing", "blank-line", "image", "mention", "more-pages"],
+)
+async def test_an_announcement_without_readable_text_is_not_an_empty_one(
+    db_session, monkeypatch: pytest.MonkeyPatch, blocks: list[Any], more: bool, read: str | None
+):
+    """当成空的，员工会被叫去整篇重写，把原来的图片盖掉。"""
+    lead, cipher, *_ = await _group(db_session, monkeypatch)
+
+    class Board(GroupFeishu):
+        async def call(self, method, path, **kwargs):
+            items = [{"block_id": "oc_task_group", "block_type": 1}, *blocks]
+            return {"code": 0, "data": {"items": items, "has_more": more}}
+
+    monkeypatch.setattr(group_create, "make_client", Board())
+    assert await group_manage.read_announcement(lead, cipher, "oc_task_group") == read
+
+
 async def test_progress_card_in_own_group_is_pinned(db_session, monkeypatch: pytest.MonkeyPatch):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     sub = {

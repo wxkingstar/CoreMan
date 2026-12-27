@@ -80,7 +80,8 @@ async def settle(
     if (
         state is None
         or state.kind != event
-        or state.bot_id != task.bot_id
+        # 调度员代发的卡，点击归调度员。
+        or confirm.card_bot(state) != task.bot_id
         or state.state.get(confirm.RUN_TASK) != task.id
     ):
         return None
@@ -174,7 +175,7 @@ async def _update(
     # 不与处理器用同一个去重键：被误判失联的进程事后有了确切结果，还能把卡片改过来。
     await outbox.add(
         session,
-        bot_id=state.bot_id,
+        bot_id=confirm.card_bot(state),
         platform="feishu",
         kind="card_update",
         dedupe_key=f"{inbound.id}:card_update:interrupted",

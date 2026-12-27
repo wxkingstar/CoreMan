@@ -508,8 +508,8 @@ async def run_confirmed(
         out.append(done)
         failure = done[1]
         stopped = failure is not None
-        crashed = failure is not None and failure.get("error") == "execution_error"
-        status = "ok" if failure is None else "unknown" if crashed else "failed"
+        unknown = failure is not None and service.uncertain(str(failure.get("error")))
+        status = "ok" if failure is None else "unknown" if unknown else "failed"
         if not await mark(index, status):
             return None
     return out

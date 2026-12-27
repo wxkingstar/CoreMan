@@ -78,7 +78,8 @@ async def test_a_mentioned_progress_question_is_answered_at_once(db_session: Asy
     bot = await _running_turn(db_session)
     assert await _say(db_session, bot, "@demo-bot 到哪了") is None  # 不排队
     reply = await db_session.scalar(select(OutboxItem))
-    assert reply is not None and "text" in reply.payload and "card" not in reply.payload
+    # 企微出站只读 markdown：写到别的字段里，他收到的是一条空消息。
+    assert reply is not None and set(reply.payload) == {"markdown"} and reply.payload["markdown"]
 
 
 @pytest.mark.parametrize("said", ["停止这个活动的投放", "@小王 停止", "到哪了这几个字翻译成英文"])

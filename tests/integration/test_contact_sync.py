@@ -558,6 +558,29 @@ async def test_person_gone_from_one_platform_leaves_its_departments(db_engine: A
         assert list(platforms) == ["feishu"]
 
 
+async def test_the_platform_someone_left_does_not_overwrite_their_profile(
+    db_engine: AsyncEngine,
+) -> None:
+    """停用的那边留着旧邮箱：盖过去的话，业务系统会按旧邮箱认人。"""
+    factory = make_session_factory(db_engine)
+    await _both_platforms(factory)
+    svc = ContactSyncService(factory)
+    await svc.apply(_on("wecom", "ann", "bob"))
+    await svc.apply(_on("feishu", "ann", "bob"))
+    gone = _on("wecom", "bob")
+    gone.users.append(_user("wecom-ann", "旧名字", "2", email="old-ann@example.com", active=False))
+    await svc.apply(gone)
+    async with factory() as s:
+        ann = await s.scalar(select(User).where(User.email == "ann@example.com"))
+        assert ann is not None and (ann.display_name, ann.status) == ("ann", "active")
+        platforms = await s.scalars(
+            select(Department.platform)
+            .join(UserDepartment, UserDepartment.department_id == Department.id)
+            .where(UserDepartment.user_id == ann.id)
+        )
+        assert list(platforms) == ["feishu"]
+
+
 async def test_renamed_moved_and_removed_departments(db_engine: AsyncEngine) -> None:
     factory = make_session_factory(db_engine)
     svc = ContactSyncService(factory)

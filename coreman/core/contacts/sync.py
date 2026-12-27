@@ -327,30 +327,33 @@ class ContactSyncService:
             if user.status == "disabled" and du.active and "status" not in manual:
                 user.status = "active"
                 stats.reactivated += 1
-        if not du.active and user.id not in elsewhere:
+        # 在这个平台停用、在另一个平台还在职：资料以在职的那边为准，这里只记身份、去掉部门关联。
+        left = not du.active and user.id in elsewhere
+        if not du.active and not left:
             # 目录内明确标记 status=2（禁用）与 _disable_missing 的"目录中消失"同样是一次
             # active→disabled 的转变，都要计入熔断；已经是 disabled 的维持原状不重复计数。
             if was_active:
                 stats.disabled += 1
             user.status = "disabled"
-        user.display_name, user.avatar_url = du.name, du.avatar_url  # 每次刷新
-        if "position" not in manual:
-            user.position = du.position
-        for col in ("email", "mobile"):
-            value = getattr(du, col)
-            if value and getattr(user, col) != value:
-                clash_stmt = select(User.id).where(User.id != user.id)
-                clash_stmt = (
-                    clash_stmt.where(func.lower(User.email) == value.lower())
-                    if col == "email"
-                    else clash_stmt.where(User.mobile == value)
-                )
-                if (await session.execute(clash_stmt)).first():
-                    stats.field_conflicts.append(f"{du.platform_user_id}:{col}")
-                else:
-                    setattr(user, col, value)
+        if not left:
+            user.display_name, user.avatar_url = du.name, du.avatar_url  # 每次刷新
+            if "position" not in manual:
+                user.position = du.position
+            for col in ("email", "mobile"):
+                value = getattr(du, col)
+                if value and getattr(user, col) != value:
+                    clash_stmt = select(User.id).where(User.id != user.id)
+                    clash_stmt = (
+                        clash_stmt.where(func.lower(User.email) == value.lower())
+                        if col == "email"
+                        else clash_stmt.where(User.mobile == value)
+                    )
+                    if (await session.execute(clash_stmt)).first():
+                        stats.field_conflicts.append(f"{du.platform_user_id}:{col}")
+                    else:
+                        setattr(user, col, value)
         await session.flush()  # 拿到 user.id，供下面 login_name 冲突检测、identity/department 使用
-        if user.login_name is None:
+        if user.login_name is None and not left:
             wanted = _login_name_for(du)
             taken = (
                 await session.execute(
@@ -378,7 +381,7 @@ class ContactSyncService:
             )
         )
         paths: list[str] = []
-        for did in du.dept_ids:
+        for did in () if left else du.dept_ids:
             dept = dept_map.get(did)
             if dept is None:
                 continue

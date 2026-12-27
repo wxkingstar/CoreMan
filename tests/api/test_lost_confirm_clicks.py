@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from coreman.core.assistants import sealed
 from coreman.core.cloud_proxy import confirm as cloud_confirm
 from coreman.core.cloud_proxy import service as cloud_service
-from coreman.core.db.models import InboundEvent, InteractionState, OutboxItem, Task
+from coreman.core.db.models import Bot, InboundEvent, InteractionState, OutboxItem, Task
 from coreman.core.db.session import make_session_factory
 from coreman.core.feishu_docs import confirm as group_confirm
 from coreman.core.feishu_personal import browser_files
@@ -402,6 +402,7 @@ async def test_a_system_write_cut_short_is_not_answered_with_try_again(
     assert systems.posts(system) == ["/api/stock/documents"]
 
 
+@pytest.mark.parametrize("dispatched", [False, True], ids=["own-card", "dispatcher-card"])
 async def test_a_batch_killed_before_it_starts_is_closed_as_not_run(
     client: Any,
     app: Any,
@@ -410,6 +411,7 @@ async def test_a_batch_killed_before_it_starts_is_closed_as_not_run(
     system: Any,
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
+    dispatched: bool,
 ) -> None:
     app.state.settings = app.state.settings.model_copy(
         update={"object_storage_root": str(tmp_path)}
@@ -427,8 +429,30 @@ async def test_a_batch_killed_before_it_starts_is_closed_as_not_run(
         await batches.click(db_session, db_engine, bot, task, state.id, "confirm")
     pressed = await db_session.scalar(select(Task).where(Task.kind == "card_action"))
     assert pressed is not None
+    sender = bot.id
+    if dispatched:
+        # 调度员代发的卡：点击和改卡片都归调度员，暂存的内容仍归原来的员工。
+        dispatcher = Bot(
+            bot_key="dispatcher",
+            platform="feishu",
+            name="调度员",
+            created_by=bot.created_by,
+            credentials_enc=bot.credentials_enc,
+            relay_server_id=bot.relay_server_id,
+            model=bot.model,
+            working_dir="/data/dispatcher",
+        )
+        db_session.add(dispatcher)
+        await db_session.flush()
+        sender = dispatcher.id
+        state = await batches.state_of(db_session)
+        state.state = {**state.state, "card_bot_id": str(sender)}
+        pressed.bot_id = sender
+        await db_session.commit()
     await reap(db_session, pressed)
     assert "没有执行" in await card(db_session)
+    updated = select(OutboxItem.bot_id).where(OutboxItem.kind == "card_update")
+    assert set(await db_session.scalars(updated)) == {sender}
     assert "没有执行" in await told_ai(db_session, confirm.RESULT_KEY)
     assert await said(db_session, pressed) == msg("card_click_lost_not_run")
     assert (await batches.state_of(db_session)).status == "cancelled"

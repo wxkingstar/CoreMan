@@ -414,7 +414,8 @@ async def test_a_confirmed_write_with_no_answer_stops_the_batch_and_says_it_may_
     assert "8.8.4.4" in form["AclEntrys"]
     assert (await card.cloud_calls(db_session))[-1] == ("write_low", "confirmed_unreachable", None)
     shown = await card.last_update(db_session)
-    assert "❌ 1. slb" in shown and "⏸ 2. slb" in shown and "未执行" in shown
+    assert "❓ 1. slb" in shown and "可能已经生效" in shown and "❌" not in shown
+    assert "⏸ 2. slb" in shown and "未执行" in shown
     note = await card.resumed(db_session, state)
     assert note is not None and "请求可能已经到达阿里云" in note and "不要自行重试" in note
     # 不知道有没有生效：再点一次也不会重做。

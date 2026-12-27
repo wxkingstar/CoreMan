@@ -137,7 +137,8 @@ async def _http(method: str, url: str, *, seconds: float = 20, **kwargs: Any) ->
                 # temporarily_unavailable）是对方故障，不是拒绝授权。
                 if response.status_code >= 400 and not error and not _coded(url, response, data):
                     raise PersonalError("upstream_unavailable", maybe_done=maybe_done)
-                if response.status_code >= 500 and isinstance(error, str):
+                # 5xx 带着错误码也断定不了有没有执行。
+                if response.status_code >= 500:
                     raise PersonalError("upstream_unavailable", maybe_done=maybe_done)
                 return data
     except (httpx.HTTPError, ValueError) as exc:
@@ -804,6 +805,10 @@ async def api_request(
             raise PersonalError(OUTCOME_UNKNOWN) from exc
         raise
     code = response.get("code")
+    if code is None and not response.get("error") and endpoint.kind != "read":
+        # 应答里没有错误码：看不出执行了没有。
+        if endpoint.path not in _STAGING:
+            raise PersonalError(OUTCOME_UNKNOWN)
     if code != 0:
         raise _failure(row, endpoint, code)
 

@@ -3781,7 +3781,16 @@ async def invoke(
 NAMES = frozenset(DESCRIPTIONS)
 
 # 会改到下面子任务的工具。
-_BELOW = frozenset({"propose_plan", "restart_task", "cancel_task", "resolve_task", "close_task"})
+_BELOW = frozenset(
+    {
+        "propose_plan",
+        "restart_task",
+        "cancel_task",
+        "resolve_task",
+        "close_task",
+        "submit_result",  # 收掉没人答的清理问题
+    }
+)
 # update_task 换目标类型、换负责人时，下面还开着的跟着换。
 _RENAMES = ("goal_kind", "tech_owner_id", "requirement_owner_ids")
 

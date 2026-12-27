@@ -31,7 +31,8 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
 
 
 class FeishuError(Exception):
-    """`rate_limited`：被限流，过一会儿再发就好；`retry_after`：飞书要求等的秒数，可能没给。"""
+    """`rate_limited`：被限流，过一会儿再发就好；`retry_after`：飞书要求等的秒数，可能没给；
+    `server_error`：HTTP 5xx，带着业务错误码也断定不了有没有处理。"""
 
     def __init__(
         self,
@@ -40,8 +41,10 @@ class FeishuError(Exception):
         *,
         rate_limited: bool = False,
         retry_after: float | None = None,
+        server_error: bool = False,
     ) -> None:
         self.code = code
+        self.server_error = server_error
         self.rate_limited = rate_limited or code in RATE_LIMIT_CODES
         self.retry_after = retry_after
         super().__init__(f"Feishu {code}: {reason}")
@@ -104,6 +107,7 @@ class FeishuClient:
                         "HTTP failure",
                         rate_limited=response.status_code == 429,
                         retry_after=_retry_after(response.headers),
+                        server_error=response.status_code >= 500,
                     )
                 body = json.loads(raw)
             if not isinstance(body, dict):

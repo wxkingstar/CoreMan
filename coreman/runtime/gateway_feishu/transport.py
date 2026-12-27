@@ -120,7 +120,7 @@ def _maybe_sent(exc: FeishuError) -> bool:
 
     这时要沿用原来的 uuid 重试；换一种方式另发一条，人会收到两条同样意思的消息。
     """
-    return exc.rate_limited or exc.code == -1 or 500 <= exc.code < 600
+    return exc.rate_limited or exc.code == -1 or exc.server_error or 500 <= exc.code < 600
 
 
 def card_json(content: Any) -> str:

@@ -13,7 +13,16 @@ from sqlalchemy import select, text
 from coreman.core.db.models import Bot, InboundEvent, WorkTask
 from coreman.core.db.session import make_session_factory
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, github_hooks, handover, retest, service, tools, wakeups
+from coreman.core.work_tasks import (
+    agent_tools,
+    cards,
+    github_hooks,
+    handover,
+    retest,
+    service,
+    tools,
+    wakeups,
+)
 from coreman.runtime.worker import work_task_cards
 from tests.api.conftest import login_existing
 from tests.integration import test_work_task_retest as retests
@@ -191,6 +200,12 @@ async def test_changing_several_subtasks_while_the_whole_is_stopped(db_engine, d
             return "stopped"
 
     assert await at_once(db_engine, _row(lowest), several(), stops()) == [2, "stopped"]
+
+
+def test_delivering_locks_the_subtasks_first() -> None:
+    """交付会收掉没人答的清理问题：先锁自己再锁它，会和正在答它的人互相等死。"""
+    assert agent_tools.changes_below("submit_result", {"result": "做完了"})
+    assert not agent_tools.changes_below("report_stuck", {})
 
 
 async def test_sending_a_retest_while_someone_clicks_on_that_card(

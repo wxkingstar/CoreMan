@@ -219,10 +219,15 @@ async def handle(
         if not await systems_confirm.mark(session, state.id, index - 1, known):
             return "cloud_write_interrupted"
         status = result.get("status")
-        lines.append(f"{'✅' if ok else '❌'} {label}" + (f"（{status}）" if status else ""))
+        icon, outcome = {
+            "ok": ("✅", "成功"),
+            "unknown": ("❓", "结果未知，可能已经生效，请先核对"),
+            "failed": ("❌", "失败"),
+        }[known]
+        shown = outcome if known == "unknown" else status
+        lines.append(f"{icon} {label}" + (f"（{shown}）" if shown else ""))
         notes.append(
-            f"{label}：{'成功' if ok else '失败'}\n<execution_result>\n{_fenced(result)}\n"
-            "</execution_result>"
+            f"{label}：{outcome}\n<execution_result>\n{_fenced(result)}\n</execution_result>"
         )
         failed = not ok
     await _update(session, bot, inbound, "\n".join(["已确认并执行：", *lines]))
