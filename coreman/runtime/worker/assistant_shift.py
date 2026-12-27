@@ -146,6 +146,9 @@ async def intercept(
         # 还没有设置行（没记下身份的旧助理的第一轮）：跑不了平台来源的轮次，冷启动不开始。
         return False
     now = utcnow()
+    if word in SKIP:
+        # 锁住再判断：循环可能刚好在记超时，先到的结局算数。
+        await session.refresh(prefs, with_for_update=True)
     if word in SKIP and cold_start.pending(prefs):
         await cold_start.complete(session, bot, prefs, "skipped", now)
         await tasks.finish(
