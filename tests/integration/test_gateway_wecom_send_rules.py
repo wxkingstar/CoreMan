@@ -12,18 +12,18 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD
 from coreman.core.bus import outbox, streams, tasks
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, TaskStream
+from coreman.core.db.models import Bot, OutboxItem, TaskStream
 from coreman.core.db.session import make_session_factory
 from coreman.core.i18n.messages import msg
 from coreman.runtime.gateway_wecom.runner import BotRunner, load_bot_info
 from coreman.runtime.gateway_wecom.service import GatewayWecomService
-from coreman.runtime.gateway_wecom.ws_client import WsConfig
+from coreman.runtime.gateway_wecom.ws_client import DeliveryRejected, WsConfig
 from tests.fakes.fake_wecom_ws import FakeWeComWs
 from tests.integration.test_gateway_wecom import _bot, _stream_row, _wait
 from tests.integration.test_gateway_wecom_delivery import _make_due, _outbox_rows
@@ -116,11 +116,14 @@ async def test_messages_to_one_chat_are_spaced_a_second_apart(
         assert {(r.status, r.attempts) for r in rows.values()} == {("sent", 0)}
 
 
-@pytest.mark.parametrize("errcode", [846607, 45009, -1])
+@pytest.mark.parametrize(("errcode", "failures"), [(846607, 0), (45009, 0), (45033, 0), (-1, 1)])
 async def test_a_chat_refused_for_frequency_is_left_alone_for_ten_seconds(
-    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings, errcode: int
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings, errcode: int, failures: int
 ) -> None:  # type: ignore[no-untyped-def]
-    """平台说发太快（或系统繁忙）：这个会话静默 10 秒再接着发，静默期里再发只会继续被拒到判死。"""
+    """平台说发太快（或系统繁忙）：这个会话静默 10 秒再接着发，静默期里再发只会继续被拒。
+
+    限流不计失败；系统繁忙不是限流，照常算一次失败。
+    """
     bot = await _bot(db_session)
     fake = FakeWeComWs(accepted={"bot1": "sec"})
     async with _connected(bot, fake) as runner:
@@ -145,8 +148,7 @@ async def test_a_chat_refused_for_frequency_is_left_alone_for_ten_seconds(
         assert _arrived(fake) == [("zs", "第一条"), ("ls", "别的会话")]
         rows = await _outbox_rows(db_engine)
         refused, waiting = rows["51:send:0"], rows["52:send:0"]
-        assert (refused.status, refused.attempts) == ("pending", 1)
-        assert f"errcode={errcode}" in refused.last_error
+        assert (refused.status, refused.attempts) == ("pending", failures)
         # 后一条没去碰平台：推迟到静默期结束，不算失败。
         assert (waiting.status, waiting.attempts) == ("pending", 0)
         assert waiting.not_before >= queued_at + timedelta(seconds=10)
@@ -165,10 +167,75 @@ async def test_a_chat_refused_for_frequency_is_left_alone_for_ten_seconds(
         rows = await _outbox_rows(db_engine)
         assert {key: (r.status, r.attempts) for key, r in rows.items()} == {
             "50:send:0": ("sent", 0),
-            "51:send:0": ("sent", 1),
+            "51:send:0": ("sent", failures),
             "52:send:0": ("sent", 0),
             "53:send:0": ("sent", 0),
         }
+
+
+async def _limited_since(db_engine: AsyncEngine, key: str, minutes: float) -> None:
+    """把这条第一次被限流的时刻挪到 `minutes` 分钟前。"""
+    async with make_session_factory(db_engine)() as s:
+        item = (await s.execute(select(OutboxItem).filter_by(dedupe_key=key))).scalar_one()
+        since = datetime.now(UTC) - timedelta(minutes=minutes)
+        item.payload = {**item.payload, outbox.LIMITED_SINCE: since.timestamp()}
+        await s.commit()
+
+
+async def test_a_message_refused_for_frequency_is_given_up_after_half_an_hour(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """限流再多次也不判失败；从第一次被限流起满 30 分钟才放弃，写明原因，后一段照常发出。"""
+    bot = await _bot(db_session)
+    fake = FakeWeComWs(accepted={"bot1": "sec"})
+    async with _connected(bot, fake) as runner:
+        clock = [1000.0]
+        runner.outbox.clock = lambda: clock[0]
+        await _queue(db_engine, bot, ("51:send:0", "zs", "第一段"), ("51:send:1", "zs", "第二段"))
+
+        async def refused_again() -> OutboxItem:
+            clock[0] += 60
+            fake.send_rejections.append((846607, "too frequent"))
+            await _make_due(db_engine)
+            await _consume(runner)
+            return (await _outbox_rows(db_engine))["51:send:0"]
+
+        for _ in range(outbox.MAX_ATTEMPTS + 2):
+            row = await refused_again()
+            assert (row.status, row.attempts) == ("pending", 0)
+        await _limited_since(db_engine, "51:send:0", 29)
+        assert (await refused_again()).status == "pending"
+        await _limited_since(db_engine, "51:send:0", 30)
+        row = await refused_again()
+        assert row.status == "failed"
+        assert "errcode=846607" in row.last_error and "持续限流，已放弃" in row.last_error
+
+        clock[0] += 60
+        await _make_due(db_engine)
+        await _consume(runner)
+        assert _arrived(fake)[-1] == ("zs", "第二段")
+        assert (await _outbox_rows(db_engine))["51:send:1"].status == "sent"
+
+
+async def test_a_late_frequency_refusal_does_not_requeue_a_settled_message(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings, monkeypatch
+) -> None:  # type: ignore[no-untyped-def]
+    """等回执时这一条已经有了结论（例如被回收后判了失败）：迟到的限流不能把它放回队列。"""
+    bot = await _bot(db_session)
+    fake = FakeWeComWs(accepted={"bot1": "sec"})
+    async with _connected(bot, fake) as runner:
+        await _queue(db_engine, bot, ("51:send:0", "zs", "第一段"))
+
+        async def settled_meanwhile(frame: dict[str, Any]) -> None:
+            async with make_session_factory(db_engine)() as s:
+                await s.execute(update(OutboxItem).values(status="failed", last_error="已判失败"))
+                await s.commit()
+            raise DeliveryRejected(846607, "too frequent")
+
+        monkeypatch.setattr(runner.ws, "send_confirmed", settled_meanwhile)
+        await _consume(runner)
+        row = (await _outbox_rows(db_engine))["51:send:0"]
+        assert (row.status, row.last_error) == ("failed", "已判失败")
 
 
 # ---- 流 --------------------------------------------------------------------

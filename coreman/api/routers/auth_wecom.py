@@ -25,7 +25,7 @@ from coreman.core.db.models import AuthNonce, PlatformApp, UserIdentity
 from coreman.core.logging import get_logger
 from coreman.core.onboarding import is_completed
 from coreman.core.platforms.wecom import WeComClient, WeComError, oauth_url, qr_login_url
-from coreman.core.public_address import public_http
+from coreman.core.public_address import assistant_unreachable, public_http
 
 log = get_logger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -99,6 +99,8 @@ async def providers(
             "deployment": settings.deployment,
             # 访问地址是公网 http：任务工具和账号池技能停用，管理台提示管理员改用 HTTPS。
             "public_http": public_http(settings.public_base_url),
+            # 访问地址不是 https 域名：个人助理用不了平台工具，管理台提示管理员。
+            "assistant_unreachable": assistant_unreachable(settings.public_base_url),
             "first_run_hint": first_run_hint,
         },
     }

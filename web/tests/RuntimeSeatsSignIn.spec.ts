@@ -174,3 +174,21 @@ describe('refreshing a seat quota', () => {
     expect(q('[data-test="probe-spare"]')!.classList).not.toContain('is-loading')
   })
 })
+
+describe('signing in to two seats in a row', () => {
+  it('does not start a second sign-in before the first one opened its dialog', async () => {
+    let open!: (session: object) => void
+    vi.mocked(runtimeSeats.startLogin).mockClear()
+    vi.mocked(runtimeSeats.startLogin).mockImplementationOnce(() => new Promise((resolve) => { open = resolve as never }))
+    vi.mocked(runtimeSeats.probeQuota).mockResolvedValueOnce({ observed: true, seats: SEATS } as never)
+    await mountDialog('claude')
+    await click('[data-test="login-spare"]')
+    // 等待期间做别的操作（刷新额度）也不能把登录放开。
+    await click('[data-test="probe-spare"]')
+    await click('[data-test="login-default"]')
+    expect(runtimeSeats.startLogin).toHaveBeenCalledTimes(1)
+    open(CLAUDE_LOGIN)
+    await flushPromises()
+    expect(q('[data-test="seat-login-link"]')!.getAttribute('href')).toBe(CLAUDE_LOGIN.authorization_url)
+  })
+})

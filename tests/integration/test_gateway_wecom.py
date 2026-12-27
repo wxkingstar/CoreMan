@@ -930,8 +930,8 @@ async def test_rejected_send_goes_back_to_the_queue_and_is_retried(
                 row = (await s.execute(select(OutboxItem))).scalar_one()
                 return bool(
                     row.status == "pending"
-                    and row.attempts == 1
-                    and row.not_before > datetime.now(UTC)
+                    and row.attempts == 0
+                    and outbox.LIMITED_SINCE in row.payload
                     and row.sent_at is None
                 )
 
@@ -948,13 +948,13 @@ async def test_rejected_send_goes_back_to_the_queue_and_is_retried(
         async def resent() -> bool:
             async with make_session_factory(db_engine)() as s:
                 row = (await s.execute(select(OutboxItem))).scalar_one()
-                return bool(row.status == "sent" and row.attempts == 1 and row.sent_at is not None)
+                return bool(row.status == "sent" and row.attempts == 0 and row.sent_at is not None)
 
         # 同上：重试那一帧到达假企微时，`mark_sent` 还没 commit。
         await _wait(resent)
         async with make_session_factory(db_engine)() as s:
             row = (await s.execute(select(OutboxItem))).scalar_one()
-            assert row.status == "sent" and row.attempts == 1 and row.sent_at is not None
+            assert row.status == "sent" and row.attempts == 0 and row.sent_at is not None
     finally:
         service.request_stop("test")
         await asyncio.wait_for(runner, 15)

@@ -1,12 +1,17 @@
 import asyncio
 import base64
+import time
 
 import httpx
+import pytest
 from sqlalchemy import func, select, text, update
 
+from coreman.core.bus import outbox
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import OutboxItem, PlatformApp, UserIdentity
 from coreman.core.db.session import make_session_factory
+from coreman.core.platforms.feishu import FeishuError
+from coreman.core.platforms.wecom import WeComError
 from coreman.runtime.scheduler import notifications
 from tests.api.conftest import MASTER_KEY, login_as
 from tests.api.test_infra_actions import signed
@@ -192,17 +197,20 @@ async def test_database_error_while_sending_only_fails_that_notification(
     assert await notices(factory) == [("坏的", "pending", 1), ("好的", "sent", 0)]
 
 
-async def test_rate_limited_feishu_notification_waits_without_counting_as_failure(
-    client, db_session, db_engine, monkeypatch
+@pytest.mark.parametrize(
+    "refusal",
+    [FeishuError(99991400, retry_after=40), WeComError(45009, "freq"), WeComError(45033, "busy")],
+    ids=["feishu", "wecom-frequency", "wecom-concurrency"],
+)
+async def test_rate_limited_notification_waits_without_counting_as_failure(
+    client, db_session, db_engine, monkeypatch, refusal
 ):
-    from coreman.core.platforms.feishu import FeishuError
-
     _, secret, cipher = await setup_recipient(client, db_session)
     await queue_notices(client, secret, "提醒")
     factory = make_session_factory(db_engine)
 
     async def limited(*args):
-        raise FeishuError(99991400, retry_after=40)
+        raise refusal
 
     monkeypatch.setattr(notifications, "send_notification", limited)
     for _ in range(8):
@@ -270,3 +278,27 @@ async def test_unknown_recipient_and_incomplete_app_are_refused(client, db_sessi
     body = {"wework_user_id": "recipient", "content": "提醒"}
     r = await client.post(path, json=body, headers=signed(path, body, secret))
     assert r.status_code == 409
+
+
+async def test_wecom_notification_is_given_up_after_half_an_hour_of_rate_limiting(
+    client, db_session, db_engine, monkeypatch
+):
+    _, secret, cipher = await setup_recipient(client, db_session)
+    await queue_notices(client, secret, "提醒")
+    factory = make_session_factory(db_engine)
+
+    async def limited(*args):
+        raise WeComError(45009, "api freq out of limit")
+
+    monkeypatch.setattr(notifications, "send_notification", limited)
+    for minutes, expected in ((29, "pending"), (30, "failed")):
+        async with factory() as session:
+            row = (await session.scalars(select(OutboxItem))).one()
+            row.payload = {**row.payload, outbox.LIMITED_SINCE: time.time() - minutes * 60}
+            row.not_before = func.now()
+            await session.commit()
+        assert await notifications.deliver_one(factory, cipher)
+        assert [status for _, status, _ in await notices(factory)] == [expected]
+    async with factory() as session:
+        error = (await session.scalars(select(OutboxItem.last_error))).one()
+    assert "45009" in error and "持续限流，已放弃" in error

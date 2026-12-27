@@ -107,6 +107,59 @@ async def test_event_menu_carries_its_event_key(
     }
 
 
+async def test_saving_menus_keeps_icons_and_names_in_other_languages(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """在飞书后台配的图标和其他语言名称：读出来再存回去原样还在，只有改过的名称变。"""
+    feishu, _, bot = await _setup(client, db_session, monkeypatch)
+    path = f"/api/admin/bots/{bot.id}/feishu-app"
+    nodes = [
+        {
+            "menu_id": "library",
+            "default_name": "帮助",
+            "i18n_name": {"zh_cn": "帮助", "en_us": "Help", "ja_jp": "ヘルプ"},
+            "sort": 0,
+            "menu_content_type": management.MENU_TYPES["message"],
+            "ud_icon": {"token": "app_outlined", "color": "blue"},
+        },
+        {
+            "menu_id": "custom",
+            "default_name": "反馈",
+            "i18n_name": {"zh_cn": "反馈", "en_us": "Feedback"},
+            "sort": 1,
+            "menu_content_type": management.MENU_TYPES["message"],
+            "icon_file_key": "img_v3_demo",
+        },
+        {
+            "menu_id": "plain",
+            "default_name": "其他",
+            "i18n_name": {"zh_cn": "其他"},
+            "sort": 2,
+            "menu_content_type": management.MENU_TYPES["message"],
+        },
+    ]
+    # 没配图标时飞书可能给空值，不能当成图标存回去。
+    read = [*nodes[:2], {**nodes[2], "icon_file_key": "", "ud_icon": {"token": "", "color": ""}}]
+    _app(feishu)["online_version_id"] = "oav_online"
+    version = {"ability": {"bot": {"bot_menu_enable": True, "bot_menus": read}}}
+    feishu.routes[("GET", f"{management.V6_APP}/app_versions/oav_online")] = (
+        200,
+        {"code": 0, "data": {"app_version": {"version_id": "oav_online", **version}}},
+    )
+    menus = (await client.get(path)).json()["data"]["versions"]["online"]["bot"]["menus"]
+
+    async def save() -> list[dict[str, Any]]:
+        feishu.calls.clear()
+        r = await client.patch(f"{path}/bot", json={"menu_enabled": True, "menus": menus})
+        assert r.status_code == 200, r.text
+        return json.loads(feishu.calls[-1].content)["bot"]["bot_menus"]
+
+    assert await save() == nodes
+    menus[0]["name"] = "使用帮助"
+    renamed = {"zh_cn": "使用帮助", "en_us": "Help", "ja_jp": "ヘルプ"}
+    assert (await save())[0] == {**nodes[0], "default_name": "使用帮助", "i18n_name": renamed}
+
+
 LINK = {"name": "文档", "kind": "link", "pc_url": "https://docs.example.com"}
 
 

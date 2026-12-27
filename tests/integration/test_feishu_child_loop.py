@@ -18,8 +18,10 @@ from typing import Any
 import pytest
 from lark_oapi.channel import BotIdentity
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_connection
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
+from sqlalchemy.util import await_only
 
 from coreman.core.assistants import keys, sealed
 from coreman.core.assistants.apps import SECRET_AAD
@@ -31,6 +33,7 @@ from coreman.core.db.models import (
     AppLease,
     Bot,
     BotLease,
+    FeishuSentMessage,
     InboundEvent,
     OutboxItem,
     PlatformApp,
@@ -370,6 +373,57 @@ async def test_backlog_is_sent_without_waiting_between_rounds(world, monkeypatch
     await seat.session.commit()
     async with seat.running():
         await seat.until(lambda: seat.api.texts() == wanted)
+
+
+@both
+async def test_sending_goes_on_while_a_returned_connection_is_still_closing(
+    world, monkeypatch, kind
+):
+    module = app_child if kind == "app" else child
+    factories: list[Any] = []
+    idle, closing, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def make_factory(engine: Any) -> Any:
+        factories.append(make_session_factory(engine))
+        return factories[-1]
+
+    async def wait_for_notice(*args: Any) -> None:
+        idle.set()
+        await child_wait(*args)
+
+    def slow_close(conn: Any) -> None:
+        closing.set()
+        await_only(closed.wait())
+        close(conn)
+
+    child_wait = child.wait_for_notice
+    close = AsyncAdapt_asyncpg_connection.close
+    monkeypatch.setattr(module, "make_session_factory", make_factory)
+    monkeypatch.setattr(module, "wait_for_notice", wait_for_notice)
+    monkeypatch.setattr(module, "IDLE_POLL_SECONDS", 60)  # 只由下面那条通知唤醒
+    seat = await world(kind).seed()
+    async with seat.running():
+        async with asyncio.timeout(LIMIT):
+            await idle.wait()
+        # 连接池此刻闲着。两条连接都借出再还回；要是还回时去关连接，就一直关不完。
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncAdapt_asyncpg_connection, "close", slow_close)
+            first, second = factories[0](), factories[0]()
+            await first.scalar(select(1))
+            await second.scalar(select(1))
+            await first.close()
+            returning = asyncio.create_task(second.close())
+            hanging = asyncio.create_task(closing.wait())
+            await asyncio.wait([returning, hanging], return_when=asyncio.FIRST_COMPLETED)
+            try:
+                await seat.notice("照常发出")
+                await seat.until(lambda: seat.count(OutboxItem, OutboxItem.status == "sent"))
+                # 正文也存下了：以后有人引用这条消息时读得到。
+                assert await seat.count(FeishuSentMessage) == 1
+            finally:
+                closed.set()
+                hanging.cancel()
+                await returning
 
 
 @both

@@ -127,6 +127,8 @@ AI 员工的任务工具和账号池技能由节点经 `PUBLIC_BASE_URL` 调用�
 - **http，且只在本机或内网**：正常使用，快速体验版默认的 `http://localhost:8080` 就是这种。包括 `localhost`、内网 IP、不带点的主机名，以及 `.localhost`、`.local`、`.internal`、`.lan`、`.home.arpa` 结尾的名字。节点要升级到支持的版本，旧节点在 http 地址下仍会停用这两类工具。
 - **http，且是公网 IP 或普通域名**：这两类工具停用，免得凭证明文经过公网；管理台顶部会提示平台管理员。平台只看地址、不解析域名，所以只在内网解析的普通域名也算这一类。配置 HTTPS 后把 `PUBLIC_BASE_URL` 改成 https 地址并重启服务，或者改用内网 IP。
 
+个人助理要求更严：它在节点的隔离环境里运行，只能连接 https 域名。平台地址是 http（包括内网和 `http://localhost`）或 https 加 IP 时，个人助理用不了平台工具，仍可以开通；「个人助理」页和「设置」页的个人助理一节会提示平台管理员。
+
 登记的业务系统 MCP 服务不受此影响，地址始终必须是 HTTPS。
 
 ## 镜像回退
@@ -327,7 +329,7 @@ Compose 为 PostgreSQL 显式设置 `max_connections=300`、`shared_buffers=256M
 | worker×2 的进程池（启动时按全局并发上限定：每两个并发一条再加 5，最少 10、最多 30；默认并发 30 时各 20） | 40 |
 | worker、网关的 LISTEN 连接与 scheduler 咨询锁连接 | 约 5 |
 | 网关 a/b 接管期间另一侧同时在线 | 约 11 |
-| 飞书网关每个应用一个子进程，各最多 5 条 | 5 × 应用数 |
+| 飞书网关每个应用一个子进程（进程池常驻 2 条，加应用锁和 LISTEN 各 1 条，共 4 条，按 5 条预留） | 5 × 应用数 |
 | runtime 节点在跑对话的瞬时连接、migrate/operations 临时进程、管理员排查 | 按实际预留 |
 
 20 个飞书应用加 30 个 runtime 并发对话约 250 条。worker 实际用的池大小见它启动日志里的 `db_pool_sized`；在设置页改了全局并发上限，池要等 worker 下次启动才跟着变。部署和扩容前按实例数与机器人数量重新计算，并用 `coreman status` 查看当前客户端连接数。需要超过 300 条时同时调整 `max_connections` 与内存参数（每条连接另占数 MB），参数说明见 `deploy/docker-compose.yml` 中 postgres 服务的注释。

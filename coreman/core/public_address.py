@@ -1,4 +1,4 @@
-"""平台的访问地址（`PUBLIC_BASE_URL`）是不是会让令牌明文经过公网。"""
+"""平台的访问地址（`PUBLIC_BASE_URL`）够不够用：令牌会不会明文经过公网，个人助理连不连得上。"""
 
 from __future__ import annotations
 
@@ -19,3 +19,15 @@ def public_http(url: str) -> bool:
         return ipaddress.ip_address(host).is_global
     except ValueError:
         return "." in host and not host.endswith(_PRIVATE_SUFFIXES)
+
+
+def assistant_unreachable(url: str) -> bool:
+    """个人助理的沙箱连不上这个地址：它只放行 https 的域名（`runtime_daemon/egress.py`）。"""
+    parts = urlsplit(url)
+    if parts.scheme != "https":
+        return True
+    try:
+        ipaddress.ip_address(parts.hostname or "")
+    except ValueError:
+        return False
+    return True

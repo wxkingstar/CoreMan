@@ -162,6 +162,21 @@ describe('FeishuAppPanel', () => {
     wrapper.unmount()
   })
 
+  it('sends back menu icons and names in other languages untouched', async () => {
+    const extras: Partial<FeishuMenu>[] = [
+      { i18n_name: { zh_cn: '文档', en_us: 'Docs' }, icon_file_key: null, ud_icon: { token: 'app_outlined', color: 'blue' } },
+      { i18n_name: { zh_cn: '文档' }, icon_file_key: 'img_v3_demo', ud_icon: null },
+    ]
+    vi.mocked(feishuApps.overview).mockResolvedValue(withMenus(extras.map(extra => ({ pc_url: 'https://doc', mobile_url: 'https://doc', ...extra }))))
+    vi.mocked(feishuApps.updateBot).mockResolvedValue({ ok: true, publish_required: true })
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-test="bot-save"]').trigger('click')
+    await flushPromises()
+    expect(sentBot().menus).toMatchObject(extras)
+    wrapper.unmount()
+  })
+
   it('keeps a saved but unpublished menu so the next save does not drop it', async () => {
     // 线上版本不含还没发布的修改，保存后重读的仍是旧菜单。
     vi.mocked(feishuApps.overview).mockImplementation(async () => withMenus([{ pc_url: 'https://doc.example.com', mobile_url: 'https://doc.example.com' }]))

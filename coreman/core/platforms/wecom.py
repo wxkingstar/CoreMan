@@ -34,6 +34,9 @@ CREDENTIAL_FAILURE_TTL = 60.0
 # 限频（45009 调用超限、45011 过于频繁）：短暂冷却，别在限频窗口里继续加码。
 _RATE_LIMIT_ERRCODES = frozenset({45009, 45011})
 RATE_LIMIT_FAILURE_TTL = 30.0
+# 发消息被限流的错误码（官方「全局错误码」）：接口调用超过限制 45009、接口并发调用超过限制 45033、
+# 智能机器人发送消息频率超限 846607。系统繁忙 -1 不算：官方建议重试不超过 3 次，照常计失败。
+RATE_LIMIT_CODES = frozenset({45009, 45033, 846607})
 # 同一个 cache_key 并发取令牌只打一次 gettoken；锁按事件循环分开（asyncio.Lock 不能跨循环）。
 _TOKEN_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
     weakref.WeakKeyDictionary()
@@ -90,11 +93,12 @@ def _body_of(r: httpx.Response) -> dict[str, Any]:
 
 
 class WeComError(Exception):
-    """企业微信接口错误异常。"""
+    """企业微信接口错误异常。`rate_limited`：被限流，过一会儿再发就好。"""
 
     def __init__(self, errcode: int, errmsg: str) -> None:
         super().__init__(f"企微接口错误 {errcode}: {errmsg}")
         self.errcode, self.errmsg = errcode, errmsg
+        self.rate_limited = errcode in RATE_LIMIT_CODES
 
 
 class WeComClient:

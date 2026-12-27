@@ -60,6 +60,7 @@ async def test_providers(client: httpx.AsyncClient, db_session: AsyncSession) ->
         "password": True,
         "deployment": "standard",
         "public_http": False,
+        "assistant_unreachable": True,
         "first_run_hint": True,
     }
     await _seed(db_session)
@@ -70,6 +71,7 @@ async def test_providers(client: httpx.AsyncClient, db_session: AsyncSession) ->
         "password": True,
         "deployment": "standard",
         "public_http": False,
+        "assistant_unreachable": True,
         "first_run_hint": False,
     }
 

@@ -47,7 +47,9 @@ class BotInfo:
 # NullPool 引擎、不占这两个名额，出站锁也由它持有，出站就不必再占一条池连接跨越整轮。
 # 这条连接是 AUTOCOMMIT 并使用会话级咨询锁：它若停在一个不结束的事务里，迁移中的在线建索引
 # （CREATE INDEX CONCURRENTLY）和 VACUUM 都会一直等它，滚动升级就卡在迁移上。
-POOL_SIZE, MAX_OVERFLOW = 1, 1
+# 两条都常驻、不设临时名额：临时连接还回来要先关掉，关完才让出名额，而且不通知在排队的人。
+# 出站发完消息、手里占着一条再要第二条存正文时撞上，就得等满 pool_timeout（30 秒）。
+POOL_SIZE, MAX_OVERFLOW = 2, 0
 # 没有本 bot 的通知时多久兜底跑一轮：卡片 9 分钟转静态、失败退避到点都靠它。
 IDLE_POLL_SECONDS = 3.0
 ERROR_BACKOFF_SECONDS = 5.0

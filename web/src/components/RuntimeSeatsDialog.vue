@@ -152,14 +152,16 @@ function tokenUntil(seat: SeatState) {
   if (seat.auth !== 'token') return ''
   return seat.token_expires_at ? t('runtimeSeats.tokenUntil', { date: formatDateTime(new Date(seat.token_expires_at * 1000).toISOString()) }) : t('runtimeSeats.tokenSeat')
 }
+/** 正在发起的登录：授权弹窗只有一个，等它打开前不能再登录别的席位。单独记，免得被别的操作清掉。 */
+const signingIn = ref('')
 async function startLogin(provider: string, seat: SeatState, method: 'oauth' | 'token' = 'oauth') {
-  busy.value = `login-${method}-${seat.id}`
+  signingIn.value = `${method}-${seat.id}`
   try {
     Object.assign(login, { provider, seat, method, code: '', data: await runtimeSeats.startLogin(props.node.id, provider, seat.id, method), visible: true })
   } catch (error) {
     ElMessage.error(errorMessage(error))
   } finally {
-    busy.value = ''
+    signingIn.value = ''
   }
 }
 const canImportToken = (provider: string) => provider === 'claude' && props.node.capabilities.claude?.claude_token_import_v1 === true
@@ -323,7 +325,8 @@ async function finishLogin() {
               <el-button
                 :text="row.notice !== 'created'"
                 type="primary"
-                :loading="busy === `login-oauth-${row.id}`"
+                :disabled="!!busy || !!signingIn"
+                :loading="signingIn === `oauth-${row.id}`"
                 :data-test="`login-${row.id}`"
                 @click="startLogin(provider, row)"
               >
@@ -333,7 +336,8 @@ async function finishLogin() {
                 v-if="canUseToken(provider)"
                 text
                 type="primary"
-                :loading="busy === `login-token-${row.id}`"
+                :disabled="!!busy || !!signingIn"
+                :loading="signingIn === `token-${row.id}`"
                 :data-test="`login-token-${row.id}`"
                 @click="startLogin(provider, row, 'token')"
               >
@@ -343,7 +347,7 @@ async function finishLogin() {
                 v-if="canImportToken(provider)"
                 text
                 type="primary"
-                :disabled="!!busy"
+                :disabled="!!busy || !!signingIn"
                 :data-test="`import-token-${row.id}`"
                 @click="importToken(row)"
               >

@@ -381,6 +381,7 @@ export const assistantZh = {
   },
   admin: {
     intro: '谁开通了个人助理、运行在哪、是否正常。这里只有元数据，看不到任何人的对话、知识库或待跟进内容。',
+    addressNotice: '平台的访问地址不是 https 域名。个人助理在节点的隔离环境里运行，这个环境只允许连接 https 域名，所以个人助理用不了平台提供的工具（飞书、定时任务、业务系统等）。请给平台配置 HTTPS 域名，把 PUBLIC_BASE_URL（快速体验版是 COREMAN_PUBLIC_URL）改成这个 https 地址，然后重启服务。现在仍可以开通个人助理。',
     owner: '所有者', state: '状态', runtime: '运行时', shift: '在班', coldStart: '冷启动', turns: '今日轮次',
     inbox: '待交回', jobs: '进行中（含调度）', watch: '轮询健康', lifecycle: '流程', dirs: '待删目录',
     yes: '是', no: '否', none: '—', empty: '还没有人开通个人助理。',
@@ -808,6 +809,7 @@ export const assistantEn: typeof assistantZh = {
   },
   admin: {
     intro: 'Who has a personal assistant, where it runs and whether it is healthy. Only metadata is shown here: nobody\'s conversations, knowledge base or follow-ups are visible.',
+    addressNotice: 'The platform address is not an https domain name. Personal assistants run in an isolated environment on the node that can only connect to https domain names, so they cannot use the tools the platform provides (Feishu, scheduled jobs, business systems and so on). Set up HTTPS with a domain name, change PUBLIC_BASE_URL (COREMAN_PUBLIC_URL for the quickstart) to that https address and restart the services. Personal assistants can still be opened in the meantime.',
     owner: 'Owner', state: 'State', runtime: 'Runtime', shift: 'On shift', coldStart: 'Cold start', turns: 'Turns today',
     inbox: 'Waiting to hand over', jobs: 'In progress (incl. dispatches)', watch: 'Watch health', lifecycle: 'Flow', dirs: 'Directories to remove',
     yes: 'Yes', no: 'No', none: '—', empty: 'Nobody has a personal assistant yet.',
@@ -1235,6 +1237,7 @@ export const assistantJa: typeof assistantZh = {
   },
   admin: {
     intro: '誰が個人アシスタントを開設したか、どこで動いているか、正常かどうかを表示します。ここにあるのはメタデータのみで、誰の会話・ナレッジベース・フォローアップも見えません。',
+    addressNotice: 'プラットフォームのアクセスアドレスが https のドメイン名ではありません。個人アシスタントはノード上の隔離環境で動き、この環境から接続できるのは https のドメイン名だけです。そのため、プラットフォームが提供するツール（飛書、定期タスク、業務システムなど）を個人アシスタントは使えません。HTTPS のドメイン名を用意し、PUBLIC_BASE_URL（クイックスタート版は COREMAN_PUBLIC_URL）をその https アドレスに変更してサービスを再起動してください。このままでも個人アシスタントの開設はできます。',
     owner: '所有者', state: '状態', runtime: 'ランタイム', shift: '勤務中', coldStart: 'コールドスタート', turns: '本日のターン',
     inbox: '引き渡し待ち', jobs: '進行中（依頼を含む）', watch: '監視の状態', lifecycle: 'フロー', dirs: '削除待ちディレクトリ',
     yes: 'はい', no: 'いいえ', none: '—', empty: '個人アシスタントを開設した人はまだいません。',

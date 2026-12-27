@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from coreman.api.routers import auth_feishu, auth_wecom
+from runtime_daemon import egress
 
 
 async def test_providers_first_run_hint(client, app):
@@ -44,6 +45,26 @@ async def test_providers_reports_public_plain_http_address(client, app, monkeypa
     assert await reported() is True
     monkeypatch.setattr(app.state.settings, "public_base_url", "https://coreman.example.com")
     assert await reported() is False
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "http://coreman.example.com",
+        "http://localhost:8080",
+        "https://coreman.example.com",
+        "https://coreman.example.com:8443/base",
+        "https://192.0.2.10",
+        "https://[2001:db8::1]:8443",
+    ],
+)
+async def test_providers_reports_an_address_assistants_cannot_reach(
+    client, app, monkeypatch, address
+):
+    monkeypatch.setattr(app.state.settings, "public_base_url", address)
+    data = (await client.get("/api/auth/providers")).json()["data"]
+    # 以节点沙箱真正的放行规则为准：放行名单里没有平台地址，助理就连不上。
+    assert data["assistant_unreachable"] is (egress.endpoint(address) is None)
 
 
 @pytest.mark.parametrize("provider", ["wecom", "feishu", "oidc"])
