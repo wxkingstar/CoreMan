@@ -6,10 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -96,12 +94,6 @@ func killWhenStuck(t *testing.T, file string) (rescued *atomic.Bool) {
 	})
 	t.Cleanup(func() { timer.Stop() })
 	return rescued
-}
-
-func pidIn(file string) (pid int) {
-	data, _ := os.ReadFile(file)
-	_, _ = fmt.Sscan(string(data), &pid)
-	return pid
 }
 
 func chatBody(fields map[string]any) *bytes.Reader {

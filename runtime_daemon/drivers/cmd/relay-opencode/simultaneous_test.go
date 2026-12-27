@@ -707,3 +707,9 @@ exec sleep 300`, "")
 		t.Fatal("no second process was started")
 	}
 }
+
+func pidIn(file string) (pid int) {
+	data, _ := os.ReadFile(file)
+	_, _ = fmt.Sscan(string(data), &pid)
+	return pid
+}

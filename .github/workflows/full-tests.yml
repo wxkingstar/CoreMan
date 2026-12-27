@@ -149,7 +149,9 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: runtime_daemon/drivers/go.mod
+          # testing/synctest needs Go 1.25; the released drivers are still built with the version in
+          # go.mod (deploy/Dockerfile.api).
+          go-version: "1.25"
           cache-dependency-path: runtime_daemon/drivers/go.sum
       - run: go test -race ./...
 
@@ -193,7 +195,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Build images
-        run: deploy/coreman build
+        run: |
+          cp .env.example .env
+          deploy/coreman build
       - name: Start everything and wait until healthy
         run: deploy/coreman up
       - name: Check the running stack
