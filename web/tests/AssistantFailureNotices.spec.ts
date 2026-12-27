@@ -1,5 +1,6 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
+import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Component } from 'vue'
 
@@ -44,6 +45,7 @@ function onlyTheReason() {
 }
 
 beforeEach(() => {
+  setActivePinia(createPinia())
   window.history.replaceState(null, '', '/my-assistant')
   for (const api of [...Object.values(myAssistant), ...Object.values(assistantsAdmin)]) vi.mocked(api as () => unknown).mockReset()
   vi.mocked(saveBlob).mockReset()

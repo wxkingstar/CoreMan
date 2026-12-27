@@ -3,6 +3,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { assistantsAdmin, type AssistantRow } from '@/api/assistantsAdmin'
+import AssistantAddressNotice from '@/components/AssistantAddressNotice.vue'
 import AssistantExtensions from '@/components/AssistantExtensions.vue'
 import LoadState from '@/components/LoadState.vue'
 import { errorMessage } from '@/utils/errors'
@@ -60,6 +61,7 @@ onMounted(load)
         </el-button>
       </div>
     </div>
+    <AssistantAddressNotice />
     <AssistantExtensions
       v-if="showExtensions"
       @closed="showExtensions = false"

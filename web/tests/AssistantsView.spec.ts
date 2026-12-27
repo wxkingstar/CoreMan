@@ -1,14 +1,17 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
+import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/api/assistantsAdmin', () => ({ assistantsAdmin: { list: vi.fn(), deprovision: vi.fn(), extensions: vi.fn() } }))
 
 import { assistantsAdmin, type AssistantRow } from '@/api/assistantsAdmin'
+import { auth as authApi } from '@/api/admin'
 import { i18n } from '@/i18n'
 import { MENU } from '@/layouts/AdminLayout.vue'
 import { formatDateTime } from '@/utils/format'
 import { router } from '@/router'
+import { useAuthStore } from '@/stores/auth'
 import AssistantsView from '@/views/AssistantsView.vue'
 
 const t = i18n.global.t
@@ -26,6 +29,7 @@ const render = () => mount(AssistantsView, { global: { plugins: [ElementPlus, i1
 
 beforeEach(() => {
   vi.restoreAllMocks()
+  setActivePinia(createPinia())
   vi.mocked(assistantsAdmin.list).mockReset().mockResolvedValue({
     items: [
       row({}),
@@ -45,6 +49,20 @@ describe('personal assistants (admin)', () => {
     expect(wrapper.text()).toContain(t('assistant.admin.lastAccess'))
     expect(wrapper.get('[data-test="last-access-b1"]').text()).toBe(formatDateTime('2026-11-12T08:00:00Z'))
     expect(wrapper.get('[data-test="last-access-b2"]').text()).toBe(t('assistant.admin.none'))
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['platform_admin', true, true],
+    ['platform_admin', false, false],
+    ['ai_committee', true, false],
+  ])('warns %s that assistants cannot reach the platform (%s): %s', async (role, unreachable, shown) => {
+    useAuthStore().user = { id: 'u1', role } as never
+    vi.spyOn(authApi, 'providers').mockResolvedValue({ wecom: false, feishu: false, assistant_unreachable: unreachable })
+    const wrapper = render(); await flushPromises()
+    const notice = wrapper.find('[data-test="assistant-address-notice"]')
+    expect(notice.exists()).toBe(shown)
+    if (shown) expect(notice.text()).toContain('PUBLIC_BASE_URL')
     wrapper.unmount()
   })
 

@@ -8,6 +8,7 @@ import { useI18n } from 'vue-i18n'
 import { bots, settings } from '@/api/admin'
 import { useAuthStore } from '@/stores/auth'
 import AlertSettings from '@/components/AlertSettings.vue'
+import AssistantAddressNotice from '@/components/AssistantAddressNotice.vue'
 import AssistantPlatformSettings from '@/components/AssistantPlatformSettings.vue'
 import NotificationSettings from '@/components/NotificationSettings.vue'
 import { PROMPT_SEGMENTS, type EffortLevel, type SettingsOut, type SettingsPatch } from '@/api/types'
@@ -586,6 +587,7 @@ defineExpose({ form })
     >
       {{ t('assistant.platform.title') }}
     </h3>
+    <AssistantAddressNotice />
     <AssistantPlatformSettings :is-platform-admin="isPlatformAdmin" />
     <h3
       id="settings-notifications"
