@@ -23,19 +23,19 @@ async def behind(
     db_engine: AsyncEngine, row: Any, key: Any, call: Any, **values: Any
 ) -> httpx.Response:
     """另一处已改了这一行、还没提交时发请求：它读到的还是旧版本，停在写回，再让另一处提交。"""
-    running = asyncio.create_task(call)
-    try:
-        async with asyncio.timeout(TIMEOUT), make_session_factory(db_engine)() as other:
-            found = await other.get(row, key)
-            for name, value in values.items():
-                setattr(found, name, value)
-            await other.flush()
+    async with asyncio.timeout(TIMEOUT), make_session_factory(db_engine)() as other:
+        found = await other.get(row, key)
+        for name, value in values.items():
+            setattr(found, name, value)
+        await other.flush()
+        running = asyncio.create_task(call)
+        try:
             await waiting_on_locks(db_engine, [running])
             await other.commit()
             return await running  # type: ignore[no-any-return]
-    finally:
-        running.cancel()
-        await asyncio.gather(running, return_exceptions=True)
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
 
 
 def refused(response: httpx.Response) -> bool:
