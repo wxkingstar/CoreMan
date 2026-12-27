@@ -350,6 +350,23 @@ async def test_a_mark_lifted_by_two_calls_at_once_is_lifted_once(
     assert [method for method, _, _ in feishu.writes] == ["DELETE"]
 
 
+async def test_marking_twice_at_once_leaves_one_reaction(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feishu, _ = install(monkeypatch)
+    _, _, scope = await assistant_turn(db_session)
+
+    async def put(session: AsyncSession) -> dict[str, Any]:
+        return await marks.mark(session, None, scope, "om_2", done=False)  # type: ignore[arg-type]
+
+    async with uncommitted(db_engine) as first:
+        assert await put(first) == {"status": "marked"}
+        out, _ = await meanwhile(db_engine, first, put)
+    assert out == {"status": "marked"}
+    assert [method for method, _, _ in feishu.writes] == ["POST"]
+    assert list(await db_session.scalars(select(AssistantMark.message_id))) == ["om_2"]
+
+
 async def test_marking_again_while_the_mark_is_being_lifted_puts_it_back(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
