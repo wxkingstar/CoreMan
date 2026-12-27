@@ -22,12 +22,13 @@ from coreman.core.db.models import (
     TaskStream,
     User,
 )
+from coreman.core.db.session import make_session_factory
 from coreman.core.i18n.messages import msg
 from coreman.core.prompting.defaults import STOPPED_TO_ADJUST_NOTE
 from coreman.runtime.worker.chat import steering
 from tests.fakes.fake_media import FakeMedia
 from tests.fakes.fake_relay import DONE, FINISH, FakeRelay, _text
-from tests.integration.assistant_helpers import into_assistant
+from tests.integration.assistant_helpers import into_assistant, raw, seed_assistant
 from tests.integration.test_busy_merge import _ask, _claim, _click, _done, _row, _say, _sent
 from tests.integration.test_chat_handler import run, stream_of
 from tests.integration.test_chat_handler_media import KEY, PNG, run_with_media
@@ -297,6 +298,85 @@ async def test_stop_now_and_go_on_with_the_note(
     await run(db_engine, claimed, following)
     assert "只看本月的" in _sent(following)
     assert STOPPED_TO_ADJUST_NOTE in json.dumps(following.requests[0], ensure_ascii=False)
+
+
+async def test_a_note_read_while_stopping_still_gets_its_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """点「现在就停下改」的同时模型刚好读到：补的话不跟着这一轮一起停掉，下一轮照着接着做。"""
+    monkeypatch.setattr(steering, "NOTICE_SECONDS", 0.0)
+    bot = await _seed(db_session)
+    relay = SteerRelay(wait=99)
+    first, turn = await _start(db_engine, db_session, relay, bot)
+    note = await _say(db_session, bot, "只看本月的")
+    more = await _say(db_session, bot, "按金额排序")
+    await asyncio.sleep(0.3)
+    assert len(relay.steers) == 2
+    await _click(db_engine, db_session, bot, note, busy_choice.ADJUST)
+    # 停止还没传到这一轮，读到的标记先来了。
+    relay.release.set()
+    await asyncio.wait_for(turn, 10)
+    assert [(await _row(db_session, t)).status for t in (note, more)] == ["queued", "queued"]
+    await _done(db_session, await _row(db_session, first))
+
+    claimed = await _claim(db_session)
+    assert claimed is not None and claimed.id == note.id
+    following = FakeRelay("codex_normal")
+    await run(db_engine, claimed, following)
+    assert "只看本月的" in _sent(following) and "按金额排序" in _sent(following)
+    assert STOPPED_TO_ADJUST_NOTE in json.dumps(following.requests[0], ensure_ascii=False)
+
+
+async def test_a_note_read_while_plainly_stopping_ends_with_the_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """只是叫停：已经读到的话算在这一轮里，不会停下之后又自己开工。"""
+    bot = await _seed(db_session)
+    relay = SteerRelay(wait=99)
+    first, turn = await _start(db_engine, db_session, relay, bot)
+    note = await _say(db_session, bot, "只看本月的")
+    await asyncio.wait_for(relay.steered.wait(), 10)
+    assert await tasks.request_cancel(db_session, first.id, "user_stop")
+    await db_session.commit()
+    relay.release.set()
+    await asyncio.wait_for(turn, 10)
+    row = await _row(db_session, note)
+    assert (row.status, row.error_code) == ("cancelled", "merged")
+
+
+@pytest.mark.usefixtures("assistant_master")
+async def test_an_assistants_stop_to_adjust_is_recognised(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """个人助理的载荷是封存的：「停下来改」的标记在密文里，一样认得出来；只是叫停的不算。"""
+    bot, _ = await seed_assistant(db_session)
+    head, note = [
+        await tasks.enqueue(
+            db_session,
+            tasks.NewTask(
+                bot_id=bot.id,
+                kind="chat",
+                payload={"message": {"text": said}, "platform_user_id": "ou_1"},
+                session_key="oc_1",
+            ),
+        )
+        for said in ("查订单", "只看本月的")
+    ]
+    await db_session.commit()
+    assert head is not None and note is not None
+
+    async def goes_on() -> bool:
+        async with make_session_factory(db_engine)() as other:
+            row = await other.get(Task, head.id)
+            assert row is not None
+            return await steering.Steering._goes_on_after(other, row)
+
+    assert not await goes_on()
+    note.payload = {**note.payload, "stopped_to_adjust": True}
+    await db_session.commit()
+    stored = await raw(db_session, "SELECT payload::text FROM tasks WHERE id = :id", id=note.id)
+    assert "stopped_to_adjust" not in stored
+    assert await goes_on()
 
 
 async def test_the_card_goes_away_once_the_note_is_read(

@@ -237,6 +237,9 @@ class Steering:
                 or (row.bot_id, row.session_key) != (head.bot_id, head.session_key)
             ):
                 return None  # 他刚撤掉了这条
+            if head.cancel_requested_at is not None and await self._goes_on_after(session, head):
+                # 他点了「现在就停下改」：并进来就跟着这一轮一起停了，留给接着做的下一轮
+                return None
             sent = self._notes.get(task_id)
             if sent is None or not self._takes(row):
                 return None
@@ -260,6 +263,25 @@ class Steering:
             await self._settle_card(session, row)
             await self._joined(session, head, row)
         return sent.said
+
+    @staticmethod
+    async def _goes_on_after(session: AsyncSession, head: Task) -> bool:
+        """这一轮是为了照补充接着改才停下的（见 `worker/busy_choice.py`），不是单纯叫停。"""
+        waiting = list(
+            await session.scalars(
+                select(Task).where(
+                    Task.bot_id == head.bot_id,
+                    Task.session_key == head.session_key,
+                    Task.status == "queued",
+                    Task.id > head.id,
+                    Task.payload["platform_user_id"].astext
+                    == str(head.payload.get("platform_user_id") or ""),
+                )
+            )
+        )
+        # 个人助理的这个标记封存在密文里，SQL 筛不到：还原之后再看。
+        await sealed.open_rows(session, waiting)
+        return any(task.payload.get("stopped_to_adjust") for task in waiting)
 
     async def _settle_card(self, session: AsyncSession, row: Task) -> None:
         """已经读到：等的时候发过的卡换掉，「现在就停下改」不用再点。企微的卡只能在点击时改。"""
