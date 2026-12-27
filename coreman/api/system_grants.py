@@ -73,6 +73,8 @@ async def apply_grants(
                 .where(BusinessSystem.key.in_(keys))
                 .order_by(BusinessSystem.key)
                 .with_for_update()
+                # 调用方可能已经读过这几行：等到锁之后要看别人刚提交的状态。
+                .execution_options(populate_existing=True)
             )
         ).scalars()
     )
