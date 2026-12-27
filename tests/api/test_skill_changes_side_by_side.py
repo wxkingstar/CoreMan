@@ -166,6 +166,39 @@ async def test_ungloballing_keeps_a_prompt_being_saved(db_engine, db_session, mo
     assert (row.status, row.installed_globally) == ("uninstalled", False)
 
 
+@pytest.mark.parametrize("keep", [False, True], ids=["uninstall", "keep"])
+@pytest.mark.parametrize("written", [False, True], ids=["about-to-write", "written"])
+async def test_ungloballing_while_an_install_finishes(
+    db_engine, db_session, monkeypatch, written, keep
+) -> None:
+    """取消全局时有员工刚装完、正在收尾：等它收完再处理，不互相等到死锁，也不整批失败。"""
+    bot, skill, cipher, manager = await make_global(db_session, monkeypatch)
+    await install_by_hand(db_session, cipher, bot.id, skill.id)
+    row = await db_session.get(BotSkill, (bot.id, skill.id))
+    row.installed_globally = True
+    await db_session.commit()
+
+    async def finish(session) -> None:
+        done = await session.get(BotSkill, (bot.id, skill.id))
+        done.status, done.install_task_id = "installed", None
+        await session.flush()
+
+    async with uncommitted(db_engine) as first:
+        # 与安装收尾同一顺序：先锁员工，再写安装行。
+        await first.scalar(select(Bot).where(Bot.id == bot.id).with_for_update())
+        if written:
+            await finish(first)
+        removed, waited = await meanwhile(
+            db_engine,
+            first,
+            lambda s: global_skills.release(s, skill.id, manager, keep_installed=keep),
+            None if written else finish,
+        )
+    assert waited and removed == ([] if keep else [bot.id])
+    await db_session.refresh(row)
+    assert (row.status, row.installed_globally) == ("installed" if keep else "uninstalled", False)
+
+
 # ---- 安装任务与审批通知 ----
 
 
