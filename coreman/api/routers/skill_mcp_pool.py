@@ -142,14 +142,22 @@ async def set_pool(
             raise ApiError(409, 409, "这是全局技能，关闭账号池后员工要各自授权；请先取消全局")
         await session.delete(entry)
     await session.flush()
-    rows = list(
+    bot_ids = list(
         await session.scalars(
-            select(BotSkill).where(BotSkill.skill_id == identity, BotSkill.status == "installed")
+            select(BotSkill.bot_id)
+            .where(BotSkill.skill_id == identity, BotSkill.status == "installed")
+            .order_by(BotSkill.bot_id)
         )
     )
-    for row in rows:
-        bot = await session.get(Bot, row.bot_id)
-        if bot is None or not bot.relay_server_id:
+    reinstalled = 0
+    for bot_id in bot_ids:
+        # 与安装、卸载同一顺序：先锁员工，再看安装行；等锁时刚被卸载的不再装回来。
+        bot = await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
+        row = await session.get(BotSkill, (bot_id, identity))
+        if bot is None or row is None or row.status != "installed":
+            continue
+        reinstalled += 1
+        if not bot.relay_server_id:
             continue
         await installs.reinstall_after_switch(
             session, request.app.state.cipher, bot=bot, rows=[row], actor=actor
@@ -161,7 +169,7 @@ async def set_pool(
         actor,
         "skill.mcp_pool_on" if body.enabled else "skill.mcp_pool_off",
         str(identity),
-        {"mcp_pool": [not body.enabled, body.enabled], "reinstalled": [None, len(rows)]},
+        {"mcp_pool": [not body.enabled, body.enabled], "reinstalled": [None, reinstalled]},
     )
     return {"code": 0, "data": await pool_out(session, skill)}
 
