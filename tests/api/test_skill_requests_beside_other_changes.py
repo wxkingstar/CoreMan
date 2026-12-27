@@ -96,6 +96,51 @@ async def test_upgrade_skips_a_bot_being_reinstalled(
     assert await _tasks(db_session) == 1
 
 
+async def _uninstalling(session: AsyncSession, bot: Bot, skill: Skill) -> None:
+    """员工管理员正在卸载：锁住员工、标记已卸载，还没提交。"""
+    locked = await session.get_one(Bot, bot.id, with_for_update=True)
+    row = await session.get_one(BotSkill, (bot.id, skill.id))
+    await installs.uninstall(session, locked, row, await session.get_one(User, bot.created_by))
+
+
+async def test_upgrade_leaves_a_skill_being_uninstalled_alone(
+    client: httpx.AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    bot, skill, _ = await _installed(client, db_session)
+    async with uncommitted(db_engine) as first:
+        await _uninstalling(first, bot, skill)
+        response, waited = await alongside(
+            db_engine, first, lambda _: client.post(f"/api/admin/skills/{skill.id}/upgrade")
+        )
+    assert waited and response.status_code == 200, response.text
+    assert response.json()["data"] == {"queued": [], "skipped": []}
+    assert await _tasks(db_session) == 0
+    assert await db_session.scalar(select(BotSkill.status)) == "uninstalled"
+
+
+async def test_opening_the_account_pool_leaves_a_skill_being_uninstalled_alone(
+    client: httpx.AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """打开账号池要给装着的员工各重装一次：正在卸载的不装回来，也不因此整个打不开。"""
+    bot, skill, cipher = await _installed(client, db_session)
+    skill.install_type, skill.mcp_oauth = "mcp", True
+    skill.mcp_config_enc = cipher.encrypt(
+        '{"type": "http", "url": "https://mcp.example.com/mcp"}', installs.MCP_AAD
+    )
+    await db_session.commit()
+    async with uncommitted(db_engine) as first:
+        await _uninstalling(first, bot, skill)
+        response, waited = await alongside(
+            db_engine,
+            first,
+            lambda _: client.put(f"/api/admin/skills/{skill.id}/mcp-pool", json={"enabled": True}),
+        )
+    assert waited and response.status_code == 200, response.text
+    assert response.json()["data"]["enabled"] is True
+    assert await _tasks(db_session) == 0
+    assert await db_session.scalar(select(BotSkill.status)) == "uninstalled"
+
+
 async def test_upgrade_stops_when_the_skill_is_being_disabled(
     client: httpx.AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
 ) -> None:

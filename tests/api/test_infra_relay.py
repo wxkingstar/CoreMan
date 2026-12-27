@@ -1,16 +1,18 @@
 import base64
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.auth.signatures import sign_request
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import RelayServer
+from coreman.core.relay.observations import HealthObservation, save_health
 from tests.api.conftest import MASTER_KEY, login_as
 from tests.fakes.runtime_node import add_node_relay
+from tests.integration.overlap import alongside, uncommitted
 
 LEGACY_FIELDS = {
     "host",
@@ -78,6 +80,44 @@ async def test_agent_token_is_bound_to_server_and_telemetry_preserves_version(
     assert (await client.get("/api/infra/relay/servers", headers=headers)).status_code == 401
     for legacy in ("/api/robot/rate-limits/report", "/api/robot/health/report"):
         assert (await client.post(legacy, json=quota, headers=headers)).status_code in {404, 405}
+
+
+async def test_an_older_health_report_does_not_undo_a_newer_one_arriving_together(
+    client: httpx.AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """两次检查的结果同时到：先观察到「故障」的那条后到，不能盖掉更晚观察到的「已恢复」。"""
+    cipher = Cipher(base64.b64decode(MASTER_KEY))
+    token = "synthetic-agent-token-long-enough"
+    relay = await add_node_relay(
+        db_session,
+        name="report1",
+        agent_token_enc=cipher.encrypt(token, "relay_servers.agent_token_enc"),
+    )
+    await db_session.commit()
+    newer = datetime.now(UTC)
+    late = {
+        "server_id": str(relay.id),
+        "check_kind": "model",
+        "status": "down",
+        "observed_at": (newer - timedelta(minutes=5)).isoformat(),
+    }
+    async with uncommitted(db_engine) as first:
+        await save_health(
+            first,
+            relay.id,
+            HealthObservation(status="healthy", check_kind="model", observed_at=newer),
+        )
+        reply, waited = await alongside(
+            db_engine,
+            first,
+            lambda _: client.post(
+                "/api/infra/relay/health", json=late, headers={"Authorization": f"Bearer {token}"}
+            ),
+        )
+    assert waited and reply.status_code == 200, reply.text
+    await db_session.refresh(relay)
+    assert (relay.health_status, relay.health_fail_count) == ("healthy", 0)
+    assert relay.model_health is not None and relay.model_health["status"] == "healthy"
 
 
 async def test_signed_report_and_server_list(

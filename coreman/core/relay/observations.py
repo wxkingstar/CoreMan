@@ -50,7 +50,11 @@ async def save_health(
     """Serialize writers and reject out-of-order results without changing config version."""
     await lock_node(session, relay_id)
     relay = await session.scalar(
-        select(RelayServer).where(RelayServer.id == relay_id).with_for_update()
+        select(RelayServer)
+        .where(RelayServer.id == relay_id)
+        .with_for_update()
+        # 调用方多半已读过这一行：等锁时别处写下了更新的结果，比先后要拿最新的比。
+        .execution_options(populate_existing=True)
     )
     if relay is None:
         return

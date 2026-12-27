@@ -371,7 +371,8 @@ async def upgrade(
     for bot_id in bot_ids:
         bot = await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
         row = await session.get(BotSkill, (bot_id, skill_id))
-        if bot is None or row is None:
+        # 等员工锁时可能刚被卸载：不再装回来。
+        if bot is None or row is None or row.status == "uninstalled":
             continue
         item = {"bot_id": bot_id, "bot_name": names.get(bot_id)}
         try:

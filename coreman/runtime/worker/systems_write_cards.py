@@ -282,7 +282,10 @@ async def _run(
     briefs: dict[int, str] = {}
 
     async def save() -> InteractionState | None:
-        state = await session.get(InteractionState, state_id, populate_existing=True)
+        # 加锁读：巡检正在按「被打断」收尾时等它落定，不拿旧状态盖掉它、接着往下发。
+        state = await session.get(
+            InteractionState, state_id, with_for_update=True, populate_existing=True
+        )
         if state is None or (state.state.get(confirm.RUN) or {}).get("finished"):
             return None
         state.state = {**staged, confirm.RUN: {"progress": list(progress)}}
