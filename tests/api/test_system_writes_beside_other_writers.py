@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.systems_catalog import confirm, member_tower, service, work_writes
+from coreman.core.systems_catalog import proxy as confirm_proxy
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker import systems_write_cards
 from tests.api import test_systems_catalog_member as member
@@ -428,3 +429,40 @@ async def test_one_of_two_processes_rechecks_a_catalog(db_session, db_engine, kn
             db_engine, first, lambda session: service.claim_recheck(session, system)
         )
     assert waited and claimed is False
+
+
+async def test_a_batch_being_settled_as_interrupted_sends_nothing_more(
+    client, app, db_session, db_engine, fake, monkeypatch
+) -> None:
+    """巡检判它失联、正在收尾（写明第二项没有执行）：还活着的执行任务看到后停下，不再发第二项。"""
+    bot, user, task = await single.turn(db_session, app)
+    await single.stage(client, app, task, user, single.draft("SKU-1"), single.draft("SKU-2"))
+    await single.release(app, task)
+    state = await single.batch(db_session)
+    pressed = await single.press(db_session, bot, task, state.id)
+    send = confirm_proxy.send
+    sent, settle = asyncio.Event(), asyncio.Event()
+
+    async def sending(*args: Any, **kwargs: Any) -> Any:
+        result = await send(*args, **kwargs)
+        sent.set()
+        await settle.wait()
+        return result
+
+    monkeypatch.setattr(confirm_proxy, "send", sending)
+    running = asyncio.create_task(single.run_click(db_session, db_engine, pressed))
+    try:
+        async with uncommitted(db_engine) as first:
+            await sent.wait()
+            action = single.click_action(task, state.id)
+            assert await confirm.lost_click(first, app.state.cipher, action)
+            await first.flush()
+            settle.set()
+            result, _ = await alongside(db_engine, first, lambda _: running)
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+    assert result == "systems_write_interrupted"
+    assert single.posts(fake) == ["/api/stock/documents"]
+    await db_session.refresh(state)
+    assert state.state[confirm.RUN]["finished"] is True
