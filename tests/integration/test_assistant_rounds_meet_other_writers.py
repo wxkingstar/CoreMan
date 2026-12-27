@@ -364,6 +364,34 @@ async def test_a_card_already_on_its_way_out_is_not_recorded_as_skipped(
     assert {found.id: found.status for found in await sent(db_session, bot)}[item.id] == "sent"
 
 
+async def test_an_urgent_card_closed_while_it_is_being_sent_ends_up_marked_as_done(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """网关从领走到记下消息编号是一个事务：关闭等它提交，再把刚发出的卡片改成已处理。"""
+    bot, _ = await ready(db_session)
+    row = await followups.add(db_session, bot.id, category="decide", title="选供应商")
+    await urgent(db_session, bot, "同事正在等回复", row.seq)
+    prefs = await settings.get(db_session, bot.id)
+    assert await digest.send_urgent(db_session, bot, prefs, AFTERNOON)
+    await db_session.commit()
+
+    async def delivered(gateway: AsyncSession) -> None:
+        assert item is not None
+        item.payload = {**item.payload, "_feishu_message_id": "om_card"}
+        await gateway.flush()
+        await outbox.mark_sent(gateway, item.id)
+
+    async with uncommitted(db_engine) as gateway:
+        item = await outbox.claim_next(gateway, bot_id=bot.id)
+        _, waited = await meanwhile(
+            db_engine, gateway, lambda s: followups.close(s, bot.id, row.seq), delivered
+        )
+    assert waited
+    card, closed = await sent(db_session, bot)
+    assert (card.status, closed.kind) == ("sent", "card_update")
+    assert closed.target["message_id"] == "om_card"
+
+
 async def test_an_item_the_owner_is_closing_keeps_his_reason_when_its_message_is_recalled(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:
