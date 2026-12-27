@@ -1,10 +1,13 @@
+from datetime import UTC, datetime, timedelta
+
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from coreman.core.contacts.sync import DISABLE_LIMIT, ContactSyncService, SyncAborted
 from coreman.core.contacts.types import Directory, DirectoryDept, DirectoryUser
 from coreman.core.db.models import (
+    ContactSyncRun,
     Department,
     PlatformApp,
     Team,
@@ -471,6 +474,71 @@ async def test_platform_that_no_longer_syncs_does_not_keep_leavers_active(
         await s.commit()
     await svc.apply(_on("feishu", "bob"))
     assert await _status(factory, "ann") == "disabled"
+
+
+async def _last_synced(factory, platform: str, days: int) -> None:
+    """这个平台最近一次成功的同步在 `days` 天前。"""
+    at = datetime.now(UTC) - timedelta(days=days)
+    async with factory() as s:
+        app_id = await s.scalar(select(PlatformApp.id).where(PlatformApp.platform == platform))
+        await s.execute(delete(ContactSyncRun).where(ContactSyncRun.platform_app_id == app_id))
+        s.add(
+            ContactSyncRun(platform_app_id=app_id, status="success", started_at=at, finished_at=at)
+        )
+        # 之后每天都失败。
+        s.add(
+            ContactSyncRun(platform_app_id=app_id, status="failed", finished_at=datetime.now(UTC))
+        )
+        await s.execute(
+            update(UserIdentity)
+            .where(UserIdentity.platform == platform, UserIdentity.synced_at.is_not(None))
+            .values(synced_at=at)
+        )
+        await s.commit()
+
+
+@pytest.mark.parametrize(
+    ("other_days", "own_days", "status"),
+    [
+        (6, 1, "active"),  # 还没到 7 天
+        (8, 1, "disabled"),
+        (8, 8, "active"),  # 两边都停了很久，本平台刚恢复：先不停用
+    ],
+)
+async def test_platform_failing_for_over_a_week_does_not_keep_leavers_active(
+    db_engine: AsyncEngine, other_days: int, own_days: int, status: str
+) -> None:
+    factory = make_session_factory(db_engine)
+    await _both_platforms(factory)
+    svc = ContactSyncService(factory)
+    await svc.apply(_on("wecom", "ann", "bob"))
+    await svc.apply(_on("feishu", "ann", "bob"))
+    await _last_synced(factory, "wecom", other_days)
+    await _last_synced(factory, "feishu", own_days)
+    await svc.apply(_on("feishu", "bob"))
+    assert await _status(factory, "ann") == status
+    assert await _status(factory, "bob") == "active"
+
+
+async def test_leavers_are_disabled_once_the_recovered_platform_syncs_again(
+    db_engine: AsyncEngine,
+) -> None:
+    """两边都停了很久：先恢复的那个平台再成功一次，另一个仍没恢复，离职的人照常停用。"""
+    factory = make_session_factory(db_engine)
+    await _both_platforms(factory)
+    svc = ContactSyncService(factory)
+    await svc.apply(_on("wecom", "ann", "bob"))
+    await svc.apply(_on("feishu", "ann", "bob"))
+    for platform in ("wecom", "feishu"):
+        await _last_synced(factory, platform, 8)
+    await svc.apply(_on("feishu", "bob"))
+    assert await _status(factory, "ann") == "active"
+    await _last_synced(factory, "feishu", 1)
+    await svc.apply(_on("feishu", "bob"))
+    assert await _status(factory, "ann") == "disabled"
+    # 另一个平台恢复后他还在职：重新启用。
+    await svc.apply(_on("wecom", "ann", "bob"))
+    assert await _status(factory, "ann") == "active"
 
 
 async def test_person_gone_from_one_platform_leaves_its_departments(db_engine: AsyncEngine) -> None:
