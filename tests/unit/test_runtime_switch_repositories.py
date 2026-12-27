@@ -275,3 +275,18 @@ def test_hash_cache_replaced_by_a_link_is_neither_read_nor_written(agent, cached
     assert found["notes.md"] == hashlib.sha256(b"notes\n").hexdigest()
     assert "0" * 64 not in found.values()
     assert outside.read_bytes() == before
+
+
+def test_unsaved_work_in_a_tracked_nested_repository_is_carried(agent, app):
+    """外层把里面的仓库当成一个提交来跟踪、又没有 .gitmodules：克隆只还原出空目录。"""
+    inner = app / "inner"
+    inner.mkdir()
+    git(inner, "init", "-q")
+    (inner / "note.md").write_text("first\n")
+    git(inner, "add", ".")
+    git(inner, "commit", "-q", "-m", "first")
+    git(app, "add", "inner")
+    git(app, "commit", "-q", "-m", "inner")
+    (inner / "note.md").write_text("not committed yet\n")
+    migrate(agent, "one", "two")
+    assert (agent.root / "two/app/inner/note.md").read_text() == "not committed yet\n"

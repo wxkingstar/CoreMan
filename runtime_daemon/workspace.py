@@ -2275,9 +2275,9 @@ class Workspace:
             return {f"{rel}/{name}" for name in os.listdir(tree) if name != ".git"}
         clean = not status.strip("\0") or (saved and self.data.get("worktree_uncommitted") is True)
         # 子模块里有没有改动没去看（SKIP_SUBMODULES）：检出了子模块的一律整个带，不当成干净的。
-        staged = self.git([*args, "ls-files", "-z", "--stage"], main).split("\0")
-        links = [entry.split("\t", 1)[1] for entry in staged if entry.startswith("160000 ")]
-        clean = clean and not any(os.path.lexists(tree / name / ".git") for name in links)
+        # 列表被截断时 git_paths 报错：看不全就整个带。
+        names = self.git_paths([*args, "ls-files", "-z"], main) if clean else ()
+        clean = clean and not any(os.path.lexists(tree / name / ".git") for name in names)
         if clean and not holds_carry:
             head = self.git([*args, "rev-parse", "--verify", "HEAD"], main).strip()
             if not SHA.fullmatch(head):
@@ -2586,6 +2586,9 @@ class Workspace:
                         return None
                     bundle = base64.b64encode(target.read_bytes()).decode()
             tracked = self.git_paths(["ls-files", "-z"], repo)
+            if any(os.path.lexists(repo / name / ".git") for name in tracked):
+                # 跟踪的是嵌套仓库（没有 .gitmodules）：克隆只还原出空目录，里面的改动会丢。
+                return None
             options = ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z"]
             options.append(SKIP_SUBMODULES)
             changed = self.git_paths([*options, "HEAD"], repo)
