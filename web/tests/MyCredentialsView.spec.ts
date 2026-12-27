@@ -112,3 +112,34 @@ it('renames a credential', async () => {
   expect(personalCredentials.rename).toHaveBeenCalledWith('c2', 'GitHub 个人令牌')
   wrapper.unmount()
 })
+
+it('keeps an employee picked while the previous pick is still being saved', async () => {
+  const saved = (id: string, ids: string[]) => ({ ...rows.find(r => r.id === id)!, bindings: ids.map(b => ({ bot_id: b, bot_name: b, env_key: 'DEMO_USERNAME', last_used_at: null })) })
+  const saves: { ids: string[]; finish: () => void; fail: () => void }[] = []
+  vi.mocked(personalCredentials.items).mockResolvedValue([{ ...rows[0], bindings: [] }])
+  vi.mocked(personalCredentials.setBots).mockImplementation((id, ids) => new Promise((resolve, reject) => {
+    saves.push({ ids: [...ids], finish: () => resolve(saved(id, ids)), fail: () => reject(new Error('保存失败')) })
+  }))
+  const wrapper = mount(MyCredentialsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+  await flushPromises()
+  const pick = async (name: string) => {
+    [...document.querySelectorAll<HTMLElement>('.el-select-dropdown__item')].find(o => o.textContent?.trim() === name)!.click()
+    await flushPromises()
+  }
+  const shown = () => wrapper.findComponent({ name: 'ElSelect' }).props('modelValue')
+  await pick('Demo 助手')
+  await pick('运营')
+  expect(shown()).toEqual(['b1', 'b2'])
+  // 一次只存一份名单：先到后到都不会互相盖掉。
+  expect(saves.map(s => s.ids)).toEqual([['b1']])
+  saves[0].finish(); await flushPromises()
+  expect(saves.map(s => s.ids)).toEqual([['b1'], ['b1', 'b2']])
+  saves[1].finish(); await flushPromises()
+  expect(shown()).toEqual(['b1', 'b2'])
+  // 没存上时回到后端实际的名单。
+  await pick('运营')
+  expect(shown()).toEqual(['b1'])
+  saves[2].fail(); await flushPromises()
+  expect(shown()).toEqual(['b1', 'b2'])
+  wrapper.unmount()
+})
