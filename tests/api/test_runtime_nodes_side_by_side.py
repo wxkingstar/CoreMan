@@ -11,12 +11,19 @@ from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.api.routers import runtime_protocol
 from coreman.core.bots.workspace import reserve_workspace
-from coreman.core.db.models import Bot, RelayServer, RuntimeCall, RuntimeChunk, RuntimeNode
+from coreman.core.db.models import (
+    Bot,
+    RelayServer,
+    RuntimeCall,
+    RuntimeChunk,
+    RuntimeInstallLink,
+    RuntimeNode,
+)
 from coreman.core.runtime_nodes import transport
 from coreman.core.runtime_nodes.transport import now
 from tests.api.test_assistant_runtime_protocol import handover
@@ -121,6 +128,44 @@ async def test_a_node_an_employee_is_moving_onto_is_not_deleted(
     assert reply.status_code == 409, reply.text
     assert name in reply.json()["message"]
     assert (await the_node(db_session, node_id)).id == node_id
+
+
+async def test_creating_an_employee_on_a_node_being_deleted_is_explained(
+    client: httpx.AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """选好运行时、点创建的那一刻它正被删掉：说明运行时不可用，而不是系统出错。"""
+    _, body, headers = await enrollment(client, db_session)
+    ready = {"installed": True, "login": "ready", "models": ["claude-demo-1"]}
+    assert (await beat(client, headers, claude=ready)).status_code == 200
+    node_id = uuid.UUID(body["node_id"])
+    relay_id = await db_session.scalar(
+        select(RelayServer.id).where(
+            RelayServer.runtime_node_id == node_id, RelayServer.model_provider == "claude"
+        )
+    )
+    await db_session.commit()
+
+    async with uncommitted(db_engine) as first:
+        # 与删除节点同一顺序：先拿目录锁，再删实例和节点。
+        await first.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"workspace:{node_id}"},
+        )
+        await first.execute(
+            update(RuntimeInstallLink)
+            .where(RuntimeInstallLink.node_id == node_id)
+            .values(node_id=None)
+        )
+        await first.execute(delete(RelayServer).where(RelayServer.runtime_node_id == node_id))
+        await first.execute(delete(RuntimeNode).where(RuntimeNode.id == node_id))
+        form = _bot_body(relay_server_id=str(relay_id), working_dir="/home/ai/projects/new")
+        reply, waited = await alongside(
+            db_engine, first, lambda _: client.post("/api/admin/bots", json=form)
+        )
+
+    assert waited and reply.status_code == 422, reply.text
+    assert "目标运行时未注册或不可用" in reply.json()["message"]
+    assert await db_session.scalar(select(Bot.id)) is None
 
 
 async def test_deleting_a_node_ends_only_its_own_conversations(
