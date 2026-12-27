@@ -323,8 +323,8 @@ def stuck_command(tmp_path, monkeypatch):
         script = (
             f"trap '{on_term}' TERM\n"
             f"exec 9>'{probe.path}'\n"
-            "sleep 20 &\n"
-            f": > '{ready}'\n"
+            # 由子进程自己报准备好：刚分出来、还没换成新程序时收到的信号会被 shell 吞掉。
+            f"/bin/sh -c ': > \"{ready}\"; exec sleep 20' &\n"
             # 收到信号后 wait 会提前返回：再等一次，直到子进程真的没了。
             "wait; wait\n"
         )
