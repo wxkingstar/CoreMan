@@ -27,6 +27,8 @@ async def stopped_while_waiting(db_engine, hold, request, task_id):
         try:
             while not await observer.scalar(BLOCKED, {"pid": pid}):
                 assert not calling.done(), "调用没有排队等授权锁"
+                # pg_stat_activity 在一个事务里只取一次：不结束事务，之后才连上的看不到。
+                await observer.rollback()
                 await asyncio.sleep(0.01)
             await holder.execute(
                 update(Task).where(Task.id == task_id).values(cancel_requested_at=datetime.now(UTC))

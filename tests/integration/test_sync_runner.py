@@ -112,7 +112,9 @@ async def test_concurrent_starts_leave_one_running(db_engine: AsyncEngine) -> No
                     )
                     if blocked:
                         break
-                    await asyncio.sleep(0)
+                    # pg_stat_activity 在一个事务里只取一次：不结束事务，之后才开始等的看不到。
+                    await watcher.rollback()
+                    await asyncio.sleep(0.01)
         await first.commit()
         with pytest.raises(ApiError) as ei:
             await waiting
