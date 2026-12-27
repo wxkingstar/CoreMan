@@ -381,7 +381,6 @@ async def test_enabling_an_account_needs_its_password(client, db_session) -> Non
     "answer,label",
     [
         ({"errcode": 93000, "errmsg": f"invalid webhook url {WEBHOOK}"}, "93000"),
-        ({"errcode": 45009, "errmsg": f"api freq out of limit {WEBHOOK}"}, "45009"),
         ({"errmsg": WEBHOOK}, "unknown"),
         ({"errcode": WEBHOOK}, "unknown"),
     ],
@@ -410,3 +409,27 @@ async def test_group_robot_refusal_is_a_failure_without_the_address(
     await db_session.commit()
     await deliver(db_engine, db_session, item)
     assert len(posted) == 2 and item.status == "sent"
+
+
+async def test_group_robot_that_is_rate_limited_is_not_counted_as_failed(
+    db_session, db_engine, monkeypatch
+) -> None:
+    answers = [{"errcode": 45009, "errmsg": f"api freq out of limit {WEBHOOK}"}] * 2
+    monkeypatch.setattr(
+        channels,
+        "RegisteredTransport",
+        lambda *a, **kw: httpx.MockTransport(lambda _: httpx.Response(200, json=answers.pop())),
+    )
+    sealed = Cipher(MASTER).encrypt(WEBHOOK, "notifications.webhook_url")
+    item = await queue(db_session, {"channel": "webhook", "url_enc": sealed})
+    await deliver(db_engine, db_session, item)
+    assert (item.status, item.attempts) == ("pending", 0)
+    assert item.not_before > dt.datetime.now(dt.UTC)
+    # 满 30 分钟还在限流才放弃；原因里有错误码，没有等于发送权限的地址。
+    since = dt.datetime.now(dt.UTC) - outbox.RATE_LIMIT_GIVE_UP
+    item.payload = {**item.payload, outbox.LIMITED_SINCE: since.timestamp()}
+    item.not_before = since
+    await db_session.commit()
+    await deliver(db_engine, db_session, item)
+    assert item.status == "failed"
+    assert item.last_error == "企微群通知被拒绝（错误码 45009）（持续限流，已放弃）"

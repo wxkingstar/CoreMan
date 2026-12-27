@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import OutboxItem, Setting
 from coreman.core.notifications import NotificationError
+from coreman.core.platforms.wecom import RATE_LIMIT_CODES
 from coreman.core.relay.safe_transport import RegisteredTransport, allowed_address, validate_host
 
 
@@ -84,7 +85,10 @@ async def send_webhook(item: OutboxItem, cipher: Cipher) -> None:
                 # 不回传可能包含 webhook key 的平台错误正文。
                 code = data.get("errcode")
                 label = str(code) if isinstance(code, int) else "unknown"
-                raise NotificationError(f"企微群通知被拒绝（错误码 {label}）")
+                raise NotificationError(
+                    f"企微群通知被拒绝（错误码 {label}）",
+                    rate_limited=isinstance(code, int) and code in RATE_LIMIT_CODES,
+                )
 
 
 async def send_email(session: AsyncSession, item: OutboxItem, cipher: Cipher) -> None:

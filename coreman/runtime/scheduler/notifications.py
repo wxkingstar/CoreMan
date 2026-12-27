@@ -79,7 +79,11 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], cipher: Cipher)
                     error += f" (HTTP {exc.response.status_code})"
                 if isinstance(exc, WeComError):
                     error += f" ({exc.errcode})"
-                _given_up(item, await outbox.mark_failed(session, item_id, error), error)
+                if isinstance(exc, (NotificationError, WeComError)) and exc.rate_limited:
+                    status = await outbox.rate_limited(session, item, error, None)
+                else:
+                    status = await outbox.mark_failed(session, item_id, error)
+                _given_up(item, status, error)
             else:
                 await outbox.mark_sent(session, item_id)
             return True
