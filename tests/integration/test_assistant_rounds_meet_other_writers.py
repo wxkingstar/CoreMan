@@ -364,6 +364,24 @@ async def test_a_card_already_on_its_way_out_is_not_recorded_as_skipped(
     assert {found.id: found.status for found in await sent(db_session, bot)}[item.id] == "sent"
 
 
+async def test_an_item_the_owner_is_closing_keeps_his_reason_when_its_message_is_recalled(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, _ = await ready(db_session)
+    await followups.add(
+        db_session, bot.id, category="decide", title="选供应商", origin_message_id="om_x"
+    )
+    await db_session.commit()
+    async with uncommitted(db_engine) as page:
+        await followups.close(page, bot.id, 1, code="others_done")
+        closed, waited = await meanwhile(
+            db_engine, page, lambda s: followups.close_for_message(s, bot.id, "om_x")
+        )
+    assert waited and closed == []
+    row = await followups.get(db_session, bot.id, 1)
+    assert (row.status, row.close_code) == ("done", "others_done")
+
+
 async def shown(session: AsyncSession, bot: Bot, message_id: str, key: str) -> None:
     """发一张看板并记下飞书的消息编号。"""
     prefs = await settings.get(session, bot.id)

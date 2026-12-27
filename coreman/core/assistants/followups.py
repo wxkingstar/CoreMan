@@ -538,6 +538,7 @@ async def _rows(
     *where: ColumnElement[bool],
     limit: int | None = None,
     newest: bool = False,
+    lock: bool = False,
 ) -> list[AssistantFollowup]:
     # 重新从库里取：会话里可能留着这些行更早的样子（别的事务改过状态）。
     stmt = (
@@ -548,6 +549,8 @@ async def _rows(
     stmt = stmt.order_by(AssistantFollowup.seq.desc() if newest else AssistantFollowup.seq)
     if limit is not None:
         stmt = stmt.limit(limit)
+    if lock:
+        stmt = stmt.with_for_update()
     rows = list(await session.scalars(stmt))
     # session.scalars 不自动还原。
     await sealed.open_rows(session, rows)
@@ -604,6 +607,7 @@ async def close_for_message(
         bot_id,
         AssistantFollowup.status.in_(LIVE),
         AssistantFollowup.origin_message_id == message_id,
+        lock=True,  # 所有者可能正在关同一条：等他提交，已关的不再改写
     )
     now = utcnow()
     for row in rows:
