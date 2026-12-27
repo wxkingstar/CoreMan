@@ -61,7 +61,9 @@ function statusType(status: SyncRun['status']): 'primary' | 'success' | 'danger'
 }
 
 
+const toggling = ref<string[]>([])
 async function toggle(a: PlatformAppOut) {
+  toggling.value.push(a.id)
   try {
     const updated = await platformApps.update(a.id, { ...toPlatformAppBody(a), enabled: !a.enabled }, a.version)
     Object.assign(a, updated)
@@ -70,6 +72,8 @@ async function toggle(a: PlatformAppOut) {
     if (isVersionConflict(e)) ElMessage.warning(t('common.conflict'))
     else ElMessage.error(errorMessage(e))
     await reload()
+  } finally {
+    toggling.value = toggling.value.filter(id => id !== a.id)
   }
 }
 
@@ -272,6 +276,7 @@ onBeforeUnmount(() => {
           <el-switch
             :data-test="'toggle-' + row.id"
             :model-value="row.enabled"
+            :loading="toggling.includes(row.id)"
             @change="toggle(row)"
           />
         </template>

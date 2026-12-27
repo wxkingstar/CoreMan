@@ -116,4 +116,21 @@ describe('PlatformAppsView', () => {
     confirm.mockRestore()
     wrapper.unmount()
   })
+
+  it('switches an app once however often the switch is pressed', async () => {
+    let finish!: (app: typeof mockApp) => void
+    vi.mocked(platformApps.update).mockClear()
+    vi.mocked(platformApps.update).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }) as never)
+    const wrapper = mount(PlatformAppsView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const toggle = () => wrapper.get('[data-test="toggle-p1"]')
+    await toggle().trigger('click')
+    await toggle().trigger('click')
+    expect(platformApps.update).toHaveBeenCalledTimes(1)
+    expect(toggle().classes()).toContain('is-disabled')
+    finish({ ...mockApp, enabled: false, version: 4 }); await flushPromises()
+    expect(toggle().classes()).not.toContain('is-disabled')
+    expect(toggle().classes()).not.toContain('is-checked')
+    wrapper.unmount()
+  })
 })
