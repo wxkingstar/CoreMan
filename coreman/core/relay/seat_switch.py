@@ -55,7 +55,8 @@ async def store_seats(
 ) -> list[dict[str, Any]]:
     """节点在操作结果里带回的最新席位清单，先写进 capabilities，管理台不必等下一次心跳。"""
     states = [SeatState.model_validate(s).model_dump() for s in (seats or [])][:21]
-    node = await session.get(RuntimeNode, node_id, with_for_update=True)
+    # 等节点应答期间可能来过心跳：锁住后重读，只改这种 AI 的席位，其余保留最新的。
+    node = await session.get(RuntimeNode, node_id, with_for_update=True, populate_existing=True)
     if node is not None:
         caps = dict(node.capabilities or {})
         previous = accounts.active_seat(node, provider)

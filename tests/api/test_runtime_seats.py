@@ -843,3 +843,21 @@ async def test_a_seat_removed_on_the_node_is_removed_here_despite_another_change
     # 两边的改动都在。
     assert (list(relay.seat_quotas), relay.paused_seats) == (["default"], ["default"])
     assert "runtime.seat_remove" in set(await db_session.scalars(select(AuditLog.action)))
+
+
+async def test_a_heartbeat_during_a_seat_operation_is_kept(
+    client, db_session, db_engine, monkeypatch
+):
+    node, _ = await prepare(client, db_session)
+
+    async def heartbeat(session):
+        # 节点上刚装好另一种 AI。
+        row = await session.get(RuntimeNode, node.id, with_for_update=True)
+        row.capabilities = {**row.capabilities, "codex": {"installed": True, "login": "ready"}}
+
+    while_the_node_works(monkeypatch, db_engine, heartbeat, {"seat_id": SEAT, "seats": seats()})
+    created = await client.post(base(node), json={"label": "备用"})
+    assert created.status_code == 201, created.text
+    await db_session.refresh(node)
+    assert [s["id"] for s in node.capabilities["claude"]["seats"]] == ["default", SEAT]
+    assert node.capabilities["codex"] == {"installed": True, "login": "ready"}
