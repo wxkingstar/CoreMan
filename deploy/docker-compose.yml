@@ -120,7 +120,10 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    depends_on: [api-1, api-2]
+    # 等 API 就绪再起：先起的话首次健康检查失败，要到下一次检查（10 秒后）才转发，这期间全是 503。
+    depends_on:
+      api-1: { condition: service_healthy }
+      api-2: { condition: service_healthy }
     restart: unless-stopped
     logging: *logging
     # 只加入 edge：保证 Caddy 到 API 的连接一定来自受信网段。

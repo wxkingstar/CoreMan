@@ -37,6 +37,15 @@ def test_services_start_only_after_the_database_is_migrated() -> None:
     assert SERVICES["migrate"]["depends_on"]["postgres"] == {"condition": "service_healthy"}
 
 
+def test_the_proxy_starts_only_after_every_api_is_ready() -> None:
+    """代理先起，首次健康检查会把 API 都判成不可用；启动命令已报成功，管理台却还有几秒是 503。"""
+    apis = {name for name in SERVICES if name.startswith("api-")}
+    assert apis and all("healthcheck" in SERVICES[name] for name in apis)
+    assert SERVICES["caddy"]["depends_on"] == {
+        name: {"condition": "service_healthy"} for name in apis
+    }
+
+
 def test_services_that_handle_attachments_share_one_directory() -> None:
     """漏挂一台 worker 时，轮到它处理的附件写进容器自己的磁盘，别的进程读不到。"""
     mounted = {
