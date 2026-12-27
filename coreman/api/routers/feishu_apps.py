@@ -366,6 +366,11 @@ async def upload_feishu_app_avatar(
     return {"code": 0, "data": {"avatar_url": url, "publish_required": True}}
 
 
+class MenuIconIn(BaseModel):
+    token: str = Field(min_length=1, max_length=256)
+    color: str | None = Field(default=None, max_length=64)
+
+
 class MenuIn(BaseModel):
     menu_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     parent_menu_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
@@ -375,6 +380,10 @@ class MenuIn(BaseModel):
     mobile_url: str | None = Field(default=None, pattern=_HTTPS)
     event_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,30}$")
     sort: int = Field(default=0, ge=0, le=999999)
+    # 在飞书后台配的图标和各语言名称，读出来是什么就存回什么；主语言的名称以 name 为准。
+    i18n_name: dict[str, str] = Field(default_factory=dict, max_length=50)
+    icon_file_key: str | None = Field(default=None, max_length=256)
+    ud_icon: MenuIconIn | None = None
 
     @model_validator(mode="after")
     def _content(self) -> MenuIn:

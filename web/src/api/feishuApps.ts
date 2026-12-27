@@ -37,6 +37,10 @@ export interface FeishuMenu {
   mobile_url: string | null
   event_key: string | null
   sort: number
+  /** 在飞书后台配的各语言名称和图标：页面不编辑，保存时原样带回。 */
+  i18n_name?: Record<string, string>
+  icon_file_key?: string | null
+  ud_icon?: { token: string; color: string | null } | null
 }
 export interface FeishuAppVersion {
   version_id: string | null

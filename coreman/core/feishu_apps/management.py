@@ -142,6 +142,8 @@ def _version_out(raw: Any) -> dict[str, Any] | None:
 
 def _menu_out(node: dict[str, Any]) -> dict[str, Any]:
     link = _dict(node.get("redirect_link"))
+    icon = _dict(node.get("ud_icon"))
+    names = _dict(node.get("i18n_name"))
     kind = node.get("menu_content_type")
     return {
         "menu_id": node.get("menu_id") or "",
@@ -152,6 +154,12 @@ def _menu_out(node: dict[str, Any]) -> dict[str, Any]:
         "mobile_url": link.get("mobile_url") or None,
         "event_key": node.get("event_key") or None,
         "sort": node.get("sort") or 0,
+        # 页面不编辑图标和其他语言的名称，但保存是整体替换：带出去、存回来，免得丢掉。
+        "i18n_name": {key: name for key, name in names.items() if isinstance(name, str) and name},
+        "icon_file_key": node.get("icon_file_key") or None,
+        "ud_icon": {"token": icon["token"], "color": icon.get("color") or None}
+        if icon.get("token")
+        else None,
     }
 
 
@@ -399,7 +407,7 @@ def menu_node(menu: dict[str, Any], language: str) -> dict[str, Any]:
     node: dict[str, Any] = {
         "menu_id": menu["menu_id"],
         "default_name": menu["name"],
-        "i18n_name": {language: menu["name"]},
+        "i18n_name": {**(menu.get("i18n_name") or {}), language: menu["name"]},
         "sort": menu.get("sort", 0),
         "menu_content_type": MENU_TYPES[menu["kind"]],
     }
@@ -412,6 +420,10 @@ def menu_node(menu: dict[str, Any], language: str) -> dict[str, Any]:
         }
     if menu["kind"] == "event":
         node["event_key"] = menu["event_key"]
+    if menu.get("icon_file_key"):
+        node["icon_file_key"] = menu["icon_file_key"]
+    if icon := menu.get("ud_icon"):
+        node["ud_icon"] = {key: value for key, value in icon.items() if value}
     return node
 
 
