@@ -39,3 +39,20 @@ async def test_reusing_a_request_id_for_another_notification_conflicts(client, d
     accepted = await client.post(PATH, json=fresh, headers=signed(PATH, fresh, secret))
     assert accepted.status_code == 200, accepted.text
     assert len((await db_session.scalars(select(OutboxItem))).all()) == 2
+
+
+async def test_repeating_a_delivered_notification_is_accepted(client, db_session):
+    """发出去之后平台在载荷里记了飞书消息号：调用方没收到应答再报一次，还是同一条。"""
+    _, secret, _ = await setup_recipient(client, db_session)
+    body = {"wework_user_id": "recipient", "content": "库存不足", "request_id": "alert-1"}
+    first = await client.post(PATH, json=body, headers=signed(PATH, body, secret))
+    [item] = (await db_session.scalars(select(OutboxItem))).all()
+    item.status, item.payload = "sent", {**item.payload, "_feishu_message_id": "om_1"}
+    await db_session.commit()
+
+    again = await client.post(PATH, json=body, headers=signed(PATH, body, secret))
+    assert again.status_code == 200, again.text
+    assert again.json()["data"] == {
+        "outbox_id": first.json()["data"]["outbox_id"],
+        "status": "sent",
+    }

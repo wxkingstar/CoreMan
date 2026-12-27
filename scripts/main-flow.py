@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,11 +27,36 @@ def listed(kind: str) -> list[str]:
 
 def run_pytest(extra: list[str]) -> int:
     # 用例太多，命令行放不下：写成参数文件。清单里有不存在的用例时 pytest 直接报错退出。
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8") as nodes:
-        nodes.write("\n".join(listed("py")))
-        nodes.flush()
-        command = [sys.executable, "-m", "pytest", *extra, f"@{nodes.name}"]
-        return subprocess.run(command, cwd=ROOT).returncode
+    wanted = listed("py")
+    with tempfile.TemporaryDirectory() as work:
+        nodes, report = Path(work) / "nodes.txt", Path(work) / "report.xml"
+        nodes.write_text("\n".join(wanted), encoding="utf-8")
+        command = [sys.executable, "-m", "pytest", *extra, f"--junitxml={report}", f"@{nodes}"]
+        code = subprocess.run(command, cwd=ROOT).returncode
+        # 没跑起来时没有报告，pytest 自己已经说了原因。
+        missing = not_run(wanted, report) if report.exists() else []
+    if missing:
+        print("没有跑到（被跳过或筛掉）：", *missing, sep="\n  ")
+    return code or (1 if missing else 0)
+
+
+def not_run(wanted: list[str], report: Path) -> list[str]:
+    """清单里没有真的跑过的用例：被跳过，或被传进来的 pytest 参数筛掉。带参数的用例跳过一组也算。"""
+    ran: set[tuple[str, str]] = set()
+    skipped: set[tuple[str, str]] = set()
+    for case in ET.parse(report).iter("testcase"):
+        name = str(case.get("name"))
+        # 清单里可以只写函数名，也可以写到某一组参数。
+        for key in {name, name.split("[")[0]}:
+            found = (str(case.get("classname")), key)
+            (skipped if case.find("skipped") is not None else ran).add(found)
+    missing = []
+    for test in wanted:
+        path, *scope, name = test.split("::")
+        key = (".".join([path.removesuffix(".py").replace("/", "."), *scope]), name)
+        if key in skipped or key not in ran:
+            missing.append(test)
+    return missing
 
 
 def run_go() -> int:

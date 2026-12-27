@@ -409,6 +409,13 @@ async def test_created_sheets_are_written_as_the_person_and_others_are_refused(
         # 同一轮同参数只写一次。
         out = await call(client, app, turn, grant_row, "feishu_sheet_write", WRITE)
         assert out["status"] == "already_done" and wrote.call_count == 1
+        # 结果未知的也不重写：先核对。
+        unsure = {**WRITE, "range": "Sheet1!A2:B2"}
+        wrote.mock(side_effect=httpx.ReadTimeout(""))
+        for _ in range(2):
+            out = await call(client, app, turn, grant_row, "feishu_sheet_write", unsure)
+            assert out["error"] == "outcome_unknown" and wrote.call_count == 2
+        assert "没有再写" in out["hint"]
         foreign = write_sheet(mock, "OtherSheet99")
         out = await call(
             client,
@@ -423,6 +430,7 @@ async def test_created_sheets_are_written_as_the_person_and_others_are_refused(
     assert {(a.tool, a.target, a.status) for a in actions} == {
         ("feishu_create_sheet", SHEET, "succeeded"),
         ("feishu_sheet_write", SHEET, "succeeded"),
+        ("feishu_sheet_write", SHEET, "unknown"),
     }
     assert all(a.chat_id == fa.marker(grant_row) and a.user_id == user.id for a in actions)
 

@@ -904,3 +904,57 @@ async def test_a_private_stop_lets_the_platform_queue_work_for_the_same_pair(
             other, tasks.NewTask(bot_id=bot.id, kind="chat", user_id=user.id, payload={})
         )
         await other.commit()
+
+
+async def test_a_bot_token_sees_that_they_exist_but_not_what_they_say(
+    db_session, app, client, monkeypatch
+):
+    """机器人令牌不算本人在场：看得到有哪些提醒和定时任务，看不到指令和上次的结果。"""
+    from coreman.core import personal_schedules as schedules
+    from coreman.core.db.models import CronRun
+    from tests.api.conftest import _attach_session
+    from tests.api.my_assistant_helpers import as_bot_token
+
+    bot, user, row = await confirmed(db_session, app)
+    job = CronJob(
+        bot_id=bot.id,
+        name="日报",
+        created_by=user.id,
+        execution_mode=schedules.MODE,
+        prompt="汇总我的私信",
+        schedule_kind="recurring",
+        cron_expression="0 9 * * *",
+        timezone="UTC",
+    )
+    db_session.add(job)
+    await db_session.flush()
+    db_session.add(
+        CronRun(
+            cron_job_id=job.id,
+            bot_id=bot.id,
+            job_name=job.name,
+            prompt=job.prompt,
+            reply="私信摘要",
+            error_message="私信读取失败",
+            status="success",
+            started_at=datetime.now(UTC),
+            executed_by=user.id,
+            private=True,
+        )
+    )
+    await db_session.commit()
+
+    async def seen():
+        response = await client.get("/api/self-reminders")
+        assert response.status_code == 200, response.text
+        items = {item["id"]: item for item in response.json()["data"]}
+        last = items[str(job.id)]["last_run"]
+        texts = (items[str(row.id)]["text"], items[str(job.id)]["text"])
+        return *texts, last["reply"], last["error"], last["status"]
+
+    await _attach_session(client, db_session, user)
+    assert await seen() == (row.prompt, "汇总我的私信", "私信摘要", "私信读取失败", "success")
+    as_bot_token(client, monkeypatch, user)
+    assert await seen() == ("", "", None, None, "success")
+    listed = (await client.get("/api/admin/cron-jobs")).json()["data"]["items"]
+    assert [item["prompt"] for item in listed if item["id"] == str(job.id)] in ([], [""])

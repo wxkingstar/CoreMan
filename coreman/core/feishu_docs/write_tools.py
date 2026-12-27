@@ -178,24 +178,25 @@ async def _execute(
     target = str(getattr(args, field)) if field else None
     done = (
         await session.execute(
-            select(FeishuGroupAction.id, FeishuGroupAction.target)
+            select(FeishuGroupAction.status, FeishuGroupAction.target)
             .where(
                 FeishuGroupAction.task_id == scope.task.id,
                 FeishuGroupAction.tool == name,
                 FeishuGroupAction.args_hash == digest,
-                FeishuGroupAction.status == "succeeded",
+                FeishuGroupAction.status.in_(wp.MAYBE_DONE),
             )
+            .order_by(FeishuGroupAction.status == "unknown")
             .limit(1)
         )
     ).first()
     if done is not None:
-        return {"status": "already_done", "target": done.target}
+        return wp.already(done.status, done.target)
     count = await session.scalar(
         select(func.count())
         .select_from(FeishuGroupAction)
         .where(
             FeishuGroupAction.task_id == scope.task.id,
-            FeishuGroupAction.status == "succeeded",
+            FeishuGroupAction.status.in_(wp.MAYBE_DONE),
         )
     )
     if (count or 0) >= wp.MAX_WRITES_PER_TURN:

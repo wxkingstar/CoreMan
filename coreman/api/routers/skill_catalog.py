@@ -422,6 +422,7 @@ async def apply_skill(session: AsyncSession, row: Skill, body: SkillIn, request:
         setattr(row, key, value)
     row.mcp_oauth = oauth
     if body.mcp_config is not None:
+        await mcp_pool.retire_if_moved(session, request.app.state.cipher, row, body.mcp_config)
         row.mcp_config_enc = request.app.state.cipher.encrypt(
             json.dumps(body.mcp_config, ensure_ascii=False), MCP_AAD
         )

@@ -9,11 +9,11 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.api.deps import current_user, get_session
+from coreman.api.deps import current_user, get_session, via_bot_token
 from coreman.api.errors import ApiError, not_found
 from coreman.api.security import verify_csrf
 from coreman.core import personal_schedules as schedules
@@ -45,7 +45,9 @@ async def _deliveries(session: AsyncSession, run: CronRun | None) -> list[str]:
     )
 
 
-async def _out(session: AsyncSession, job: CronJob) -> dict[str, Any]:
+async def _out(session: AsyncSession, job: CronJob, request: Request) -> dict[str, Any]:
+    # 机器人令牌不算本人在场：指令和结果只给本人看，与定时任务、对话记录接口同一口径。
+    withheld = via_bot_token(request)
     run = await _latest_run(session, job)
     deliveries = await _deliveries(session, run)
     bot = await session.get(Bot, job.bot_id)
@@ -55,7 +57,7 @@ async def _out(session: AsyncSession, job: CronJob) -> dict[str, Any]:
             **base,
             "type": "schedule",
             "name": job.name,
-            "text": job.prompt,
+            "text": "" if withheld else job.prompt,
             "schedule_kind": job.schedule_kind,
             "cron_expression": job.cron_expression,
             "timezone": job.timezone,
@@ -68,9 +70,9 @@ async def _out(session: AsyncSession, job: CronJob) -> dict[str, Any]:
                     "status": run.status,
                     "started_at": run.started_at,
                     "finished_at": run.finished_at,
-                    "reply": (run.reply or "")[:REPLY_PREVIEW] or None,
+                    "reply": None if withheld else (run.reply or "")[:REPLY_PREVIEW] or None,
                     "truncated": len(run.reply or "") > REPLY_PREVIEW,
-                    "error": run.error_message,
+                    "error": None if withheld else run.error_message,
                     "deliveries": deliveries,
                 }
                 if run
@@ -83,7 +85,7 @@ async def _out(session: AsyncSession, job: CronJob) -> dict[str, Any]:
     return {
         **base,
         "type": "reminder",
-        "text": job.prompt,
+        "text": "" if withheld else job.prompt,
         "run_at": job.run_at,
         "status": job.last_status or ("scheduled" if job.enabled else "cancelled"),
         "deliveries": deliveries,
@@ -111,7 +113,9 @@ async def _stop_running(session: AsyncSession, job: CronJob) -> None:
 
 @router.get("")
 async def list_own(
-    actor: User = Depends(current_user), session: AsyncSession = Depends(get_session)
+    request: Request,
+    actor: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     rows = (
         await session.scalars(
@@ -124,12 +128,13 @@ async def list_own(
             .limit(100)
         )
     ).all()
-    return {"code": 0, "data": [await _out(session, row) for row in rows]}
+    return {"code": 0, "data": [await _out(session, row, request) for row in rows]}
 
 
 @router.post("/{job_id}/cancel")
 async def cancel(
     job_id: uuid.UUID,
+    request: Request,
     actor: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
@@ -148,7 +153,7 @@ async def cancel(
         ).all():
             if item.status == "pending":
                 item.status = "skipped"
-    result = await _out(session, job)
+    result = await _out(session, job, request)
     await session.commit()
     return {"code": 0, "data": result}
 
@@ -156,6 +161,7 @@ async def cancel(
 @router.post("/{job_id}/pause")
 async def pause(
     job_id: uuid.UUID,
+    request: Request,
     actor: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
@@ -164,7 +170,7 @@ async def pause(
     job.next_run_at = None
     job.force_run_at = None
     job.force_run_by = None
-    result = await _out(session, job)
+    result = await _out(session, job, request)
     await session.commit()
     return {"code": 0, "data": result}
 
@@ -172,12 +178,13 @@ async def pause(
 @router.post("/{job_id}/resume")
 async def resume(
     job_id: uuid.UUID,
+    request: Request,
     actor: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     job = await _own(session, job_id, actor, schedules.MODE)
     if job.enabled:
-        return {"code": 0, "data": await _out(session, job)}
+        return {"code": 0, "data": await _out(session, job, request)}
     bot = await session.get(Bot, job.bot_id)
     if bot is None:
         raise not_found("机器人不存在")
@@ -197,7 +204,7 @@ async def resume(
         except ValueError as exc:
             raise ApiError(422, 422, str(exc)) from exc
     job.enabled = True
-    result = await _out(session, job)
+    result = await _out(session, job, request)
     await session.commit()
     return {"code": 0, "data": result}
 

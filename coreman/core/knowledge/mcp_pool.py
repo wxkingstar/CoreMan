@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.crypto import Cipher
@@ -34,6 +34,7 @@ from coreman.core.public_address import public_http
 from coreman.core.relay.safe_transport import PublicTransport
 from coreman.core.relay.sse import split_lines
 from coreman.core.timeutils import utcnow
+from coreman.core.write_outcome import NOT_SENT, answered_for_sure
 
 log = get_logger(__name__)
 
@@ -121,6 +122,31 @@ def upstream_url(cipher: Cipher, skill: Skill) -> str:
     if config.get("type") not in ("http", "sse") or parsed.scheme != "https" or not parsed.hostname:
         raise PoolError("只有 HTTPS 远程 MCP 服务能用账号池")
     return url
+
+
+def _origin(config: dict[str, Any]) -> tuple[str, str]:
+    parsed = urlsplit(str(config.get("url") or ""))
+    return parsed.scheme, parsed.netloc.lower()
+
+
+async def retire_if_moved(
+    session: AsyncSession, cipher: Cipher, skill: Skill, config: dict[str, Any] | None
+) -> None:
+    """技能的 MCP 配置要换成 `config`：服务换了主机时，池里的账号全部标为失效、要重新授权。
+
+    令牌是原来那个服务签发的，不能发给新地址。关掉账号池并不删账号，所以没开着也要处理。
+    调用方随后写入新配置，同一事务提交。
+    """
+    if not skill.mcp_config_enc:
+        return
+    old = json.loads(cipher.decrypt(skill.mcp_config_enc, installs.MCP_AAD))
+    if config is not None and _origin(old) == _origin(config):
+        return
+    await session.execute(
+        update(SkillMcpAccount)
+        .where(SkillMcpAccount.skill_id == skill.id, SkillMcpAccount.status == "active")
+        .values(status="invalid", last_error="MCP 服务地址变了，请移除后重新授权")
+    )
 
 
 # ---- 每轮挂载 ----
@@ -440,6 +466,10 @@ class _Unauthorized(Exception):
     pass
 
 
+class _Unconfirmed(Exception):
+    """写请求已经发出，不知道有没有生效。"""
+
+
 def _reply(response: httpx.Response, want: Any) -> dict[str, Any]:
     kind = response.headers.get("content-type", "")
     candidates: list[Any] = []
@@ -557,13 +587,10 @@ async def _request(
             if check.status_code >= 400 or approved["name"] != body["params"]["name"]:
                 raise PoolError("工具清单不可用")
             mcp_client.verify_tool(_reply(check, -1).get("result") or {}, approved)
+            if approved["access"] == "write":
+                return await _write_once(http, url, upstream, body)
         response = await _post(http, url, upstream, body)
-        if (
-            response.status_code in (400, 404)
-            and upstream.session_id
-            and not attempt
-            and not (approved and approved["access"] == "write")
-        ):
+        if response.status_code in (400, 404) and upstream.session_id and not attempt:
             _sessions.pop(account_id, None)
             continue
         if response.status_code >= 400:
@@ -574,6 +601,32 @@ async def _request(
             _check_limit(response, result)
         return reply
     raise PoolError("MCP 服务会话失效")
+
+
+async def _write_once(
+    http: httpx.AsyncClient, url: str, upstream: _Upstream, body: dict[str, Any]
+) -> dict[str, Any]:
+    """发一次批准过的写请求，不重发；发出去之后没拿到能看懂的结果时抛 `_Unconfirmed`。"""
+    try:
+        response = await _post(http, url, upstream, body)
+    except NOT_SENT:
+        raise
+    except (httpx.HTTPError, PoolError) as exc:
+        raise _Unconfirmed() from exc
+    if response.status_code >= 400:
+        if not answered_for_sure(response.status_code):
+            raise _Unconfirmed()
+        raise PoolError(f"MCP 服务出错（HTTP {response.status_code}）")
+    try:
+        reply = _reply(response, body["id"])
+    except PoolError as exc:
+        raise _Unconfirmed() from exc
+    result = reply.get("result")
+    if isinstance(result, dict):
+        _check_limit(response, result)
+    elif "error" not in reply:
+        raise _Unconfirmed()
+    return reply
 
 
 async def candidates(session: AsyncSession, skill_id: uuid.UUID) -> list[uuid.UUID]:
@@ -735,13 +788,17 @@ async def call(
             except _Limited as exc:
                 await _note_limited(session, account_id, exc, skill.name, params.get("name"))
                 if single_attempt:
-                    return _error(rid, "写入结果未确认，不自动重试")
+                    return _unconfirmed(rid)
                 continue
             except _Unauthorized:
                 await _note_error(session, account_id, "令牌被拒绝")
                 if single_attempt:
-                    return _error(rid, "写入结果未确认，不自动重试")
+                    return _unconfirmed(rid)
                 continue
+            except _Unconfirmed as exc:
+                cause = type(exc.__cause__).__name__ if exc.__cause__ else "结果不完整"
+                await _note_error(session, account_id, f"写入结果未确认（{cause}）")
+                return _unconfirmed(rid)
             except PoolError as exc:
                 await _note_error(session, account_id, exc.reason)
                 return _error(rid, exc.reason)
@@ -769,6 +826,18 @@ async def call(
 
 def _error(rid: Any, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": message}}
+
+
+def _unconfirmed(rid: Any) -> dict[str, Any]:
+    reply = _error(rid, "写入结果未确认，不自动重试")
+    reply["error"]["data"] = {"maybe_sent": True}
+    return reply
+
+
+def maybe_sent(reply: dict[str, Any]) -> bool:
+    """这次写入的结果是不是未知（见 `_unconfirmed`）。"""
+    data = (reply.get("error") or {}).get("data")
+    return isinstance(data, dict) and data.get("maybe_sent") is True
 
 
 async def verify(url: str, credentials: dict[str, Any]) -> None:

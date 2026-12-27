@@ -115,6 +115,8 @@ async function loadGroupOptions() {
   if (bot === groupForm.bot_id) groupOptions.value = options
 }
 async function onGroupBot() {
+  // 选好的群是上一个员工的，新员工不一定在里面。
+  groupForm.chat_id = ''
   try { await loadGroupOptions() } catch (e) { fail(e) }
 }
 // 选了告警来源里的群：顺带填上那条来源绑定的服务账号。

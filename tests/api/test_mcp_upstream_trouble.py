@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from sqlalchemy import select
 
 from coreman.core.assistants import extension_tools
+from coreman.core.assistants.approvals import service
 from coreman.core.auth.system_access import MCP_MOUNTS_ENV, token_env_var
-from coreman.core.db.models import BusinessSystem, SkillMcpAccount
+from coreman.core.db.models import AssistantRelease, BusinessSystem, SkillMcpAccount
 from coreman.core.knowledge import mcp_pool
 from coreman.core.systems_catalog import mcp_client
 from tests.api.test_assistant_extensions import LISTING, owner_scope
@@ -166,6 +169,60 @@ async def test_an_approved_write_is_sent_once_whatever_the_upstream_says(
     # 只读的没有这个顾虑：照样换个会话或令牌再试一次。
     assert "result" in await approved("read", status)
     assert pool.methods().count("tools/call") == 2
+
+
+@pytest.mark.parametrize(
+    ("answer", "unsure"),
+    [
+        (httpx.ReadTimeout("x"), True),
+        (500, True),
+        ("page", True),
+        ("no_result", True),
+        (httpx.ConnectError("x"), False),
+        (404, False),
+        ("refused", False),
+    ],
+    ids=["no_reply", "http_500", "not_json", "no_result", "unreachable", "http_404", "rpc_error"],
+)
+async def test_an_approved_write_without_a_clear_answer_is_reported_as_unknown(
+    client, db_session, db_engine, monkeypatch, pool, answer, unsure
+):
+    """请求发出去了、没拿到结果：助理要先核对，不能当成失败再提交一次。"""
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    cipher = client._transport.app.state.cipher
+    listing = await mcp_pool.call(db_session, cipher, skill, 1, "tools/list", {}, fresh=True)
+    rule = {
+        "name": TOOL,
+        "access": "write",
+        "schema_digest": mcp_client.tool_digest(listing["result"], TOOL),
+    }
+    sent = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        body = json.loads(request.content)
+        if body["method"] != "tools/call":
+            return pool(request)
+        sent += 1
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):
+            return httpx.Response(answer)
+        if answer == "page":
+            return page(body)
+        reply = {"jsonrpc": "2.0", "id": body["id"]}
+        refused = {"error": {"code": -32000, "message": "不允许"}}
+        return httpx.Response(
+            200, json={**reply, **(refused if answer == "refused" else {"result": "x"})}
+        )
+
+    monkeypatch.setattr(mcp_pool, "transport_factory", lambda: httpx.MockTransport(handle))
+    release = AssistantRelease(skill_id=skill.id, revision=skill.revision)
+    out = await extension_tools.invoke(
+        db_session, cipher, uuid.uuid4(), uuid.uuid4(), 1, release, rule, {}, AsyncMock()
+    )
+    assert out == ({"error": "outcome_unknown"} if unsure else extension_tools.MCP_FAILURE)
+    assert service.uncertain(out["error"]) is unsure and sent == 1
 
 
 # 回的不是约定的结果 -------------------------------------------------------------------------------

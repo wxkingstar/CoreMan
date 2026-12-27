@@ -274,6 +274,10 @@ func write(sessionDir, prefix, ext, b64Data string) (string, error) {
 		return "", fmt.Errorf("decode base64: %w", err)
 	}
 	if err := os.WriteFile(filePath, fileBytes, 0600); err != nil {
+		// Half a file would be taken for the whole one when it is sent again.
+		if info, statErr := os.Lstat(filePath); statErr == nil && info.Mode().IsRegular() {
+			os.Remove(filePath)
+		}
 		return "", err
 	}
 	log.Printf("Saved attachment to: %s", filePath)

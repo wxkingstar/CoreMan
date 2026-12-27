@@ -87,11 +87,11 @@ class CronIn(BaseModel):
         return list(dict.fromkeys(values))
 
 
-def _out(row: CronJob, actor: User) -> dict[str, Any]:
+def _out(row: CronJob, actor: User, request: Request) -> dict[str, Any]:
     config = {k: v for k, v in job_config(row).items() if k != "notify_webhook_url_enc"}
     personal = row.execution_mode == PERSONAL_MODE
-    if personal and row.created_by != actor.id:
-        # 成员本人的定时任务：管理员能看到它存在、能停用，看不到指令。
+    if personal and (row.created_by != actor.id or via_bot_token(request)):
+        # 成员本人的定时任务：管理员能看到它存在、能停用，看不到指令；机器人令牌不算本人在场。
         config["prompt"] = ""
     return {
         **config,
@@ -329,6 +329,7 @@ async def notification_chats(
 
 @router.get("")
 async def list_jobs(
+    request: Request,
     bot_id: uuid.UUID | None = None,
     actor: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
@@ -382,7 +383,7 @@ async def list_jobs(
     )
     data["items"] = [
         {
-            **_out(row, actor),
+            **_out(row, actor, request),
             "delivery_status": delivery_summary(
                 latest[row.id].delivery if row.id in latest else None, statuses
             ),
@@ -411,7 +412,7 @@ async def create_job(
     await _audit(session, request, actor, "cron.create", row)
     await session.commit()
     set_etag(response, row.version)
-    return {"code": 0, "data": _out(row, actor)}
+    return {"code": 0, "data": _out(row, actor, request)}
 
 
 @router.put("/{job_id}")
@@ -458,7 +459,7 @@ async def update_job(
     await _audit(session, request, actor, "cron.update", row)
     await session.commit()
     set_etag(response, row.version)
-    return {"code": 0, "data": _out(row, actor)}
+    return {"code": 0, "data": _out(row, actor, request)}
 
 
 @router.post("/{job_id}/run")
@@ -482,7 +483,7 @@ async def force_job(
     await session.flush()
     await _audit(session, request, actor, "cron.run", row)
     await session.commit()
-    return {"code": 0, "data": _out(row, actor)}
+    return {"code": 0, "data": _out(row, actor, request)}
 
 
 @router.post("/{job_id}/disable")
@@ -500,7 +501,7 @@ async def disable_job(
     await session.flush()
     await _audit(session, request, actor, "cron.disable", row)
     await session.commit()
-    return {"code": 0, "data": _out(row, actor)}
+    return {"code": 0, "data": _out(row, actor, request)}
 
 
 @router.delete("/{job_id}")
@@ -620,4 +621,4 @@ async def cancel_run(
     row.force_run_by = None
     await _audit(session, request, actor, "cron.cancel_run", row)
     await session.commit()
-    return {"code": 0, "data": _out(row, actor)}
+    return {"code": 0, "data": _out(row, actor, request)}

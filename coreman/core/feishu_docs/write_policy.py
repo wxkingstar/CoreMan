@@ -11,7 +11,23 @@ import hashlib
 import json
 from typing import Any
 
+from coreman.core.write_outcome import OUTCOME_UNKNOWN
+
 MAX_WRITES_PER_TURN = 30
+# 已经生效、或可能已经生效的审计状态：去重和额度都按这两种算。
+MAYBE_DONE = ("succeeded", "unknown")
+UNKNOWN_AGAIN_HINT = (
+    "本轮用同样的参数写过一次，结果未知、可能已经生效，这次没有再写。先用读工具核对；"
+    "确实没有生效就告诉提问人，由他决定要不要重发一遍要求。"
+)
+
+
+def already(status: str, target: str | None) -> dict[str, Any]:
+    """同一轮同样的写入做过了：成功的说已完成，结果未知的叫它先核对，都不再写。"""
+    if status == "unknown":
+        return {"error": OUTCOME_UNKNOWN, "target": target, "hint": UNKNOWN_AGAIN_HINT}
+    return {"status": "already_done", "target": target}
+
 
 _LOCATE = (
     "feishu_search_docs feishu_drive_files feishu_file_info feishu_wiki_spaces feishu_wiki_nodes"

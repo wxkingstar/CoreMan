@@ -206,6 +206,22 @@ def test_trace_masks_credentials_right_after_chinese_text(command: str, shown: s
     assert entry["target"] == shown
 
 
+@pytest.mark.parametrize(
+    ("command", "shown"),
+    [
+        (f"mysql -h db -p'{_VALUE}' shop", "mysql -h db -p*** shop"),
+        (f'mysql -h db -p"{_VALUE}" shop', "mysql -h db -p*** shop"),
+        (f"mysqldump -p'two {_VALUE}' shop", "mysqldump -p*** shop"),
+        (f'sh -c \\"mysql -p\\"{_VALUE}\\" shop', 'sh -c \\"mysql -p*** shop'),
+        ("mysql -h db -p shop", "mysql -h db -p shop"),
+        ("mysql -h db -p -e 'select 1'", "mysql -h db -p -e 'select 1'"),
+    ],
+)
+def test_trace_masks_quoted_mysql_passwords(command: str, shown: str) -> None:
+    (entry,) = _trace(("Bash", command, ""))
+    assert entry["target"] == shown
+
+
 def test_trace_leaves_look_alikes_without_a_secret_word_alone() -> None:
     command = "tool --pass-through KEY_NAME=x --keyword=abc https://api.example.com/?page=2"
     (entry,) = _trace(("Bash", command, ""))

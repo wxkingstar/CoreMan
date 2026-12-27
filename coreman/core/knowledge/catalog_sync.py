@@ -261,6 +261,7 @@ async def sync_catalog(
                     f"技能 {skill.name} 在仓库里不再是需要 OAuth 授权的 MCP 技能，"
                     "请先关闭它的 MCP 账号池再同步；本次同步已撤销"
                 )
+            await mcp_pool.retire_if_moved(session, cipher, skill, mcp)
             skill.description, skill.version = entry["description"] or "", entry["version"]
             skill.install_type, skill.mcp_oauth = install_type, oauth
             skill.mcp_config_enc = (
