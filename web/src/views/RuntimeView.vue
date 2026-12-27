@@ -80,14 +80,18 @@ async function confirmed(message: string, title: string): Promise<boolean> {
   }
 }
 
-/** 重试是幂等的重投，不加二次确认；排空与取消会打断在跑的东西，都要确认。 */
+const retrying = ref<number[]>([])
+/** 重投不加二次确认；排空与取消会打断在跑的东西，都要确认。 */
 async function retry(item: RuntimeOutboxItem): Promise<void> {
+  retrying.value.push(item.id)
   try {
     await runtime.retryOutbox(item.id)
     ElMessage.success(t('runtime.done'))
     await refresh()
   } catch (e) {
     fail(e)
+  } finally {
+    retrying.value = retrying.value.filter(id => id !== item.id)
   }
 }
 
@@ -474,6 +478,7 @@ defineExpose({ refresh })
           <el-button
             link
             type="primary"
+            :loading="retrying.includes(row.id)"
             :data-test="'retry-' + row.id"
             @click="retry(row)"
           >
