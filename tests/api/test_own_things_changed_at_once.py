@@ -104,6 +104,22 @@ async def test_renaming_a_credential_being_deleted_says_it_is_gone(
     assert reply.json()["message"] == "凭证不存在"
 
 
+async def test_replacing_a_value_being_deleted_records_nothing(
+    client: Any, app: Any, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    _, user, older, _ = await two_credentials(client, app, db_session)
+    async with uncommitted(db_engine) as first:
+        assert await store.delete(first, credential_id=older.id, user_id=user.id)
+        reply, _ = await meanwhile(
+            db_engine,
+            first,
+            lambda _: client.put(f"{ITEMS}/{older.id}", json={"value": "pin-latest-222"}),
+        )
+    assert reply.status_code == 404, reply.text
+    assert reply.json()["message"] == "凭证不存在"
+    assert list(await db_session.scalars(select(AuditLog.action))) == []
+
+
 async def own_schedule(app: Any, session: AsyncSession) -> tuple[Bot, User, CronJob, Any]:
     bot, user, task = await feishu_setup(session, app)
     job = personal_job(bot, user)
