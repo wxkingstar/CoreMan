@@ -287,7 +287,8 @@ def test_a_turn_sees_only_its_own_files(turn, tmp_path, managed):
         built.secrets,
         tmp_path / "config.json",
     ):
-        assert inside.at(hidden) == ("", "")
+        # 临时目录在 /tmp 下的机器上，这些路径落在沙箱自己的空 /tmp 里，同样看不到。
+        assert inside.at(hidden) in {("", ""), ("--tmpfs", "")}
     assert inside.at("/turn/secrets/credential") == ("", "")
 
 

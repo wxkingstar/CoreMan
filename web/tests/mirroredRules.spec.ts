@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import rules from '../../tests/fixtures/web_mirrored_rules.json'
 import type { AssistantPrefs } from '@/api/myAssistant'
 import { PROMPT_SEGMENTS, type CatalogOut, type EffortLevel } from '@/api/types'
 import { toForm, validate } from '@/utils/assistantSettings'
@@ -7,6 +8,16 @@ import { CRED_KEYS } from '@/utils/botDefaults'
 import { EFFORT_LEVELS, fitEffort, supportedEfforts } from '@/utils/effort'
 import { backendOf } from '@/utils/models'
 import { resolveLink } from '@/utils/noteLinks'
+
+interface Rules {
+  credential_keys: Record<string, string[]>; prompt_segments: string[]; backends: Record<string, string>
+  effort_levels: string[]; effort_catalog: unknown[]; effort_fits: Record<string, Record<string, string>>
+  note_paths: string[]; note_links: Record<string, string[]>
+  prefs: Record<string, unknown>; prefs_limits: Record<string, number>
+  prefs_cases: { change: Record<string, unknown>; field: string | null }[]
+}
+// 运行时才读：构建镜像时只有 web 目录，直接 import 会让类型检查找不到文件。
+const rules = JSON.parse(readFileSync(resolve(process.cwd(), '../tests/fixtures/web_mirrored_rules.json'), 'utf-8')) as Rules
 
 // 前端照着后端又写了一遍的规则。同一份清单由 tests/api/test_web_mirrored_rules.py 核对后端：
 // 只改一边会有一侧变红。

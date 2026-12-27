@@ -36,16 +36,16 @@ __all__ = ["desk"]
 
 async def behind(db_engine: AsyncEngine, change: Delete, call: Coroutine[Any, Any, Any]) -> Any:
     """`change` 已写下、还没提交时开始 `call`，等它停在锁上再提交；返回 `call` 的结果。"""
-    running = asyncio.create_task(call)
-    try:
-        async with asyncio.timeout(TIMEOUT), make_session_factory(db_engine)() as gate:
-            await gate.execute(change)
+    async with asyncio.timeout(TIMEOUT), make_session_factory(db_engine)() as gate:
+        await gate.execute(change)
+        running = asyncio.create_task(call)
+        try:
             await waiting_on_locks(db_engine, [running])
             await gate.commit()
             return await running
-    finally:
-        running.cancel()
-        await asyncio.gather(running, return_exceptions=True)
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
 
 
 # ---- 附件答复 ---------------------------------------------------------------
