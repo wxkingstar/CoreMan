@@ -1,0 +1,509 @@
+{
+ "groups": {
+  "cron.status": {
+   "labels": ["cron.status.{}"],
+   "values": ["failed", "failed_precheck", "incomplete", "running", "skipped", "success"]
+  },
+  "cron.trigger": {
+   "labels": ["cron.{}"],
+   "values": ["manual", "scheduled"],
+   "untranslated": ["approval", "collaboration"]
+  },
+  "cron.delivery_error": {
+   "labels": ["cronDeliveryErrors.{}"],
+   "values": ["no_private_chat_or_unambiguous_notification_app", "recipient_disabled", "recipient_unbound"]
+  },
+  "delivery.status": {
+   "labels": ["notification.status.{}"],
+   "values": ["failed", "mixed", "no_run", "pending", "sending", "sent", "skipped"]
+  },
+  "reminder.status": {
+   "labels": ["selfReminders.status.{}"],
+   "values": ["cancelled", "failed", "pending", "running", "scheduled", "sending", "sent", "skipped", "success"]
+  },
+  "schedule.status": {
+   "labels": ["selfReminders.scheduleStatus.{}"],
+   "values": ["failed", "failed_precheck", "incomplete", "paused", "running", "scheduled", "skipped", "success"]
+  },
+  "observe.speaker": {
+   "labels": ["groupObserve.kinds.{}"],
+   "values": ["bot", "human", "self"]
+  },
+  "observe.outcome": {
+   "labels": ["groupObserve.outcomes.{}"],
+   "values": ["awaited", "below_threshold", "bot_streak", "busy", "dispatch_adopt", "dispatch_append", "dispatch_clarify", "dispatch_failed", "dispatch_invalid", "dispatch_lead", "dispatch_none", "dispatch_reply", "dispatched", "error", "failed", "interject", "mentioned", "muted", "refused", "sent", "solo", "vetoed", "yielded"],
+   "untranslated": ["alert_duplicate", "alert_intervene", "dispatch_status", "dispatch_stop", "would_intervene"]
+  },
+  "observe.permission": {
+   "labels": ["groupObserve.permission.{}"],
+   "values": ["granted", "missing", "pending"]
+  },
+  "bot_help.permission": {
+   "labels": ["collaboration.permission.{}"],
+   "values": ["missing", "pending", "unknown"],
+   "not_shown": ["granted"]
+  },
+  "skill.level": {
+   "labels": ["skill.{}"],
+   "values": ["internal", "public"]
+  },
+  "skill.status": {
+   "labels": ["skill.status.{}"],
+   "values": ["approved", "failed", "installed", "installing", "pending", "pending_approval", "rejected", "uninstalled", "withdrawn"]
+  },
+  "relay.health": {
+   "labels": ["relays.health.{}"],
+   "values": ["auth_fail", "down", "healthy", "timeout", "unknown"]
+  },
+  "relay.unavailable": {
+   "labels": ["runtimeNodes.unavailable.{}"],
+   "values": ["disabled", "login_required", "not_installed", "root_pending", "seat_paused", "unknown"]
+  },
+  "relay.login": {
+   "labels": ["runtimeNodes.login.{}"],
+   "values": ["ready", "required", "unknown"]
+  },
+  "gateway.connection": {
+   "labels": ["runtime.states.{}"],
+   "values": ["auth_failed", "connecting", "disconnected", "kicked", "subscribed"]
+  },
+  "quota.read_status": {
+   "labels": ["runtimeMonitor.quotaState.{}"],
+   "values": ["error", "unsupported"],
+   "not_shown": ["no_data", "observed"]
+  },
+  "switch.tier": {
+   "labels": ["autoSwitch.tiers.{}"],
+   "values": ["1", "2", "3", "4", "5"]
+  },
+  "switch.preview_tier": {
+   "labels": ["autoSwitch.preview.tierDetail.{}"],
+   "values": ["2", "3", "4", "5"]
+  },
+  "switch.capacity": {
+   "labels": ["autoSwitch.capacity.{}"],
+   "values": ["exhausted", "ok", "tight", "unknown"]
+  },
+  "switch.trigger": {
+   "labels": ["autoSwitch.triggers.{}"],
+   "values": ["dispatcher_request", "limit_hit", "manual_evacuate", "node_offline", "pre_turn", "seat_paused"]
+  },
+  "switch.outcome": {
+   "labels": ["autoSwitch.outcomes.{}"],
+   "values": ["failed", "observed", "skipped", "switched", "waiting"]
+  },
+  "switch.pending_state": {
+   "labels": ["autoSwitch.pending.state.{}", "autoSwitch.pending.stateHint.{}"],
+   "values": ["queued", "running"]
+  },
+  "switch.mode": {
+   "labels": ["settings.autoSwitchModes.{}", "autoSwitch.modeHint.{}"],
+   "values": ["observe", "off", "on"]
+  },
+  "switch.sessions": {
+   "labels": ["autoSwitch.preview.sessions.{}"],
+   "values": ["native", "summary", "text"]
+  },
+  "switch.gate": {
+   "labels": ["autoSwitch.gates.{}"],
+   "values": ["handoff_summary", "session_state_mirror", "workspace_delta_sync", "workspace_env_carry"]
+  },
+  "switch.bot_setting": {
+   "labels": ["bots.autoSwitchOptions.{}"],
+   "values": ["off", "on", "same_model", "seat_only"]
+  },
+  "evacuate.status": {
+   "labels": ["autoSwitch.evacuate.status.{}"],
+   "values": ["denied", "failed", "no_candidate", "planned", "queued", "skipped"]
+  },
+  "rebalance.reason": {
+   "labels": ["runtimeRebalance.reasons.{}"],
+   "values": ["busy_5h", "exhausted", "fits", "idle", "in_flight", "no_better", "no_permission", "not_ready", "nowhere", "over", "over_5h", "over_week", "priority", "unavailable"]
+  },
+  "rebalance.capacity_source": {
+   "labels": ["runtimeRebalance.capacitySource.{}"],
+   "values": ["global", "measured", "provider", "unknown", "unmetered"]
+  },
+  "workspace.state": {
+   "labels": ["workspaceFiles.states.{}"],
+   "values": ["failed", "initializing", "migrating", "pending", "ready"]
+  },
+  "workspace.warning": {
+   "labels": ["workspaceFiles.usageWarnings.{}", "workspaceFiles.usageShort.{}", "home.space.warnings.{}"],
+   "values": ["near_relay", "over_direct", "over_relay", "partial", "stale_worktrees"]
+  },
+  "workspace.part": {
+   "labels": ["workspaceFiles.usageParts.{}"],
+   "values": ["caches", "deps", "git", "other", "tmp", "worktrees"]
+  },
+  "workspace_copy.stage": {
+   "labels": ["workspaceFiles.copyStages.{}"],
+   "values": ["found", "full", "slim"]
+  },
+  "workspace_copy.next_step": {
+   "labels": ["workspaceFiles.copySteps.{}"],
+   "values": ["remove", "slim"]
+  },
+  "workspace_copy.held": {
+   "labels": ["workspaceFiles.copyReasons.{}"],
+   "values": ["not_copied", "unverified", "used_since"]
+  },
+  "app.capability": {
+   "labels": ["apps.caps.{}"],
+   "values": ["assistant", "callback", "contact_sync", "login", "notify"]
+  },
+  "contact_sync.status": {
+   "labels": ["apps.runStatus.{}"],
+   "values": ["aborted", "failed", "running", "success"]
+  },
+  "contact_sync.stat": {
+   "labels": ["apps.stats.{}"],
+   "values": ["created", "departments", "disabled", "field_conflicts", "login_name_conflicts", "reactivated", "updated", "users_total"]
+  },
+  "feishu_app.token_type": {
+   "labels": ["feishuApp.tokenTypes.{}"],
+   "values": ["tenant", "user"]
+  },
+  "feishu_app.menu_kind": {
+   "labels": ["feishuApp.menuKinds.{}"],
+   "values": ["event", "link", "message", "submenu"]
+  },
+  "feishu_app.menu_strategy": {
+   "labels": ["feishuApp.menuStrategies.{}"],
+   "values": ["1", "2", "3"]
+  },
+  "feishu_app.registration_status": {
+   "labels": ["feishuApp.registrationStatus.{}"],
+   "values": ["cancelled", "denied", "expired", "failed"],
+   "not_shown": ["consumed", "pending", "succeeded"]
+  },
+  "feishu_app.registration_error": {
+   "labels": ["feishuApp.registrationError.{}"],
+   "values": ["app_mismatch", "cancelled", "denied", "expired", "failed", "lark_unsupported", "personal_account", "qr_expired", "secret_expired"]
+  },
+  "wecom_bot.provision_status": {
+   "labels": ["wecomBot.provisionStatus.{}"],
+   "values": ["cancelled", "expired", "failed"],
+   "not_shown": ["consumed", "pending", "succeeded"]
+  },
+  "wecom_bot.provision_error": {
+   "labels": ["wecomBot.provisionError.{}"],
+   "values": ["cancelled", "qr_expired", "secret_expired", "superseded", "unexpected_response", "upstream_unavailable", "verify_rejected", "verify_unavailable"]
+  },
+  "assistant.accessor": {
+   "labels": ["assistant.settings.accessWho.{}"],
+   "values": ["admin", "owner", "system"]
+  },
+  "assistant.access_action": {
+   "labels": ["assistant.settings.accessActions.{}"],
+   "values": ["approvals.read", "chatlogs.read", "cli.chatlogs", "cli.rewrap", "cli.session", "cli.tasks", "export", "followups.read", "import.notes", "import.preview", "jobs.read", "notes.index", "notes.read", "settings.read", "tasks.read"]
+  },
+  "assistant.board_group": {
+   "labels": ["assistant.board.groups.{}", "assistant.board.empty.{}", "assistant.board.gapsHeading.{}", "assistant.board.decisions.{}", "assistant.board.help.{}.what", "assistant.board.help.{}.when", "assistant.board.help.{}.todo", "assistant.board.help.{}.short"],
+   "values": ["others", "owner", "scheduled", "stalled", "working"]
+  },
+  "assistant.board_reason": {
+   "labels": ["assistant.board.reasons.{}", "assistant.board.reasonTips.{}"],
+   "values": ["approval", "assistant", "decide", "gap", "gap_admin", "gap_requested", "idle", "info", "job_blocked", "job_failed", "job_queued", "job_running", "no_reply", "nudge_due", "remind", "review", "self", "snoozed", "stuck_failed", "stuck_how", "stuck_who", "waiting"]
+  },
+  "assistant.board_handler": {
+   "labels": ["assistant.board.handler.{}"],
+   "values": ["assistant", "job", "owner", "person"]
+  },
+  "assistant.gap_kind": {
+   "labels": ["assistant.board.gap.kinds.{}"],
+   "values": ["business_system", "cloud_product", "credential", "feishu_scope", "node_tool", "other"]
+  },
+  "assistant.gap_fix": {
+   "labels": ["assistant.board.gap.fixes.{}"],
+   "values": ["admin", "authorize", "credential", "node_admin", "none", "request", "self_grant"]
+  },
+  "assistant.followup_category": {
+   "labels": ["assistant.followups.categories.{}"],
+   "values": ["decide", "promised", "remind", "waiting"]
+  },
+  "assistant.close_reason": {
+   "labels": ["assistant.actions.close.reasons.{}", "assistant.actions.close.descriptions.{}"],
+   "values": ["not_needed", "other", "others_done", "resolved", "talked"]
+  },
+  "assistant.page_author": {
+   "labels": ["assistant.notes.authors.{}"],
+   "values": ["assistant", "import", "owner"]
+  },
+  "assistant.message_range": {
+   "labels": ["assistant.settings.ranges.{}"],
+   "values": ["all", "group", "none", "p2p"]
+  },
+  "assistant.settled_status": {
+   "labels": ["assistant.recent.statuses.{}"],
+   "values": ["executed", "expired", "failed", "rejected", "stale", "withdrawn"]
+  },
+  "assistant.proxied_tool": {
+   "labels": [],
+   "values": ["cloud_call", "systems_call"]
+  },
+  "assistant.dispatch_tool": {
+   "labels": [],
+   "values": ["assistant_ask_bot"]
+  },
+  "assistant.job_status": {
+   "labels": ["assistant.jobs.statuses.{}"],
+   "values": ["blocked", "cancelled", "done", "failed", "queued", "running"]
+  },
+  "assistant.job_kind": {
+   "labels": ["assistant.jobs.kinds.{}"],
+   "values": ["bot_help", "subtask"]
+  },
+  "assistant.state": {
+   "labels": ["assistant.overview.states.{}"],
+   "values": ["active", "deprovisioned", "deprovisioning", "provisioning"]
+  },
+  "assistant.cold_start": {
+   "labels": ["assistant.overview.coldStartStates.{}"],
+   "values": ["done", "in_progress", "pending"]
+  },
+  "assistant.watch_state": {
+   "labels": ["assistant.overview.watchStates.{}"],
+   "values": ["backoff", "idle", "paused", "polling", "stopped"]
+  },
+  "assistant.refusal": {
+   "labels": ["assistant.empty.reasons.{}"],
+   "values": ["inactive", "no_login_name", "not_listed"]
+  },
+  "assistant.how_to": {
+   "labels": ["assistant.empty.steps.{}"],
+   "values": ["accept_offer", "authorize", "open_private_chat"]
+  },
+  "task.status": {
+   "labels": ["workTasks.statuses.{}"],
+   "values": ["cancelled", "done", "in_progress", "review", "shadow", "todo", "waiting"]
+  },
+  "task.source": {
+   "labels": ["workTasks.sources.{}"],
+   "values": ["agent", "api", "chat", "collaboration", "dispatch", "system", "web"]
+  },
+  "task.priority": {
+   "labels": ["workTasks.priorities.{}"],
+   "values": ["high", "normal", "urgent"]
+  },
+  "task.run_status": {
+   "labels": ["workTasks.runStatuses.{}"],
+   "values": ["cancelled", "confirm", "done", "failed", "running", "waiting"]
+  },
+  "task.trigger": {
+   "labels": ["workTasks.triggers.{}"],
+   "values": ["aftercare", "batch", "chat", "child_comment", "comment", "cron", "dispatch", "edited", "expired", "followup", "handoff", "lead_note", "remark", "rerun", "resume", "retest", "subtask", "try_ai", "web"],
+   "untranslated": ["approval", "approved", "ci", "credential", "feishu", "github", "patrol", "quota", "retry", "runtime", "watch"]
+  },
+  "task.overview_state": {
+   "labels": ["workTasks.overview.states.{}"],
+   "values": ["cancelled", "done", "need_human", "running", "shadow", "todo"]
+  },
+  "task.stalled": {
+   "labels": ["workTasks.overview.stalled.{}"],
+   "values": ["idle", "lost", "queued"]
+  },
+  "task.aftercare": {
+   "labels": ["workTasks.overview.aftercareKinds.{}"],
+   "values": ["ai", "check", "decide", "notice", "todo"]
+  },
+  "task.tier": {
+   "labels": ["workTasks.tiers.{}"],
+   "values": ["deep", "fast", "standard"]
+  },
+  "task.model_note": {
+   "labels": ["workTasks.modelNotes.{}"],
+   "values": ["backend_changed", "cache_warm", "floor", "kept", "model_gone", "no_model", "observed", "pinned"]
+  },
+  "task.write_status": {
+   "labels": ["workTasks.writes.statuses.{}"],
+   "values": ["cancelled", "expired", "open", "submitted"]
+  },
+  "task.queue_kind": {
+   "labels": ["bots.activeDialog.kinds.{}"],
+   "values": ["assistant_subtask", "background_watch", "card_action", "chat", "command", "cron_run", "group_observe", "systems_batch_run"],
+   "untranslated": ["approval_resume", "assistant_approval_execute", "assistant_approval_result", "assistant_bot_help", "assistant_cold_start", "assistant_compile", "assistant_handover", "assistant_job_result", "background_control", "background_handback", "choice_submit", "credential_deliver", "credential_resume", "escalation_media", "relay_switch", "skill_install"]
+  },
+  "chat.type": {
+   "labels": ["bots.activeDialog.{}"],
+   "values": ["group", "single"]
+  },
+  "chat_log.type": {
+   "labels": ["chatLogs.chatTypes.{}"],
+   "values": ["cron", "group", "single"]
+  },
+  "chat_log.status": {
+   "labels": ["chatLogs.statuses.{}"],
+   "values": ["ask_user", "error", "failed", "running", "stopped", "success", "timeout"]
+  },
+  "announcement.scope": {
+   "labels": ["announcements.scopes.{}"],
+   "values": ["bot", "global", "relay"]
+  },
+  "announcement.status": {
+   "labels": ["announcements.statuses.{}"],
+   "values": ["active", "expired", "pending"]
+  },
+  "credential_request.status": {
+   "labels": ["credentialRequest.closed.{}"],
+   "values": ["cancelled", "expired", "submitted"],
+   "not_shown": ["open"]
+  },
+  "api_token.status": {
+   "labels": ["apiAccess.tokens.statuses.{}"],
+   "values": ["active", "expired", "revoked"]
+  },
+  "oauth.scope": {
+   "labels": ["apiAccess.grants.scopes.{}"],
+   "values": ["api", "mcp"]
+  },
+  "price.source": {
+   "labels": ["statistics.source_{}"],
+   "values": ["builtin", "custom"]
+  },
+  "prompt.segment": {
+   "labels": ["settings.prompt.{}"],
+   "values": ["codex_contract", "cron_mode", "org_context", "runtime_mode", "runtime_tail", "security_policy", "verbosity_1", "verbosity_2", "verbosity_3"]
+  },
+  "advice.error": {
+   "labels": ["advice.errors.{}"],
+   "values": ["failed", "no_runtime", "not_enough"]
+  },
+  "kb.chat_state": {
+   "labels": ["knowledge.chats.states.{}"],
+   "values": ["external", "manual", "scanning", "sensitive_name", "solo", "unknown"]
+  },
+  "kb.chat_filter": {
+   "labels": ["knowledge.chats.filters.{}"],
+   "values": ["manual", "scanning", "skipped"]
+  },
+  "kb.item_source": {
+   "labels": ["knowledge.items.sources.{}"],
+   "values": ["catalog", "cron", "group", "roster", "rules", "task", "usage"]
+  },
+  "kb.item_kind": {
+   "labels": ["knowledge.items.kinds.{}"],
+   "values": ["bot", "decision", "process", "role", "system", "term"]
+  },
+  "kb.item_status": {
+   "labels": ["knowledge.items.statuses.{}"],
+   "values": ["compiled", "dropped", "pending", "purged"]
+  },
+  "kb.run_mode": {
+   "labels": ["knowledge.runs.modes.{}"],
+   "values": ["cold_start", "daily", "purge"]
+  },
+  "kb.run_status": {
+   "labels": ["knowledge.runs.statuses.{}"],
+   "values": ["failed", "needs_review", "ok", "running", "skipped"]
+  },
+  "kb.lint": {
+   "labels": ["knowledge.runs.lintKinds.{}"],
+   "values": ["broken_link", "orphan", "page_too_long", "routes_too_long", "stale"]
+  },
+  "kb.note": {
+   "labels": ["knowledge.runs.noteKinds.{}"],
+   "values": ["cron_skipped_chat", "cron_skipped_personal", "group_days_thin", "group_needs_node_upgrade", "group_skipped_external", "group_skipped_manual", "group_skipped_sensitive_name", "group_skipped_solo", "group_skipped_unknown", "rules_inactive", "rules_truncated", "rules_unreadable", "tasks_skipped"]
+  },
+  "kb.review": {
+   "labels": ["knowledge.settings.reviewModes.{}"],
+   "values": ["daily", "off", "weekly"]
+  },
+  "my_feishu.status": {
+   "labels": ["myFeishu.status.{}"],
+   "values": ["connected", "expired", "pending", "revoked", "selecting"]
+  },
+  "my_feishu.level": {
+   "labels": ["myFeishu.levels.{}", "myFeishu.capabilityHints.{}"],
+   "values": ["all", "all_except_send", "messages_readonly", "no_messages"]
+  },
+  "my_wecom.level": {
+   "labels": ["myWecom.levels.{}", "myWecom.capabilityHints.{}"],
+   "values": ["all", "all_except_send", "readonly"]
+  },
+  "my_wecom.service": {
+   "labels": ["myWecom.services.{}"],
+   "values": ["calendar", "contact", "disk", "doc", "mail", "meeting", "todo"]
+  },
+  "my_wecom.capability": {
+   "labels": ["myWecom.states.{}"],
+   "values": ["expired", "invalid", "ok", "unauthorized"]
+  },
+  "my_wecom.error": {
+   "labels": ["myWecom.errors.{}"],
+   "values": ["authorizer_changed", "credentials_rejected"]
+  },
+  "my_wecom.scan_status": {
+   "labels": ["myWecom.scan.status.{}"],
+   "values": ["cancelled", "expired", "failed"],
+   "not_shown": ["pending", "succeeded"]
+  },
+  "my_wecom.scan_error": {
+   "labels": ["myWecom.scan.error.{}"],
+   "values": ["cancelled", "credentials_rejected", "identity_mismatch", "identity_unlinked", "not_authorized", "not_self", "qr_expired", "unexpected_response", "upstream_unavailable", "verify_timeout"]
+  },
+  "system.environment": {
+   "labels": ["infra.environments.{}"],
+   "values": ["production", "sand", "test"]
+  },
+  "system.catalog_status": {
+   "labels": ["infra.catalogStatus.{}"],
+   "values": ["error", "ok", "stale"]
+  },
+  "system.access_status": {
+   "labels": ["systemAccess.statuses.{}"],
+   "values": ["approved", "pending", "rejected", "withdrawn"]
+  },
+  "system.batch_phase": {
+   "labels": ["systemBatches.phase.{}"],
+   "values": ["awaiting", "cancelled", "expired", "finished", "not_started", "paused", "running"]
+  },
+  "system.batch_pause": {
+   "labels": ["systemBatches.pauseReason.{}"],
+   "values": ["pause_failures", "pause_trial"]
+  },
+  "system.batch_item": {
+   "labels": ["systemBatches.itemStatus.{}"],
+   "values": ["http_error", "ok", "pending", "sending", "skipped", "unknown", "unreachable"]
+  },
+  "system.batch_filter": {
+   "labels": ["systemBatches.itemFilter.{}"],
+   "values": ["failed", "ok", "pending", "skipped", "unknown"]
+  },
+  "system.client_scope": {
+   "labels": ["infra.scopeNames.{}"],
+   "values": ["escalations", "memories", "notify", "org", "push", "relay", "systems", "tasks", "work_tasks"]
+  },
+  "user.role": {
+   "labels": ["users.roles.{}"],
+   "values": ["ai_committee", "member", "platform_admin", "team_lead"]
+  },
+  "user.status": {
+   "labels": ["users.statuses.{}"],
+   "values": ["active", "disabled"]
+  },
+  "user.source": {
+   "labels": ["users.sources.{}"],
+   "values": ["bootstrap", "manual", "sync"],
+   "untranslated": ["service"]
+  },
+  "bot.platform": {
+   "labels": ["platforms.{}", "login.platforms.{}", "login.accountHint.{}"],
+   "values": ["feishu", "wecom"]
+  },
+  "bot.verbosity": {
+   "labels": ["bots.verbosityLevels.{}"],
+   "values": ["1", "2", "3", "4"]
+  },
+  "bot.backend": {
+   "labels": ["bots.backend.{}"],
+   "values": ["antigravity", "claude", "codex", "opencode"]
+  },
+  "repo_gate.kind": {
+   "labels": ["repoGates.kinds.{}"],
+   "values": ["external", "internal"]
+  }
+ },
+ "switch_job_ends": ["cancelled", "failed", "succeeded"],
+ "event_kinds": ["accept_try_ai", "answer", "approval_request", "approval_unsent", "approve_decline", "approve_failed", "approve_other", "approve_self", "approved", "approved_write", "ask_reminded", "asked", "cancelled", "card_passed", "card_unreached", "cascade", "claimed", "comment", "created", "delivered", "done", "due_soon", "failed", "handoff", "mirrored", "missing_report", "overdue", "pick", "plan", "progress", "reopened", "rerun", "rerun_failed", "resume_failed", "stage", "start_failed", "started", "stuck", "submitted", "subtask", "test_items", "test_write", "waiting", "write_card"]
+}

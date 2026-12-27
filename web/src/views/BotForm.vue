@@ -172,7 +172,15 @@ function onPlatformChange(): void {
   form.credentials = credDefaults(form.platform)
 }
 
+/** 环境变量编辑区里还有读不懂的内容时的原因：form.env_vars 仍是旧值，此时不能提交。 */
+const envProblem = ref('')
+function onEnvChange(values: Record<string, string>): void {
+  form.env_vars = values
+  envProblem.value = ''
+}
+
 function onEnvInvalid(message: string): void {
+  envProblem.value = message
   ElMessage.warning(message)
 }
 
@@ -271,6 +279,13 @@ function revealField(first: string): void {
   void nextTick(() => { const element = formRef.value?.$el.querySelector(`[data-test="${testId}"] input`); element?.focus() })
 }
 
+/** 掩码只表示「不修改」：只改掉一部分时后端认不出新值，要求保留完整掩码或填写完整新值。 */
+function maskModified(): boolean {
+  const saved = props.bot?.env_vars ?? {}
+  return Object.entries(form.env_vars).some(([key, value]) =>
+    value !== saved[key] && value.includes(saved[key] === undefined ? '••••' : '•'))
+}
+
 function validate(): boolean {
   for (const key of Object.keys(fieldErrors)) delete fieldErrors[key]
   if (props.mode === 'create' && !BOT_KEY_RE.test(form.bot_key)) fieldErrors.bot_key = t('bots.botKeyHint')
@@ -278,6 +293,8 @@ function validate(): boolean {
     if (!String(value).trim()) fieldErrors[key] = t('login.required', { field: t(label) })
   }
   if (props.mode === 'create' && !form.relay_server_id) fieldErrors.relay_server_id = t('login.required', { field: t('bots.relay') })
+  if (envProblem.value) fieldErrors.env_vars = envProblem.value
+  else if (maskModified()) fieldErrors.env_vars = t('skillEditor.modifiedMask')
   const first = Object.keys(fieldErrors).sort((a, b) => Number(!ESSENTIAL_FIELDS.has(a)) - Number(!ESSENTIAL_FIELDS.has(b)))[0]
   if (!first) return true
   ElMessage.error(fieldErrors[first])
@@ -428,7 +445,7 @@ onMounted(async () => {
 provide(botFormKey, {
   mode: props.mode, botId: props.bot?.id, savedBot: props.bot, form, fieldErrors, isManager, teamList, relayList, runtimeGroups, selectedRuntime, runtimeBackends,
   modelOptions, supportedEfforts: supportedEffortList, sensitiveVisible, credKeys, manualCredentials, wecomQrEnabled, onBotKeyInput,
-  onNameInput: () => void onNameInput(), onPlatformChange, onEnvInvalid, selectRuntime, selectRelay,
+  onNameInput: () => void onNameInput(), onPlatformChange, onEnvChange, onEnvInvalid, selectRuntime, selectRelay,
   observeReady: computed(() => props.bot?.group_observe_ready ?? false),
 })
 

@@ -33,9 +33,13 @@ class ProbeIn(BaseModel):
 
 @router.get("/{relay_id}/today-usage")
 async def today_usage(
-    relay_id: uuid.UUID, _: User = Depends(MANAGERS), session: AsyncSession = Depends(get_session)
+    relay_id: uuid.UUID,
+    user: User = Depends(MANAGERS),
+    session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    await load_relay(session, relay_id)
+    relay = await load_relay(session, relay_id)
+    if not relay_visible(user, relay):
+        raise not_found("实例不存在")
     start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     columns = (
         ChatLog.input_tokens,

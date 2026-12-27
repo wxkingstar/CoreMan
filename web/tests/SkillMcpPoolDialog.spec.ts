@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { expect, it, vi } from 'vitest'
 vi.mock('@/api/skills', () => ({ skills: { mcpPool: vi.fn(), mcpPoolSet: vi.fn(), mcpPoolLoginStart: vi.fn(), mcpPoolLoginComplete: vi.fn(), mcpPoolAccount: vi.fn(), mcpPoolRemove: vi.fn() } }))
 import { skills, type McpPool, type Skill } from '@/api/skills'
@@ -43,5 +43,23 @@ it('adds an account by pasting the callback and shows usage and state', async ()
   expect(skills.mcpPoolLoginComplete).toHaveBeenCalledWith('s1', { login_id: 'login-1', callback_url: 'http://localhost:1/callback?code=c&state=s', label: '设计2' })
   expect(document.querySelector('[data-test="mcp-pool-accounts"]')!.textContent).toContain(i18n.global.t('skillEditor.mcpPoolInvalid'))
   expect(document.querySelector('[data-test="mcp-pool-add"]')).not.toBeNull()
+  wrapper.unmount()
+})
+
+it('locks the pool switch while it is being saved', async () => {
+  vi.mocked(skills.mcpPool).mockResolvedValue({ enabled: true, poolable: true, accounts: [] })
+  vi.mocked(skills.mcpPoolSet).mockReturnValue(new Promise(() => {}))
+  const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+  const wrapper = mount(SkillMcpPoolDialog, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+  void (wrapper.vm as unknown as { open: (row: Skill) => Promise<void> }).open(skill)
+  await flushPromises()
+  await wrapper.get('[data-test="mcp-pool-switch"]').trigger('click')
+  await flushPromises()
+  expect(skills.mcpPoolSet).toHaveBeenCalledTimes(1)
+  await wrapper.get('[data-test="mcp-pool-switch"]').trigger('click')
+  await flushPromises()
+  expect(confirm).toHaveBeenCalledTimes(1)
+  expect(skills.mcpPoolSet).toHaveBeenCalledTimes(1)
+  confirm.mockRestore()
   wrapper.unmount()
 })

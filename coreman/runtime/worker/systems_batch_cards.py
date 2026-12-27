@@ -157,6 +157,8 @@ async def handle(
     # 再点确认才都不会生效。进程在这之后没了的话，这一批不会执行，保留期满后留档、不能再开跑。
     state.status = "submitted"
     state.expires_at = now + confirm.KEEP
+    # 这次点击的任务没了、又还没开跑时，看护按它收口成「没有执行」。
+    state.state = staged = {**staged, confirm.RUN_TASK: ctx.task.id}
     actor = runs_as(staged, who[0], group)
     if by := await _stood_in(session, origin, staged, who[0], group, "确认"):
         state.state = {**staged, "confirmed_by": by}
@@ -184,6 +186,7 @@ async def handle(
     if locked is None or locked.status != "submitted" or "chunk" in locked.state:
         return "expired"
     if reason:
+        await batch.skip_rest(session, locked.id, utcnow())
         # 群里的摘要卡不写原因：里面可能带着请求的内容，由 AI 员工对他说。
         shown = "" if staged.get("brief") else f"（{reason}）"
         await _update(session, bot, inbound, f"已不能执行{shown}，整批都没有执行。")

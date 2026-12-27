@@ -119,6 +119,8 @@ async def granted_systems(session: AsyncSession, bot_id: uuid.UUID) -> list[Busi
                     ),
                 )
                 .order_by(BusinessSystem.sort_order, BusinessSystem.key)
+                # 同一个会话里再查一次就是要核对有没有变，不能拿回先前取过的旧属性。
+                .execution_options(populate_existing=True)
             )
         ).scalars()
     )
@@ -157,6 +159,8 @@ def token_env_var(system_key: str) -> str:
 # 驱动能按 COREMAN_SYSTEM_MCPS 把 mcp 系统挂成 system_<key>。旧节点上这类系统一律显示不可用。
 MCP_RUNTIME_CAPABILITY = "system_mcp_v1"
 # 本轮要挂载的 MCP 系统：[{"key", "url"}]，url 为空表示本轮签发失败、驱动要显式禁用它。
+# 平台自己的工具（任务工具、账号池技能）另带 "platform": true：驱动只对它们放行 http 地址，
+# 业务系统一律要 HTTPS。
 # 令牌和 env 系统一样放在 BOT_TOKEN_<KEY>，驱动按 key 找到它作为 Bearer 发送。
 MCP_MOUNTS_ENV = "COREMAN_SYSTEM_MCPS"
 

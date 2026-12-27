@@ -105,7 +105,8 @@ async def statistics(
             await session.execute(
                 select(
                     ChatLog.bot_id.label("id"),
-                    func.max(Bot.name).label("name"),
+                    # 员工删除后名字查不到，用记录里的标识，排行里不留空白名字。
+                    func.coalesce(func.max(Bot.name), func.max(ChatLog.bot_key)).label("name"),
                     tokens.label("tokens"),
                     *aggregates(),
                 )

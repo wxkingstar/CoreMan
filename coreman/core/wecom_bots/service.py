@@ -16,7 +16,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.crypto import Cipher
@@ -89,6 +89,11 @@ async def reusable(session: AsyncSession, user: User) -> WecomBotProvision | Non
 
 async def start(session: AsyncSession, cipher: Cipher, user: User) -> WecomBotProvision:
     """生成二维码。企业微信出错时返回 failed 行：调用方提交后再报错，失败也计入限流与告警。"""
+    # 同时点两次时排队：后到的看得到先到的二维码，才能把它作废。
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"wecom-bot-provision:{user.id}"},
+    )
     await _rate_limit(session, user)
     # 每人同一时间只保留一个进行中的二维码。
     await session.execute(

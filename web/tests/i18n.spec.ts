@@ -126,3 +126,21 @@ describe('English locale', () => {
     expect(i18n.global.t('common.save')).toBe('Save')
   })
 })
+
+// 写错的文案（例如直接写 @）在开发和测试环境只在控制台报一声、照样显示原文；
+// 正式构建里 t() 直接抛错，用到它的那一块不渲染。
+it('compiles every message in every language', () => {
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const broken: string[] = []
+  for (const locale of ['zh', 'en', 'ja'] as const) {
+    for (const path of Object.keys(flatten(i18n.global.getLocaleMessage(locale)))) {
+      log.mockClear()
+      i18n.global.t(path, {}, { locale })
+      if (log.mock.calls.length) broken.push(`${locale} ${path}`)
+    }
+  }
+  expect(broken).toEqual([])
+  expect(i18n.global.t('runtimeNodes.nameAuto', {}, { locale: 'zh' })).toBe('自动使用 用户@主机')
+  expect(i18n.global.t('runtimeNodes.nameAuto', {}, { locale: 'ja' })).toBe('ユーザー@ホストを自動設定')
+  expect(i18n.global.t('groupObserve.outcomes.mentioned', {}, { locale: 'zh' })).toBe('有人 @ 调度员，不判断直接调度')
+})

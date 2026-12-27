@@ -54,6 +54,7 @@ type acpClient struct {
 	incoming chan rpcMessage
 	exited   chan struct{}
 	waitErr  error
+	readErr  error // why reading stdout was given up
 	stderr   *tailBuffer
 }
 
@@ -129,24 +130,18 @@ func startACP(args []string, workingDir string, envExtra map[string]string) (*ac
 	}()
 	go func() {
 		defer close(c.exited)
-		s := bufio.NewScanner(stdout)
-		s.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
-		for s.Scan() {
-			line := strings.TrimSpace(s.Text())
+		c.readErr = proc.ReadLines(stdout, func() { _ = stdin.Close() }, func() { proc.KillGroup(cmd) }, func(raw []byte) {
+			line := strings.TrimSpace(string(raw))
 			if line == "" || !strings.HasPrefix(line, "{") {
-				continue
+				return
 			}
 			var msg rpcMessage
 			if err := json.Unmarshal([]byte(line), &msg); err != nil {
 				log.Printf("[AGY PARSE ERR] %v", err)
-				continue
+				return
 			}
 			c.incoming <- msg
-		}
-		if err := s.Err(); err != nil {
-			log.Printf("WARNING: agy stdout scan aborted: %v (remaining output lost)", err)
-			io.Copy(io.Discard, stdout) //nolint:errcheck // backstop drain
-		}
+		})
 		close(c.incoming)
 		stderrDone.Wait()
 		c.waitErr = proc.Wait(cmd)
@@ -195,7 +190,9 @@ func (e errExited) Error() string { return "agy exited before answering" + e.det
 func (c *acpClient) exitError() error {
 	<-c.exited
 	detail := ""
-	if line := lastLine(c.stderr.String()); line != "" {
+	if c.readErr != nil {
+		detail = ": it was stopped: " + c.readErr.Error()
+	} else if line := lastLine(c.stderr.String()); line != "" {
 		detail = ": " + line
 	} else if c.waitErr != nil {
 		detail = ": " + c.waitErr.Error()

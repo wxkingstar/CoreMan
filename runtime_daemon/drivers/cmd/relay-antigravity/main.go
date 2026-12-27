@@ -414,7 +414,8 @@ loop:
 
 	failed := res.Err != ""
 	if failed {
-		log.Printf("[AGY ERROR] session_id=%s %s", req.SessionID, res.Err)
+		sessionStore.LogError(req.SessionID, res.Err)
+		log.Printf("[AGY ERROR] session_id=%s %s", req.SessionID, openai.FailureForLog(res.Err, openai.PersonalPrivate(req.EnvVars)))
 		write(openai.ChatCompletionResponse{ID: chatID, Object: "chat.completion.chunk", Created: created, Model: model, XRelayError: !sink.wrote,
 			Choices: []openai.ChatCompletionChoice{{Index: 0, Delta: openai.NewChatMessage("assistant", "\n\n"+errorMarker+res.Err)}}})
 	} else if !sink.wrote {
@@ -439,11 +440,18 @@ loop:
 	flusher.Flush()
 }
 
+// failRequest answers a request that has no open stream with its failure.
+func failRequest(w http.ResponseWriter, sessionID string, usage *openai.UsageInfo, message string) {
+	sessionStore.LogError(sessionID, message)
+	sessionStore.LogDone(sessionID, usage)
+	openai.WriteError(w, http.StatusInternalServerError, "server_error", message)
+}
+
 func handleNonStream(w http.ResponseWriter, r *http.Request, req *openai.ChatCompletionRequest, spec turnSpec, uploadDir, chatID string, created int64, model string) {
 	sink := &bufferSink{}
 	rebuilt := false
 	if err := prepare(r.Context(), req, &spec, uploadDir, nil); err != nil {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", "could not stage the platform rules: "+err.Error())
+		failRequest(w, req.SessionID, nil, "could not stage the platform rules: "+err.Error())
 		return
 	}
 	res := runWithFallback(r.Context(), req, spec, uploadDir, sink, func() { rebuilt = true })
@@ -452,12 +460,12 @@ func handleNonStream(w http.ResponseWriter, r *http.Request, req *openai.ChatCom
 		return
 	}
 	if res.Err != "" {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", "antigravity: "+res.Err)
+		failRequest(w, req.SessionID, usage, "antigravity: "+res.Err)
 		return
 	}
 	body := sink.text.String()
 	if body == "" {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", "Empty response from antigravity")
+		failRequest(w, req.SessionID, usage, "Empty response from antigravity")
 		return
 	}
 	if rebuilt {

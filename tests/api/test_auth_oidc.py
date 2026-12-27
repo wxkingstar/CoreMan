@@ -228,3 +228,17 @@ async def test_rejects_discovery_with_wrong_issuer_or_symmetric_algorithms(
             router.get(f"{ISSUER}/.well-known/openid-configuration").respond(json=base | document)
             r = await client.get("/api/auth/oidc/start")
         assert r.headers["location"] == "/login?error=oidc_error"
+
+
+@pytest.mark.parametrize("body", [[], ["x"], "text", 1])
+async def test_token_reply_that_is_not_an_object_goes_back_to_login(
+    client: httpx.AsyncClient, configured: None, body: Any
+) -> None:
+    with respx.mock(assert_all_called=False) as router:
+        idp = FakeIdP(router)
+        params = await start(client)
+        idp.token = body
+        r = await client.get(
+            "/api/auth/oidc/callback", params={"code": "c1", "state": params["state"]}
+        )
+    assert (r.status_code, r.headers["location"]) == (302, "/login?error=oidc_error")

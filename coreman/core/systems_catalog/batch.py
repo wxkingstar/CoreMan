@@ -468,7 +468,7 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         "path": op["path"],
         "server": _server(system, loaded),
         "risk": op["risk"],
-        "op_digest": confirm.op_digest(op),
+        "op_digest": confirm.op_digest(op, proxy.defs_of(loaded)),
         "count": len(items),
     }
     # 卡片放不下就当场说，不等飞书拒收之后才让用户知道。
@@ -1129,7 +1129,7 @@ def _brief(result: dict[str, Any]) -> str:
 
 
 # 服务端出错、超时、限流才值得原样再发；其余 4xx 是业务系统按规则拒绝（状态不允许、参数不对、
-# 没有权限……），再发多少次结果都一样。
+# 没有权限……），再发多少次结果都一样。网关代报的 502、504 记为结果未知，不会走到这里。
 _TRANSIENT = (408, 425, 429)
 
 
@@ -1216,7 +1216,10 @@ async def checked(pctx: Context, state: InteractionState) -> tuple[Any, Any, dic
     denied = proxy.policy_error(pctx, system, op)
     if denied is not None:
         raise Halt(proxy.DENIALS.get(denied, denied))
-    if op["risk"] != meta["risk"] or confirm.op_digest(op) != meta["op_digest"]:
+    if (
+        op["risk"] != meta["risk"]
+        or confirm.op_digest(op, proxy.defs_of(loaded)) != meta["op_digest"]
+    ):
         raise Halt("业务系统的操作定义已经变化")
     # 确认的是「这个地址下的这个操作」：目录里的服务器前缀变了，请求就会发到别处。
     if "server" in meta and _server(system, loaded) != meta["server"]:
@@ -1359,9 +1362,11 @@ async def run_chunk(
             raise Halt(str(result.get("message")))
         if result.get("ok"):
             item.status = "ok"
+        elif result.get("maybe_sent"):
+            # 发出后没等到响应的（包括网关代报的），业务系统可能已经处理：结果未知，不算失败。
+            item.status = "unknown"
         elif result.get("error") == "system_unreachable":
-            # 发出后没等到响应的，业务系统可能已经处理：结果未知，不算失败。
-            item.status = "unknown" if result.get("maybe_sent") else "unreachable"
+            item.status = "unreachable"
         else:
             item.status = "http_error"
         status = result.get("status")
@@ -1557,13 +1562,18 @@ async def pause(
     session: AsyncSession, cipher: Cipher, state: InteractionState, reason: str, *, chunk: int
 ) -> bool:
     """Stop queueing stretches until the asker decides: show what happened so far with
-    "carry on" and "stop". False (nothing done) when this run task is no longer current."""
+    "carry on" and "stop"; when someone already asked to stop, finish instead. False (nothing
+    done) when this run task is no longer current."""
     locked = await session.get(
         InteractionState, state.id, with_for_update=True, populate_existing=True
     )
     if not _current(locked, chunk):
         return False
     assert locked is not None
+    if locked.state.get(STOP):
+        # 最后一项还在发时已经有人点了停止：当场收尾，不再问要不要继续。
+        await _give_up(session, locked, None, cipher=cipher)
+        return True
     now = utcnow()
     meta = {**locked.state, "paused": {"reason": reason, "at": now.isoformat()}}
     meta.pop("trial", None)
@@ -1807,6 +1817,15 @@ async def admin_stop(
 RESULT_HEADER = [*DETAIL_HEADER, "结果", "状态码", "摘要"]
 
 
+async def skip_rest(session: AsyncSession, batch_id: uuid.UUID, now: datetime) -> None:
+    """The items still waiting will not be run."""
+    await session.execute(
+        update(SystemBatchItem)
+        .where(SystemBatchItem.batch_id == batch_id, SystemBatchItem.status == "pending")
+        .values(status="skipped", finished_at=now)
+    )
+
+
 async def finish(
     session: AsyncSession,
     cipher: Cipher,
@@ -1824,11 +1843,7 @@ async def finish(
     if not _current(locked, chunk, paused_too=True):
         return None
     assert locked is not None
-    await session.execute(
-        update(SystemBatchItem)
-        .where(SystemBatchItem.batch_id == locked.id, SystemBatchItem.status == "pending")
-        .values(status="skipped", finished_at=now)
-    )
+    await skip_rest(session, locked.id, now)
     # 记了「正在发送」却没有结果的，可能已经发出：结果未知，绝不能写成没有执行。
     await session.execute(
         update(SystemBatchItem)

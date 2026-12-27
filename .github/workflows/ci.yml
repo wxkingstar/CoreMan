@@ -72,6 +72,9 @@ jobs:
         run: uv run ruff check .
       - name: Mypy
         run: uv run mypy coreman
+      - name: No internal names in tracked files
+        # This repository is public; what lands here is public at once, so it cannot wait a day.
+        run: uv run pytest -q tests/unit/test_internal_names.py
       - name: Single migration head
         # Two branches that both add the next revision number leave two heads; pytest would then
         # fail every database test after a full run. Fail here in seconds instead.
@@ -84,8 +87,8 @@ jobs:
             exit 1
           fi
 
-  python:
-    name: Python tests (shard ${{ matrix.shard }}/8)
+  main-flow:
+    name: Main message flow (pytest)
     # With the repository variable CI_SELF_HOSTED=true, branches of this repository run on the
     # maintainer's ephemeral runners (scripts/ci-runner/runner-pool.sh). Fork PRs and Dependabot
     # always stay on GitHub-hosted runners: their code must never reach a self-hosted machine.
@@ -98,11 +101,7 @@ jobs:
         && fromJSON('["self-hosted","coreman-ci"]')
         || 'ubuntu-24.04'
       }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    timeout-minutes: 10
     services:
       postgres:
         image: postgres:16
@@ -129,6 +128,11 @@ jobs:
           # cache there only adds a slow download.
           enable-cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-glob: uv.lock
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        # tests/api/test_runtime_daemon_e2e.py builds the real drivers.
+        with:
+          go-version-file: runtime_daemon/drivers/go.mod
+          cache-dependency-path: runtime_daemon/drivers/go.sum
       - name: Install dependencies
         run: uv sync --frozen --all-groups
       - name: Tune the throwaway test database
@@ -143,22 +147,13 @@ jobs:
           -c "ALTER SYSTEM SET full_page_writes = off"
           -c "SELECT pg_reload_conf()"
       - name: Pytest
-        # One database per xdist worker, created next to TEST_DATABASE_URL (tests/conftest.py).
-        # --shard hands whole test files to the matrix jobs, balanced by tests/shard_durations.json;
-        # a job never imports another job's files.
+        # Only the tests that guard "a message comes in, the answer goes out" (tests/main_flow.json).
+        # Everything else runs once a day in full-tests.yml.
         env:
           TEST_DATABASE_URL: postgresql+asyncpg://coreman:coreman@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/coreman_test
+          REQUIRE_NODE_CHAIN: "1"
         run: >-
-          uv run pytest -q -n auto --dist worksteal --durations=15 --shard ${{ matrix.shard }}/8
-          --junitxml="$RUNNER_TEMP/junit.xml"
-      - name: Upload test timings
-        # Feeds scripts/update-shard-durations.py when the shards drift out of balance.
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: pytest-junit-${{ matrix.shard }}
-          path: ${{ runner.temp }}/junit.xml
-          retention-days: 14
+          uv run python scripts/main-flow.py pytest -q -n auto --dist worksteal --durations=15
 
   web:
     name: Web (lint, type check, build)
@@ -189,37 +184,8 @@ jobs:
       # `npm run build` runs `vue-tsc --noEmit` first, so the type check needs no step of its own.
       - run: npm run build
 
-  web-tests:
-    name: Web tests (vitest ${{ matrix.shard }}/2)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        id: node
-        with:
-          node-version: "22"
-      - name: Restore node_modules
-        id: node-modules
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: web/node_modules
-          key: node-modules-${{ runner.os }}-${{ steps.node.outputs.node-version }}-${{ hashFiles('web/package-lock.json') }}
-      - if: steps.node-modules.outputs.cache-hit != 'true'
-        run: npm ci
-      - run: npx vitest run --shard=${{ matrix.shard }}/2
-
   go:
-    name: Go drivers (vet, race tests)
+    name: Go drivers (vet, main message flow)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -231,10 +197,12 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: runtime_daemon/drivers/go.mod
+          # testing/synctest needs Go 1.25; the released drivers are still built with the version in
+          # go.mod (deploy/Dockerfile.api).
+          go-version: "1.25"
           cache-dependency-path: runtime_daemon/drivers/go.sum
       - run: go vet ./...
-      - run: go test -race ./...
+      - run: python3 ../../scripts/main-flow.py go
 
   shell-compose:
     name: Shell scripts and Compose

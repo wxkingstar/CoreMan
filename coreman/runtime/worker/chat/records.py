@@ -12,9 +12,9 @@ from coreman.core.chat.card_replies import is_click
 from coreman.core.chat.chat_logs import ChatLogEntry
 from coreman.core.chat.content import BuiltContent
 from coreman.core.chat.tool_trace import PERSONAL_MARK
-from coreman.core.db.models import CHAT_LOG_RUNNING
+from coreman.core.db.models import CHAT_LOG_RUNNING, Task
 from coreman.core.relay.sse import UsageEvent
-from coreman.runtime.worker.chat.models import Intake
+from coreman.runtime.worker.chat.models import Intake, Verdict
 from coreman.runtime.worker.context import TaskContext
 
 
@@ -91,3 +91,8 @@ def log_entry(
         cost_usd=None,
         response_at=now if status == "success" else None,
     )
+
+
+def recorded(task: Task, verdict: Verdict) -> bool:
+    """任务的终态就是这份判定写下的（看护收走、别处叫停的，状态或错误码对不上）。"""
+    return (task.status, task.error_code) == (verdict.task_status, verdict.error_code)

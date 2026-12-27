@@ -31,7 +31,9 @@ from coreman.core.work_tasks import (
     attachments,
     group_create,
     group_manage,
+    handover,
     retest,
+    stop,
     tiers,
     tools,
     watch,
@@ -41,11 +43,19 @@ router = APIRouter(tags=["work-tasks"])
 MAX_BODY = 65_536
 
 
-async def _current(session: AsyncSession, task: Task, bot: Bot, *, lock: bool) -> WorkTask | None:
+async def _current(
+    session: AsyncSession, task: Task, bot: Bot, *, lock: bool, below: bool = False
+) -> WorkTask | None:
+    """`below`：要调用的工具会改下面的子任务：先锁回合，再由下往上锁任务，和任务页、点卡、一轮
+    收尾同一个顺序。"""
     session_key = task.session_key or ""
     if not session_key.startswith("work:"):
         return None
-    stmt = select(WorkTask).where(WorkTask.code == session_key.removeprefix("work:"))
+    code = session_key.removeprefix("work:")
+    if below:
+        await stop.lock_turns(session, code)
+        await handover.lock_below(session, code)
+    stmt = select(WorkTask).where(WorkTask.code == code)
     row = await session.scalar(stmt.with_for_update() if lock else stmt)
     if row is None or row.assignee_bot_id != bot.id or row.status not in WORK_TASK_OPEN:
         return None
@@ -96,7 +106,8 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     # 任务会话（work:<编号>）里、这件事此刻在这位员工手上而且没结束：另有做任务用的工具。
     # 只有调用这些工具时才锁任务行，列工具、领取别的任务都不锁。
     locking = method == "tools/call" and params.get("name") in agent_tools.NAMES
-    current = await _current(session, task, bot, lock=locking)
+    below = locking and agent_tools.changes_below(str(params["name"]), params.get("arguments"))
+    current = await _current(session, task, bot, lock=locking, below=below)
     # 私聊的对话回合：find_assignees、create_task 是提议建任务的那两个（与做任务的同名）。
     private = capability.private and current is None
     # 牵头的调度员派活时能选模型档位（见 core/work_tasks/tiers.py）。

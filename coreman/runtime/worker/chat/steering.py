@@ -25,7 +25,7 @@ from coreman.core.prompting import sanitize_user_input
 from coreman.core.relay.client import RelayClient, RelayError
 from coreman.core.work_tasks import lead_note, turns
 from coreman.runtime.worker.chat import content, queued_batch
-from coreman.runtime.worker.chat.inbound import joined_text, strip_mention
+from coreman.runtime.worker.chat.inbound import joined_text, mentioned, strip_mention
 from coreman.runtime.worker.chat.models import Prepared
 from coreman.runtime.worker.context import TaskContext
 
@@ -193,7 +193,9 @@ class Steering:
             return None
         message = row.payload.get("message") or {}
         parts = [p for p in (message.get("parts") or []) if isinstance(p, dict)]
-        text = strip_mention(joined_text(parts), self.pre.intake.bot.name).strip()
+        text = strip_mention(
+            joined_text(parts), self.pre.intake.bot.name, mentioned(message)
+        ).strip()
         intake = replace(self.pre.intake, inbound=event, text=text)
         sources = await content.gather(self.ctx, replace(self.pre, intake=intake), parts)
         try:

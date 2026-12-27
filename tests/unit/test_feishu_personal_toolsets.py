@@ -452,6 +452,15 @@ async def test_events_default_to_the_primary_calendar_in_seconds(upstream):
     ]
 
 
+async def test_clearing_the_location_is_sent_and_an_untouched_one_is_not(upstream):
+    event = {"event_id": "ev_0", "calendar_id": "cal_1"}
+    await invoke("feishu_calendar_update_event", {**event, "location": ""})
+    await invoke("feishu_calendar_update_event", {**event, "summary": "Moved"})
+    cleared, moved = (kw["json"] for _, _, kw in calls(upstream))
+    assert cleared["location"] == {"name": ""}
+    assert "location" not in moved
+
+
 async def test_created_event_invites_attendees_and_reports_a_failed_invite(upstream):
     args = {**SAMPLES["feishu_calendar_create_event"], "attendee_open_ids": ["ou_1", "ou_2"]}
     out = await invoke("feishu_calendar_create_event", args)
@@ -499,6 +508,16 @@ async def test_mail_is_sent_from_the_owner_mailbox_as_a_draft_first(upstream):
     assert out["sent"] is True and out["draft_id"] == "d1"
 
 
+async def test_mail_names_the_malformed_recipient_field(upstream):
+    for bad in ("reader@[192.0.2.1", "(reader):a@example.com"):
+        result = await invoke(
+            "feishu_mail_create_draft", {"to": [bad], "subject": "Hi", "body": "Hello"}
+        )
+        assert result["error"] == "invalid_tool_or_arguments"
+        assert result["invalid"][0].startswith("to.0")
+    assert calls(upstream) == []
+
+
 async def test_mail_retry_with_the_same_uuid_never_sends_twice(upstream):
     args = SAMPLES["feishu_mail_send"]
 
@@ -541,6 +560,21 @@ async def test_mail_resend_that_fails_is_unconfirmed_not_retried(upstream):
         await invoke("feishu_mail_send", args)
     assert caught.value.payload() == {"error": "mail_send_unconfirmed", "upstream_code": 1230001}
     assert [p for _, p, _ in calls(upstream)].count("/mail/v1/user_mailboxes/me/drafts") == 1
+
+
+@pytest.mark.parametrize(
+    ("lost", "code"), [("/send", "mail_send_unconfirmed"), ("/drafts", "upstream_unavailable")]
+)
+async def test_mail_lost_reply_is_unconfirmed_only_once_it_was_being_sent(upstream, lost, code):
+    async def reply_lost(session, cipher, scope, method, path, **kwargs):
+        if path.endswith(lost):
+            raise service.PersonalError("outcome_unknown")
+        return _upstream(method, path)
+
+    upstream.side_effect = reply_lost
+    with pytest.raises(service.PersonalError) as caught:
+        await invoke("feishu_mail_send", {**SAMPLES["feishu_mail_send"], "uuid": "lost" + code})
+    assert caught.value.code == code
 
 
 async def test_mail_read_decodes_the_body_and_list_fetches_summaries(upstream):

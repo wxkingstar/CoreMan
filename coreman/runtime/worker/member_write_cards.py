@@ -151,12 +151,18 @@ async def handle(
         return "member_write_cancelled"
     # 先落库再调业务系统：中途崩溃、任务重试都不会再执行一遍。
     state.status = "submitted"
-    state.state = {**state.state, "sending_at": now.isoformat()}
+    state.state = {**state.state, confirm.RUN_TASK: ctx.task.id}
     await session.commit()
     checked = await check(session, ctx, state)
     if isinstance(checked, Done):
         await _settle_done(session, bot, inbound, state, checked)
         return checked.code
+    # 被判失联后已经按「没有执行」收口的，不能再发。
+    await session.refresh(state, with_for_update=True)
+    if "result" in state.state:
+        return "member_write_interrupted"
+    state.state = {**state.state, "sending_at": utcnow().isoformat()}
+    await session.commit()
     done = await send(session, checked, refresh=(state, bot, inbound))
     await _settle_done(session, bot, inbound, state, done)
     return done.code
@@ -223,7 +229,10 @@ async def check(session: AsyncSession, ctx: TaskContext, state: InteractionState
     )
     if isinstance(p, dict):
         reason: str | None = str(p.get("message") or p.get("error") or "检查未通过")
-    elif p.op["risk"] not in proxy.CONFIRMED_RISKS or confirm.op_digest(p.op) != item["op_digest"]:
+    elif (
+        p.op["risk"] not in proxy.CONFIRMED_RISKS
+        or confirm.op_digest(p.op, p.defs) != item["op_digest"]
+    ):
         reason = "业务系统的操作定义已经变化"
     else:
         reason = None

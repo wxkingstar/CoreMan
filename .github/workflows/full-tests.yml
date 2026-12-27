@@ -1,0 +1,213 @@
+name: Full tests
+
+# The complete suites, once a day on main. Pull requests and pushes only run ci.yml: static checks
+# plus the tests that guard the main message flow, so a small change does not wait for everything.
+on:
+  schedule:
+    # 02:43 Beijing time: after the day's merges and releases.
+    - cron: "43 18 * * *"
+  workflow_dispatch:
+  # Changes to this file are tried out before they reach main.
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/full-tests.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  python:
+    name: Python tests (shard ${{ matrix.shard }}/8)
+    # With the repository variable CI_SELF_HOSTED=true, branches of this repository run on the
+    # maintainer's ephemeral runners (scripts/ci-runner/runner-pool.sh). Fork PRs and Dependabot
+    # always stay on GitHub-hosted runners: their code must never reach a self-hosted machine.
+    runs-on: >-
+      ${{
+        vars.CI_SELF_HOSTED == 'true'
+        && github.actor != 'dependabot[bot]'
+        && (github.event_name != 'pull_request'
+            || github.event.pull_request.head.repo.full_name == github.repository)
+        && fromJSON('["self-hosted","coreman-ci"]')
+        || 'ubuntu-24.04'
+      }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: coreman_test
+          POSTGRES_USER: coreman
+          POSTGRES_PASSWORD: coreman
+        # A random host port: several self-hosted runners share one VM's network.
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U coreman -d coreman_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          python-version: "3.12"
+          # Self-hosted runners keep uv's cache on a shared volume; restoring the GitHub
+          # cache there only adds a slow download.
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-dependency-glob: uv.lock
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        # tests/api/test_runtime_daemon_e2e.py builds the real drivers.
+        with:
+          go-version-file: runtime_daemon/drivers/go.mod
+          cache-dependency-path: runtime_daemon/drivers/go.sum
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups
+      - name: Tune the throwaway test database
+        # Every database test ends with a TRUNCATE of all business tables, which costs several
+        # times more with fsync on. Service containers take no server flags, but these reload.
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: >-
+          docker exec "$POSTGRES_CONTAINER" psql -U coreman -d coreman_test -v ON_ERROR_STOP=1
+          -c "ALTER SYSTEM SET fsync = off"
+          -c "ALTER SYSTEM SET synchronous_commit = off"
+          -c "ALTER SYSTEM SET full_page_writes = off"
+          -c "SELECT pg_reload_conf()"
+      - name: Pytest
+        # One database per xdist worker, created next to TEST_DATABASE_URL (tests/conftest.py).
+        # --shard hands whole test files to the matrix jobs, balanced by tests/shard_durations.json;
+        # a job never imports another job's files.
+        env:
+          TEST_DATABASE_URL: postgresql+asyncpg://coreman:coreman@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/coreman_test
+          REQUIRE_NODE_CHAIN: "1"
+        run: >-
+          uv run pytest -q -n auto --dist worksteal --durations=15 --shard ${{ matrix.shard }}/8
+          --junitxml="$RUNNER_TEMP/junit.xml"
+      - name: Upload test timings
+        # Feeds scripts/update-shard-durations.py when the shards drift out of balance.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-junit-${{ matrix.shard }}
+          path: ${{ runner.temp }}/junit.xml
+          retention-days: 14
+
+  web-tests:
+    name: Web tests (vitest ${{ matrix.shard }}/2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        id: node
+        with:
+          node-version: "22"
+      - name: Restore node_modules
+        id: node-modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/node_modules
+          key: node-modules-${{ runner.os }}-${{ steps.node.outputs.node-version }}-${{ hashFiles('web/package-lock.json') }}
+      - if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci
+      - run: npx vitest run --shard=${{ matrix.shard }}/2
+
+  go:
+    name: Go drivers (race tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: runtime_daemon/drivers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          # testing/synctest needs Go 1.25; the released drivers are still built with the version in
+          # go.mod (deploy/Dockerfile.api).
+          go-version: "1.25"
+          cache-dependency-path: runtime_daemon/drivers/go.sum
+      - run: go test -race ./...
+
+  sandbox:
+    name: Assistant sandbox (bubblewrap)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install dependencies
+        run: uv sync --frozen --all-groups
+      - name: Allow bubblewrap
+        # Ubuntu 24.04 blocks unprivileged user namespaces, which bubblewrap needs.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Pytest
+        # These two start a real sandbox and skip themselves without bubblewrap; a skip fails here.
+        run: |
+          uv run pytest -q -rs --junitxml="$RUNNER_TEMP/junit.xml" \
+            tests/unit/test_assistant_sandbox.py::test_real_sandbox_self_test \
+            tests/unit/test_assistant_skill_run.py::test_real_skill_isolated_execution
+          ! grep -q '<skipped' "$RUNNER_TEMP/junit.xml"
+
+  stack:
+    name: Build images and start the stack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # deploy/coreman reads the runtime bundle revision from the history of runtime_daemon/.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build images
+        run: |
+          cp .env.example .env
+          deploy/coreman build
+      - name: Start everything and wait until healthy
+        run: deploy/coreman up
+      - name: Check the running stack
+        run: |
+          set -euo pipefail
+          deploy/coreman status
+          curl -fsS http://127.0.0.1/health
+          api="$(docker ps -q --filter label=com.docker.compose.service=api-1)"
+          test "$(docker exec "$api" id -u)" = 10001
+          test "$(docker exec "$api" sh -c 'ls runtime_daemon/dist/coreman-runtime-*.tar.gz | wc -l')" -eq 4
+      - name: Logs
+        if: ${{ failure() }}
+        run: docker ps -aq --filter label=com.docker.compose.project=coreman | xargs -r -n1 docker logs --tail 100

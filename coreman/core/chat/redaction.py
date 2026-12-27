@@ -28,7 +28,8 @@ from coreman.core.prompting.env_vars import RESERVED_KEYS, SPEAKER_TOKEN_PREFIX
 PLACEHOLDER = "[已屏蔽的凭据]"
 # 短值不替换：8 位以下的「密钥」多半是占位符或开关，替换它只会把正文打得七零八落。
 MIN_SECRET_LENGTH = 8
-_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}")
+# 前面不用 `\b`：它把汉字也算作单词字符，「令牌是eyJ…」会匹配不上。
+_JWT = re.compile(r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}")
 _KEY_MARKERS = (
     "token",
     "secret",

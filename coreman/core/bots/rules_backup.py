@@ -67,18 +67,21 @@ REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # 读回一位员工的备份时，同时向 GitHub 取这么多个文件。
 READ_PARALLEL = 8
 
+# 不用 `\b` 判断前后边界：它把汉字也算作单词字符，令牌紧挨着中文时会匹配不上。
 SECRET_TOKENS = re.compile(
-    r"\bgh[pousr]_[A-Za-z0-9]{30,}"
-    r"|\bgithub_pat_[A-Za-z0-9_]{40,}"
-    r"|\bglpat-[A-Za-z0-9_-]{20,}"
-    r"|\bsk-[A-Za-z0-9_-]{20,}"
-    r"|\bAKIA[0-9A-Z]{16}\b"
-    r"|\bLTAI[A-Za-z0-9]{12,}"
-    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"(?<![A-Za-z0-9_])(?:"
+    r"gh[pousr]_[A-Za-z0-9]{30,}"
+    r"|github_pat_[A-Za-z0-9_]{40,}"
+    r"|glpat-[A-Za-z0-9_-]{20,}"
+    r"|sk-[A-Za-z0-9_-]{20,}"
+    r"|AKIA[0-9A-Z]{16}(?![A-Za-z0-9_])"
+    r"|LTAI[A-Za-z0-9]{12,}"
+    r"|xox[abprs]-[A-Za-z0-9-]{10,})"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"
 )
 SECRET_ASSIGNMENTS = re.compile(
-    r"(?i)(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*"
+    r"(?i)((?<![A-Za-z0-9_])"
+    r"(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)[\w-]*"
     r"[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9_\-./+=]{12,})"
 )
 
@@ -120,7 +123,8 @@ def blob_sha(text: str) -> str:
 @dataclass
 class Collected:
     files: dict[str, str] = field(default_factory=dict)
-    # 超过大小、数量上限或不是 UTF-8 文本而没有备份的文件
+    # 有但这次没读到内容的文件（超过上限、没读完整、不是 UTF-8 文本），以及没列全的目录（以 `/`
+    # 结尾）。路径写法与 `files` 的键一致：仓库里已有的这些内容要保留，不能当成员工删了。
     skipped: list[str] = field(default_factory=list)
     redacted: int = 0
     # 根目录自己是仓库：除架构现状外不读，规则随那个仓库维护
@@ -156,22 +160,37 @@ async def collect(
 
     async def read(path: str, size: int, key: str | None = None) -> None:
         nonlocal total
+        key = key or path
         if size > MAX_FILE_BYTES or total + size > MAX_BOT_BYTES or len(out.files) >= MAX_BOT_FILES:
-            out.skipped.append(path)
+            out.skipped.append(key)
             return
         data = await call("workspace-read", path=path, offset=0, length=max(size, 1))
         content = data.get("content")
         if not isinstance(content, str) or not data.get("eof"):
-            out.skipped.append(path)
+            out.skipped.append(key)
             return
         text, hits = redact(content) if redact_secrets else (content, 0)
-        out.files[key or path], out.redacted, total = text, out.redacted + hits, total + size
+        out.files[key], out.redacted, total = text, out.redacted + hits, total + size
 
-    entries = (await call("workspace-list", path="")).get("entries", [])
+    root = await call("workspace-list", path="")
+    entries = root.get("entries", [])
+    if root.get("truncated"):
+        # 根目录没列全：没列到的规则文件和目录可能还在。
+        listed = {e.get("name") for e in entries}
+        unseen = {
+            **{name: name for name in RULE_FILES},
+            ARCH_DIR: ARCH_DOC,
+            DOCS_DIR: f"{DOCS_DIR}/",
+        }
+        out.skipped += [key for name, key in unseen.items() if name not in listed]
     if any(e.get("name") == ARCH_DIR and e.get("type") == "directory" for e in entries):
-        for entry in (await call("workspace-list", path=ARCH_DIR)).get("entries", []):
-            if entry.get("name") == ARCH_DOC and entry.get("type") == "file":
+        drafts = await call("workspace-list", path=ARCH_DIR)
+        found = [e for e in drafts.get("entries", []) if e.get("name") == ARCH_DOC]
+        for entry in found:
+            if entry.get("type") == "file":
                 await read(ARCH_DRAFT, int(entry.get("size") or 0), ARCH_DOC)
+        if drafts.get("truncated") and not found:
+            out.skipped.append(ARCH_DOC)
     if out.own_repo:
         return out
     # AGENTS.md 与 CLAUDE.md 是一份正本加一个链接：链接不备份，只备份正本（两份都是文件就都备份）。
@@ -268,17 +287,28 @@ def upsert(path: str, text: str) -> dict[str, Any]:
     return {"path": path, "mode": "100644", "type": "blob", "content": text}
 
 
-def plan(existing: dict[str, str], desired: dict[str, dict[str, str]]) -> list[dict[str, Any]]:
-    """只改 desired 里各员工目录下的文件：新增、修改，以及员工那边已经删掉的文件。"""
+def plan(
+    existing: dict[str, str],
+    desired: dict[str, dict[str, str]],
+    skipped: dict[str, list[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """只改 desired 里各员工目录下的文件：新增、修改，以及员工那边已经删掉的文件。
+
+    `skipped` 是各员工这次没读到的文件与没列全的目录（见 Collected）：保留仓库里上一次的内容。
+    """
     entries: list[dict[str, Any]] = []
     for key, files in sorted(desired.items()):
         prefix = f"{ROOT}/{key}/"
         wanted = {prefix + path: text for path, text in files.items()}
+        unread = [prefix + path for path in (skipped or {}).get(key, [])]
+        unlisted = tuple(path for path in unread if path.endswith("/"))
         for path, text in sorted(wanted.items()):
             if existing.get(path) != blob_sha(text):
                 entries.append(upsert(path, text))
         for path in sorted(existing):
-            if path.startswith(prefix) and path not in wanted:
+            if not path.startswith(prefix) or path in wanted:
+                continue
+            if path not in unread and not path.startswith(unlisted):
                 entries.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
     return entries
 
@@ -382,6 +412,7 @@ async def run(
     names = {bot.bot_key: bot.name for bot, _ in rows}
     bots: dict[str, dict[str, Any]] = {}
     desired: dict[str, dict[str, str]] = {}
+    skipped: dict[str, list[str]] = {}
     # 自带仓库的员工只备份架构现状：bot_key → 文本
     arch_only: dict[str, str] = {}
     inactive = 0
@@ -413,6 +444,7 @@ async def run(
                 arch_only[bot.bot_key] = arch
         else:
             desired[bot.bot_key] = collected.files
+            skipped[bot.bot_key] = collected.skipped
             bots[bot.bot_key] = {
                 "status": "unchanged",
                 "files": len(collected.files),
@@ -427,7 +459,7 @@ async def run(
         github = GitHub(repo, token, client)
         branch, parent, base_tree = await github.head()
         existing = await github.blobs(base_tree)
-        entries = plan(existing, desired)
+        entries = plan(existing, desired, skipped)
         for key, text in sorted(arch_only.items()):
             path = f"{ROOT}/{key}/{ARCH_DOC}"
             if existing.get(path) != blob_sha(text):

@@ -17,6 +17,7 @@ from coreman.core.db.models import (
     WecomPersonalBinding,
 )
 from coreman.core.db.session import make_session_factory
+from coreman.core.wecom_bots import scan
 from coreman.core.wecom_personal import binding, gateway, reminders, service
 from tests.api.conftest import login_existing
 from tests.api.test_wecom_bot_provisions import _bound, _fake
@@ -345,3 +346,93 @@ async def test_reminders_go_to_the_latest_private_chat_once(db_session, db_engin
     await db_session.commit()
     assert await reminders.remind(factory, "https://coreman.example.com") == 0
     assert (await db_session.get(Bot, bot.id)).platform == "wecom"
+
+
+async def test_reminders_repeat_until_three_days_after_the_estimate(db_session, db_engine, app):
+    bot, _, _ = await seed_bot(db_session)
+    user = User(login_name="again", display_name="再提醒", source="sync")
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(UserReached(bot_id=bot.id, user_id=user.id, platform_chat_id="chat-again"))
+    row = await bind(db_session, app, user)
+    factory = make_session_factory(db_engine)
+
+    async def later(days):
+        """授权已过去 days 天，上一次提醒在 21 小时以前。"""
+        now = datetime.now(UTC)
+        at = (now - timedelta(days=days)).isoformat()
+        await db_session.refresh(row)
+        row.capabilities = {"todo:read": {"state": "ok", "authorized_at": at}}
+        if row.reminded_at is not None:
+            row.reminded_at = now - timedelta(hours=21)
+        await db_session.commit()
+
+    await later(6.5)
+    assert await reminders.remind(factory, "https://app.example.com") == 1
+    # 估算的到期时间没变，只是又过了 21 小时：第二条照样发得出去。
+    await db_session.refresh(row)
+    row.reminded_at -= timedelta(hours=21)
+    await db_session.commit()
+    assert await reminders.remind(factory, "https://app.example.com") == 1
+    query = select(OutboxItem).where(OutboxItem.bot_id == bot.id).order_by(OutboxItem.id)
+    assert len(list(await db_session.scalars(query))) == 2
+    await later(7.5)
+    assert await reminders.remind(factory, "https://app.example.com") == 1
+    texts = [item.payload["markdown"] for item in await db_session.scalars(query)]
+    assert "可能已经到期" in texts[-1]
+    await later(10.5)
+    assert await reminders.remind(factory, "https://app.example.com") == 0
+
+
+async def test_a_code_can_be_rescanned_after_closing_during_an_outage(
+    client, db_session, monkeypatch
+):
+    fake = _fake(monkeypatch)
+    user = await member(client, db_session)
+    await client.post(BASE + "/scan")
+    fake.results.append(_bound(PERSONAL_BOT, PERSONAL_SECRET))
+    with respx.mock as mock:
+        mock.post(gateway.AUTH_URL).mock(return_value=httpx.Response(502))
+        closed = (await client.delete(BASE + "/scan")).json()["data"]
+    assert closed["scan"]["status"] == "cancelled"
+    # 相当于一分钟以后：早就过了生成二维码后的 10 秒。
+    row = await db_session.get(WecomPersonalBinding, user.id, populate_existing=True)
+    row.scan_expires_at -= timedelta(minutes=1)
+    await db_session.commit()
+    response = await client.post(BASE + "/scan")
+    assert response.status_code == 200
+    assert response.json()["data"]["scan"]["status"] == "pending"
+
+
+async def test_a_recovered_lookup_drops_the_retry_notice(client, db_session, monkeypatch):
+    fake = _fake(monkeypatch)
+    user = await member(client, db_session)
+    await client.post(BASE + "/scan")
+    fake.results.append(scan.ScanError("unexpected_response"))
+    errors = []
+    for _ in range(2):
+        row = await db_session.get(WecomPersonalBinding, user.id, populate_existing=True)
+        row.scan_next_poll_at = None
+        await db_session.commit()
+        errors.append((await client.get(BASE + "/scan")).json()["data"]["scan"]["error"])
+    assert errors == ["unexpected_response", None]
+
+
+async def test_everyone_due_is_reminded_when_there_are_more_than_a_batch(
+    db_session, db_engine, app, monkeypatch
+):
+    monkeypatch.setattr(reminders, "BATCH", 2)
+    bot, _, _ = await seed_bot(db_session)
+    chats = {f"chat-{index}": 6.5 if index % 2 else 0 for index in range(7)}
+    for name, days in chats.items():
+        user = User(login_name=name, display_name=name, source="sync")
+        db_session.add(user)
+        await db_session.flush()
+        db_session.add(UserReached(bot_id=bot.id, user_id=user.id, platform_chat_id=name))
+        at = (datetime.now(UTC) - timedelta(days=days)).isoformat()
+        entry = {"state": "ok", "authorized_at": at}
+        await bind(db_session, app, user, capabilities={"todo:read": entry})
+    factory = make_session_factory(db_engine)
+    assert await reminders.remind(factory, "https://app.example.com") == 3
+    items = await db_session.scalars(select(OutboxItem).where(OutboxItem.bot_id == bot.id))
+    assert {item.target["chat_id"] for item in items} == {"chat-1", "chat-3", "chat-5"}

@@ -347,6 +347,7 @@ class ConverseStage(ChatStageBase):
             writer.set_plan(event.items)
         elif isinstance(event, RelayErrorEvent):
             out.relay_error = True
+            out.relay_error_text += event.text
             writer.add_text(event.text)
         elif isinstance(event, UsageEvent):
             out.usage_events += 1

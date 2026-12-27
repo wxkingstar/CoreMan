@@ -30,6 +30,7 @@ from coreman.core.timeutils import parse_ts
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.inbound import (
     joined_text,
+    mentioned,
     message_type_of,
     strip_mention,
 )
@@ -136,7 +137,7 @@ class IntakeStage(ChatStageBase):
                 platform_user_id=platform_user_id,
                 resolver=ctx.openuserid,
             )
-        text = strip_mention(joined_text(parts), bot.name)
+        text = strip_mention(joined_text(parts), bot.name, mentioned(message))
         if is_assistant(bot) and chat_type == "single" and not observe and not alert:
             from coreman.runtime.worker import (
                 assistant_board,

@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 
+from coreman.core.knowledge import mcp_pool
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.work_tasks import ship
 
@@ -227,3 +228,77 @@ async def test_unconfirmed_response_is_not_success(monkeypatch, reply):
     monkeypatch.setattr(mcp_client, "_exchange", exchange)
     with pytest.raises(mcp_client.McpError):
         await mcp_client.call_tool(URL, "test", "run", {})
+
+
+def _breaks_on_call(answer) -> httpx.AsyncClient:
+    """握手正常，到真正调工具那一步才出事。"""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"id": 1, "result": {}})
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+
+@pytest.mark.parametrize(
+    ("answer", "unsure"),
+    [
+        (httpx.ReadTimeout("slow"), True),
+        (httpx.RemoteProtocolError("cut"), True),
+        (httpx.Response(504), True),
+        (httpx.Response(200, text="<html>"), True),
+        (httpx.Response(200, json={"id": 2, "error": {"code": -32603, "message": "x"}}), True),
+        (httpx.ConnectError("down"), False),
+        (httpx.ConnectTimeout("down"), False),
+        (httpx.Response(403), False),
+        (httpx.Response(200, json={"id": 2, "error": {"code": -32602, "message": "x"}}), False),
+    ],
+)
+async def test_call_that_may_have_run_is_told_apart_from_one_that_did_not(answer, unsure: bool):
+    async with _breaks_on_call(answer) as http:
+        try:
+            result = await mcp_client.call_tool(URL, "test", "deploy", {}, http=http)
+        except mcp_client.McpError as exc:
+            assert exc.unsure is unsure
+        else:
+            assert not result.ok and result.unsure is unsure
+
+
+@pytest.mark.parametrize("read", [mcp_client._message, mcp_pool._reply])
+@pytest.mark.parametrize("char", ["\u2028", "\u2029", "\u0085"])
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"])
+def test_line_separators_inside_a_streamed_answer_do_not_lose_it(read, char, eol):
+    content = [{"type": "text", "text": f"第一段{char}第二段"}]
+    answer = {"jsonrpc": "2.0", "id": 2, "result": {"content": content}}
+    body = f"event: message{eol}data: {json.dumps(answer, ensure_ascii=False)}{eol}{eol}"
+    headers = {"content-type": "text/event-stream"}
+    assert read(httpx.Response(200, content=body.encode(), headers=headers), 2) == answer
+
+
+@pytest.mark.parametrize("sse", [True, False])
+async def test_a_question_from_the_service_is_not_taken_for_the_answer(sse):
+    def handle(request):
+        body = json.loads(request.content)
+        if body["method"] == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if body["method"].startswith("notifications/"):
+            return httpx.Response(202)
+        done = {"content": [{"type": "text", "text": "ok"}]}
+        messages = [
+            {"jsonrpc": "2.0", "id": body["id"], "method": "ping"},
+            {"jsonrpc": "2.0", "id": body["id"], "result": done},
+        ]
+        if not sse:
+            return httpx.Response(200, json=messages)
+        text = "".join(f"data: {json.dumps(m)}\n\n" for m in messages)
+        return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        done = await mcp_client.call_tool(URL, "tok", "run", {}, http=http)
+    assert done.ok and done.text == "ok"

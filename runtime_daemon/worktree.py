@@ -313,6 +313,8 @@ def refresh(repo: Path, now: float | None = None) -> None:
                     refresh(nested, now)
                 except OperationError as exc:
                     LOG.warning("nested worktree refresh failed: %s", str(exc)[:200])
+                except OSError as exc:
+                    LOG.warning("nested worktree refresh failed: %s", type(exc).__name__)
         return
     if not (repo / DIRECTORY).is_dir():
         return

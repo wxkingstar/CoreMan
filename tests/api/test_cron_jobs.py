@@ -1,8 +1,10 @@
 import httpx
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from coreman.core.db.models import BotMember, CronJob, Setting, UserIdentity, UserReached
+from coreman.core.db.models import BotMember, CronJob, Setting, User, UserIdentity, UserReached
+from coreman.core.db.session import make_session_factory
+from coreman.runtime.scheduler.cron import run_tick
 from tests.api.conftest import login_as, login_existing
 from tests.integration.worker_helpers import seed_bot
 
@@ -57,6 +59,67 @@ async def test_cron_creator_edit_manual_actor_and_version(
     assert (
         await client.put(f"{path}/{job_id}", json=body, headers={"If-Match": f'"{row.version}"'})
     ).status_code == 409
+
+
+BAD_EMAILS = [
+    "reader@[192.0.2.1",
+    "(reader):a@example.com",
+    "a@b@example.com",
+    "@example.com",
+    "reader@",
+    "reader@example..com",
+    '"reader@example.com',
+    "reader@example.com(",
+    "reader",
+]
+
+
+async def test_cron_rejects_malformed_notify_email(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    from coreman.core.db.models import User
+
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    db_session.add(UserIdentity(user_id=creator.id, platform="wecom", platform_user_id="creator"))
+    await db_session.commit()
+    await login_existing(client, db_session, creator)
+    path = "/api/admin/cron-jobs"
+    body = {
+        "bot_id": str(bot.id),
+        "name": "Daily",
+        "cron_expression": "0 9 * * *",
+        "prompt": "report",
+    }
+    good = ["reader@example.com", "a.b+c@mail.example.com", "reader@[192.0.2.1]"]
+    result = await client.post(path, json={**body, "notify_emails": good})
+    assert result.status_code == 201, result.text
+    job = result.json()["data"]
+    assert job["notify_emails"] == good
+    for bad in BAD_EMAILS:
+        emails = {**body, "notify_emails": ["reader@example.com", bad]}
+        created = await client.post(path, json=emails)
+        updated = await client.put(
+            f"{path}/{job['id']}", json=emails, headers={"If-Match": f'"{job["version"]}"'}
+        )
+        for result in (created, updated):
+            assert result.status_code == 422, bad
+            assert bad in result.json()["message"]  # 说清是哪一个写错了
+    items = (await client.get(path)).json()["data"]["items"]
+    assert [item["notify_emails"] for item in items] == [good]
+
+
+async def test_notification_sender_rejects_malformed_address(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    path = "/api/admin/notification-settings"
+    body = {"enabled": True, "host": "smtp.example.com", "sender": "bot@example.com"}
+    for bad in BAD_EMAILS:
+        result = await client.put(path, json={**body, "sender": bad}, headers={"If-Match": '"0"'})
+        assert result.status_code == 422, bad
+    result = await client.put(path, json=body, headers={"If-Match": '"0"'})
+    assert result.status_code == 200, result.text
 
 
 async def test_precheck_endpoint_rejects_execution(
@@ -442,3 +505,92 @@ async def test_save_uses_same_unique_notification_app_rules_as_delivery(client, 
         not delivery["outbox_ids"]
         and "no_private_chat_or_unambiguous_notification_app" in delivery["errors"].values()
     )
+
+
+async def test_a_scheduled_run_does_not_void_an_open_edit_page(
+    client: httpx.AsyncClient, db_session: AsyncSession, db_engine: AsyncEngine
+) -> None:
+    """编辑页打开着，任务按点开跑：没有人改过任务，保存应当生效。"""
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    db_session.add(UserIdentity(user_id=creator.id, platform="wecom", platform_user_id="creator"))
+    db_session.add(UserReached(bot_id=bot.id, user_id=creator.id, platform_chat_id="private"))
+    await db_session.commit()
+    await login_existing(client, db_session, creator)
+    body = {
+        "bot_id": str(bot.id),
+        "name": "Daily",
+        "cron_expression": "0 9 * * *",
+        "prompt": "report",
+    }
+    path = "/api/admin/cron-jobs"
+    opened = (await client.post(path, json=body)).json()["data"]
+    row = await db_session.scalar(select(CronJob))
+    assert await run_tick(make_session_factory(db_engine), row.next_run_at) == 1
+    headers = {"If-Match": f'"{opened["version"]}"'}
+    saved = await client.put(
+        f"{path}/{opened['id']}", json=body | {"name": "Weekly"}, headers=headers
+    )
+    assert saved.status_code == 200, saved.text
+    # 真的被改过之后，拿着旧版本再保存仍然拒绝。
+    again = await client.put(f"{path}/{opened['id']}", json=body, headers=headers)
+    assert again.status_code == 409
+    await db_session.refresh(row)
+    assert row.name == "Weekly"
+
+
+async def test_private_run_content_is_withheld_from_bot_tokens(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch
+) -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    from coreman.core.db.models import CronRun, User
+    from tests.api.my_assistant_helpers import as_bot_token
+
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    db_session.add(UserIdentity(user_id=creator.id, platform="wecom", platform_user_id="owner"))
+    db_session.add(UserReached(bot_id=bot.id, user_id=creator.id, platform_chat_id="private"))
+    await db_session.commit()
+    await login_existing(client, db_session, creator)
+    path = "/api/admin/cron-jobs"
+    created = await client.post(
+        path,
+        json={
+            "bot_id": str(bot.id),
+            "name": "Daily",
+            "cron_expression": "0 9 * * *",
+            "prompt": "report",
+        },
+    )
+    assert created.status_code == 201, created.text
+    job_id = created.json()["data"]["id"]
+    for private in (True, False):
+        db_session.add(
+            CronRun(
+                cron_job_id=UUID(job_id),
+                bot_id=bot.id,
+                job_name="Daily",
+                prompt="指令原文",
+                reply="回复原文",
+                status="success",
+                started_at=datetime.now(UTC),
+                executed_by=creator.id,
+                private=private,
+            )
+        )
+    await db_session.commit()
+
+    async def contents() -> dict[bool, tuple[str, str | None]]:
+        response = await client.get(f"{path}/{job_id}/runs")
+        assert response.status_code == 200, response.text
+        return {
+            row["private"]: (row["prompt"], row["reply"])
+            for row in response.json()["data"]["items"]
+        }
+
+    full = ("指令原文", "回复原文")
+    assert await contents() == {True: full, False: full}
+    as_bot_token(client, monkeypatch, creator)
+    assert await contents() == {True: ("", None), False: full}

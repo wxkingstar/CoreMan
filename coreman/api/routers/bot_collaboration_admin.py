@@ -46,7 +46,8 @@ async def source_bot(
     session: AsyncSession, user: User, bot_id: uuid.UUID, *, lock: bool = False
 ) -> Bot:
     bot = (
-        await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
+        # 不拦外键检查（`key_share`）：看护先锁求助、再给这位员工写出站消息，拦住就两边互等。
+        await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update(key_share=True))
         if lock
         else await load_bot(session, bot_id)
     )

@@ -11,7 +11,8 @@ from coreman.api.routers import bots as bots_router
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json, encrypt_json
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import AuditLog, Bot, FeishuAppRegistration, Team
-from coreman.core.feishu_apps import management, registration
+from coreman.core.db.session import make_session_factory
+from coreman.core.feishu_apps import management, registration, scope_prompt
 from coreman.core.platforms.feishu import FeishuClient
 from tests.api.conftest import MASTER_KEY, login_as, login_existing
 
@@ -422,3 +423,29 @@ async def test_scan_with_a_personal_account_is_refused(
     assert done["app_id"] == "cli_personal"
     r = await client.post("/api/admin/bots", json=_body(feishu_registration_id=started["id"]))
     assert r.status_code == 422
+
+
+async def test_abandoned_app_secret_is_cleared_after_24_hours(
+    client, db_session, db_engine, monkeypatch
+):
+    fake = _fake(monkeypatch)
+    await _member(client, db_session)
+    base = "/api/admin/feishu-app-registrations"
+    started = (await client.post(base, json={"purpose": "create"})).json()["data"]
+    fake.results.append(registration.Poll("succeeded", "cli_left", "left-secret", "ou"))
+    await _due(db_session, started["id"])
+    await client.get(f"{base}/{started['id']}")
+    factory = make_session_factory(db_engine)
+
+    async def after_sweep() -> tuple[str, bool]:
+        await scope_prompt.sweep(factory, CIPHER)
+        db_session.expire_all()
+        row = await db_session.get(FeishuAppRegistration, uuid.UUID(started["id"]))
+        return row.status, row.secret_enc is not None
+
+    assert await after_sweep() == ("succeeded", True)  # 没到期的留着，本人还能接着用
+    await db_session.execute(
+        update(FeishuAppRegistration).values(expires_at=datetime.now(UTC) - timedelta(hours=1))
+    )
+    await db_session.commit()
+    assert await after_sweep() == ("expired", False)

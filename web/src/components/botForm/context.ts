@@ -30,6 +30,7 @@ export interface BotFormContext {
   /** 新建时按名称自动生成标识（用户手改过标识就不再联动）。 */
   onNameInput: () => void
   onPlatformChange: () => void
+  onEnvChange: (values: Record<string, string>) => void
   onEnvInvalid: (message: string) => void
   selectRuntime: (id: string | null) => Promise<void>
   selectRelay: (id: string | null, keepModel?: boolean) => Promise<void>

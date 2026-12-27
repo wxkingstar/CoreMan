@@ -8,6 +8,7 @@ import { useI18n } from 'vue-i18n'
 import { bots, settings } from '@/api/admin'
 import { useAuthStore } from '@/stores/auth'
 import AlertSettings from '@/components/AlertSettings.vue'
+import AssistantAddressNotice from '@/components/AssistantAddressNotice.vue'
 import AssistantPlatformSettings from '@/components/AssistantPlatformSettings.vue'
 import NotificationSettings from '@/components/NotificationSettings.vue'
 import { PROMPT_SEGMENTS, type EffortLevel, type SettingsOut, type SettingsPatch } from '@/api/types'
@@ -100,13 +101,25 @@ const loading = ref(false)
 const saving = ref(false)
 const notifierOptions = ref<{ id: string; name: string }[]>([])
 
+let searches = 0
 async function searchNotifier(keyword: string): Promise<void> {
+  const request = ++searches
   try {
     const page = await bots.list({ scope: 'all', platform: 'feishu', keyword, per_page: 50 })
-    notifierOptions.value = page.items.map(b => ({ id: b.id, name: b.name }))
+    if (request === searches) notifierOptions.value = page.items.map(b => ({ id: b.id, name: b.name }))
   } catch {
-    notifierOptions.value = []
+    if (request === searches) notifierOptions.value = []
   }
+}
+/** 设置里只存编号：打开页面时取一次名字，取不到（员工已删除）就仍显示编号。 */
+async function loadNotifierName(): Promise<void> {
+  const id = form.work_task_notifier_bot_id
+  if (!id) return
+  const request = ++searches
+  try {
+    const bot = await bots.get(id)
+    if (request === searches) notifierOptions.value = [{ id: bot.id, name: bot.name }]
+  } catch { /* 显示编号 */ }
 }
 
 function fail(e: unknown): void {
@@ -161,6 +174,7 @@ async function load() {
   loading.value = true; loadError.value = ''
   try {
     apply(await settings.get())
+    void loadNotifierName()
   } catch (e) {
     loadError.value = errorMessage(e)
     fail(e)
@@ -573,6 +587,7 @@ defineExpose({ form })
     >
       {{ t('assistant.platform.title') }}
     </h3>
+    <AssistantAddressNotice />
     <AssistantPlatformSettings :is-platform-admin="isPlatformAdmin" />
     <h3
       id="settings-notifications"

@@ -22,7 +22,7 @@
 | `summary` | 不超过 80 字，说清这个操作做什么、关键边界是什么。不要写"获取数据""列表接口"这类空话；需求编号、内部决策代号、实现说明放进 `description`，不要写进摘要 |
 | `x-permission` | 调用所需权限，见第 5 节 |
 | 参数与请求体 | 有类型，每个字段有 `description`，必填字段写进 `required` |
-| 2xx 响应 | JSON 响应有明确的 schema，不要只写 `type: object` 加 `additionalProperties: true` |
+| 2xx 响应 | JSON 响应有明确的 schema，不能留空（`schema: {}`），也不要只写 `type: object` 加 `additionalProperties: true` |
 
 推荐填写：
 

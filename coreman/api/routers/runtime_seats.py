@@ -380,7 +380,14 @@ async def remove_seat(
     _, relay = await target(session, node_id, provider)
     result = await seat_call(relay, request, "seat-remove", {"seat_id": seat_path(seat_id)})
     await store_seats(session, node_id, provider, result.get("seats"))
-    row = await session.get(RelayServer, relay.id, with_for_update=True)
+    # 节点上已经移除：等应答期间别处改过这个实例时，在最新的一行上改。用 select 而不是 get：
+    # get 加锁时核对会话里旧对象的版本，对不上会报冲突。
+    row = await session.scalar(
+        select(RelayServer)
+        .where(RelayServer.id == relay.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if row is not None and seat_id in (row.seat_quotas or {}):
         row.seat_quotas = {k: v for k, v in (row.seat_quotas or {}).items() if k != seat_id}
     await audit(session, request, actor, "runtime.seat_remove", node_id, {"seat": [seat_id, None]})

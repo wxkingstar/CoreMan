@@ -108,13 +108,20 @@ def run_text(report: Mapping[str, Any], day: str) -> str:
     return "\n".join(lines)
 
 
-async def _week_text(session: AsyncSession, bot: Bot, since: datetime, day: str) -> str | None:
-    """这段时间里各次运行的汇总；没有运行返回 None。"""
+async def _week_text(
+    session: AsyncSession, bot: Bot, since: datetime, after_run: int | None, day: str
+) -> str | None:
+    """上一条汇总之后各次运行的汇总；没有运行返回 None。
+
+    `after_run` 是触发上一条汇总的那次运行，它已经报过。运行行的 started_at 比记下的汇总时间晚，
+    按时间会把它又算一遍；没记过（第一条汇总、旧记录）才按时间取。
+    """
+    scope = KnowledgeRun.started_at >= since if after_run is None else KnowledgeRun.id > after_run
     rows = (
         (
             await session.execute(
                 select(KnowledgeRun)
-                .where(KnowledgeRun.bot_id == bot.id, KnowledgeRun.started_at >= since)
+                .where(KnowledgeRun.bot_id == bot.id, scope)
                 .order_by(KnowledgeRun.id)
             )
         )
@@ -241,8 +248,11 @@ async def review(
         elif mode == "weekly":
             last = since("weekly")
             if last is None or now - last >= WEEK:
-                text = await _week_text(session, bot, last or now - WEEK, day)
+                text = await _week_text(
+                    session, bot, last or now - WEEK, state.get("weekly_run"), day
+                )
                 if text is not None:
+                    state["weekly_run"] = run_id
                     state["weekly"] = now.isoformat()
                     key = f"week:{day}"
         sent = 0

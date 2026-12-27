@@ -1,5 +1,5 @@
 import { Blob as NodeBlob } from 'node:buffer'
-import { mount, flushPromises } from '@vue/test-utils'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ElementPlus from 'element-plus'
 import { i18n } from '@/i18n'
@@ -7,10 +7,11 @@ import { ApiError } from '@/api/client'
 vi.mock('@/api/workspace', () => ({ workspace: { get: vi.fn().mockResolvedValue({ directory: '/home/ai/a', state: 'ready', branch: 'main' }), list: vi.fn().mockResolvedValue({ entries: [] }), read: vi.fn().mockResolvedValue({ content: 'original', data: 'b3JpZ2luYWw=', hash: 'h1', editable: true, size: 8, eof: true }), write: vi.fn(), gitStatus: vi.fn().mockResolvedValue({ files: [] }), gitDiff: vi.fn().mockResolvedValue({ path: 'notes.md', diff: '+hello', truncated: false }), archives: vi.fn().mockResolvedValue({ items: [{ id: 'a1', path: 'outputs/poster', kind: 'tar', size: 2048, archived_at: '2026-12-01T00:00:00Z', expires_at: '2026-12-31T00:00:00Z', url: 'https://platform.example.com/api/workspace-archives/a1?expires=1&signature=s' }] }), usage: vi.fn() } }))
 import { workspace } from '@/api/workspace'
 import WorkspaceDrawer from '@/components/WorkspaceDrawer.vue'
+const saveButton = (wrapper: VueWrapper) => wrapper.findAll('button').find((b) => b.text() === i18n.global.t('workspaceFiles.save'))!
 describe('WorkspaceDrawer', () => {
   beforeEach(() => { vi.clearAllMocks(); vi.stubGlobal('Blob', NodeBlob) })
   it('keeps draft and original hash when concurrent modification rejects saving', async () => {
-    vi.mocked(workspace.write).mockRejectedValue(new ApiError(409, 409, 'File changed'))
+    vi.mocked(workspace.write).mockRejectedValue(new ApiError(409, 40901, 'File changed'))
     const wrapper = mount(WorkspaceDrawer, { props: { botId: 'b1', visible: true }, global: { plugins: [ElementPlus, i18n] } })
     await flushPromises()
     const vm = wrapper.vm as unknown as { openFile: (p: string) => Promise<void>; draft: string; save: () => Promise<void> }
@@ -19,6 +20,30 @@ describe('WorkspaceDrawer', () => {
     await vm.save()
     expect(vm.draft).toBe('my edits')
     expect(workspace.write).toHaveBeenCalledWith('b1', { path: 'AGENTS.md', content: 'my edits', expected_hash: 'h1' })
+    await flushPromises()
+    expect(wrapper.text()).toContain(i18n.global.t('workspaceFiles.conflict'))
+    expect(saveButton(wrapper).attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+  it('lets the draft be saved again after the employee was busy, without claiming the file was changed', async () => {
+    const reason = 'AI 员工正在执行任务，结束后可修改或备份文件'
+    vi.mocked(workspace.write).mockReset().mockRejectedValueOnce(new ApiError(409, 409, reason)).mockResolvedValueOnce({ hash: 'h2' })
+    const wrapper = mount(WorkspaceDrawer, { props: { botId: 'b1', visible: true }, global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { openFile: (p: string) => Promise<void>; draft: string }
+    await vm.openFile('AGENTS.md')
+    vm.draft = 'my edits'
+    await flushPromises()
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(reason)
+    expect(wrapper.text()).not.toContain(i18n.global.t('workspaceFiles.conflict'))
+    expect(vm.draft).toBe('my edits')
+    expect(saveButton(wrapper).attributes('disabled')).toBeUndefined()
+    await saveButton(wrapper).trigger('click')
+    await flushPromises()
+    expect(workspace.write).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).not.toContain(reason)
     wrapper.unmount()
   })
   it('reads all chunks before editing and advances the expected hash after saving', async () => {

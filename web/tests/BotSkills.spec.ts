@@ -115,3 +115,19 @@ it('marks global skills and does not offer to uninstall them', async () => {
   expect(remove?.attributes('disabled')).toBeDefined()
   wrapper.unmount()
 })
+
+it('reinstalls with the data source used last time, falling back when it is gone', async () => {
+  const item = { id: 's1', name: 'query', description: 'Query', enabled: true, security_level: 'public', selectable_env_groups: {}, user_env_vars: {}, security_prompt_template: null, data_sources: { mysql: 'MySQL', doris: 'Doris' }, default_data_source: 'mysql' }
+  const installed = { skill_id: 's1', name: 'query', status: 'installed', revision: 1, version: '1.0', selected_env_groups: [], user_env_vars: {}, security_prompt: null, error_message: null }
+  vi.mocked(allSkills).mockResolvedValue([item] as never)
+  vi.mocked(skills.install).mockResolvedValue({ status: 'installing' })
+  for (const [last, expected] of [['doris', 'doris'], ['removed', 'mysql'], [null, 'mysql']] as const) {
+    vi.mocked(skills.installed).mockResolvedValue({ items: [{ ...installed, data_source: last }], pending_approvals: [] } as never)
+    const wrapper = mount(BotSkills, { props: { botId: 'b1' }, global: { plugins: [createPinia(), ElementPlus, i18n], stubs: { teleport: true } } })
+    await flushPromises()
+    await wrapper.get('[data-test="skill-install-s1"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-test="skill-submit"]').trigger('click'); await flushPromises()
+    expect(vi.mocked(skills.install).mock.lastCall![2].data_source).toBe(expected)
+    wrapper.unmount()
+  }
+})

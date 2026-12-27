@@ -10,6 +10,7 @@ from typing import Any
 from coreman.core.bus import tasks
 from coreman.core.chat import chat_logs
 from coreman.core.chat.content import BuiltContent, ContentBuilder
+from coreman.core.db import outage
 from coreman.core.i18n.messages import msg
 from coreman.core.prompting import (
     sanitize_parts,
@@ -20,7 +21,7 @@ from coreman.core.work_tasks import recover
 from coreman.runtime.worker.chat import lead_in, queued_batch
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared, Verdict
-from coreman.runtime.worker.chat.records import log_entry
+from coreman.runtime.worker.chat.records import log_entry, recorded
 from coreman.runtime.worker.context import TaskContext
 
 
@@ -264,38 +265,51 @@ class ContentStage(ChatStageBase):
             built.failed if failed else None,
             built.failed,
         )
-        async with ctx.session_factory() as session:
-            owned = await tasks.finish(
-                session,
-                ctx.task.id,
-                status=verdict.task_status,
-                error_code=verdict.error_code,
-                error_message=verdict.error_message,
-                only_active=True,
-                bot_id=ctx.task.bot_id,
-            )
-            entry = log_entry(
-                ctx,
-                pre.intake,
-                status=verdict.log_status,
-                relay_session_id=pre.info.relay_session_id,
-                response_content=verdict.final_text,
-                error_code=verdict.error_code,
-                error_message=verdict.error_message,
-                content=built,
-            )
-            logged = owned and await chat_logs.finish_turn(session, entry)
-            if owned and (turn := await tasks.get(session, ctx.task.id)) is not None:
-                # 任务会话的一轮：附件没取到的过一会儿重来，看不了的停下等人。
-                await recover.lost(
+        entry = log_entry(
+            ctx,
+            pre.intake,
+            status=verdict.log_status,
+            relay_session_id=pre.info.relay_session_id,
+            response_content=verdict.final_text,
+            error_code=verdict.error_code,
+            error_message=verdict.error_message,
+            content=built,
+        )
+        reason, committing = built.failed, False
+
+        async def record() -> tuple[bool, bool]:
+            """记终态；返回是不是这一轮写的、对话记录写成了没有。"""
+            nonlocal committing
+            async with ctx.session_factory() as session:
+                turn = await tasks.get(session, ctx.task.id)
+                if committing and turn is not None and recorded(turn, verdict):
+                    # 上一遍提交时断开、其实已经写进去了。
+                    return True, True
+                owned = await tasks.finish(
                     session,
-                    turn,
-                    error_code=built.failed_code,
-                    reason=built.failed,
-                    now=datetime.now(UTC),
-                    base_url=ctx.public_base_url,
+                    ctx.task.id,
+                    status=verdict.task_status,
+                    error_code=verdict.error_code,
+                    error_message=verdict.error_message,
+                    only_active=True,
+                    bot_id=ctx.task.bot_id,
                 )
-            await session.commit()
+                logged = owned and await chat_logs.finish_turn(session, entry)
+                if owned and (turn := await tasks.get(session, ctx.task.id)) is not None:
+                    # 任务会话的一轮：附件没取到的过一会儿重来，看不了的停下等人。
+                    await recover.lost(
+                        session,
+                        turn,
+                        error_code=built.failed_code,
+                        reason=reason,
+                        now=datetime.now(UTC),
+                        base_url=ctx.public_base_url,
+                    )
+                committing = owned
+                await session.commit()
+            return owned, logged
+
+        owned, logged = await outage.settle(record, what="content_rejected")
         if not owned:
             # reaper 已经替这一轮收过尾、也告诉过用户了，再改终稿、再补日志只会自相矛盾。
             ctx.log.warning("task_already_finalized", status=verdict.task_status)

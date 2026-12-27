@@ -16,7 +16,7 @@ from uuid import UUID
 
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
-from coreman.admin_cli.client import PAGE_SIZE, AdminClient, CliError, one
+from coreman.admin_cli.client import PAGE_SIZE, AdminClient, CliError, one, parse
 from coreman.core.db.models import (
     CAPABILITIES,
     REPO_GATE_KINDS,
@@ -1652,11 +1652,21 @@ def print_task(data: dict[str, Any]) -> None:
             print(
                 f"照这个做：{doing['action']}（影响范围：{doing['impact']}；核对：{doing['verify']}）"
             )
+            print(f"怎么回滚：{doing['rollback']}")
+            for line in doing.get("writes") or []:
+                print(line)
         if steps := ask.get("steps"):
             print(f"要做什么：{steps.get('todo') or '-'}")
             print(f"去哪做：{steps.get('where') or '-'}")
         if ask.get("human_only"):
             print(f"目前只能由人执行：{ask['human_only']}")
+        for item in ask.get("items") or []:
+            print(f"{item['key']}：{item['question']}")
+            picks = [
+                f"{o['key']}={o['label']}" + ("（推荐）" if o["key"] == item["recommended"] else "")
+                for o in item["options"]
+            ]
+            print(f"  选项：{'，'.join(picks)}")
         keys = [f"{o['key']}={o['label']}" for o in ask["options"]]
         if ask.get("other"):
             keys.append("other=其他")
@@ -1877,7 +1887,7 @@ async def tasks_attachments(c: AdminClient, args: argparse.Namespace) -> int:
 async def tasks_attachments_download(c: AdminClient, args: argparse.Namespace) -> int:
     resp = await c.http.get(f"{TASKS}/{args.code}/attachments/{args.id}/download")
     if resp.status_code >= 400:
-        payload = resp.json() if resp.content else None
+        payload = parse(resp)
         message = payload.get("message") if isinstance(payload, dict) else None
         raise CliError(message or f"HTTP {resp.status_code}")
     if args.output:
@@ -1897,7 +1907,7 @@ async def tasks_attachments_upload(c: AdminClient, args: argparse.Namespace) -> 
     resp = await c.http.post(
         f"{TASKS}/{args.code}/attachments", files={"file": (path.name, content, media)}
     )
-    payload = resp.json() if resp.content else None
+    payload = parse(resp)
     if resp.status_code >= 400 or (isinstance(payload, dict) and payload.get("code", 0) != 0):
         message = payload.get("message") if isinstance(payload, dict) else None
         raise CliError(message or f"HTTP {resp.status_code}")

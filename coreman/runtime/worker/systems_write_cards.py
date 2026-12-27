@@ -248,7 +248,7 @@ async def _recheck(
         p = await proxy.prepare(pctx, args)
         if isinstance(p, dict):
             return index, str(p.get("message") or p.get("error") or "检查未通过")
-        changed = confirm.op_digest(p.op) != item["op_digest"]
+        changed = confirm.op_digest(p.op, p.defs) != item["op_digest"]
         if p.op["risk"] not in proxy.CONFIRMED_RISKS or changed:
             return index, "业务系统的操作定义已经变化"
         prepared.append(p)
@@ -282,7 +282,10 @@ async def _run(
     briefs: dict[int, str] = {}
 
     async def save() -> InteractionState | None:
-        state = await session.get(InteractionState, state_id, populate_existing=True)
+        # 加锁读：巡检正在按「被打断」收尾时等它落定，不拿旧状态盖掉它、接着往下发。
+        state = await session.get(
+            InteractionState, state_id, with_for_update=True, populate_existing=True
+        )
         if state is None or (state.state.get(confirm.RUN) or {}).get("finished"):
             return None
         state.state = {**staged, confirm.RUN: {"progress": list(progress)}}
@@ -383,6 +386,7 @@ async def handle(
         return "systems_write_cancelled"
     # 先落库再调业务系统：中途崩溃、任务重试都不会再执行一遍。
     state.status = "submitted"
+    state.state = staged = {**staged, confirm.RUN_TASK: ctx.task.id}
     by = await _stood_in(session, origin, staged, who[0], group, "确认")
     await session.commit()
     user = await session.get(User, runs_as(staged, who[0], group))
@@ -395,6 +399,7 @@ async def handle(
     if pctx is None:
         await _update(session, bot, inbound, "无法以你的身份调用业务系统，没有执行。")
         await _resume(session, origin, state, "确认后无法以提问人身份调用业务系统，都没有执行。")
+        state.state = confirm.not_run(staged, len(items))
         return "systems_write_unavailable"
     checked = await _recheck(pctx, items)
     if isinstance(checked, tuple):
@@ -408,6 +413,7 @@ async def handle(
             state,
             f"确认时第 {index} 项已不能执行：{reason}。整批都没有执行，不要自行重试。",
         )
+        state.state = confirm.not_run(staged, len(items))
         return "systems_write_refused"
     ids = (state.id, bot.id, inbound.id, origin.id)
 

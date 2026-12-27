@@ -4,6 +4,8 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.auth.signatures import sign_request
+from coreman.core.contacts.organization import organization_members, organization_tree
+from coreman.core.db.models import User
 from tests.api.conftest import login_as
 
 
@@ -60,3 +62,16 @@ async def test_org_requires_actual_path_signature_enabled_client_and_scope(
         headers={"If-Match": str(version)},
     )
     assert (await client.get(paths[0], headers=signed(paths[0], secret=secret))).status_code == 401
+
+
+async def test_service_accounts_are_not_listed_as_colleagues(db_session: AsyncSession) -> None:
+    db_session.add_all(
+        [
+            User(login_name="ann", display_name="安娜", source="sync"),
+            User(login_name="svc-demo", display_name="告警服务", source="service"),
+        ]
+    )
+    await db_session.commit()
+    members = await organization_members(db_session)
+    assert [m["username"] for m in members] == ["ann"]
+    assert [n["member_count"] for n in organization_tree(members)] == [1]

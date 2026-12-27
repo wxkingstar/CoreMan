@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -123,6 +124,12 @@ def git_askpass(directory: Path, token: str, username: str = "oauth2") -> dict[s
     }
 
 
+def signal_group(proc: subprocess.Popen, number: int) -> None:
+    """给子进程的进程组发信号；它恰好刚退出时不算错（只剩僵尸的进程组，macOS 报没有权限）。"""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, number)
+
+
 def run_command(
     command: list[str],
     cwd: Path | None = None,
@@ -166,11 +173,11 @@ def run_command(
                 except subprocess.TimeoutExpired:
                     continue
         except subprocess.TimeoutExpired as exc:
-            os.killpg(proc.pid, signal.SIGTERM)
+            signal_group(proc, signal.SIGTERM)
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                signal_group(proc, signal.SIGKILL)
                 proc.wait(timeout=3)
             raise OperationError("操作超时，子进程已停止") from exc
         if rc:
@@ -189,13 +196,18 @@ def atomic_write(path: Path, content: str, *, durable: bool = False) -> None:
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, delete=False
     ) as tmp:
-        tmp.write(content)
         temp_path = Path(tmp.name)
-        if durable:
+        try:
+            tmp.write(content)
             tmp.flush()
-            os.fsync(tmp.fileno())
-    os.chmod(temp_path, 0o600)
-    os.replace(temp_path, path)
+            if durable:
+                os.fsync(tmp.fileno())
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, path)
+        except OSError:
+            # 磁盘满时会反复写不成：不留下半截的临时文件。
+            temp_path.unlink(missing_ok=True)
+            raise
     if durable:
         parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -1235,8 +1247,10 @@ class Agent:
         for directory in assigned:
             try:
                 worktree.refresh(self.workspace(directory))
-            except OperationError as exc:
-                event = {"event": "worktree_refresh_failed", "message": operation_message(exc)}
+            except (OperationError, OSError) as exc:
+                event = {"event": "worktree_refresh_failed", "error": type(exc).__name__}
+                if isinstance(exc, OperationError):
+                    event["message"] = operation_message(exc)
                 print(json.dumps(event, ensure_ascii=False), flush=True)
         self.park_worktrees(assigned)
         self.clean_stale_worktrees(assigned)
@@ -1259,10 +1273,15 @@ class Agent:
                 return
             try:
                 path = self.workspace(directory)
+                found = parking.session_trees(path)
             except OperationError:
                 continue
+            except OSError as exc:
+                event = {"event": "worktree_parking_failed", "message": type(exc).__name__}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+                continue
             count = freed = 0
-            for repo, trees in parking.session_trees(path):
+            for repo, trees in found:
                 for tree in trees:
                     if tree.name in busy:
                         continue
@@ -1434,6 +1453,9 @@ class Agent:
             try:
                 if not marker_data(path).get("syncing"):
                     worktree.clean_idle(path)
+            except OSError as exc:
+                event = {"event": "stale_worktree_cleanup_failed", "error": type(exc).__name__}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
             finally:
                 self.lock.release()
 
@@ -1541,8 +1563,8 @@ class Agent:
             for message in messages:
                 proc.stdin.write((json.dumps(message) + "\n").encode())
             proc.stdin.flush()
-            deadline, buf = time.monotonic() + 15, b""
-            while time.monotonic() < deadline and result is None:
+            deadline, buf, answered = time.monotonic() + 15, b"", False
+            while time.monotonic() < deadline and not answered:
                 ready, _, _ = select.select(
                     [proc.stdout], [], [], max(0, deadline - time.monotonic())
                 )
@@ -1561,15 +1583,16 @@ class Agent:
                     except ValueError:
                         continue
                     if message.get("id") == 3:
-                        result = message.get("result")
+                        # 回的是错误时没有 result：同样是答完了，不再等。
+                        answered, result = True, message.get("result")
                         break
         finally:
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGTERM)
+                signal_group(proc, signal.SIGTERM)
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                signal_group(proc, signal.SIGKILL)
                 proc.wait(timeout=3)
             proc.stdin.close()
             proc.stdout.close()

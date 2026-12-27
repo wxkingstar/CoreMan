@@ -165,6 +165,9 @@ UNAVAILABLE_HEADER = "X-CoreMan-Unavailable"
 CONTROL_DB_OUTAGE_SECONDS = 120.0
 DB_OUTAGE_RETRY_SECONDS = 2.0
 POLL_WAIT_SECONDS = 20.0
+# 平台一次领取、一次心跳收的上限（见 runtime_protocol）：超出时旧平台整条拒绝。
+MAX_POLL_SLOTS = 32
+MAX_MODELS = 100
 # 有新版本等着切换时的长轮询时长：短一些，好在两次领取之间尽快看出空闲。
 SWITCH_POLL_WAIT_SECONDS = 5.0
 LEGACY_POLL_INTERVAL = 0.5
@@ -1340,6 +1343,7 @@ class Daemon:
         # 已决定在空闲时退出、让安装器切换版本（见 leave_for_switch）。
         self.leaving = False
         self.state_written = 0.0
+        self.state_failing = False
         self.trust_file: Path | None = None
         self.tls_context = None
         self.log_rotator = LogRotator()
@@ -1474,13 +1478,13 @@ class Daemon:
         bin_dir.mkdir(exist_ok=True)
         for provider in PROVIDERS:
             custom = self.config.get(provider + "_path")
+            link = bin_dir / cli_binary(provider)
+            if link.is_symlink():
+                link.unlink()  # 上次启动建的：路径可能已改掉或清空
             if custom:
                 executable = Path(custom)
                 if not executable.is_file() or not os.access(executable, os.X_OK):
                     raise ValueError(f"{provider} CLI 路径不可执行")
-                link = bin_dir / cli_binary(provider)
-                if link.is_symlink():
-                    link.unlink()
                 link.symlink_to(executable)
         os.environ["PATH"] = str(bin_dir) + os.pathsep + configured_path
         release = Path(self.config.get("release", str(Path(__file__).resolve().parents[1])))
@@ -1822,7 +1826,10 @@ class Daemon:
                                     raise
                                 await asyncio.sleep(DRIVER_CONNECT_RETRY_SECONDS)
                         response.raise_for_status()
-                        cap["models"] = [r["id"] for r in response.json()["data"]]
+                        models = [r["id"] for r in response.json()["data"]]
+                        cap["models"] = [
+                            m for m in models if isinstance(m, str) and 0 < len(m) <= 150
+                        ][:MAX_MODELS]
                         if provider == "claude":
                             health = await client.get("/health")
                             health.raise_for_status()
@@ -2366,11 +2373,14 @@ class Daemon:
         with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
             await asyncio.wait_for(self.stopping.wait(), timeout=seconds)
 
-    def write_state(self, online: bool, *, force: bool = False) -> None:
+    def write_state(self, online: bool, *, force: bool = False) -> bool:
         """Local status for the service installer: on change, otherwise at most every 10 s.
 
         The first successful contact after start always writes (the state changes), which
         the installer compares against the service start time.
+
+        Returns whether the file is up to date. A failed write (disk full) is only logged:
+        nothing but the installer reads the file, so work and heartbeats go on.
         """
         clock = time.monotonic()
         if (
@@ -2378,21 +2388,29 @@ class Daemon:
             and online == self.state_online
             and clock - self.state_written < STATE_WRITE_SECONDS
         ):
-            return
-        atomic_write(
-            self.data_dir / "state.json",
-            json.dumps(
-                {
-                    "online": online,
-                    "updated_at": time.time(),
-                    "node_id": self.config["node_id"],
-                    # 安装器据此知道本进程会在空闲时让位（--activate）。
-                    "idle_switch": True,
-                    "leaving": self.leaving,
-                }
-            ),
-        )
+            return True
+        try:
+            atomic_write(
+                self.data_dir / "state.json",
+                json.dumps(
+                    {
+                        "online": online,
+                        "updated_at": time.time(),
+                        "node_id": self.config["node_id"],
+                        # 安装器据此知道本进程会在空闲时让位（--activate）。
+                        "idle_switch": True,
+                        "leaving": self.leaving,
+                    }
+                ),
+            )
+        except OSError as exc:
+            if not self.state_failing:
+                self.state_failing = True
+                LOG.warning("State file not written: %s", type(exc).__name__)
+            return False
+        self.state_failing = False
         self.state_online, self.state_written = online, clock
+        return True
 
     def switch_requested(self) -> bool:
         """后台进程正等着切换到准备好的版本（见 install_service.wait_to_switch）。"""
@@ -2430,13 +2448,18 @@ class Daemon:
             any(not task.done() for task in self.tasks.values())
             or self.late_polls
             or self.occupied_slots()
+            # 这一次没读到会话表：刚结束的一轮留没留下后台任务还不知道，等读到再说。
+            or any(self.live_table.holds(gen) for gen in self.live_gens())
             or self.state_mirror.busy()
             or (self.direct is not None and self.direct.busy())
             or not self.switch_requested()
         ):
             return False
         self.leaving = True
-        self.write_state(False, force=True)
+        if not self.write_state(False, force=True):
+            # 等着切换的进程只认这条记录：没写进去就退出，它不会来换版本。
+            self.leaving = False
+            return False
         LOG.info("Idle: exiting so the installer can switch releases")
         return True
 
@@ -2478,8 +2501,14 @@ class Daemon:
             and item.get("relay_id")
         }
         if added:
-            self.config["backends"].update(added)
-            self.save()
+            previous = self.config["backends"]
+            self.config["backends"] = {**previous, **added}
+            try:
+                self.save()
+            except OSError as exc:
+                # 没落盘就当没收到，下一次心跳再记。
+                self.config["backends"] = previous
+                LOG.warning("Added backends not saved: %s", type(exc).__name__)
 
     def apply_probe_models(self, models: object) -> None:
         """服务端给的健康检查模型（模型目录的默认模型）；旧服务端不下发时沿用驱动发现的第一个。"""
@@ -2564,7 +2593,7 @@ class Daemon:
         body = {
             "running": [k for k in self.tasks if k not in self.cancel_requested],
             "abandoned": list(abandoned),
-            "slots": slots,
+            "slots": min(slots, MAX_POLL_SLOTS),
             "wait": SWITCH_POLL_WAIT_SECONDS if self.switch_requested() else POLL_WAIT_SECONDS,
         }
         self.slots_freed.clear()
@@ -2727,7 +2756,8 @@ class Daemon:
     async def stop_work(self) -> None:
         """关停时停下所有工作：取消在跑的请求，然后助理侧的收尾与普通驱动的终止同时进行——
         助理侧等多久（或失败）都不推迟、不跳过普通驱动的终止。"""
-        operations = self.operations & set(self.tasks)
+        calls = {identity for identity, task in self.tasks.items() if not task.done()}
+        operations = self.operations & calls
         await self.cancel_all()
         if operations:
             # 告诉平台这些操作不做了：不说的话平台要等到超时（打包、导出最多十几分钟）才知道。
@@ -2750,6 +2780,11 @@ class Daemon:
                         await asyncio.to_thread(proc.wait)
         finally:
             await assistant
+        if calls - operations:
+            # 其余的（正在答的对话等）同样告诉平台，不说的话要等到流静默超时。驱动退出前会先停掉
+            # 自己起的 CLI，所以到这里才说：不能平台已经报了中断，本机还在改文件。
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.hand_back(calls - operations), 5)
 
     async def run(self) -> None:
         self.prepare()
@@ -2814,13 +2849,18 @@ class Daemon:
                         # An API without long polling answers at once: keep the old cadence.
                         await self.pause(LEGACY_POLL_INTERVAL)
             finally:
+                # 不管为什么退出，从这里起领到的调用都只交还、不再开始。
+                self.stopping.set()
                 for watcher in (beats, lease_watch):
                     watcher.cancel()
                 await asyncio.gather(beats, lease_watch, return_exceptions=True)
                 self.write_state(False, force=True)
-                # 被顶替的长轮询可能已经领到调用：等它返回，按关停交还（见 accept_poll）。
-                await asyncio.gather(*self.late_polls, return_exceptions=True)
+                # 先停工作再等被顶替的长轮询：它最长要等一个轮询周期，服务管理器可能先强杀本进程。
                 await self.stop_work()
+                # 它可能已经领到调用：等它返回，按关停交还（见 accept_poll）。
+                await asyncio.gather(*self.late_polls, return_exceptions=True)
+                # 它返回时又记了一次在线。
+                self.write_state(False, force=True)
                 if self.dev_preview is not None:
                     self.dev_preview.stop()
                 self.log_rotator.stop()

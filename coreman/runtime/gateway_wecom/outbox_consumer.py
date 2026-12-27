@@ -10,7 +10,8 @@
 | `stream_finish` | `skipped`（流的收尾由 pusher 管，出站箱不碰） |
 
 频控只在内存里记：上一条什么时候发的、企微有没有回过 846607。进程重启后从零开始——真撞上
-频控大不了再被拒一次，比把状态写进库划算。
+频控大不了再被拒一次，比把状态写进库划算。被限流的主动消息推迟重发、不计失败，从第一次被限流起
+满 30 分钟才放弃（见 `outbox.rate_limited`）。
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from coreman.core.bus import outbox
 from coreman.core.chat.reachability import private_target_valid
 from coreman.core.db.models import OutboxItem
 from coreman.core.logging import get_logger
+from coreman.core.platforms.wecom import RATE_LIMIT_CODES
 from coreman.core.richtext.degrade import readable
 from coreman.runtime.gateway_wecom.ws_client import (
     DeliveryNotSent,
@@ -39,8 +41,8 @@ if TYPE_CHECKING:
     from coreman.runtime.gateway_wecom.runner import BotRunner
 
 UNSUPPORTED_KINDS = ("stream_finish",)
-# 频控一族（846607 频控、45009 接口调用超限、-1 系统繁忙）：该会话先静默一阵再发。
-RATE_LIMIT_CODES = frozenset({846607, 45009, -1})
+# 该会话先静默一阵再发的错误码：各种限流，加上系统繁忙 -1。
+COOL_DOWN_CODES = RATE_LIMIT_CODES | {-1}
 
 
 class OutboxConsumer:
@@ -189,10 +191,15 @@ class OutboxConsumer:
             self._log.info("outbox_not_sent", outbox_id=item.id, reason=str(exc))
             return False
         except DeliveryRejected as exc:
-            if exc.errcode in RATE_LIMIT_CODES and chat_id:
+            if exc.errcode in COOL_DOWN_CODES and chat_id:
                 self.note_rate_limited(chat_id)
-            # 平台明确拒了：退避重试，额度用完才判死（同组后续项随即释放）。
-            await outbox.mark_failed(session, item.id, str(exc))
+            if exc.errcode in RATE_LIMIT_CODES and item.kind == "send":
+                # 发得太快：推迟重发，不计失败；推迟满上限才放弃。
+                # 欢迎语和卡片更新只有 5 秒窗口，等也没用。
+                await outbox.rate_limited(session, item, str(exc), None)
+            else:
+                # 平台明确拒了：退避重试，额度用完才判死（同组后续项随即释放）。
+                await outbox.mark_failed(session, item.id, str(exc))
             self._log.warning("outbox_rejected", outbox_id=item.id, errcode=exc.errcode)
             return True
         except (DeliveryUncertain, RuntimeError, WebSocketException, OSError) as exc:

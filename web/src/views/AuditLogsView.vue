@@ -10,11 +10,24 @@ import { formatDateTime } from '@/utils/format'
 const { t } = useI18n()
 
 // 后端 action 前缀匹配（audit_logs.py: `action LIKE '<prefix>%'`）。这里列的是应用真正写入的
-// 前缀，与 coreman/api/routers/*.py 里的 record_audit(action=...) 一一对应；下拉可自由输入，
+// 前缀，后端新增一种时 tests/unit/test_web_contract.py 会提醒补上；下拉可自由输入，
 // 想查具体动作（bot.switch_relay）直接敲即可。
-const ACTION_PREFIXES = ['bot.', 'relay.', 'catalog.', 'platform_app.', 'user.', 'team.', 'settings.', 'knowledge.', 'auth.']
+const ACTION_PREFIXES = [
+  'announcement.', 'api_client.', 'api_task.', 'api_token.', 'assistant.', 'auth.', 'batch_alert.', 'bot.',
+  'catalog.', 'cron.', 'env_preset.', 'feishu_app.', 'feishu_doc_consent.', 'jwt_key.', 'knowledge.',
+  'memory.', 'model_price.', 'notifications.', 'oauth.', 'onboarding.', 'personal_credential.',
+  'platform_app.', 'relay.', 'repo_gate.', 'runtime.', 'settings.', 'skill.', 'skill_source.', 'system.',
+  'system_access.', 'system_batch.', 'team.', 'user.', 'wecom_bot.', 'work_task.', 'workspace.',
+  'workspace_copy.',
+]
 // 同样取自 record_audit(target_type=...)：这是精确匹配，拼错就查不到，所以给下拉。
-const TARGET_TYPES = ['bot', 'relay_server', 'model_catalog', 'platform_app', 'user', 'team', 'settings', 'knowledge']
+const TARGET_TYPES = [
+  'announcement', 'api_client', 'api_token', 'bot', 'bot_alert_source', 'cron_job', 'feishu_app_registration',
+  'jwt_key', 'knowledge', 'model_catalog', 'model_price', 'oauth_client', 'oauth_grant', 'outbox',
+  'platform_app', 'process_instance', 'relay', 'relay_server', 'repo_gate', 'runtime_install_link',
+  'runtime_node', 'runtime_rebalance', 'runtime_session', 'settings', 'skill', 'skill_config', 'skill_source',
+  'system', 'system_batch', 'task', 'team', 'user', 'wecom_bot_provision', 'work_task',
+]
 
 type AuditFilters = {
   actor: string

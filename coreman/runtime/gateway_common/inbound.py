@@ -468,7 +468,9 @@ async def _told_progress(
     if view is None:
         return False
     target: dict[str, Any] = {"chat_id": message.chat_id}
-    payload: dict[str, Any] = {"text": busy_choice.asked_text(view)}
+    # 企微的出站只读 markdown。
+    field = "text" if message.platform == "feishu" else "markdown"
+    payload: dict[str, Any] = {field: busy_choice.asked_text(view)}
     message_id = message.reply_context.get("message_id")
     if message.platform == "feishu" and message_id:
         target["message_id"] = message_id

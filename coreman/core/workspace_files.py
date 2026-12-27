@@ -114,7 +114,8 @@ async def same_content(
             StoredObject.storage_metadata["size"].astext == str(size),
         )
         .order_by(WorkspaceArchive.state, WorkspaceArchive.created_at.desc())
-        .with_for_update(of=WorkspaceArchive)
+        # 对象记录一起锁：只锁转存的话，等锁期间刚完成的那次写下的内容看不见，还会被旧值盖掉。
+        .with_for_update(of=(WorkspaceArchive, StoredObject))
     )
     for archive, stored in rows:
         # 快到放弃时限的不接：清扫随时可能中止它，不如重新来。

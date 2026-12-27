@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.api.deps import client_ip, current_user, get_session
+from coreman.api.deps import client_ip, current_user, get_session, via_bot_token
 from coreman.api.errors import ApiError, not_found
 from coreman.api.pagination import PageParams, paginate
 from coreman.api.security import verify_csrf
@@ -32,7 +32,7 @@ from coreman.core.db.models import (
     OutboxItem,
     User,
 )
-from coreman.core.notification_channels import validate_wecom_webhook
+from coreman.core.notification_channels import valid_email, validate_wecom_webhook
 from coreman.core.personal_schedules import MODE as PERSONAL_MODE
 from coreman.core.timeutils import aware_utc
 
@@ -179,8 +179,9 @@ async def _validate(
         raise ApiError(422, 422, str(exc)) from exc
     if body.enabled and body.expires_at is not None and body.expires_at <= now:
         raise ApiError(422, 422, "已过期的任务不能启用")
-    if any("@" not in email or any(c in email for c in "<>,; ") for email in body.notify_emails):
-        raise ApiError(422, 422, "邮件地址无效")
+    for email in body.notify_emails:
+        if not valid_email(email):
+            raise ApiError(422, 422, f"通知邮箱「{email}」不是有效的邮箱地址，请改正后再保存")
     if body.enabled:
         bot = await session.get(Bot, body.bot_id)
         if bot is None:
@@ -527,6 +528,7 @@ async def delete_job(
 @router.get("/{job_id}/runs")
 async def list_runs(
     job_id: uuid.UUID,
+    request: Request,
     actor: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
     page: PageParams = Depends(),
@@ -548,7 +550,8 @@ async def list_runs(
 
     def hidden(run: CronRun) -> bool:
         # 以创建者本人身份运行过：指令和结果可能含本人飞书资料，只给本人看。
-        return run.private and run.executed_by != actor.id
+        # 机器人令牌不算本人在场，与对话记录接口同一口径。
+        return run.private and (via_bot_token(request) or run.executed_by != actor.id)
 
     data["items"] = [
         {

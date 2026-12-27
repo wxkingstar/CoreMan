@@ -37,7 +37,7 @@ STATE_TTL = timedelta(minutes=10)
 # state 与浏览器的绑定：start 下发明文、nonce 里只存 sha256（登录 CSRF 防护）
 BIND_COOKIE = "coreman_feishu_oauth"
 BIND_PATH = "/api/auth/feishu"
-_SAFE_PATH = re.compile(r"^/(?![/\\])")
+_SAFE_PATH = re.compile(r"^/(?![/\\])[^\x00]*\Z")
 
 
 def _fail(key: str) -> RedirectResponse:
@@ -45,7 +45,8 @@ def _fail(key: str) -> RedirectResponse:
 
 
 def _safe_redirect(value: str | None) -> str:
-    """只接受站内路径：单个 / 开头，且第二个字符不是 / 或 \\（浏览器会把 \\ 归一化成 /）。"""
+    """只接受站内路径：单个 / 开头，且第二个字符不是 / 或 \\（浏览器会把 \\ 归一化成 /），
+    也不含数据库存不了的空字符。"""
     return value if value and _SAFE_PATH.match(value) else "/"
 
 
@@ -239,7 +240,7 @@ async def _handle_callback(
                 .returning(AuthNonce)
             )
         ).scalar_one_or_none()
-        if state
+        if state and "\x00" not in state
         else None
     )
     await session.commit()

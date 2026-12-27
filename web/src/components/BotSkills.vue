@@ -45,7 +45,8 @@ function edit(skill: Skill) {
   if (!skill.enabled) return
   selected.value = skill
   const current = rows.value.find(row => row.skill_id === skill.id)
-  Object.assign(form, { selected_env_groups: current?.selected_env_groups.filter(key => key in skill.selectable_env_groups) ?? [], data_source: skill.default_data_source, user_env_vars: Object.fromEntries(Object.entries(current?.user_env_vars ?? {}).filter(([key]) => key in skill.user_env_vars)), requested_security_prompt: current?.security_prompt || skill.security_prompt_template || '', reinstall_code: true })
+  const lastSource = current?.data_source
+  Object.assign(form, { selected_env_groups: current?.selected_env_groups.filter(key => key in skill.selectable_env_groups) ?? [], data_source: lastSource && lastSource in (skill.data_sources ?? {}) ? lastSource : skill.default_data_source, user_env_vars: Object.fromEntries(Object.entries(current?.user_env_vars ?? {}).filter(([key]) => key in skill.user_env_vars)), requested_security_prompt: current?.security_prompt || skill.security_prompt_template || '', reinstall_code: true })
   editing.value = true
 }
 async function install() {

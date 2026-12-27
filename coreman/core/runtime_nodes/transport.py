@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+import anyio
 import httpx
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import (
@@ -552,15 +553,20 @@ class ReverseStream(httpx.AsyncByteStream):
             return
         self.closed = True
         unsubscribe_call(self.call_id, self.wake)
-        async with self.transport.factory() as session:
-            cancelled = await session.scalar(
-                update(RuntimeCall)
-                .where(RuntimeCall.id == self.call_id, RuntimeCall.status.not_in(TERMINAL))
-                .values(status="cancelled", request_enc="")
-                .returning(RuntimeCall.id)
-            )
-            await session.execute(delete(RuntimeChunk).where(RuntimeChunk.call_id == self.call_id))
-            if cancelled is not None:
-                # 节点可能正挂在长轮询上：立刻让它知道这个调用要停。
-                await notify_node(session, self.transport.node_id, self.call_id)
-            await session.commit()
+        # 页面断开时 Starlette 用 anyio 的取消作用域停流：作用域退出前，每次 await 都会再被取消
+        # 一次。不挡住的话这个事务提交不了，节点会一直跑到租约过期。
+        with anyio.CancelScope(shield=True):
+            async with self.transport.factory() as session:
+                cancelled = await session.scalar(
+                    update(RuntimeCall)
+                    .where(RuntimeCall.id == self.call_id, RuntimeCall.status.not_in(TERMINAL))
+                    .values(status="cancelled", request_enc="")
+                    .returning(RuntimeCall.id)
+                )
+                await session.execute(
+                    delete(RuntimeChunk).where(RuntimeChunk.call_id == self.call_id)
+                )
+                if cancelled is not None:
+                    # 节点可能正挂在长轮询上：立刻让它知道这个调用要停。
+                    await notify_node(session, self.transport.node_id, self.call_id)
+                await session.commit()

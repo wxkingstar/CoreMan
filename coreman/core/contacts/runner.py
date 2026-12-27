@@ -68,7 +68,8 @@ async def _start_run_in(
     commit: bool,
 ) -> ContactSyncRun:
     """start_run 的实际检查与插入；commit=False 时只 flush，事务边界交给调用方。"""
-    app = await session.get(PlatformApp, app_id)
+    # 锁住应用行：几乎同时来的第二次要等第一次提交，才看得到它建的 running 行。
+    app = await session.get(PlatformApp, app_id, with_for_update={"key_share": True})
     if app is None:
         raise not_found("平台应用不存在")
     if not app.enabled or "contact_sync" not in app.capabilities:

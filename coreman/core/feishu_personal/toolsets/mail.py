@@ -15,7 +15,7 @@ from email.utils import formatdate, make_msgid
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from coreman.core.feishu_personal import sends, service
 from coreman.core.feishu_personal.toolbase import (
@@ -34,13 +34,25 @@ from coreman.core.feishu_personal.toolbase import (
     valid_times,
 )
 from coreman.core.feishu_personal.toolsets.files import UploadId, uploaded
+from coreman.core.notification_channels import valid_email
+from coreman.core.write_outcome import OUTCOME_UNKNOWN
 
 ME = {"mailbox": "me"}
 # Feishu refuses a mail over 25 MB; base64 makes attachments about a third larger.
 MAX_EML = 25 * 1024 * 1024
 MAIL_ATTACHMENT_LIMIT = 18 * 1024 * 1024
+
+
+def _parsable(value: str) -> str:
+    if not valid_email(value):
+        raise ValueError("not a valid email address")
+    return value
+
+
 Address = Annotated[
-    str, StringConstraints(max_length=254, pattern=r"^[^@\s<>,;\"]+@[^@\s<>,;\"]+\.[^@\s<>,;\"]+$")
+    str,
+    StringConstraints(max_length=254, pattern=r"^[^@\s<>,;\"]+@[^@\s<>,;\"]+\.[^@\s<>,;\"]+$"),
+    AfterValidator(_parsable),
 ]
 Addresses = Annotated[list[Address], Field(max_length=50)]
 Keyword = Annotated[str, StringConstraints(strip_whitespace=True, max_length=50)]
@@ -474,7 +486,13 @@ async def send_mail(args: SendMail, call: Call) -> dict[str, Any]:
     if record.draft_id:
         draft_id = record.draft_id
     else:
-        draft_id, summary = await _draft(args, call)
+        try:
+            draft_id, summary = await _draft(args, call)
+        except service.PersonalError as exc:
+            if exc.code == OUTCOME_UNKNOWN:
+                # 只是草稿存没存上不确定，邮件肯定没有发出。
+                raise service.PersonalError("upstream_unavailable") from exc
+            raise
     if not retry:
         # Kept even if sending fails below, so a retry sends this draft instead of a new one.
         record.draft_id = draft_id
@@ -482,9 +500,11 @@ async def send_mail(args: SendMail, call: Call) -> dict[str, Any]:
     try:
         sent = await call("mail.send_draft", path={**ME, "draft_id": draft_id}, json={})
     except service.PersonalError as exc:
-        # An earlier attempt may have sent this draft and only lost the reply; Feishu then
-        # refuses the draft. Say so, or the model composes the mail again under a new uuid.
-        if retry and exc.code in ("feishu_request_failed", "upstream_unavailable"):
+        # This attempt lost the reply, or an earlier one may have sent this draft and Feishu now
+        # refuses it. Say so, or the model composes the mail again under a new uuid.
+        if exc.code == OUTCOME_UNKNOWN or (
+            retry and exc.code in ("feishu_request_failed", "upstream_unavailable")
+        ):
             raise service.PersonalError(
                 "mail_send_unconfirmed", upstream_code=exc.upstream_code
             ) from exc

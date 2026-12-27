@@ -131,6 +131,12 @@ async def bot_skills(
             select(User.id, User.display_name).where(User.id.in_(authorizers))
         ):
             names[user_id] = display_name
+    cipher = request.app.state.cipher
+    data_sources = {
+        row.skill_id: await installs.last_data_source(session, cipher, bot_id, row.skill_id)
+        for row, skill in rows
+        if skill.data_sources
+    }
     return {
         "code": 0,
         "data": {
@@ -143,6 +149,8 @@ async def bot_skills(
                     "revision": row.revision,
                     "installed_at": row.installed_at,
                     "selected_env_groups": row.selected_env_groups,
+                    # 上次成功安装用的数据源，重装时默认沿用；没有记录时为 null。
+                    "data_source": data_sources.get(row.skill_id),
                     "user_env_vars": mask_dict(
                         decrypt_json(
                             request.app.state.cipher, row.user_env_vars_enc, installs.USER_ENV_AAD
@@ -363,7 +371,8 @@ async def upgrade(
     for bot_id in bot_ids:
         bot = await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
         row = await session.get(BotSkill, (bot_id, skill_id))
-        if bot is None or row is None:
+        # 等员工锁时可能刚被卸载：不再装回来。
+        if bot is None or row is None or row.status == "uninstalled":
             continue
         item = {"bot_id": bot_id, "bot_name": names.get(bot_id)}
         try:
@@ -450,7 +459,13 @@ async def mcp_call(
 ) -> dict[str, Any]:
     cipher = request.app.state.cipher
     try:
-        if (await call_agent(relay, cipher, "ping")).get("mcp_oauth") != 1:
+        supported = (await call_agent(relay, cipher, "ping")).get("mcp_oauth")
+        if supported == 0:
+            # 节点明确报 0（老节点没有这一项）：这种 AI 只能在它自己的交互面板里授权，升级没有用。
+            raise ApiError(
+                422, 422, "Antigravity 的 MCP 授权需要在运行时所在机器上用 agy 的 /mcp 面板完成"
+            )
+        if supported != 1:
             raise ApiError(409, 409, "请先升级运行时节点，再授权 MCP 技能")
         return await call_agent(relay, cipher, operation, payload)
     except AgentError as exc:

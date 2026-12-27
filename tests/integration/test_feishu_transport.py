@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy import update as sa_update
@@ -16,12 +18,13 @@ from coreman.core.db.models import (
     Bot,
     FeishuDelivery,
     FeishuSentMessage,
+    InboundEvent,
     OutboxItem,
     TaskStream,
     User,
 )
 from coreman.core.db.session import make_session_factory
-from coreman.core.platforms.feishu import FeishuError
+from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.runtime.gateway_feishu.transport import FeishuTransport, LeaseLost, api_id
 
 # 消息流卡片的跳转链接用平台公网地址（get_settings）。
@@ -2750,3 +2753,462 @@ async def test_dispatcher_group_reply_hides_the_thinking(db_session, db_engine):
     sent = json.dumps([b for _, _, b in api.calls], ensure_ascii=False)
     assert "wait_for" not in sent and "session_link" not in sent
     assert HIDDEN_THINKING in sent
+
+
+class LimitedFeishu:
+    """假飞书（HTTP 层）：`limited` 打开时，除发令牌外的每个请求都回限流。"""
+
+    def __init__(self, status=429, code=99991400, headers=None):
+        self.limited = True
+        self.reply = (status, code, {"x-ogw-ratelimit-reset": "40"} if headers is None else headers)
+        self.refused = 0
+        self.requests = []
+
+    def __call__(self, request):
+        path = request.url.path
+        if path.endswith("/tenant_access_token/internal"):
+            return httpx.Response(
+                200, json={"code": 0, "tenant_access_token": "test-token", "expire": 7200}
+            )
+        if self.limited:
+            self.refused += 1
+            status, code, headers = self.reply
+            return httpx.Response(status, json={"code": code, "msg": "limit"}, headers=headers)
+        body = json.loads(request.content) if request.content else {}
+        self.requests.append((request.method, path, body))
+        data = {"card_id": "card1", "message_id": "om_1", "reaction_id": "r1"}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    def sent(self):
+        return [
+            body
+            for method, path, body in self.requests
+            if method == "POST" and (path.endswith("/reply") or path == "/open-apis/im/v1/messages")
+        ]
+
+
+@contextlib.asynccontextmanager
+async def limited_transport(db_engine, bot, generation, server):
+    async with httpx.AsyncClient(
+        base_url="https://open.feishu.cn", transport=httpx.MockTransport(server)
+    ) as http:
+        yield FeishuTransport(
+            make_session_factory(db_engine),
+            FeishuClient("cli_test", "synthetic-secret", http=http),
+            bot_id=bot.id,
+            instance_id="old",
+            generation=generation,
+        )
+
+
+async def add_notice(session, bot):
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key="notice",
+        target={"chat_id": "oc1"},
+        payload={"text": "任务做完了"},
+    )
+    await session.commit()
+
+
+async def outbox_due(factory):
+    """等待时间过去了：不真的等。返回之前还差多少秒到点。"""
+    async with factory() as session:
+        item = await session.scalar(select(OutboxItem))
+        left = (item.not_before - datetime.now(UTC)).total_seconds()
+        item.not_before = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+        return left
+
+
+@pytest.mark.parametrize(
+    "status,code,headers,wait",
+    [
+        (429, 99991400, {"x-ogw-ratelimit-reset": "40"}, 40),
+        (400, 99991400, {"x-ogw-ratelimit-reset": "40"}, 40),
+        (429, 0, {"Retry-After": "40"}, 40),
+        (400, 230020, {}, 2),
+        (200, 11232, {}, 2),
+        (429, 99991400, {"x-ogw-ratelimit-reset": "86400"}, 600),
+    ],
+)
+async def test_rate_limited_outbox_waits_and_is_sent_after_recovery(
+    db_session, db_engine, status, code, headers, wait
+):
+    bot, row, generation = await seed(db_session)
+    await streams.mark_finish_pushed(db_session, row.task_id)
+    await add_notice(db_session, bot)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu(status, code, headers)
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        for attempt in range(8):
+            await transport.round()
+            assert server.refused == attempt + 1
+            async with factory() as session:
+                item = await session.scalar(select(OutboxItem))
+                assert (item.status, item.attempts) == ("pending", 0)
+            if wait >= 40:
+                # 没到飞书给的时间不再去试。
+                await transport.round()
+                assert server.refused == attempt + 1
+            assert wait - 20 < await outbox_due(factory) <= wait + 20
+        server.limited = False
+        await transport.round()
+    assert len(server.sent()) == 1 and "任务做完了" in server.sent()[0]["content"]
+    async with factory() as session:
+        item = await session.scalar(select(OutboxItem))
+        assert (item.status, item.attempts) == ("sent", 0)
+
+
+async def test_endless_rate_limit_gives_up_and_a_manual_retry_starts_over(db_session, db_engine):
+    from structlog.testing import capture_logs
+
+    bot, row, generation = await seed(db_session)
+    await streams.mark_finish_pushed(db_session, row.task_id)
+    await add_notice(db_session, bot)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu()
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        await transport.round()
+        await outbox_due(factory)
+        async with factory() as session:
+            item = await session.scalar(select(OutboxItem))
+            since = item.payload[outbox.LIMITED_SINCE] - outbox.RATE_LIMIT_GIVE_UP.total_seconds()
+            item.payload = {**item.payload, outbox.LIMITED_SINCE: since}
+            await session.commit()
+        with capture_logs() as logs:
+            await transport.round()
+        async with factory() as session:
+            item = await session.scalar(select(OutboxItem))
+            assert item.status == "failed"
+            assert "99991400" in item.last_error and "持续限流" in item.last_error
+            assert await outbox.retry(session, item.id)
+            await session.commit()
+        assert [e["code"] for e in logs if e["event"] == "feishu_outbox_failed"] == [99991400]
+        # 人工重投后又被限流：重新开始等，不会马上判失败。
+        await transport.round()
+        async with factory() as session:
+            assert (await session.scalar(select(OutboxItem))).status == "pending"
+
+
+async def make_push_due(factory, task_id):
+    async with factory() as session:
+        delivery = await session.get(FeishuDelivery, task_id)
+        assert (delivery.failures, delivery.fallback) == (0, False)
+        left = (delivery.retry_at - datetime.now(UTC)).total_seconds()
+        delivery.retry_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+        return left
+
+
+async def test_rate_limited_reply_finishes_on_its_own_card(db_session, db_engine):
+    bot, row, generation = await seed(db_session)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu()
+    server.limited = False
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        await transport.round()
+        async with factory() as session:
+            await streams.complete(session, row.task_id, final_text="最终回答")
+            await session.commit()
+        server.limited = True
+        for _ in range(8):
+            await transport.round()
+            assert 20 < await make_push_due(factory, row.task_id) <= 40
+        server.limited = False
+        await transport.round()
+    cards = [
+        body
+        for method, path, body in server.requests
+        if method == "PUT" and path == "/open-apis/cardkit/v1/cards/card1"
+    ]
+    assert len(cards) == 1 and "最终回答" in cards[0]["card"]["data"]
+    assert len(server.sent()) == 1  # 只有最初那张卡，没有另发普通消息
+    async with factory() as session:
+        assert (await session.get(TaskStream, row.task_id)).finish_pushed_at is not None
+        assert await session.scalar(select(OutboxItem)) is None
+
+
+async def test_reply_card_limited_past_the_deadline_falls_back_to_a_message(db_session, db_engine):
+    bot, row, generation = await seed(db_session)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu()
+    server.limited = False
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        await transport.round()
+        async with factory() as session:
+            await streams.complete(session, row.task_id, final_text="最终回答")
+            await session.commit()
+        server.limited = True
+        await transport.round()
+        await make_push_due(factory, row.task_id)
+        async with factory() as session:
+            delivery = await session.get(FeishuDelivery, row.task_id)
+            since = delivery.layout[outbox.LIMITED_SINCE]
+            since -= outbox.RATE_LIMIT_GIVE_UP.total_seconds()
+            delivery.layout = {**delivery.layout, outbox.LIMITED_SINCE: since}
+            await session.commit()
+        await transport.round()
+        server.limited = False
+        await transport.round()
+    assert any("最终回答" in body["content"] for body in server.sent())
+
+
+async def test_a_new_rate_limit_after_a_successful_push_gets_its_own_deadline(
+    db_session, db_engine
+):
+    bot, row, generation = await seed(db_session)
+    factory = make_session_factory(db_engine)
+    server = LimitedFeishu()
+    async with limited_transport(db_engine, bot, generation, server) as transport:
+        await transport.round()
+        async with factory() as session:
+            # 上一段限流发生在很久以前。
+            delivery = await session.get(FeishuDelivery, row.task_id)
+            delivery.layout = {**delivery.layout, outbox.LIMITED_SINCE: 1.0}
+            await session.commit()
+        server.limited = False
+        await make_push_due(factory, row.task_id)
+        await transport.round()
+        async with factory() as session:
+            await streams.complete(session, row.task_id, final_text="最终回答")
+            await session.commit()
+        server.limited = True
+        await transport.round()
+        await make_push_due(factory, row.task_id)  # 里面断言没有退成普通消息
+
+
+async def _waiting_reminder(session, bot, kind):
+    """给 u1 排一条群里的提醒：写操作确认卡（待确认），或任务平台的「等你处理」。"""
+    if kind == "等你处理":
+        target = {"chat_id": "oc_g1", "user_id": "u1"}
+        meta = {"user": "u1", "message_id": "om_card", "question": "选哪个？", "code": "T-1"}
+        payload = {"_pending_feed": meta}
+    else:
+        event = InboundEvent(
+            bot_id=bot.id,
+            platform="feishu",
+            platform_msg_id="om_ask",
+            kind="message",
+            chat_type="group",
+            chat_id="oc_g1",
+            sender_platform_user_id="u1",
+            payload={},
+            reply_context={},
+        )
+        session.add(event)
+        await session.flush()
+        origin = await tasks.enqueue(
+            session, NewTask(bot_id=bot.id, kind="chat", payload={}, inbound_event_id=event.id)
+        )
+        ref = f"personal:{origin.id}"
+        value = {"task_id": ref, "event_key": "systems_write", "level": "confirm:s1"}
+        button = {"tag": "button", "behaviors": [{"type": "callback", "value": value}]}
+        target = {"chat_id": "oc_g1"}
+        payload = {
+            "card": {
+                "schema": "2.0",
+                "task_id": ref,
+                "header": {"title": {"tag": "plain_text", "content": "确认修改备注"}},
+                "body": {"elements": [button]},
+            }
+        }
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key="reminder",
+        target=target,
+        payload=payload,
+    )
+    await session.commit()
+
+
+class FeedList(FakeAPI):
+    """u1 消息列表里这个群的那张卡片：显示什么、响过几次；没建过、删掉了是 None。"""
+
+    def __init__(self):
+        super().__init__()
+        self.card = None
+        self.rings = 0
+
+    async def call(self, method, path, **kwargs):
+        result = await super().call(method, path, **kwargs)
+        if "app_feed_card" not in path:
+            return result
+        body = kwargs["json"]
+        if method == "DELETE":
+            self.card = None
+        elif method == "POST":
+            self.card = dict(body["app_feed_card"])
+            self.rings += not self.card["notify"]["close_notify"]
+        elif self.card is None:
+            return {"data": {"failed_cards": [{"reason": 2}]}}
+        else:
+            [entry] = body["feed_cards"]
+            self.card.update(entry["app_feed_card"])
+            self.rings += "103" in entry["update_fields"]
+        return result
+
+    @property
+    def status(self):
+        return self.card and self.card["status_label"]["text"]
+
+
+async def _feed_end_due(factory, task_id):
+    async with factory() as session:
+        await session.execute(
+            sa_update(OutboxItem)
+            .where(OutboxItem.dedupe_key == f"feed_end:{task_id}")
+            .values(not_before=datetime.now(UTC))
+        )
+        await session.commit()
+
+
+@pytest.mark.parametrize("kind", ["待确认", "等你处理"])
+@pytest.mark.parametrize("done_notice", [False, True])
+async def test_waiting_card_outlives_the_turn_that_raised_it(
+    db_session, db_engine, kind, done_notice
+):
+    """等人处理的提醒不受引出它的那一轮收尾影响；那一轮做完了照样响一声。"""
+    bot, row, generation = await seed(db_session)
+    await _long_running(db_session, row, "group")
+    factory, api = make_session_factory(db_engine), FeedList()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await transport.round()
+    assert api.status == "进行中"
+    await _waiting_reminder(db_session, bot, kind)
+    await transport.round()
+    assert api.status == kind
+    waiting, rings = dict(api.card), api.rings
+    # 这一轮还在动：最后动作变了，不能写进等人处理的那张卡片。
+    await streams.update(
+        db_session,
+        row.task_id,
+        activity={"at": liveness.iso(datetime.now(UTC)), "label": "运行命令：跑测试"},
+    )
+    await db_session.commit()
+    await transport.round()
+    assert api.card == waiting
+    await streams.complete(db_session, row.task_id, final_text="请先确认")
+    await db_session.commit()
+    if done_notice:
+        await _long_done_item(factory, bot, group=True, task_id=row.task_id)
+    await transport.round()
+    await _feed_end_due(factory, row.task_id)
+    await transport.round()
+    assert api.card == waiting
+    assert api.rings == rings + done_notice
+    assert not [b for b in api.calls if "请查看上方内容" in json.dumps(b, ensure_ascii=False)]
+
+
+async def test_a_later_long_turn_does_not_replace_the_waiting_card(db_session, db_engine):
+    """提醒还没处理，同一群里又一轮跑满 1 分钟：提醒留着；处理完了才轮到「进行中」。"""
+    bot, row, generation = await seed(db_session)
+    factory, api = make_session_factory(db_engine), FeedList()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await _waiting_reminder(db_session, bot, "待确认")
+    await transport.round()
+    await _long_running(db_session, row, "group")
+    await transport.round()
+    assert api.status == "待确认"
+    async with factory() as session:
+        sent = await session.scalar(select(OutboxItem).where(OutboxItem.dedupe_key == "reminder"))
+        await outbox.add(
+            session,
+            bot_id=bot.id,
+            platform="feishu",
+            kind="card_update",
+            dedupe_key="reminder:done",
+            target={"message_id": sent.payload["_feishu_message_id"]},
+            payload={"card": {"schema": "2.0", "body": {"elements": []}}},
+        )
+        await session.commit()
+    await transport.round()
+    await transport.round()
+    assert api.status == "进行中"
+
+
+async def test_done_card_is_made_when_the_waiting_card_is_already_gone(db_session, db_engine):
+    """提醒在飞书那边已经不在了：完成提醒照常建一张「已完成」。"""
+    bot, row, generation = await seed(db_session)
+    factory, api = make_session_factory(db_engine), FeedList()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await _waiting_reminder(db_session, bot, "待确认")
+    await transport.round()
+    api.card = None
+    await _long_done_item(factory, bot, group=True, task_id=row.task_id)
+    await transport.round()
+    assert api.status == "已完成"
+
+
+class LostReply(FakeAPI):
+    """第一条消息已经送达，应答却没收到。"""
+
+    async def call(self, method, path, **kwargs):
+        result = await super().call(method, path, **kwargs)
+        if "uuid" in (kwargs.get("json") or {}) and not getattr(self, "lost", False):
+            self.lost = True
+            raise FeishuError(-1, "transport or response failure")
+        return result
+
+
+async def _retry_now(factory, key):
+    async with factory() as session:
+        item = await session.scalar(select(OutboxItem).where(OutboxItem.dedupe_key == key))
+        assert item.status == "pending"
+        item.not_before = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+
+
+async def test_done_notice_is_not_repeated_after_a_lost_reply(db_session, db_engine):
+    """完成提醒其实已经发到：重试用同一个 uuid，不另发一条同样意思的。"""
+    bot, row, generation = await seed(db_session)
+    factory, api = make_session_factory(db_engine), LostReply()
+    await _reply_card(factory, bot, row.task_id, "om_r9")
+    await _long_done_item(factory, bot, group=False, task_id=row.task_id)
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await transport.consume_one()
+    await _retry_now(factory, "9:send:long_done")
+    await transport.consume_one()
+    assert len(api.messages) == 1
+    async with factory() as session:
+        item = await session.scalar(
+            select(OutboxItem).where(OutboxItem.dedupe_key == "9:send:long_done")
+        )
+        assert item.status == "sent"
+
+
+async def test_new_session_divider_is_not_repeated_after_a_lost_reply(db_session, db_engine):
+    bot, _row, generation = await seed(db_session)
+    factory, api = make_session_factory(db_engine), LostReply()
+    async with factory() as session:
+        await outbox.add(
+            session,
+            bot_id=bot.id,
+            platform="feishu",
+            kind="send",
+            dedupe_key="new-session:1",
+            target={"chat_id": "oc1"},
+            payload={"_new_session": {"single": True, "label": "新会话"}, "text": "会话已重置"},
+        )
+        await session.commit()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await transport.consume_one()
+    await _retry_now(factory, "new-session:1")
+    await transport.consume_one()
+    assert len(api.messages) == 1

@@ -64,4 +64,21 @@ describe('RuntimeView', () => {
     expect(wrapper.find('[data-test="cancel-5"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('retries a failed delivery once however often the button is pressed', async () => {
+    useAuthStore().user = user('platform_admin')
+    let finish!: () => void
+    vi.mocked(runtime.retryOutbox).mockClear()
+    vi.mocked(runtime.retryOutbox).mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve(null as never) }))
+    const wrapper = mount(RuntimeView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const retry = () => wrapper.get('[data-test="retry-7"]')
+    await retry().trigger('click')
+    await retry().trigger('click')
+    expect(runtime.retryOutbox).toHaveBeenCalledTimes(1)
+    expect(retry().classes()).toContain('is-loading')
+    finish(); await flushPromises()
+    expect(retry().classes()).not.toContain('is-loading')
+    wrapper.unmount()
+  })
 })

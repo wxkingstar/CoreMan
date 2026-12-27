@@ -30,13 +30,15 @@ from coreman.runtime.gateway_wecom.ws_client import WsConfig
 from tests.fakes.fake_wecom_ws import FakeWeComWs
 from tests.integration.worker_helpers import MASTER
 
+# 只缩短节奏，不缩短「多久没动静就断线重连」的两个上限：机器很忙时进程几秒排不上 CPU，看门狗
+# 会把好好的连接判成假死、订阅也会超时，已经推到旧连接上的消息就此丢掉，再等也等不来。
 FAST_WS = dict(
     ping_interval=0.5,
     watchdog_interval=0.2,
-    idle_timeout=5.0,
+    idle_timeout=60.0,
     reconnect_base=0.05,
     reconnect_max=0.2,
-    subscribe_timeout=1.0,
+    subscribe_timeout=30.0,
 )
 
 
@@ -72,14 +74,14 @@ async def _start(url: str) -> tuple[GatewayWecomService, asyncio.Task[None]]:
         stop_grace_seconds=10,
     )
     runner = asyncio.create_task(service.run())
-    for _ in range(100):
+    for _ in range(600):
         if service.ready:
             return service, runner
         await asyncio.sleep(0.05)
     raise AssertionError("网关未就绪")
 
 
-async def _wait(pred, timeout: float = 5.0) -> None:  # type: ignore[no-untyped-def]  # noqa: ASYNC109
+async def _wait(pred, timeout: float = 30.0) -> None:  # type: ignore[no-untyped-def]  # noqa: ASYNC109
     for _ in range(int(timeout / 0.05)):
         if await pred() if asyncio.iscoroutinefunction(pred) else pred():
             return
@@ -126,7 +128,7 @@ async def test_lease_connect_inbound_dedupe_and_welcome(
         await _wait(enqueued)
         await fake.send_message("bot1", text="你好", msgid="m1")  # 平台重推
         await fake.send_message("bot1", text="stop", msgid="m2")
-        await fake.send_event("bot1", "enter_chat", msgid="e1")
+        entered = await fake.send_event("bot1", "enter_chat", msgid="e1")
 
         async def state_ok() -> bool:
             async with make_session_factory(db_engine)() as s:
@@ -151,6 +153,7 @@ async def test_lease_connect_inbound_dedupe_and_welcome(
                 and rows[1].payload["command"] == "stop"
             )
         welcome = await fake.wait_frame(lambda f: f["cmd"] == "aibot_respond_welcome_msg")
+        assert welcome["headers"]["req_id"] == entered  # 企微只认进会话那次的 req_id
         assert welcome["body"]["text"]["content"] == "欢迎！"
     finally:
         service.request_stop("test")
@@ -167,6 +170,10 @@ async def test_stream_push_finish_and_outbox(
     service, runner = await _start(url)
     try:
         await _wait(lambda: "bot1" in fake.connections)
+        # 节流按推送器自己的时钟算：时钟交给用例拨，机器快慢、回执快慢都不影响该推几帧。
+        pusher = service.runners[bot.id].pusher
+        clock = [100.0]
+        pusher.clock = lambda: clock[0]
         req = await fake.send_message("bot1", text="hi", msgid="m1")
 
         async def got_task() -> bool:
@@ -190,6 +197,7 @@ async def test_stream_push_finish_and_outbox(
             )
             await streams.update(s, task.id, thinking_md="🤔 思考")
             await s.commit()
+        await _wait_first_frame(service, bot.id, fake, req)
         first = await fake.wait_frame(lambda f: f["cmd"] == "aibot_respond_msg")
         assert first["body"]["stream"] == {
             "id": "s1",
@@ -197,25 +205,36 @@ async def test_stream_push_finish_and_outbox(
             "content": "<think>\n🤔 思考",
         }
         async with make_session_factory(db_engine)() as s:
-            for i in range(5):
+            for i, now in enumerate((100.0, 100.2, 100.5, 100.8, 100.99)):
                 await streams.update(s, task.id, pending_text=f"正文{i}")
                 await s.commit()
-                await asyncio.sleep(0.05)
-        await asyncio.sleep(1.5)
+                clock[0] = now
+                # 真扫一遍再看：要是推了，这里返回时帧已经在假服务端手里。
+                await pusher.push_pending()
+                assert len(fake.stream_contents(req)) == 1  # 距上一帧不到 1 秒：攒着
+        clock[0] = 101.0
+        await _wait(lambda: len(fake.stream_contents(req)) > 1)
+        await pusher.push_pending()  # 等上一趟提交完再扫一遍：没有新内容就不再推
         contents = fake.stream_contents(req)
         assert (
-            2 <= len(contents) <= 4
+            len(contents) == 2
             and contents[-1][0].endswith("正文4" + msg("running_indicator"))
             and not contents[-1][1]
         )
         async with make_session_factory(db_engine)() as s:
             await streams.complete(s, task.id, final_text="完成")
             await s.commit()
-        await _wait(lambda: fake.stream_contents(req) and fake.stream_contents(req)[-1][1])
-        assert fake.stream_contents(req)[-1] == ("<think>\n🤔 思考\n</think>\n\n完成", True)
+
+        # 假企微收到收尾帧时，网关还在等回执，「推过了」要等回执之后才写库。
+        async def finish_recorded() -> bool:
+            row = await _stream_row(db_engine, task.id)
+            return bool(row and row.finish_pushed_at is not None)
+
+        await _wait(finish_recorded)  # 时钟没动：收尾不受节流限制
+        assert fake.stream_contents(req)[2:] == [("<think>\n🤔 思考\n</think>\n\n完成", True)]
         async with make_session_factory(db_engine)() as s:
             row = await streams.get(s, task.id)
-            assert row and row.finish_pushed_at is not None and row.pushed_version == row.version
+            assert row and row.pushed_version == row.version
             await outbox.add(
                 s,
                 bot_id=bot.id,
@@ -236,8 +255,8 @@ async def test_stream_push_finish_and_outbox(
                 lease_generation=999,
             )
             await s.commit()
-        sent = await fake.wait_frame(lambda f: f["cmd"] == "aibot_send_msg")
-        assert sent["body"] == {
+        await _wait(lambda: bool(fake.sent_messages()))
+        assert fake.sent_messages()[0] == {
             "chatid": "zs",
             "msgtype": "markdown",
             "markdown": {"content": "主动消息"},
@@ -251,6 +270,61 @@ async def test_stream_push_finish_and_outbox(
                 return rows == {"x:send:1": "sent", "x:send:2": "skipped"}
 
         await _wait(statuses)
+    finally:
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 15)
+        await fake.stop()
+
+
+async def test_a_throttled_answer_does_not_hold_up_another_answer(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """推送间隔按每条回答各算各的：前一条还在攒，后一条的第一帧照样马上推。"""
+    bot = await _bot(db_session)
+    fake = FakeWeComWs(accepted={"bot1": "sec"})
+    url = await fake.start()
+    service, runner = await _start(url)
+    try:
+        await _wait(lambda: "bot1" in fake.connections)
+        pusher = service.runners[bot.id].pusher
+        clock = [100.0]
+        pusher.clock = lambda: clock[0]
+
+        async def open_stream(name: str) -> int:
+            async with make_session_factory(db_engine)() as s:
+                task = await tasks_module.enqueue(
+                    s,
+                    tasks_module.NewTask(
+                        bot_id=bot.id, kind="chat", payload={}, session_key=name, dedupe_key=name
+                    ),
+                )
+                lease = await s.get(BotLease, bot.id)
+                assert task and lease
+                await streams.create(
+                    s,
+                    task_id=task.id,
+                    bot_id=bot.id,
+                    platform="wecom",
+                    stream_id=name,
+                    reply_context={"req_id": f"req-{name}"},
+                    lease_generation=lease.generation,
+                    running_since=datetime.now(UTC),
+                )
+                await streams.update(s, task.id, pending_text=f"{name} 第一段")
+                await s.commit()
+                return int(task.id)
+
+        earlier = await open_stream("s1")
+        await _wait_first_frame(service, bot.id, fake, "req-s1")
+        clock[0] = 100.5
+        async with make_session_factory(db_engine)() as s:
+            await streams.update(s, earlier, pending_text="s1 第二段")
+            await s.commit()
+        await open_stream("s2")
+        await pusher.push_pending()
+        suffix = msg("running_indicator")
+        assert fake.stream_contents("req-s2") == [("s2 第一段" + suffix, False)]
+        assert fake.stream_contents("req-s1") == [("s1 第一段" + suffix, False)]
     finally:
         service.request_stop("test")
         await asyncio.wait_for(runner, 15)
@@ -856,8 +930,8 @@ async def test_rejected_send_goes_back_to_the_queue_and_is_retried(
                 row = (await s.execute(select(OutboxItem))).scalar_one()
                 return bool(
                     row.status == "pending"
-                    and row.attempts == 1
-                    and row.not_before > datetime.now(UTC)
+                    and row.attempts == 0
+                    and outbox.LIMITED_SINCE in row.payload
                     and row.sent_at is None
                 )
 
@@ -874,13 +948,13 @@ async def test_rejected_send_goes_back_to_the_queue_and_is_retried(
         async def resent() -> bool:
             async with make_session_factory(db_engine)() as s:
                 row = (await s.execute(select(OutboxItem))).scalar_one()
-                return bool(row.status == "sent" and row.attempts == 1 and row.sent_at is not None)
+                return bool(row.status == "sent" and row.attempts == 0 and row.sent_at is not None)
 
         # 同上：重试那一帧到达假企微时，`mark_sent` 还没 commit。
         await _wait(resent)
         async with make_session_factory(db_engine)() as s:
             row = (await s.execute(select(OutboxItem))).scalar_one()
-            assert row.status == "sent" and row.attempts == 1 and row.sent_at is not None
+            assert row.status == "sent" and row.attempts == 0 and row.sent_at is not None
     finally:
         service.request_stop("test")
         await asyncio.wait_for(runner, 15)

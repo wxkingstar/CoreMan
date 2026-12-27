@@ -450,6 +450,8 @@ async def test_stop_cancels_waiting_and_late_receipt_cannot_resume(db_engine, db
 
 
 async def test_help_endpoint_auth_binding_and_no_identity_override(db_session):
+    import json
+
     import httpx
     from fastapi import FastAPI
 
@@ -473,21 +475,27 @@ async def test_help_endpoint_auth_binding_and_no_identity_override(db_session):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        body = {"target_bot_key": "helper", "question": "库存多少?"}
-        assert (await client.post("/api/runtime/bot-help", json=body)).status_code == 401
+        url = "/api/runtime/collaboration/mcp"
+        arguments = {"collaborator_id": "helper", "question": "库存多少?"}
+
+        def call(**extra):
+            return {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "request_collaboration", "arguments": {**arguments, **extra}},
+            }
+
+        assert (await client.post(url, json=call())).status_code == 401
         headers = {"Authorization": f"Bearer {token}"}
-        ok = await client.post("/api/runtime/bot-help", json=body, headers=headers)
-        assert ok.status_code == 200 and ok.json()["collaboration_id"] == str(row.id)
-        assert (
-            await client.post(
-                "/api/runtime/bot-help", json={**body, "actor": str(b.created_by)}, headers=headers
-            )
-        ).status_code == 422
+        ok = (await client.post(url, json=call(), headers=headers)).json()["result"]
+        assert not ok["isError"]
+        assert json.loads(ok["content"][0]["text"])["collaboration_id"] == str(row.id)
+        forged = await client.post(url, json=call(actor=str(b.created_by)), headers=headers)
+        assert forged.json()["result"]["isError"] is True
         task.status = "succeeded"
         await db_session.flush()
-        assert (
-            await client.post("/api/runtime/bot-help", json=body, headers=headers)
-        ).status_code == 409
+        assert (await client.post(url, json=call(), headers=headers)).status_code == 403
 
 
 async def test_direct_human_requests_share_original_group_session(db_session):

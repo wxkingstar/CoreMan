@@ -79,8 +79,12 @@ async def notify_user(
     if len(apps) != 1:
         raise ApiError(409, 409, "请配置通知应用；存在多个时须指定 platform_app_id")
     app = apps[0]
-    if not app.corp_id or not app.app_id or not app.app_id.isdecimal():
+    if app.platform == "wecom" and (
+        not app.corp_id or not app.app_id or not app.app_id.isdecimal()
+    ):
         raise ApiError(409, 409, "通知应用缺少企业 ID 或数字应用 ID")
+    if not app.app_id:
+        raise ApiError(409, 409, "通知应用缺少应用 ID")
     target = {
         "platform_app_id": str(app.id),
         "user_id": str(user.id),

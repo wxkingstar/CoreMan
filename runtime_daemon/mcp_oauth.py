@@ -213,17 +213,15 @@ class MCPLogins:
             self.reap()
             if len(self.sessions) >= MAX_SESSIONS:
                 raise OperationError("进行中的授权过多，请稍后再试")
+        # 不支持的后端在这里就报错，不能先开了终端再漏掉。
+        extra = () if self.provider == "opencode" else ("--no-browser",)
+        command = self.command("login", name, config, *extra)
         # CLI 要在终端里读回调地址（Claude 不接受非终端输入），用 pty 启动；宽度放大，链接不折行。
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
         try:
             proc = subprocess.Popen(
-                self.command(
-                    "login",
-                    name,
-                    config,
-                    *(() if self.provider == "opencode" else ("--no-browser",)),
-                ),
+                command,
                 cwd=project,
                 env={
                     **self.cli_env(name, config),

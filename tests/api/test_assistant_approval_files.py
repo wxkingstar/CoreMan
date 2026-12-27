@@ -89,6 +89,10 @@ async def test_file_reaches_feishu_only_after_the_owner_confirms_and_unchanged(
     # 所有者确认之后：从临时桶取回、核对、重新落进中转区，交给原来的工具函数以所有者身份上传。
     state = await batch_state(db_session)
     relay = FileRelay(app.state.settings, app.state.cipher)
+
+    async def mark(index: int, status: str) -> bool:
+        return True
+
     async with app.state.session_factory() as session:
         bot = await session.get(Bot, task.bot_id)
         origin = await session.get(Task, task.id)
@@ -102,6 +106,7 @@ async def test_file_reaches_feishu_only_after_the_owner_confirms_and_unchanged(
                 origin,
                 state.state["items"],
                 relay,
+                mark,
             )
         await session.commit()
     assert isinstance(ran, list) and ran[0] is not None and ran[0][1] is None
@@ -109,6 +114,34 @@ async def test_file_reaches_feishu_only_after_the_owner_confirms_and_unchanged(
     request = saved.calls[0].request
     assert request.headers["authorization"] == "Bearer user-secret"
     assert CONTENT in request.content and b'name="parent_node"\r\n\r\nfld_1' in request.content
+    # 应答断定不了有没有执行：进度记成结果未知，进程这时没了也不会被说成失败、再发一遍。
+    for vague in (
+        httpx.Response(502, json={"code": 2200, "error": {"log_id": "x"}}),
+        httpx.Response(200, json={"msg": "accepted"}),
+    ):
+        marks: list[str] = []
+
+        async def note(index: int, status: str, marks: list[str] = marks) -> bool:
+            marks.append(status)
+            return True
+
+        async with app.state.session_factory() as session:
+            bot = await session.get(Bot, task.bot_id)
+            origin = await session.get(Task, task.id)
+            with respx.mock as mock:
+                mock.post(UPLOAD).mock(return_value=vague)
+                await batch.run_confirmed(
+                    app.state.session_factory,
+                    session,
+                    app.state.cipher,
+                    bot,
+                    origin,
+                    state.state["items"],
+                    relay,
+                    note,
+                )
+            await session.commit()
+        assert marks == ["sending", "unknown"]
     # 桶里的内容被换掉：核对不过，整批不执行。
     bucket.objects[key] = b"tampered"
     async with app.state.session_factory() as session:
@@ -124,6 +157,7 @@ async def test_file_reaches_feishu_only_after_the_owner_confirms_and_unchanged(
                 origin,
                 state.state["items"],
                 relay,
+                mark,
             )
     assert refused == (1, "attachment_changed") and not again.called
 

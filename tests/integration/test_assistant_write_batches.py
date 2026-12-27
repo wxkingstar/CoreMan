@@ -47,6 +47,7 @@ from tests.integration.approval_helpers import (
     FakeFeishu,
     FakeTower,
     assistant_turn,
+    decided,
     install,
     message,
     queued,
@@ -536,6 +537,33 @@ async def test_a_failure_stops_the_rest(
     assert await click(db_session, db_engine, pressed) == "assistant_write_failed"
     note = await resumed(db_session, state)
     assert note is not None and "2. " in note and "未执行" in note and "不要自行重试" in note
+
+
+@pytest.mark.parametrize(
+    ("code", "said"),
+    [
+        ("outcome_unknown", "❓ 1. {}（结果未知，可能已经生效，请先核对）"),
+        ("upstream_unavailable", "❌ 1. {}（没有发出）"),
+    ],
+)
+async def test_the_card_tells_a_lost_reply_from_a_request_never_sent(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+    said: str,
+) -> None:
+    bot, scope, state, feishu, _ = await staged_and_sent(db_session, db_engine, monkeypatch)
+    abstract = " ".join(str(state.state["items"][0]["abstract"]).split())
+    feishu.fail = code
+    pressed = await press(db_session, bot, scope.task, state.id)
+    assert await click(db_session, db_engine, pressed) == "assistant_write_failed"
+    assert body_text(await last_update(db_session)).splitlines()[1] == said.format(abstract)
+    note = await resumed(db_session, state)
+    assert note is not None
+    unknown = code == "outcome_unknown"
+    assert ("先用读工具核对实际有没有生效" in note) is unknown
+    assert ("没有发出" in note) is not unknown
 
 
 async def test_a_stopped_assistant_does_not_execute(
@@ -1360,3 +1388,77 @@ async def test_revising_one_item_rebuilds_the_whole_rich_body_even_from_an_old_r
     reloaded = await db_session.get(AssistantApproval, rows[0].id)
     assert reloaded is not None and reloaded.args_enc is not None
     assert reloaded.args_enc["rich"].startswith('<font color="grey">回复 李四：')
+
+
+async def test_a_worker_killed_midway_leaves_a_card_that_says_what_may_have_taken_effect(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.i18n.messages import msg
+    from coreman.runtime.scheduler import reaper
+
+    class WorkerDied(BaseException):
+        pass
+
+    bot, scope, state, feishu, _ = await staged_and_sent(db_session, db_engine, monkeypatch)
+    pressed = await press(db_session, bot, scope.task, state.id)
+    again = await press(db_session, bot, scope.task, state.id)
+    perform = execute.perform
+
+    async def dies(*args: Any, **kwargs: Any) -> Any:
+        await perform(*args, **kwargs)
+        raise WorkerDied
+
+    monkeypatch.setattr(execute, "perform", dies)
+    with pytest.raises(WorkerDied):
+        await CardActionHandler().run(build_ctx(db_engine, pressed))
+    assert len(feishu.writes) == 1
+    again.heartbeat_at = now = utcnow()
+    row = await db_session.get(Task, pressed.id, populate_existing=True)
+    assert row is not None
+    row.heartbeat_at = now - timedelta(seconds=61)
+    await db_session.commit()
+    assert await reaper.reap_lost_tasks(db_session, now) == 1
+    await db_session.commit()
+
+    shown = body_text(await last_update(db_session))
+    assert "❓ 1. " in shown and "⏸ 2. " in shown and "可能已经生效，请先核对" in shown
+    note = await resumed(db_session, state)
+    assert note is not None and "可能已经生效" in note and "未执行" in note
+    told = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"{pressed.id}:send:lost")
+    )
+    assert told is not None and told.payload["markdown"] == msg("card_click_lost_unknown")
+    # 又点的那一下不会执行第二遍。
+    assert await click(db_session, db_engine, again) == "expired"
+    assert len(feishu.writes) == 1
+
+
+async def test_revising_one_item_while_the_approval_service_is_down_keeps_the_old_draft(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, feishu, fake, scope = await submitted(db_session, db_engine, monkeypatch)
+    ids = [row.id for row in rows]
+    before = [(row.args_enc, row.args_hash, row.request_hash) for row in rows]
+    fake.down = True
+    out = await service.revise(
+        db_session,
+        None,  # type: ignore[arg-type]
+        scope,
+        str(ids[1]),
+        {**second_reply(), "text": "改好的这一句。", "uuid": "u3"},
+        cfg=CFG,
+    )
+    await db_session.commit()
+    # 助理拿到的是能看懂的原因，单上还是原稿。
+    assert out["error"] == "approval_service_unavailable"
+    fake.down = False
+    kept = [await db_session.get(AssistantApproval, key, populate_existing=True) for key in ids]
+    await sealed.open_rows(db_session, [row for row in kept if row is not None])
+    assert [(row.args_enc, row.args_hash, row.request_hash) for row in kept if row] == before
+    # 审批系统恢复后所有者批准：照原稿两项都发出去。
+    assert kept[0] is not None
+    await decided(db_session, kept[0])
+    [job] = await queued(db_session, APPROVAL_EXECUTE_KIND)
+    status = await execute.run(make_session_factory(db_engine), None, kept[0].id, job, CFG)  # type: ignore[arg-type]
+    assert status == "settled"
+    assert [json.loads(body["content"])["text"] for _, _, body in feishu.writes] == [TEXT, SECOND]

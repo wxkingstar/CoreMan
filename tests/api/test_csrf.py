@@ -6,11 +6,12 @@
 
 from collections.abc import Iterator
 
+import httpx
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from starlette.routing import BaseRoute
 
-from coreman.api.security import verify_csrf
+from coreman.api.security import CSRF_COOKIE, CSRF_HEADER, verify_csrf
 
 
 def _api_routes(routes: list[BaseRoute]) -> Iterator[APIRoute]:
@@ -39,3 +40,12 @@ async def test_every_admin_mutating_route_requires_csrf(app: FastAPI) -> None:
         assert any(d.call is verify_csrf for d in route.dependant.dependencies), route.path
         checked += 1
     assert checked >= 1  # 兜底：路由展平失败时不能假装通过
+
+
+async def test_non_ascii_csrf_header_is_refused(client: httpx.AsyncClient) -> None:
+    r = await client.post(
+        "/api/admin/api-clients",
+        json={},
+        headers={"Cookie": f"{CSRF_COOKIE}=abc", CSRF_HEADER: "é".encode()},
+    )
+    assert r.status_code == 403

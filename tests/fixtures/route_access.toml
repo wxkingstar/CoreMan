@@ -1,0 +1,729 @@
+# 全部 HTTP 接口的「谁能用」登记表，由 tests/api/test_route_access.py 逐条真的发请求核对。
+# 新增、改名、下线接口，或改了一条接口给谁用，都要先改这里：先想清楚给谁用，再写代码。
+#
+# 每节对应 coreman/api/routers/ 下的一个文件；一行是「方法 路径 = 要求」。要求是空格分开的几项，
+# 全部满足才放行：
+#
+#   不认登录的人
+#     public          没登录也能用
+#     link            凭地址或请求里的签名、一次性令牌；refused 是认不出时的返回码
+#     callback        外部平台回调，按对方的签名认；refused 是认不出时的返回码
+#     node            运行时节点（X-Runtime-ID 加节点令牌）
+#     relay           运行时实例的令牌
+#     relay|client:组 运行时实例的令牌，或开了这个接口组的外部系统签名
+#     client:组       开了这个接口组的外部系统，按签名认
+#     task            平台签给某一轮任务的凭证，只在那一轮里有效
+#     mcp             成员授权给本机工具的令牌（mcp 范围）
+#     token           成员自己建的个人访问令牌
+#   登录的人
+#     login           登录成员都能用；只看得到自己有份的那部分时在行尾注明。没登录回 401，
+#                     给浏览器直接打开的页面另写 anonymous
+#     page            只认网页登录和管理命令建的会话：机器人令牌、授权给本机工具的令牌都不行
+#     in_person       同 page，并且管理命令建的会话也不行
+#     not_bot         机器人令牌不行，别的登录方式都行
+#     leads           团队负责人、AI 委员会、平台管理员
+#     managers        AI 委员会、平台管理员
+#     admin           平台管理员
+#     in_team         普通成员要先有团队，其他角色不限
+#     own             本人自己的那一条，管理员也不行
+#     assistant       自己开通了个人助理
+#     user.edit       管理角色，或同团队的负责人改本团队成员
+#   某一位 AI 员工（路径里的 bot_id）
+#     bot.visible     员工人人可见；个人助理只有所有者看得到（用别人的助理核对）
+#     bot.edit        创建者、协作者；管理员也不行
+#     bot.toggle      创建者、协作者、本团队负责人、管理角色
+#     bot.switch      创建者、协作者、管理角色
+#     bot.delete      创建者、管理角色
+#   其他有归属的东西
+#     node.edit       节点所有者、管理角色
+#     task.manage     发起人、代表人、执行人、验收人、管理角色
+#     task.resume     同 task.manage，但执行人不行（派给 AI 员工的，执行人是它）
+#     task.answer     被问的人、代表人、管理角色
+#     task.assignee   执行人本人
+#     batch.view      发起人、这位 AI 员工的创建者与协作者、它的团队负责人、管理角色
+#     batch.stop      发起人、管理角色
+#     chat.view       说话的人、这位 AI 员工的创建者与协作者、它的团队负责人、管理角色
+#     session.view    群聊的会话只有管理角色能看
+#
+# 权限写在处理函数里、要先查到对象才判的接口，写成 { need, json / params / files / headers / content, object }：
+# 请求要能走到判权限那一步，路径里的编号换成真实存在、属于别人的对象。object 指定换成哪一个
+# （默认按路径里的集合名取）；"$名字" 会换成对应对象的编号。refused_text 是被拒时
+# 页面上的那句话，返回码分不清是不是被拒时才写。
+#
+# 列表按人过滤的，写 lists = { 对象 = 要求 }：满足要求的人在返回里看得到这个对象（编号或内容），
+# 别人都看不到。
+
+[alert_settings]
+"GET /api/admin/alert-settings" = "managers"
+"PUT /api/admin/alert-settings" = "managers"
+
+[health]
+"GET /health" = "public"
+
+[docs_site]
+"GET /docs" = "public"
+"GET /docs/" = "public"
+"GET /docs/llms.txt" = "public"
+"GET /docs/llms-full.txt" = "public"
+"GET /docs/{name}" = "public"
+"GET /integration/api-tasks-agent-guide.md" = "public"
+"GET /integration/business-system-openapi-contract.md" = "public"
+
+[metrics]
+"GET /metrics" = "public"  # 只给容器内抓取，公网由 deploy/Caddyfile 拦下
+
+[objects]
+"GET /api/objects/{identity}" = { need = "link", refused = 403, params = { expires = 1, signature = "x" } }
+
+[infrastructure_admin]
+"GET /api/.well-known/jwks.json" = "public"  # 只有公钥
+"GET /api/admin/token-providers" = "managers"
+"GET /api/admin/systems" = "login"
+"POST /api/admin/systems" = "managers"
+"PUT /api/admin/systems/{key}" = "managers"
+"POST /api/admin/systems/{key}/detach-mcp" = "admin"
+"DELETE /api/admin/systems/{key}" = "managers"
+"GET /api/admin/system-delivery" = "managers"
+"GET /api/admin/bots/{bot_id}/system-grants" = "bot.edit"
+"PUT /api/admin/bots/{bot_id}/system-grants" = { need = "bot.edit", json = { system_keys = [] } }
+"GET /api/admin/api-clients/silent-write-options" = "managers"
+"GET /api/admin/api-clients" = "managers"
+"POST /api/admin/api-clients" = "managers"
+"PUT /api/admin/api-clients/{key}" = "managers"
+"POST /api/admin/api-clients/{key}/rotate-secret" = "managers"
+"GET /api/admin/api-clients/group-route-options" = "managers"
+"GET /api/admin/api-clients/{key}/group-routes" = "managers"
+"POST /api/admin/api-clients/{key}/group-routes" = "managers"
+"DELETE /api/admin/api-clients/{key}/group-routes/{route_id}" = "managers"
+"GET /api/admin/jwt-keys" = "admin"
+"POST /api/admin/jwt-keys/rotate" = "admin"
+
+[system_access_admin]
+"GET /api/admin/system-access-requests" = "managers"
+"POST /api/admin/system-access-requests/{request_id}/decide" = "page managers"
+
+[infra_org]
+"GET /api/infra/org/members" = "client:org"
+"GET /api/infra/org/tree" = "client:org"
+"GET /api/infra/org/full" = "client:org"
+"GET /api/robot/organization/members" = "client:org"  # 旧地址
+
+[infra_memories]
+"POST /api/infra/memories/collect" = { need = "relay|client:memories", json = { server_id = "$relay", memories = [] } }
+"GET /api/infra/memories" = { need = "relay|client:memories", params = { server_id = "$relay", working_dir = "/data/skills/demo" } }
+"GET /api/infra/memories/workspaces" = { need = "relay|client:memories", params = { server_id = "$relay" } }
+"POST /api/infra/memories/deploy" = { need = "relay|client:memories", json = { server_id = "$relay", working_dir = "/data/skills/demo" } }
+
+[workspace_archives]
+"POST /api/infra/workspace-archives/begin" = { need = "relay", json = { server_id = "$relay", working_dir = "/data/skills/demo", path = "a.txt", kind = "file" } }
+"POST /api/infra/workspace-archives/{identity}/part" = { need = "relay", json = { server_id = "$relay", number = 1 } }
+"POST /api/infra/workspace-archives/{identity}/complete" = { need = "relay", json = { server_id = "$relay", parts = [{ number = 1, etag = "x" }], size = 1, sha256 = "$sha256" } }
+"POST /api/infra/workspace-archives/{identity}/abort" = { need = "relay", json = { server_id = "$relay" } }
+"GET /api/workspace-archives/{identity}" = { need = "link", refused = 403, params = { expires = 1, signature = "x" } }
+"GET /api/admin/bots/{bot_id}/workspace/archives" = "bot.edit"
+
+[workspace_files]
+"POST /api/infra/workspace-files/begin" = { need = "relay", json = { server_id = "$relay", working_dir = "/data/skills/demo", path = "a.txt", kind = "file", size = 1, sha256 = "$sha256" } }
+"POST /api/infra/workspace-files/list" = { need = "relay", json = { server_id = "$relay", working_dir = "/data/skills/demo" } }
+"POST /api/infra/workspace-files/show" = { need = "relay", json = { server_id = "$relay", working_dir = "/data/skills/demo", path = "a.txt" } }
+"POST /api/infra/workspace-files/keep" = { need = "relay", json = { server_id = "$relay", working_dir = "/data/skills/demo", path = "a.txt", keep = "30d" } }
+"POST /api/infra/workspace-files/remove" = { need = "relay", json = { server_id = "$relay", working_dir = "/data/skills/demo", path = "a.txt" } }
+
+[session_states]
+"POST /api/infra/session-states/{identity}/upload" = { need = "relay", json = { server_id = "$relay", size = 1 } }
+"POST /api/infra/session-states/{identity}/commit" = { need = "relay", json = { server_id = "$relay", turn = 1, base = 0, full = true, ttl_hours = 1, files = [] } }
+"POST /api/infra/session-states/{identity}/fetch" = { need = "relay", json = { server_id = "$relay" } }
+
+[workspace_usage]
+"POST /api/infra/workspaces/usage" = { need = "relay", json = { server_id = "$relay" } }
+"POST /api/infra/workspaces/closed-tasks" = { need = "relay", json = { server_id = "$relay", numbers = [] } }
+"GET /api/admin/bots/{bot_id}/workspace/usage" = "bot.edit"
+"GET /api/admin/workspace-usage" = "managers"
+"GET /api/admin/workspace-copies" = "managers"
+"POST /api/admin/workspace-copies/{identity}/confirm" = "managers"
+"DELETE /api/admin/workspace-copies/{identity}" = "managers"
+
+[bot_collaboration]
+"POST /api/runtime/collaboration/mcp" = "task"
+"GET /api/runtime/collaboration/mcp" = "public"  # 固定回 405：只收 POST
+
+[bot_collaboration_admin]
+"GET /api/admin/bots/{bot_id}/bot-help" = "bot.edit"
+"PATCH /api/admin/bots/{bot_id}/bot-help" = { need = "bot.edit", json = { enabled = false } }
+"GET /api/admin/bots/{bot_id}/human-collaborators" = "bot.edit"
+"GET /api/admin/bots/{bot_id}/human-collaborator-options" = "bot.edit"
+"POST /api/admin/bots/{bot_id}/human-collaborators" = { need = "bot.edit", json = { user_id = "$colleague" } }
+"PATCH /api/admin/bots/{bot_id}/human-collaborators/{partner_id}" = { need = "bot.edit", json = { enabled = false } }
+"DELETE /api/admin/bots/{bot_id}/human-collaborators/{partner_id}" = "bot.edit"
+
+[escalations]
+"POST /api/infra/escalations" = "client:escalations"
+"GET /api/infra/escalations/{identity}" = "client:escalations"
+"POST /api/infra/escalations/{identity}/resolve" = "client:escalations"
+"POST /api/infra/escalations/{identity}/followup" = "client:escalations"
+"POST /api/infra/escalations/{identity}/cancel" = "client:escalations"
+"POST /api/escalation/create" = "client:escalations"  # 以下五条是旧地址
+"GET /api/escalation/{identity}/poll" = "client:escalations"
+"POST /api/escalation/{identity}/resolve" = "client:escalations"
+"POST /api/escalation/{identity}/followup" = "client:escalations"
+"POST /api/escalation/{identity}/cancel" = "client:escalations"
+
+[wecom_app_callback]
+"GET /api/callbacks/wecom/{app_id}" = { need = "callback", refused = 403, refused_text = "回调验证失败", params = { msg_signature = "x", timestamp = "1", nonce = "1" } }
+"POST /api/callbacks/wecom/{app_id}" = { need = "callback", refused = 403, refused_text = "回调验证失败", params = { msg_signature = "x", timestamp = "1", nonce = "1" }, content = "<xml><Encrypt>x</Encrypt></xml>" }
+"GET /callbacks/wecom/app" = { need = "callback", refused = 403, refused_text = "回调验证失败", params = { msg_signature = "x", timestamp = "1", nonce = "1" } }  # 以下四条是旧地址
+"POST /callbacks/wecom/app" = { need = "callback", refused = 403, refused_text = "回调验证失败", params = { msg_signature = "x", timestamp = "1", nonce = "1" }, content = "<xml><Encrypt>x</Encrypt></xml>" }
+"GET /weixin/app/callback" = { need = "callback", refused = 403, refused_text = "回调验证失败", params = { msg_signature = "x", timestamp = "1", nonce = "1" } }
+"POST /weixin/app/callback" = { need = "callback", refused = 403, refused_text = "回调验证失败", params = { msg_signature = "x", timestamp = "1", nonce = "1" }, content = "<xml><Encrypt>x</Encrypt></xml>" }
+
+[infra_notify]
+"POST /api/infra/notify/user" = "client:notify"
+
+[infra_push]
+"POST /api/infra/push" = "client:push"
+
+[api_tasks]
+"POST /api/infra/tasks" = { need = "token", json = { bot_key = "demo-bot", prompt = "你好" } }
+"GET /api/infra/tasks/{task_id}" = "token"
+"POST /api/infra/tasks/{task_id}/cancel" = "token"
+"GET /api/infra/tasks/run" = "client:tasks"
+"POST /api/infra/tasks/run" = "client:tasks"
+"GET /api/infra/tasks/run/{task_id}" = "client:tasks"
+"POST /api/infra/tasks/run/{task_id}/cancel" = "client:tasks"
+"POST /api/infra/tasks/run/cancel" = "client:tasks"
+"POST /api/infra/tasks/uploads" = "client:tasks"
+"GET /api/infra/tasks/uploads/{upload_id}/raw" = { need = "link", refused = 404, params = { token = "x" } }
+"GET /api/me/api-tokens" = { need = "page", lists = { api-tokens = "own" } }
+"GET /api/me/api-token-bots" = "page"
+"POST /api/me/api-tokens" = { need = "page", json = { name = "脚本", bot_ids = ["$bots"], days = 1 } }
+"DELETE /api/me/api-tokens/{token_id}" = "page own"
+
+[infra_work_tasks]
+"POST /api/infra/work-tasks" = "client:work_tasks"
+"GET /api/infra/work-tasks/{code}" = "client:work_tasks"
+
+[bot_api_access]
+"GET /api/admin/bots/{bot_id}/api-access" = "bot.edit"
+"PATCH /api/admin/bots/{bot_id}/api-access" = { need = "bot.edit", json = { enabled = false } }
+"DELETE /api/admin/bots/{bot_id}/api-aliases/{alias_id}" = "bot.edit"
+
+[infra_system_test]
+"POST /api/infra/systems/test-access" = "client:systems managers"
+"POST /api/admin/systems/test-access" = "managers"
+
+[systems_catalog]
+"POST /api/runtime/systems/mcp" = "task"
+"GET /api/runtime/systems/mcp" = "public"  # 固定回 405：只收 POST
+"GET /api/runtime/systems/objects/{identity}" = "task"
+"PUT /api/runtime/systems/uploads" = "task"
+"POST /api/systems/mcp" = "mcp"  # 部署可以另外打开匿名查目录，默认不开
+"GET /api/systems/mcp" = "public"  # 固定回 405：只收 POST
+"GET /api/admin/systems/{key}/catalog" = "managers"
+"POST /api/admin/systems/{key}/catalog/refresh" = "managers"
+
+[cloud_proxy]
+"POST /api/runtime/cloud/aliyun/{product}" = "task"
+
+[tower_callback]
+"POST /api/integrations/tower/callback" = { need = "callback", refused = 401, json = {}, headers = { X-Tower-Timestamp = "$now", X-Tower-Signature = "x" } }
+
+[approval_callback]
+"POST /api/integrations/approvals/callback" = { need = "callback", refused = 401, json = {}, headers = { X-Approval-Timestamp = "$now", X-Approval-Signature = "x" } }
+
+[github_webhook]
+"POST /api/github/webhook" = { need = "callback", refused = 401, json = {}, headers = { X-Hub-Signature-256 = "x" } }
+
+[feishu_link_preview]
+"POST /api/integrations/feishu/link-preview" = { need = "callback", refused = 403, json = { header = { token = "x", app_id = "cli_preview" } } }
+
+[feishu_open]
+"GET /api/feishu/open" = "public"  # 跳到飞书；清掉提醒要另带签名
+
+[infra_relay]
+"POST /api/infra/relay/rate-limits" = { need = "relay|client:relay", json = { server_id = "$relay", rate_limits = {} } }
+"POST /api/infra/relay/health" = { need = "relay|client:relay", json = { server_id = "$relay", status = "healthy" } }
+"GET /api/infra/relay/servers" = "client:relay"
+"GET /api/robot/clawrelay-servers" = "client:relay"  # 旧地址
+
+[oauth]
+"GET /.well-known/oauth-protected-resource" = "public"
+"GET /.well-known/oauth-protected-resource/{path:path}" = "public"
+"GET /.well-known/oauth-authorization-server" = "public"
+"POST /api/oauth/register" = "public"
+"GET /api/oauth/authorize" = { need = "in_person", anonymous = 302, params = { client_id = "demo-client", redirect_uri = "http://127.0.0.1/cb", response_type = "code", code_challenge_method = "S256", code_challenge = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", scope = "api" } }  # 没登录先去登录页
+"POST /api/oauth/authorize" = { need = "in_person", anonymous = 400, refused_text = "登录已失效" }  # 浏览器页面：没登录回一页说明；另要一次性的同意凭证
+"POST /api/oauth/token" = { need = "link", refused = 401 }  # 凭授权码或刷新令牌
+"POST /api/oauth/revoke" = "public"  # 吊销手里的那枚；认不出的也回成功
+"GET /api/me/oauth-grants" = { need = "login", lists = { oauth-grants = "own" } }
+"DELETE /api/me/oauth-grants/{grant_id}" = "own"
+
+[auth]
+"POST /api/auth/bootstrap" = "public"
+"GET /api/admin/auth/me" = "login"
+"POST /api/admin/auth/logout" = "login"
+
+[auth_wecom]
+"GET /api/auth/providers" = "public"
+"GET /api/auth/wecom/start" = "public"
+"POST /api/auth/wecom/qr" = "public"
+"GET /api/auth/wecom/callback" = "public"
+
+[auth_feishu]
+"GET /api/auth/feishu/start" = "public"
+"POST /api/auth/feishu/qr" = "public"
+"GET /api/auth/feishu/callback" = "public"
+
+[auth_oidc]
+"GET /api/auth/oidc/start" = "public"
+"GET /api/auth/oidc/callback" = "public"
+
+[platform_apps]
+"GET /api/admin/platform-apps" = "admin"
+"POST /api/admin/platform-apps" = "admin"
+"GET /api/admin/platform-apps/{app_id}" = "admin"
+"PUT /api/admin/platform-apps/{app_id}" = "admin"
+"DELETE /api/admin/platform-apps/{app_id}" = "admin"
+"POST /api/admin/platform-apps/{app_id}/test" = "admin"
+"POST /api/admin/platform-apps/{app_id}/sync" = "admin"
+"GET /api/admin/platform-apps/{app_id}/sync-runs" = "admin"
+"GET /api/admin/sync-runs/{run_id}" = "admin"
+
+[assistants_admin]
+"GET /api/admin/assistants" = "managers"
+"POST /api/admin/assistants/{bot_id}/deprovision" = "managers"
+
+[assistant_extensions]
+"GET /api/admin/assistants/extensions" = "managers not_bot"
+"POST /api/admin/assistants/extensions/prepare" = "managers not_bot"
+"GET /api/admin/assistants/extensions/{release_id}/archive" = "managers not_bot"
+"PUT /api/admin/assistants/extensions/{release_id}" = "managers not_bot"
+"DELETE /api/admin/assistants/extensions/{release_id}" = "managers not_bot"
+
+[knowledge]
+"GET /api/admin/knowledge" = "managers"
+"PUT /api/admin/knowledge/settings" = "managers"
+"GET /api/admin/knowledge/runs" = "managers"
+"GET /api/admin/knowledge/chats" = "managers"
+"POST /api/admin/knowledge/chats/exclude" = "managers"
+"POST /api/admin/knowledge/chats/include" = "managers"
+"GET /api/admin/knowledge/items" = "managers"
+"POST /api/admin/knowledge/items/purge" = "managers"
+
+[me_advice]
+"GET /api/me/advice" = "in_person"
+"POST /api/me/advice" = "in_person"
+
+[me_assistant]
+"GET /api/me/assistant" = "in_person"  # 没有助理时说明怎么开通
+"GET /api/me/assistant/jobs" = "in_person assistant"
+"POST /api/me/assistant/jobs/{job_id}/cancel" = "in_person assistant"
+"POST /api/me/assistant/gaps/{label}/decline" = "in_person assistant"
+"POST /api/me/assistant/gaps/{label}/grant" = "in_person assistant"
+"POST /api/me/assistant/gaps/{label}/request" = "in_person assistant"
+"POST /api/me/assistant/gaps/{label}/withdraw" = "in_person assistant"
+"GET /api/me/assistant/board" = "in_person assistant"
+"GET /api/me/assistant/approvals/recent" = "in_person assistant"
+"GET /api/me/assistant/settings" = "in_person assistant"
+"PATCH /api/me/assistant/settings" = "in_person assistant"
+"GET /api/me/assistant/settings/chats" = "in_person assistant"
+"POST /api/me/assistant/message-range" = "in_person assistant"
+"POST /api/me/assistant/watch" = "in_person assistant"
+"POST /api/me/assistant/pause" = "in_person assistant"
+"POST /api/me/assistant/shift" = "in_person assistant"
+"POST /api/me/assistant/reset" = "in_person assistant"
+"POST /api/me/assistant/voice/regenerate" = "in_person assistant"
+"GET /api/me/assistant/access-log" = "in_person assistant"
+"POST /api/me/assistant/deprovision" = "in_person assistant"
+"POST /api/me/assistant/purge" = "in_person assistant"
+
+[me_assistant_followups]
+"GET /api/me/assistant/followups" = "in_person assistant"
+"POST /api/me/assistant/followups" = "in_person assistant"
+"PATCH /api/me/assistant/followups/{label}" = "in_person assistant"
+"POST /api/me/assistant/followups/{label}/close" = "in_person assistant"
+"POST /api/me/assistant/followups/{label}/snooze" = "in_person assistant"
+"POST /api/me/assistant/followups/{label}/feedback" = "in_person assistant"
+
+[me_assistant_notes]
+"GET /api/me/assistant/notes" = "in_person assistant"
+"POST /api/me/assistant/notes/read" = "in_person assistant"
+"POST /api/me/assistant/notes/links" = "in_person assistant"
+"PUT /api/me/assistant/notes/page" = "in_person assistant"
+"POST /api/me/assistant/notes/rename" = "in_person assistant"
+"POST /api/me/assistant/notes/delete" = "in_person assistant"
+
+[me_assistant_transfer]
+"POST /api/me/assistant/import" = "in_person assistant"
+"GET /api/me/assistant/export" = "in_person assistant"
+
+[users]
+"GET /api/admin/users" = { need = "login", lists = { colleague = "login", colleague-email = "managers" } }  # 邮箱等通讯录细节另有要求
+"GET /api/admin/users/{user_id}" = { need = "login", lists = { colleague = "login", colleague-email = "managers" } }
+"PATCH /api/admin/users/{user_id}" = { need = "user.edit", json = { position = "测试" } }
+"POST /api/admin/users/service" = { need = "managers", json = { login_name = "svc-new", display_name = "新服务账号", email = "svc-new@example.test" } }
+
+[teams]
+"GET /api/admin/teams" = "login"
+"POST /api/admin/teams" = "managers"
+"PUT /api/admin/teams/{team_id}" = "managers"
+"DELETE /api/admin/teams/{team_id}" = "managers"
+"PUT /api/admin/teams/{team_id}/rules" = "managers"
+
+[departments]
+"GET /api/admin/departments" = "login"
+
+[model_catalog]
+"GET /api/admin/model-catalog" = "login"
+"POST /api/admin/model-catalog" = "managers"
+"POST /api/admin/model-catalog/replace" = "managers"
+"PATCH /api/admin/model-catalog/{provider}/{model:path}" = "managers"
+"DELETE /api/admin/model-catalog/{provider}/{model:path}" = "managers"
+
+[relay_servers]
+"GET /api/admin/relay-servers" = { need = "login", lists = { relay = "login", private-relay = "own" } }  # 管理角色也看不到别人私有的
+"GET /api/admin/relay-servers/bot-usage" = "login"  # 对他不可见的实例不返回
+"GET /api/admin/relay-servers/{relay_id}/models" = { need = "own", object = "private-relay" }  # 公开的谁都能看；私有的只有所有者
+"POST /api/admin/relay-servers/{relay_id}/probe" = "managers"
+"PUT /api/admin/relay-servers/{relay_id}/assistant-pool" = "managers"
+
+[relay_agent]
+"GET /api/admin/relay-servers/{relay_id}/today-usage" = "managers"
+"GET /api/admin/relay-servers/{relay_id}/live-status" = "managers"
+"POST /api/admin/relay-servers/{relay_id}/agent-probe" = "managers"
+
+[bot_workspace]
+"GET /api/admin/bots/{bot_id}/workspace" = "bot.edit"
+"GET /api/admin/bots/{bot_id}/workspace/files" = "bot.edit"
+"GET /api/admin/bots/{bot_id}/workspace/file" = { need = "bot.edit", params = { path = "AGENTS.md" } }
+"PUT /api/admin/bots/{bot_id}/workspace/file" = { need = "bot.edit", json = { path = "AGENTS.md", content = "改掉", expected_hash = "$sha256" } }
+"GET /api/admin/bots/{bot_id}/workspace/git/status" = "bot.edit"
+"GET /api/admin/bots/{bot_id}/workspace/git/diff" = { need = "bot.edit", params = { path = "AGENTS.md" } }
+"POST /api/admin/bots/{bot_id}/workspace/initialize" = "bot.edit"
+
+[bots]
+"GET /api/admin/bots" = { need = "login", params = { scope = "all" }, lists = { bots = "login", assistant = "own" } }
+"POST /api/admin/bots" = { need = "in_team", params = { dry_run = true }, json = { bot_key = "new-bot", platform = "feishu", name = "新员工", model = "vllm/claude-sonnet-4-6", working_dir = "/data/skills/new-bot", relay_server_id = "$relay" } }
+"GET /api/admin/bots/models" = "login"
+"GET /api/admin/bots/{bot_id}" = "bot.visible"
+"PATCH /api/admin/bots/{bot_id}" = { need = "bot.edit", json = { name = "改名" } }
+"DELETE /api/admin/bots/{bot_id}" = "bot.delete"
+"GET /api/admin/bots/{bot_id}/active-tasks" = "login"  # 不含对话内容，个人助理的也能看
+
+[bot_memories]
+"GET /api/admin/bots/{bot_id}/memories" = "bot.edit"
+"POST /api/admin/bots/{bot_id}/memories" = { need = "bot.edit", json = { file_name = "extra.md", content = "别人塞的" } }
+"GET /api/admin/bots/{bot_id}/memories/{memory_id}" = "bot.edit"
+"PUT /api/admin/bots/{bot_id}/memories/{memory_id}" = { need = "bot.edit", json = { file_name = "policy.md", content = "改掉" } }
+"DELETE /api/admin/bots/{bot_id}/memories/{memory_id}" = "bot.edit"
+"POST /api/admin/bots/{bot_id}/memories/collect" = "bot.edit"
+"POST /api/admin/bots/{bot_id}/memories/deploy" = "bot.edit"
+
+[bot_group_observe]
+"GET /api/admin/bots/{bot_id}/group-observe/decisions" = "bot.edit"
+"PATCH /api/admin/bots/{bot_id}/group-observe/decisions/{decision_id}" = { need = "bot.edit", json = { review = "should" } }
+
+[bot_alert_sources]
+"GET /api/admin/bots/{bot_id}/alert-sources" = "managers"
+"POST /api/admin/bots/{bot_id}/alert-sources" = { need = "managers", json = { chat_id = "oc_new", sender_union_id = "on_x", service_user_id = "$service" } }
+"PATCH /api/admin/bots/{bot_id}/alert-sources/{source_id}" = { need = "managers", json = { enabled = false } }
+"DELETE /api/admin/bots/{bot_id}/alert-sources/{source_id}" = "managers"
+
+[work_tasks]
+"GET /api/admin/work-tasks" = "login"  # 任务对全公司公开
+"GET /api/admin/work-tasks/signals" = "login"
+"GET /api/admin/work-tasks/stats" = "login"
+"GET /api/admin/work-tasks/tiers" = "login"
+"GET /api/admin/work-tasks/{code}" = "login"
+"GET /api/admin/work-tasks/{code}/events" = { need = "login", params = { before = 1 } }
+"POST /api/admin/work-tasks" = { need = "login", json = { title = "新任务" } }
+"POST /api/admin/work-tasks/{code}/assign" = { need = "task.manage", json = { assignee = { type = "human", id = "$colleague" } } }
+"POST /api/admin/work-tasks/{code}/start" = { need = "task.resume", object = "paused-task" }  # 没暂停、派给 AI 员工的，谁都能以自己的身份叫开工
+"POST /api/admin/work-tasks/{code}/start-follow-ups" = { need = "task.manage", object = "done-task" }
+"POST /api/admin/work-tasks/{code}/answer" = { need = "task.answer", object = "asking-task", json = { ask_id = "a1", option = "yes" } }
+"POST /api/admin/work-tasks/{code}/comment" = { need = "login", json = { text = "补充一句" } }
+"POST /api/admin/work-tasks/{code}/complete" = { need = "task.assignee", json = { text = "做完了" } }
+"POST /api/admin/work-tasks/{code}/cancel" = { need = "task.manage", json = { text = "不做了" } }
+"POST /api/admin/work-tasks/{code}/reopen" = { need = "task.manage", object = "done-task", json = { text = "没做完" } }
+"PATCH /api/admin/work-tasks/{code}" = { need = "task.manage", json = { title = "改标题" } }
+"POST /api/admin/work-tasks/{code}/watch" = { need = "login", json = { on = true } }
+"GET /api/admin/work-tasks/{code}/writes" = "login"  # 等确认的写操作全文只给本人
+"GET /api/admin/work-tasks/{code}/attachments" = "login"
+"POST /api/admin/work-tasks/{code}/attachments" = { need = "login", files = { file = "a.txt" } }
+"GET /api/admin/work-tasks/{code}/attachments/{attachment_id}/download" = "login"
+"GET /api/admin/work-tasks/{code}/attachments/{attachment_id}/thumbnail" = "login"
+"DELETE /api/admin/work-tasks/{code}/attachments/{attachment_id}" = "task.manage"  # 上传的人也能删
+
+[work_task_tools]
+"POST /api/runtime/work-tasks/mcp" = "task"
+"GET /api/runtime/work-tasks/mcp" = "public"  # 固定回 405：只收 POST
+"GET /api/runtime/work-tasks/attachment" = { need = "link", refused = 404, params = { token = "x" } }
+
+[repo_gates]
+"GET /api/admin/repo-gates" = "managers"
+"PUT /api/admin/repo-gates/{repo:path}" = "managers"
+"DELETE /api/admin/repo-gates/{repo:path}" = "managers"
+
+[skill_catalog]
+"GET /api/admin/skill-sources" = "login"
+"POST /api/admin/skill-sources" = { need = "managers", json = { key = "more", label = "More" } }
+"PUT /api/admin/skill-sources/{identity}" = { need = "managers", json = { key = "tools", label = "Renamed" } }
+"POST /api/admin/skill-sources/{identity}/sync" = "managers"
+"GET /api/admin/skills" = { need = "login", lists = { skills = "login", disabled-skill = "managers" } }
+"POST /api/admin/skills" = { need = "managers", json = { name = "more", source_id = "$skill-sources" } }
+"PUT /api/admin/skills/{identity}" = { need = "managers", json = { name = "query", source_id = "$skill-sources" } }
+"PATCH /api/admin/skills/{identity}" = { need = "managers", json = { enabled = false } }
+"DELETE /api/admin/skills/{identity}" = "managers"
+"PUT /api/admin/skills/{identity}/global" = { need = "managers", json = { is_global = true } }
+"GET /api/admin/env-presets" = "managers"
+"PUT /api/admin/env-presets/{key}" = { need = "managers", object = "env-group", json = { group_key = "demo", label = "Demo", vars = {} } }
+
+[skill_mcp_pool]
+"GET /api/admin/skills/{identity}/mcp-pool" = "managers"
+"PUT /api/admin/skills/{identity}/mcp-pool" = { need = "managers", json = { enabled = true } }
+"POST /api/admin/skills/{identity}/mcp-pool/login" = "managers"
+"POST /api/admin/skills/{identity}/mcp-pool/login/complete" = { need = "managers", json = { login_id = "login-0001", callback_url = "https://example.com/callback" } }
+"PATCH /api/admin/skills/{identity}/mcp-pool/accounts/{account_id}" = { need = "managers", json = { label = "改名" } }
+"DELETE /api/admin/skills/{identity}/mcp-pool/accounts/{account_id}" = "managers"
+"POST /api/runtime/skill-mcp/{skill_id}" = "task"
+"GET /api/runtime/skill-mcp/{skill_id}" = "public"  # 固定回 405：只收 POST
+
+[skill_local]
+"POST /api/admin/skills/{identity}/local-install" = "page"
+"POST /api/admin/skills/{identity}/env-exports" = { need = "page admin", json = {} }  # 会给出环境变量明文
+"GET /api/skill-install/{token}" = { need = "link", refused = 404 }
+"GET /api/skill-install/{token}/archive" = { need = "link", refused = 404 }
+
+[statistics]
+"GET /api/admin/statistics" = "login"  # 只有聚合数字
+"GET /api/admin/model-prices" = "login"
+"PUT /api/admin/model-prices" = { need = "managers", json = { provider = "claude", model = "vllm/example", effective_from = "2026-09-01", input_usd = "1", output_usd = "2", cache_read_usd = "0.1", cache_write_usd = "2.5" } }
+
+[health_report]
+"POST /api/admin/bots/{bot_id}/health-report" = "bot.edit"
+
+[bot_skills]
+"GET /api/admin/bots/{bot_id}/skills" = "bot.edit"
+"POST /api/admin/bots/{bot_id}/skills/{skill_id}/install" = { need = "bot.edit", json = {} }
+"DELETE /api/admin/bots/{bot_id}/skills/{skill_id}" = "bot.edit"
+"POST /api/admin/bots/{bot_id}/skills/{skill_id}/mcp-login" = "bot.edit"
+"POST /api/admin/bots/{bot_id}/skills/{skill_id}/mcp-login/complete" = { need = "bot.edit", json = { session_id = "session-1", callback_url = "https://example.com/callback" } }
+"DELETE /api/admin/bots/{bot_id}/skills/{skill_id}/mcp-login" = "bot.edit"
+"POST /api/admin/skills/{skill_id}/upgrade" = "managers"
+"GET /api/admin/skill-approvals" = "managers"
+"POST /api/admin/skill-approvals/{identity}/review" = { need = "managers", json = { decision = "reject" } }
+
+[bots_extra]
+"POST /api/admin/bots/{bot_id}/switch-relay" = { need = "bot.switch", json = { relay_server_id = "$relay" } }
+"GET /api/admin/bots/{bot_id}/switch-jobs/{task_id}" = "bot.switch"
+"POST /api/admin/bots/{bot_id}/switch-jobs/{task_id}/cancel" = "bot.switch"
+"POST /api/admin/bots/{bot_id}/toggle" = "bot.toggle"
+"GET /api/admin/bots/{bot_id}/members" = "bot.visible"
+"POST /api/admin/bots/{bot_id}/members" = { need = "bot.delete", json = { user_id = "$colleague" } }
+"DELETE /api/admin/bots/{bot_id}/members/{user_id}" = "bot.delete"
+"GET /api/admin/bots/{bot_id}/allowed-users" = "bot.visible"
+"PUT /api/admin/bots/{bot_id}/allowed-users" = { need = "bot.edit", json = { user_ids = ["$colleague"] } }
+"GET /api/admin/bots/{bot_id}/approvers" = "bot.visible"
+"PUT /api/admin/bots/{bot_id}/approvers" = { need = "bot.edit", json = { user_ids = ["$colleague"] } }
+"POST /api/admin/bots/{bot_id}/workspace/switch-preview" = { need = "bot.switch", json = { relay_server_id = "$relay" } }
+
+[settings]
+"GET /api/admin/settings" = "managers"
+"PUT /api/admin/settings" = "managers"
+"GET /api/admin/settings/defaults" = "login"  # 只有新建员工要用的几项默认值
+
+[onboarding]
+"GET /api/admin/onboarding" = "admin"
+"POST /api/admin/onboarding/complete" = "admin"
+
+[audit_logs]
+"GET /api/admin/audit-logs" = "managers"
+
+[auto_switch]
+"GET /api/admin/auto-switch-events" = "managers"
+"GET /api/admin/auto-switch-events/pending" = "managers"
+"GET /api/admin/auto-switch-events/gates" = "managers"
+
+[system_batches]
+"GET /api/admin/system-batches" = { need = "login", lists = { system-batches = "batch.view" } }
+"GET /api/admin/system-batches/{batch_id}/items" = "batch.view"
+"POST /api/admin/system-batches/{batch_id}/stop" = "batch.stop"
+
+[batch_alert]
+"GET /api/admin/batch-alert" = "admin"
+"PUT /api/admin/batch-alert" = "admin"
+"POST /api/admin/batch-alert/test" = "admin"
+
+[chat_logs]
+"GET /api/admin/chat-logs" = { need = "login", lists = { chat-text = "chat.view" } }
+"GET /api/admin/chat-logs/stats" = "login"  # 只统计他能看的记录
+"GET /api/admin/chat-logs/{log_id}" = "chat.view"
+
+[cron_jobs]
+"GET /api/admin/cron-jobs" = { need = "login", lists = { cron-jobs = "bot.edit" } }
+"POST /api/admin/cron-jobs" = { need = "bot.edit", json = { bot_id = "$bots", name = "周报", cron_expression = "0 9 * * *", prompt = "写周报" } }
+"GET /api/admin/cron-jobs/notification-chats" = { need = "bot.edit", params = { bot_id = "$bots" } }
+"POST /api/admin/cron-jobs/precheck/test" = { need = "login", json = { script = "result = True" } }  # 在隔离环境里试跑，不带任何数据
+"PUT /api/admin/cron-jobs/{job_id}" = { need = "own", json = { bot_id = "$bots", name = "日报", cron_expression = "0 9 * * *", prompt = "改掉" } }
+"DELETE /api/admin/cron-jobs/{job_id}" = "own"
+"POST /api/admin/cron-jobs/{job_id}/run" = "bot.edit"
+"POST /api/admin/cron-jobs/{job_id}/disable" = "bot.edit"
+"POST /api/admin/cron-jobs/{job_id}/cancel-run" = "bot.edit"
+"GET /api/admin/cron-jobs/{job_id}/runs" = "bot.edit"
+"POST /api/admin/cron-jobs/{job_id}/test-notification" = "own"
+"GET /api/admin/cron-jobs/{job_id}/notification-tests" = "bot.edit"
+
+[self_reminders]
+"GET /api/self-reminders" = { need = "login", lists = { reminder = "own", self-reminders = "own" } }
+"POST /api/self-reminders/{job_id}/cancel" = { need = "own", object = "reminder" }
+"POST /api/self-reminders/{job_id}/pause" = "own"
+"POST /api/self-reminders/{job_id}/resume" = "own"
+"DELETE /api/self-reminders/{job_id}" = "own"
+
+[personal_schedules]
+"GET /api/runtime/personal-schedules" = "task"
+"GET /api/runtime/personal-schedules/recipients" = "task"
+"POST /api/runtime/personal-schedules/drafts" = "task"
+"POST /api/runtime/personal-schedules/precheck/test" = "task"
+"POST /api/runtime/personal-schedules/{job_id}/resume" = "task"
+"POST /api/runtime/personal-schedules/{job_id}/pause" = "task"
+"POST /api/runtime/personal-schedules/{job_id}/run" = "task"
+"GET /api/runtime/personal-schedules/{job_id}/runs" = "task"
+"DELETE /api/runtime/personal-schedules/{job_id}" = "task"
+
+[personal_credentials]
+"POST /api/runtime/credentials/requests" = "task"
+"GET /api/me/credential-requests/{request_id}" = "page own"
+"POST /api/me/credential-requests/{request_id}/confirm" = { need = "page own" }
+"POST /api/me/credential-requests/{request_id}/cancel" = { need = "page own" }
+"POST /api/me/credential-requests/{request_id}/submit" = { need = "page own", json = { values = { DEMO_TOKEN = "synthetic" } } }
+"GET /api/me/credentials" = { need = "page", lists = { credential-items = "own" } }
+"PUT /api/me/credentials/{bot_id}/{env_key}" = { need = "page own", json = { value = "synthetic" } }
+"DELETE /api/me/credentials/{bot_id}/{env_key}" = "page own"
+"GET /api/me/credential-items" = { need = "page", lists = { credential-items = "own" } }
+"GET /api/me/credential-bots" = "page"
+"PUT /api/me/credential-items/{credential_id}" = { need = "page own", json = { value = "synthetic" } }
+"PUT /api/me/credential-items/{credential_id}/label" = { need = "page own", json = { label = "改名" } }
+"PUT /api/me/credential-items/{credential_id}/bots" = { need = "page own", json = { bot_ids = [] } }
+"DELETE /api/me/credential-items/{credential_id}" = "page own"
+
+[notification_settings]
+"GET /api/admin/notification-settings" = "admin"
+"PUT /api/admin/notification-settings" = "admin"
+
+[announcements]
+"GET /api/admin/announcements" = "managers"
+"POST /api/admin/announcements" = "managers"
+"PUT /api/admin/announcements/{ann_id}" = "managers"
+"DELETE /api/admin/announcements/{ann_id}" = "managers"
+"POST /api/admin/announcements/{ann_id}/toggle" = "managers"
+
+[runtime]
+"GET /api/admin/runtime/instances" = "leads"
+"GET /api/admin/runtime/leases" = "leads"
+"GET /api/admin/runtime/queue" = "leads"
+"GET /api/admin/runtime/tasks" = "leads"
+"GET /api/admin/runtime/outbox" = "leads"
+"POST /api/admin/runtime/outbox/{item_id}/retry" = "managers"
+"POST /api/admin/runtime/tasks/{task_id}/cancel" = "managers"
+"POST /api/admin/runtime/drain" = "managers"
+
+[runtime_nodes]
+"GET /api/admin/runtime-nodes" = { need = "login", lists = { runtime-nodes = "login", private-node = "node.edit" } }
+"PATCH /api/admin/runtime-nodes/{node_id}" = { need = "node.edit", json = { name = "改名" } }
+"DELETE /api/admin/runtime-nodes/{node_id}" = "node.edit"
+"GET /api/admin/runtime-nodes/install-links" = { need = "login", lists = { install-links = "node.edit" } }
+"POST /api/admin/runtime-nodes/install-links" = { need = "login", json = {} }  # 指定团队、仅管理员可见要管理角色
+"DELETE /api/admin/runtime-nodes/install-links/{link_id}" = "node.edit"
+"GET /api/admin/runtime-nodes/{node_id}/{provider}/session/{session_id}" = { need = "session.view", anonymous = 302 }  # 聊天里点开的网页：没登录先去登录页
+"GET /api/admin/runtime-nodes/{node_id}/{provider}/session/{session_id}/events" = "session.view"
+
+[runtime_protocol]
+"GET /api/runtime/install/{token}/install.sh" = { need = "link", refused = 401 }
+"GET /api/runtime/install/{token}/{platform}/{arch}/bundle" = { need = "link", refused = 401 }
+"POST /api/runtime/enroll" = { need = "link", refused = 401, json = { install_token = "$token", node_id = "$nobody", node_token = "$sha256", hostname = "demo", username = "demo", platform = "linux", architecture = "amd64", version = "1", workspace_root = "/data/skills" } }
+"POST /api/runtime/heartbeat" = { need = "node", json = { claude = {}, codex = {}, version = "1", service_status = "foreground" } }
+"POST /api/runtime/poll" = { need = "node", json = { wait = 0 } }
+"POST /api/runtime/calls/{call_id}/frames" = { need = "node", json = { seq = 0 } }
+"GET /api/runtime/assistant-skills/{transfer}/{release_id}" = "node"
+"GET /api/runtime/assistant-transcripts/{transfer}" = "node"
+"PUT /api/runtime/assistant-transcripts/{transfer}" = "node"
+
+[runtime_seats]
+"POST /api/admin/runtime-nodes/{node_id}/{provider}/refresh-login" = "managers"
+"POST /api/admin/runtime-nodes/{node_id}/{provider}/seats" = "managers"
+"DELETE /api/admin/runtime-nodes/{node_id}/{provider}/seats/{seat_id}" = "managers"
+"POST /api/admin/runtime-nodes/{node_id}/{provider}/seats/{seat_id}/login" = "managers"
+"POST /api/admin/runtime-nodes/{node_id}/{provider}/seats/{seat_id}/login/complete" = "managers"
+"POST /api/admin/runtime-nodes/{node_id}/{provider}/seats/{seat_id}/activate" = "managers"
+"POST /api/admin/runtime-nodes/{node_id}/{provider}/seats/{seat_id}/quota-probe" = "managers"
+"POST /api/admin/runtime-nodes/{node_id}/{provider}/seats/{seat_id}/pause" = "managers"
+"POST /api/admin/runtime-nodes/{node_id}/{provider}/seats/{seat_id}/resume" = "managers"
+
+[runtime_evacuate]
+"POST /api/admin/runtime-nodes/{node_id}/evacuate" = "managers"
+
+[runtime_rebalance]
+"GET /api/admin/runtime-rebalance" = "managers"
+"POST /api/admin/runtime-rebalance/apply" = "managers"
+
+[feishu_personal]
+"POST /api/runtime/feishu-personal/mcp" = "task"
+"GET /api/runtime/feishu-personal/mcp" = "public"  # 固定回 405：只收 POST
+"GET /api/runtime/feishu-personal/files/{token}" = { need = "link", refused = 404 }
+"PUT /api/runtime/feishu-personal/uploads/{token}" = { need = "link", refused = 404 }
+"GET /api/me/feishu-authorizations" = "page"  # 只列自己的
+"DELETE /api/me/feishu-authorizations/{bot_id}" = "page"  # 只撤自己给这位员工的授权，没有也回成功
+
+[feishu_docs]
+"POST /api/runtime/feishu-docs/mcp" = "task"
+"GET /api/runtime/feishu-docs/mcp" = "public"  # 固定回 405：只收 POST
+
+[work_feishu]
+"POST /api/runtime/work-feishu/mcp" = "task"
+"GET /api/runtime/work-feishu/mcp" = "public"  # 固定回 405：只收 POST
+
+[feishu_apps]
+"POST /api/admin/feishu-app-registrations" = { need = "in_team", json = { purpose = "create" } }  # 补齐已有员工的权限要 bot.edit
+"GET /api/admin/feishu-app-registrations/{registration_id}" = "own"
+"DELETE /api/admin/feishu-app-registrations/{registration_id}" = "own"
+"GET /api/admin/bots/{bot_id}/feishu-app" = "bot.edit"
+"GET /api/admin/bots/{bot_id}/feishu-app/observe-permission" = "bot.edit"
+"PATCH /api/admin/bots/{bot_id}/feishu-app/base" = { need = "bot.edit", json = { name = "改名", description = "说明" } }
+"POST /api/admin/bots/{bot_id}/feishu-app/avatar" = { need = "bot.edit", files = { avatar = "a.png" } }
+"PATCH /api/admin/bots/{bot_id}/feishu-app/bot" = { need = "bot.edit", json = { menu_enabled = false } }
+"GET /api/admin/bots/{bot_id}/feishu-app/visibility" = "bot.edit"
+"PATCH /api/admin/bots/{bot_id}/feishu-app/visibility" = { need = "bot.edit", json = { visible_to_all = true } }
+"POST /api/admin/bots/{bot_id}/feishu-app/publish" = { need = "bot.edit", json = { version = "1.0.1", changelog = "修正", remark = "请通过" } }
+"POST /api/admin/bots/{bot_id}/feishu-app/scopes/apply" = "bot.edit"
+"POST /api/admin/bots/{bot_id}/feishu-app/slash-commands" = { need = "bot.edit", json = { command = "help", description = "帮助" } }
+"POST /api/admin/bots/{bot_id}/feishu-app/slash-commands/defaults" = "bot.edit"
+"PATCH /api/admin/bots/{bot_id}/feishu-app/slash-commands/{command_id}" = { need = "bot.edit", json = { description = "帮助" } }
+"DELETE /api/admin/bots/{bot_id}/feishu-app/slash-commands/{command_id}" = "bot.edit"
+
+[wecom_bots]
+"POST /api/admin/wecom-bot-provisions" = { need = "in_team", json = {} }
+"GET /api/admin/wecom-bot-provisions/{provision_id}" = "own"
+"DELETE /api/admin/wecom-bot-provisions/{provision_id}" = "own"
+
+[wecom_personal]
+"POST /api/runtime/wecom-personal/mcp" = "task"
+"GET /api/runtime/wecom-personal/mcp" = "public"  # 固定回 405：只收 POST
+"GET /api/me/wecom-binding" = "page"  # 以下只看、只改自己的绑定
+"POST /api/me/wecom-binding/scan" = "page"
+"GET /api/me/wecom-binding/scan" = "page"
+"DELETE /api/me/wecom-binding/scan" = "page"
+"PATCH /api/me/wecom-binding" = { need = "page", json = { authorization_level = "readonly" } }
+"POST /api/me/wecom-binding/check" = "page"
+"POST /api/me/wecom-binding/renewed" = "page"
+"DELETE /api/me/wecom-binding" = "page"
+
+[dev]
+"POST /api/dev/inject-message" = "admin"  # 只在开发环境存在
+"GET /api/dev/tasks/{task_id}" = "admin"  # 同上
+
+[main]
+"GET /api/openapi.json" = "public"
+"GET /api/docs" = "public"
+"GET /docs/oauth2-redirect" = "public"
+"GET /redoc" = "public"
+"GET /{full_path:path}" = "public"  # 管理台页面和静态文件，接口路径在这里回 404

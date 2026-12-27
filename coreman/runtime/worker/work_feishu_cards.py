@@ -140,6 +140,10 @@ async def handle(
             session, ctx.cipher, scope, inflow.TARGET_LEVEL["general"]
         )
     except PersonalError as exc:
+        if exc.code == "app_scope_discovery_permission_missing":
+            return await _app_missing(
+                session, bot, inbound, grant, "application:application:self_manage（查询自身权限）"
+            )
         if exc.code not in (
             "app_send_permission_missing",
             "app_message_permission_missing",
@@ -180,15 +184,19 @@ async def handle(
 
 
 async def _app_missing(
-    session: AsyncSession, bot: Bot, inbound: InboundEvent, grant: WorkTaskFeishuGrant
+    session: AsyncSession,
+    bot: Bot,
+    inbound: InboundEvent,
+    grant: WorkTaskFeishuGrant,
+    missing: str = "云文档、电子表格的用户权限",
 ) -> str:
     await fa.close(
         session,
         grant,
         "failed",
         "机器人的飞书应用权限不够",
-        f"{bot.name}的飞书应用缺少云文档权限，没法以他的身份授权：用 report_stuck 请机器人管理员"
-        "在飞书开放平台给应用补上云文档、电子表格的用户权限。",
+        f"{bot.name}的飞书应用权限不够，没法以他的身份授权：用 report_stuck 请机器人管理员"
+        f"在飞书开放平台给应用补上{missing}。",
     )
     await _update(
         session, bot, inbound, f"{bot.name}的飞书应用权限不够，暂时没法授权，已告诉它找管理员。"

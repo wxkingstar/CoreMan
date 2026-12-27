@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { platformApps } from '@/api/admin'
 import type { SyncRun } from '@/api/types'
+import { errorMessage } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
 
 const props = defineProps<{ modelValue: boolean; appId: string | null }>()
@@ -15,16 +17,19 @@ const loading = ref(false)
 const STAT_FIELDS = ['departments', 'users_total', 'created', 'updated', 'disabled', 'reactivated'] as const
 const CONFLICT_FIELDS = ['login_name_conflicts', 'field_conflicts'] as const
 
+let generation = 0
 async function load() {
-  if (!props.appId) {
-    runs.value = []
-    return
-  }
+  const request = ++generation
+  runs.value = []
+  if (!props.appId) return
   loading.value = true
   try {
-    runs.value = await platformApps.runs(props.appId)
+    const data = await platformApps.runs(props.appId)
+    if (request === generation) runs.value = data
+  } catch (e) {
+    if (request === generation) ElMessage.error(errorMessage(e))
   } finally {
-    loading.value = false
+    if (request === generation) loading.value = false
   }
 }
 

@@ -26,6 +26,7 @@ const staleSessionNotice = "[opencode] 之前的会话记录已不存在，已�
 // turn accumulates one run's events for both response shapes.
 type turn struct {
 	sessionID  string // the client session
+	private    bool   // a personal turn: its failure text stays out of the log
 	opencode   string // the opencode session seen in events
 	messageID  string // the assistant message that supplied the latest text
 	tokens     turnTokens
@@ -87,7 +88,7 @@ func (t *turn) fail(message string) {
 	if t.errMsg == "" {
 		t.errMsg = message
 	}
-	log.Printf("[OPENCODE ERROR] session_id=%s %s", t.sessionID, message)
+	log.Printf("[OPENCODE ERROR] session_id=%s %s", t.sessionID, openai.FailureForLog(message, t.private))
 }
 
 // usage records the turn's tokens and returns them in OpenAI shape.
@@ -271,9 +272,9 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input opencode
 	run, err := launchOpencode(input, workingDir, envVars)
 	if err != nil {
 		if sseOpen {
-			emitFailure(w, flusher, chatID, created, model, err.Error())
+			emitFailure(w, flusher, chatID, created, model, sessionID, err.Error())
 		} else {
-			openai.WriteError(w, http.StatusInternalServerError, "server_error", err.Error())
+			failRequest(w, sessionID, nil, err.Error())
 		}
 		return
 	}
@@ -287,7 +288,7 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input opencode
 		openSSE()
 	}
 
-	t := &turn{sessionID: sessionID}
+	t := &turn{sessionID: sessionID, private: openai.PersonalPrivate(envVars)}
 	var apiErr string
 	var apiTimer <-chan time.Time
 	var firstLine string
@@ -309,7 +310,7 @@ probe:
 			proc.KillGroup(run.cmd)
 			for range run.lines {
 			}
-			emitFailure(w, flusher, chatID, created, model, apiErr)
+			emitFailure(w, flusher, chatID, created, model, sessionID, apiErr)
 			return
 		case l, ok := <-run.lines:
 			if ok {
@@ -319,7 +320,7 @@ probe:
 					}
 					input = input.withoutVariant()
 					if run, err = launchOpencode(input, workingDir, envVars); err != nil {
-						emitFailure(w, flusher, chatID, created, model, err.Error())
+						emitFailure(w, flusher, chatID, created, model, sessionID, err.Error())
 						return
 					}
 					continue
@@ -342,16 +343,16 @@ probe:
 				input = rebuildFresh()
 				t.opencode = ""
 				if run, err = launchOpencode(input, workingDir, envVars); err != nil {
-					emitFailure(w, flusher, chatID, created, model, "opencode could not start a new session: "+err.Error())
+					emitFailure(w, flusher, chatID, created, model, sessionID, "opencode could not start a new session: "+err.Error())
 					return
 				}
 				continue
 			}
 			if apiErr != "" {
-				emitFailure(w, flusher, chatID, created, model, apiErr)
+				emitFailure(w, flusher, chatID, created, model, sessionID, apiErr)
 				return
 			}
-			emitFailure(w, flusher, chatID, created, model, zeroOutputMessage(werr, stderr, rebuilt))
+			emitFailure(w, flusher, chatID, created, model, sessionID, zeroOutputMessage(werr, stderr, rebuilt))
 			return
 		}
 	}
@@ -385,6 +386,7 @@ probe:
 		if !hadPersistErr && t.persistErr != "" {
 			t.failed = true
 			textDelta("\n\n[opencode error] " + t.persistErr)
+			sessionStore.LogError(sessionID, t.persistErr)
 		}
 		switch ev.Type {
 		case "reasoning":
@@ -437,6 +439,7 @@ probe:
 			flusher.Flush()
 		case "error":
 			textDelta("\n\n[opencode error] " + t.errMsg)
+			sessionStore.LogError(sessionID, t.errMsg)
 			emittedAnyContent = true
 		}
 	}
@@ -466,6 +469,7 @@ loop:
 			}
 			t.fail(apiErr)
 			textDelta("\n\n[opencode error] " + apiErr)
+			sessionStore.LogError(sessionID, apiErr)
 			emittedAnyContent = true
 			break loop
 		case line, ok := <-run.lines:
@@ -486,6 +490,7 @@ loop:
 			message += ": " + detail
 		}
 		textDelta(message)
+		sessionStore.LogError(sessionID, message)
 	}
 	if !emittedAnyContent {
 		textDelta("")
@@ -527,14 +532,14 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 	}
 	run, err := launchOpencode(input, workingDir, envVars)
 	if err != nil {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", err.Error())
+		failRequest(w, sessionID, nil, err.Error())
 		return
 	}
 	var current atomic.Pointer[exec.Cmd]
 	current.Store(run.cmd)
 	defer proc.WatchDisconnect(r.Context(), current.Load, run.lines)()
 
-	t := &turn{sessionID: sessionID}
+	t := &turn{sessionID: sessionID, private: openai.PersonalPrivate(envVars)}
 	var text strings.Builder
 	for {
 		sawEvent, retry := false, false
@@ -577,10 +582,17 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 		if retry {
 			input = input.withoutVariant()
 			if run, err = launchOpencode(input, workingDir, envVars); err != nil {
-				openai.WriteError(w, http.StatusInternalServerError, "server_error", err.Error())
+				failRequest(w, sessionID, nil, err.Error())
 				return
 			}
 			current.Store(run.cmd)
+			if r.Context().Err() != nil {
+				// The watcher may already have fired for the previous child.
+				proc.KillGroup(run.cmd)
+				for range run.lines {
+				}
+				return
+			}
 			continue
 		}
 		if sawEvent || t.failed {
@@ -596,7 +608,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 			input = rebuildFresh()
 			t.opencode = ""
 			if run, err = launchOpencode(input, workingDir, envVars); err != nil {
-				openai.WriteError(w, http.StatusInternalServerError, "server_error", "opencode could not start a new session: "+err.Error())
+				failRequest(w, sessionID, nil, "opencode could not start a new session: "+err.Error())
 				return
 			}
 			current.Store(run.cmd)
@@ -612,7 +624,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 			t.fail(apiErr)
 			break
 		}
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", zeroOutputMessage(werr, stderr, rebuilt))
+		failRequest(w, sessionID, nil, zeroOutputMessage(werr, stderr, rebuilt))
 		return
 	}
 
@@ -624,12 +636,12 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 		t.fail("incomplete_result: opencode exited before the turn finished")
 	}
 	if t.failed {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", "opencode: "+t.errMsg)
+		failRequest(w, sessionID, usage, "opencode: "+t.errMsg)
 		return
 	}
 	body := text.String()
 	if body == "" {
-		openai.WriteError(w, http.StatusInternalServerError, "server_error", "Empty response from opencode")
+		failRequest(w, sessionID, usage, "Empty response from opencode")
 		return
 	}
 	if rebuilt && !input.Carried {
@@ -648,9 +660,18 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 	json.NewEncoder(w).Encode(resp)
 }
 
+// failRequest answers a request that has no open stream with its failure.
+func failRequest(w http.ResponseWriter, sessionID string, usage *openai.UsageInfo, message string) {
+	sessionStore.LogError(sessionID, message)
+	sessionStore.LogDone(sessionID, usage)
+	openai.WriteError(w, http.StatusInternalServerError, "server_error", message)
+}
+
 // emitFailure closes an already-open SSE stream with a visible failure: an
 // x_relay_error content delta, a finish chunk (also flagged) and [DONE].
-func emitFailure(w http.ResponseWriter, f http.Flusher, id string, created int64, model, message string) {
+func emitFailure(w http.ResponseWriter, f http.Flusher, id string, created int64, model, sessionID, message string) {
+	sessionStore.LogError(sessionID, message)
+	sessionStore.LogDone(sessionID, nil)
 	chunk := openai.ChatCompletionResponse{ID: id, Object: "chat.completion.chunk", Created: created, Model: model,
 		Choices: []openai.ChatCompletionChoice{{Index: 0, Delta: openai.NewChatMessage("assistant", "\n\n[opencode error] "+message)}}, XRelayError: true}
 	data, _ := json.Marshal(chunk)

@@ -149,6 +149,9 @@ async def handle(
         return "cloud_write_cancelled"
     # 先落库再调阿里云：中途崩溃、任务重试都不会再执行一遍。
     state.status = "submitted"
+    state.state = systems_confirm.begun(
+        staged, ctx.task.id, [_label(index, item) for index, item in enumerate(items, 1)]
+    )
     await session.commit()
     owner = await _owner(session, bot, scope.user_id)
     refused = _refused(bot, owner)
@@ -197,6 +200,9 @@ async def handle(
             lines.append(f"⏸ {label}（未执行）")
             notes.append(f"{label}：未执行")
             continue
+        # 被判失联后这一批已经收口并告诉了所有者：不能再接着发。
+        if not await systems_confirm.mark(session, state.id, index - 1, "sending"):
+            return "cloud_write_interrupted"
         result = await cloud.execute_confirmed(
             session,
             settings=settings,
@@ -208,11 +214,20 @@ async def handle(
             request_hash=item["digest"],
         )
         ok = bool(result.get("ok"))
+        # 带 hint 的是没等到答复：请求可能已经到达。
+        known = "ok" if ok else "unknown" if result.get("hint") else "failed"
+        if not await systems_confirm.mark(session, state.id, index - 1, known):
+            return "cloud_write_interrupted"
         status = result.get("status")
-        lines.append(f"{'✅' if ok else '❌'} {label}" + (f"（{status}）" if status else ""))
+        icon, outcome = {
+            "ok": ("✅", "成功"),
+            "unknown": ("❓", "结果未知，可能已经生效，请先核对"),
+            "failed": ("❌", "失败"),
+        }[known]
+        shown = outcome if known == "unknown" else status
+        lines.append(f"{icon} {label}" + (f"（{shown}）" if shown else ""))
         notes.append(
-            f"{label}：{'成功' if ok else '失败'}\n<execution_result>\n{_fenced(result)}\n"
-            "</execution_result>"
+            f"{label}：{outcome}\n<execution_result>\n{_fenced(result)}\n</execution_result>"
         )
         failed = not ok
     await _update(session, bot, inbound, "\n".join(["已确认并执行：", *lines]))

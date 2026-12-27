@@ -111,16 +111,19 @@ function activeDuration(since: string | null): string {
 const activeBot = ref<BotOut | null>(null)
 const activeRows = ref<BotActiveTaskOut[]>([])
 const activeLoading = ref(false)
+let activeRequest = 0
 async function openActive(row: BotOut): Promise<void> {
+  const request = ++activeRequest
   activeBot.value = row
   activeRows.value = []
   activeLoading.value = true
   try {
-    activeRows.value = await bots.activeTasks(row.id)
+    const data = await bots.activeTasks(row.id)
+    if (request === activeRequest) activeRows.value = data
   } catch (e) {
-    fail(e)
+    if (request === activeRequest) fail(e)
   } finally {
-    activeLoading.value = false
+    if (request === activeRequest) activeLoading.value = false
   }
 }
 function kindLabel(kind: string): string {
@@ -134,7 +137,7 @@ function fail(e: unknown): void {
 
 // 手机上筛选区收起时，按钮上写明用了几个条件；归属范围在上面单独可见，不算。
 const filtersOpen = ref(false)
-const activeFilters = computed(() => Object.entries(paged.filters).filter(([k, v]) => k !== 'scope' && v !== null && v !== '').length)
+const activeFilters = computed(() => Object.entries(paged.filters).filter(([k, v]) => k !== 'scope' && v != null && v !== '').length)
 
 function search(): void {
   filtersOpen.value = false
@@ -175,8 +178,20 @@ async function onSwitched(result: SwitchRelayOut): Promise<void> {
   await paged.load()
 }
 
+const toggling = ref(new Set<string>())
 /** 停用后它收不到消息也不再回复，到点的定时任务还会被一并停用，必须先确认；重新启用不需要。 */
 async function toggle(row: BotOut): Promise<void> {
+  // 后端每收到一次就翻转一次：上一次没回来之前不再发。
+  if (toggling.value.has(row.id)) return
+  toggling.value.add(row.id)
+  try {
+    await switchEnabled(row)
+  } finally {
+    toggling.value.delete(row.id)
+  }
+}
+
+async function switchEnabled(row: BotOut): Promise<void> {
   if (row.enabled) {
     try {
       await ElMessageBox.confirm(t('bots.disableConfirm', { name: row.name }), t('bots.disableTitle'), {
@@ -216,20 +231,25 @@ async function remove(row: BotOut): Promise<void> {
   }
 }
 
+let editRequest = 0
 function openCreate(): void {
+  editRequest += 1
   dialogMode.value = 'create'
   editingBot.value = null
   dialogVisible.value = true
 }
 
 async function openEdit(row: BotOut): Promise<void> {
+  const request = ++editRequest
   // 列表用 include_sensitive=False，提示词/凭证/环境变量都不在里面，编辑前先取完整对象。
   try {
-    editingBot.value = await bots.get(row.id)
+    const bot = await bots.get(row.id)
+    if (request !== editRequest) return
+    editingBot.value = bot
     dialogMode.value = 'edit'
     dialogVisible.value = true
   } catch (e) {
-    fail(e)
+    if (request === editRequest) fail(e)
   }
 }
 
@@ -606,7 +626,7 @@ onMounted(async () => {
           <el-switch
             :data-test="'toggle-' + row.id"
             :model-value="row.enabled"
-            :disabled="!row.permissions.can_toggle"
+            :disabled="!row.permissions.can_toggle || toggling.has(row.id)"
             @change="toggle(row)"
           />
         </template>

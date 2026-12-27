@@ -2,6 +2,7 @@
 
 import json
 import os
+import socket
 import subprocess
 import time
 from types import SimpleNamespace as NS
@@ -325,3 +326,96 @@ def test_up_layers_the_restart_override_and_status_lists_exited_services(
     assert up[up.index(str(tree / devpreview.COMPOSE_FILE)) + 1 :][:2] == ["-f", override]
     assert devpreview.cmd_status(settings) == 0
     assert calls[-1][-2:] == ["ps", "-a"]
+
+
+@pytest.fixture
+def node(tmp_path, monkeypatch):
+    """一个会话的预览。docker 是替身：containers 说有没有容器在跑，broken 里的子命令会失败。"""
+    settings = make_settings(tmp_path, idle_hours=1, max_previews=1)
+    tree = tmp_path / "tree"
+    (tree / "dev").mkdir(parents=True)
+    (tree / ".git").mkdir()
+    (tree / devpreview.COMPOSE_FILE).write_text("services: {}\n")
+    state = NS(settings=settings, tree=tree, calls=[], broken=set(), containers=True, answers=True)
+
+    def compose(_settings, pid, *args, **_kw):
+        state.calls.append((pid, args[0]))
+        if args[0] in state.broken:
+            raise PreviewError("Cannot connect to the Docker daemon")
+        return "c1\n" if args[0] == "ps" and state.containers else ""
+
+    def entry(key=str(tree)):
+        with devpreview.locked_state(settings) as saved:
+            return saved["previews"].get(key)
+
+    state.entry = entry
+    state.downs = lambda: [pid for pid, command in state.calls if command == "down"]
+    monkeypatch.setattr(devpreview, "compose", compose)
+    monkeypatch.setattr(devpreview, "current_tree", lambda: tree)
+    monkeypatch.setattr(devpreview, "repo_name", lambda t: "repo")
+    monkeypatch.setattr(devpreview, "probe", lambda url, timeout: (state.answers, "x"))
+    monkeypatch.setattr(devpreview, "reload_tunnel", lambda s: None)
+    monkeypatch.setattr(devpreview.shutil, "which", lambda name: None)
+    return state
+
+
+@pytest.mark.parametrize("failure", ["entry never answers", "unhealthy"])
+def test_containers_left_by_a_failed_up_are_reclaimed_when_idle(node, failure):
+    node.answers = failure == "unhealthy"
+    node.broken = {"up"} if failure == "unhealthy" else set()
+    with pytest.raises(PreviewError):
+        devpreview.cmd_up(node.settings, "/")
+    entry = node.entry()
+    assert entry["running"] is True
+    devpreview.reclaim(node.settings, now=time.time() + 7200)
+    assert node.downs() == [entry["id"]] and node.entry()["running"] is False
+
+
+def test_an_up_that_started_nothing_is_not_counted_as_running(node):
+    node.broken, node.containers = {"up"}, False
+    with pytest.raises(PreviewError, match="Cannot connect"):
+        devpreview.cmd_up(node.settings, "/")
+    assert node.entry()["running"] is False
+
+
+def test_down_reports_a_docker_failure_and_keeps_the_preview_running(node, capsys):
+    devpreview.cmd_up(node.settings, "/")
+    proxy = node.settings.proxies_dir / f"{node.entry()['id']}.toml"
+    node.broken = {"down"}
+    with pytest.raises(PreviewError, match="Cannot connect"):
+        devpreview.cmd_down(node.settings)
+    assert "已停止" not in capsys.readouterr().out
+    assert node.entry()["running"] is True and proxy.exists()
+
+
+def test_reclaim_retries_what_docker_could_not_remove(node):
+    gone = str(node.tree.parent / "gone")
+    with devpreview.locked_state(node.settings) as state:
+        state["previews"][gone] = {"id": "g", "port": 42001, "running": True, "last_up": 1}
+    node.broken = {"down"}
+    devpreview.reclaim(node.settings)
+    assert node.entry(gone) is not None
+    node.broken = set()
+    devpreview.reclaim(node.settings)
+    assert node.downs() == ["g", "g"] and node.entry(gone) is None
+
+
+def test_up_goes_on_when_an_older_preview_cannot_be_stopped(node):
+    other = str(node.tree.parent / "other")
+    with devpreview.locked_state(node.settings) as state:
+        state["previews"][other] = {"id": "o", "port": 42001, "running": True, "last_up": 1}
+    node.broken = {"down"}
+    assert devpreview.cmd_up(node.settings, "/") == 0
+    assert node.entry(other)["running"] is True and node.entry()["running"] is True
+
+
+def test_a_stopped_preview_moves_off_a_port_taken_meanwhile(tmp_path):
+    with socket.socket() as other:
+        other.bind(("127.0.0.1", 0))
+        port = other.getsockname()[1]
+        settings = make_settings(tmp_path, port_range=[max(port - 20, 1024), min(port + 20, 65535)])
+        state = {"previews": {"/a": {"id": "a", "port": port, "running": False}}}
+        assert devpreview.allocate_port(settings, state, "/a") != port
+        # 自己正在跑时端口就是自己占着的，照旧用。
+        state["previews"]["/a"]["running"] = True
+        assert devpreview.allocate_port(settings, state, "/a") == port

@@ -12,7 +12,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json, encrypt_json
@@ -86,6 +86,11 @@ async def start(
     observe: bool = False,
     visibility: bool = False,
 ) -> FeishuAppRegistration:
+    # 同时点两次时排队：后到的看得到先到的二维码，才能把它作废。
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"feishu-app-registration:{user.id}"},
+    )
     await _rate_limit(session, user)
     # 同一个人同一目标只保留一个进行中的二维码。
     await session.execute(
@@ -186,6 +191,19 @@ async def refresh(cipher: Cipher, row: FeishuAppRegistration) -> int | None:
     row.expires_at = now + SECRET_TTL
     _clear(row, "succeeded")
     return None
+
+
+async def expire_secrets(session: AsyncSession) -> None:
+    """清掉到期还没被员工使用的应用密钥；从卡片发起的除外，它们要经 refresh 顺带更新卡片。"""
+    await session.execute(
+        update(FeishuAppRegistration)
+        .where(
+            FeishuAppRegistration.status == "succeeded",
+            FeishuAppRegistration.expires_at <= _now(),
+            FeishuAppRegistration.notify_card.is_(None),
+        )
+        .values(status="expired", secret_enc=None, error="secret_expired")
+    )
 
 
 def pending_url(cipher: Cipher, row: FeishuAppRegistration) -> str | None:

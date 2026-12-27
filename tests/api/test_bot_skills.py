@@ -623,3 +623,115 @@ async def test_every_queue_path_refuses_an_assistant(client, db_session):
     data = result.json()["data"]
     assert data["queued"] == [] and ASSISTANT_REFUSED in data["skipped"][0]["reason"]
     assert await db_session.scalar(select(Task.id)) is None
+
+
+async def test_partial_mask_is_refused(client, db_session):
+    bot, _skill, _cipher = await prepare(client, db_session)
+    url = f"/api/admin/bots/{bot.id}"
+    shown = (await client.get(url)).json()["data"]
+    masked = shown["env_vars"]["MANUAL_KEY"]
+    r = await client.patch(
+        url,
+        json={"env_vars": {"MANUAL_KEY": "newvalue" + masked[2:]}},
+        headers={"If-Match": f'"{shown["version"]}"'},
+    )
+    assert r.status_code == 422
+    assert "MANUAL_KEY" in r.json()["message"]
+
+
+async def test_installed_skill_reports_its_data_source(client, db_session, db_engine, monkeypatch):
+    bot, skill, _cipher = await prepare(client, db_session)
+    skill.data_sources = {"mysql": "MySQL", "doris": "Doris"}
+    skill.default_data_source = "mysql"
+    skill.user_env_vars = {}
+    await db_session.commit()
+
+    async def agent(relay, cipher, operation, payload):
+        return {"success": True}
+
+    monkeypatch.setattr(skill_install, "call_agent", agent)
+    url = f"/api/admin/bots/{bot.id}/skills"
+    r = await client.post(f"{url}/{skill.id}/install", json={"data_source": "doris"})
+    task = await execute(db_session, db_engine, r.json()["data"]["task_id"])
+    assert task.status == "succeeded", task.error_message
+    item = (await client.get(url)).json()["data"]["items"][0]
+    assert item["data_source"] == "doris"
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+async def test_rotated_preset_reaches_every_skill_sharing_it(
+    client, db_session, db_engine, monkeypatch, order
+):
+    """两个技能共用一套预设：改了预设的值，点哪个的升级都能换上新值，员工随时能取到环境变量。"""
+    bot, first, cipher = await prepare(client, db_session)
+    first.user_env_vars, first.env_groups = {}, ["erp"]
+    second = Skill(name="report", source_id=first.source_id, enabled=True, env_groups=["erp"])
+    db_session.add(second)
+    await db_session.commit()
+    bot_id, skills = bot.id, (first.id, second.id)
+
+    async def agent(*args):
+        return {"success": True}
+
+    monkeypatch.setattr(skill_install, "call_agent", agent)
+    for skill_id in skills:
+        r = await client.post(f"/api/admin/bots/{bot_id}/skills/{skill_id}/install", json={})
+        task = await execute(db_session, db_engine, r.json()["data"]["task_id"])
+        assert task.status == "succeeded", task.error_message
+    await login_as(client, db_session, role="ai_committee")
+    r = await client.put(
+        "/api/admin/env-presets/erp",
+        json={"group_key": "erp", "label": "ERP", "vars": {"DB_PASSWORD": "rotated-value"}},
+        headers={"If-Match": "1"},
+    )
+    assert r.status_code == 200, r.text
+    for index in order:
+        data = (await client.post(f"/api/admin/skills/{skills[index]}/upgrade")).json()["data"]
+        task = await execute(db_session, db_engine, data["queued"][0]["task_id"])
+        assert task.status == "succeeded", task.error_message
+        db_session.expire_all()
+        bot = await db_session.get(Bot, bot_id)
+        env = await installs.effective_env(db_session, cipher, bot)
+        assert env["DB_PASSWORD"] == "rotated-value"
+
+
+@pytest.mark.parametrize("origin", ["user_input", "other_preset"])
+async def test_same_variable_from_another_origin_still_conflicts(
+    client, db_session, db_engine, monkeypatch, origin
+):
+    """同名变量一个来自预设、另一个来自人填的值或别的预设：取值不同仍报冲突，不改对方的值。"""
+    bot, first, cipher = await prepare(client, db_session)
+    first.user_env_vars, first.env_groups = {}, ["erp"]
+    second = Skill(name="report", source_id=first.source_id, enabled=True)
+    body = {}
+    if origin == "user_input":
+        # 预设里也有这个变量，但人填的值优先，它的来源就是人填的。
+        second.env_groups, second.user_env_vars = ["erp"], {"DB_PASSWORD": {}}
+        body = {"user_env_vars": {"DB_PASSWORD": "typed-value"}}
+    else:
+        second.env_groups = ["crm"]
+        db_session.add(
+            EnvPreset(
+                group_key="crm",
+                label="CRM",
+                vars_enc=cipher.encrypt('{"DB_PASSWORD":"crm-value"}', installs.PRESET_AAD),
+            )
+        )
+    db_session.add(second)
+    await db_session.commit()
+    bot_id, first_id, second_id = bot.id, first.id, second.id
+
+    async def agent(*args):
+        return {"success": True}
+
+    monkeypatch.setattr(skill_install, "call_agent", agent)
+    outcome = []
+    for skill_id, payload in ((second_id, body), (first_id, {})):
+        r = await client.post(f"/api/admin/bots/{bot_id}/skills/{skill_id}/install", json=payload)
+        task = await execute(db_session, db_engine, r.json()["data"]["task_id"])
+        outcome.append(task.status)
+    assert outcome == ["succeeded", "failed"]
+    assert "同名但取值不同" in task.error_message
+    db_session.expire_all()
+    env = await installs.effective_env(db_session, cipher, await db_session.get(Bot, bot_id))
+    assert env["DB_PASSWORD"] in ("typed-value", "crm-value")

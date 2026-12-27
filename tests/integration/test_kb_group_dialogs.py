@@ -1,0 +1,344 @@
+"""知识库读群对话的范围随群的变化走：变成外部群、移出黑名单、积压、太短、过了保留期的日子。"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, time, timedelta
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from coreman.core.db.models import Bot, ChatLog, InboundEvent, KnowledgeChat
+from coreman.core.db.session import make_session_factory
+from coreman.core.kb import chats, extract, runner
+from coreman.core.settings_store import SettingsStore
+from tests.integration.test_kb_runner import (
+    CIPHER,
+    LONG,
+    NOW,
+    YESTERDAY,
+    group_info,  # noqa: F401 假的群信息
+    model,  # noqa: F401 假的模型
+    node,  # noqa: F401 假的节点
+    seed,
+    seed_groups,
+    spoken,
+)
+
+# 群对话按知识库设置的时区（默认上海）分日子。NOW 是当地 11-29 凌晨，YESTERDAY 是 11-28 下午。
+DAY = timedelta(days=1)
+# 一天的话够多才值得读，这一段单独一条就够。
+TALK = LONG * 2
+
+
+async def say(
+    engine: AsyncEngine,
+    chat: str,
+    at: datetime,
+    text: str = TALK,
+    who: tuple[str, ...] = ("u1",),
+    bot_key: str = "lead",
+) -> None:
+    """群里说了一段话，由 `bot_key` 这位员工收到。"""
+    async with make_session_factory(engine)() as session:
+        bot = (await session.execute(select(Bot).where(Bot.bot_key == bot_key))).scalar_one()
+        for index, sender in enumerate(who):
+            session.add(
+                InboundEvent(
+                    bot_id=bot.id,
+                    platform="feishu",
+                    platform_msg_id=f"om_{uuid.uuid4().hex}",
+                    kind="message",
+                    chat_type="group",
+                    chat_id=chat,
+                    sender_platform_user_id=sender,
+                    payload=spoken(text, sender),
+                    reply_context={},
+                    received_at=at + timedelta(minutes=index),
+                )
+            )
+        await session.commit()
+
+
+def group_calls(model) -> list[str]:  # noqa: F811
+    """这次交给抽取的群对话材料，一批一份。"""
+    return [
+        call["content"]
+        for call in model.of(extract.SYSTEM_PROMPT)
+        if "一个工作群在" in call["content"]
+    ]
+
+
+async def progress(store: SettingsStore) -> dict[str, str]:
+    return await store.get(runner.CURSOR_PREFIX + "group") or {}
+
+
+async def states(engine: AsyncEngine) -> dict[str, str]:
+    rows = await runner.chat_rows(make_session_factory(engine))
+    return {row["chat_id"]: row["state"] for row in rows}
+
+
+async def caught_up(engine: AsyncEngine, model) -> SettingsStore:  # noqa: F811
+    """别的来源都已经读完，之后只剩群对话；节点能删会话记录，群对话可以读。"""
+    store = await seed(engine)
+    model.node.session_purge = 1
+    assert (await runner.run(make_session_factory(engine), store, NOW))["status"] == "ok"
+    model.calls.clear()
+    return store
+
+
+@pytest.mark.parametrize(
+    ("now_is", "state", "skipped"),
+    [
+        # 原来就有一个外部群、一个群名敏感的群，加上刚变的这个是两个。
+        (chats.Info(name="订单对接", external=True, humans=3), "external", 2),
+        (chats.Info(name="薪酬讨论", external=False, humans=3), "sensitive_name", 2),
+        # 员工被移出群，查不到了：不能沿用上次「可以读」的结论。
+        (None, "unknown", 1),
+    ],
+    ids=["external", "renamed", "unknown"],
+)
+async def test_a_group_that_no_longer_qualifies_is_not_read_any_more(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+    now_is: chats.Info | None,
+    state: str,
+    skipped: int,
+) -> None:
+    store = await seed(db_engine)
+    await seed_groups(db_engine)
+    factory = make_session_factory(db_engine)
+    model.node.session_purge = 1
+    assert "group" in (await runner.run(factory, store, NOW, cipher=CIPHER))["sources"]
+    # 第二天群里照常说话，但群的情况已经变了。
+    await say(db_engine, "oc_group", NOW + timedelta(hours=8), who=("u1", "u2"))
+    group_info["oc_group"] = now_is
+    model.calls.clear()
+
+    report = await runner.run(factory, store, NOW + 2 * DAY, cipher=CIPHER)
+
+    assert "group" not in report["sources"] and group_calls(model) == []
+    assert report["notes"][f"group_skipped_{state}"] == skipped
+    assert (await states(db_engine))["oc_group"] == state
+    assert await progress(store) == {"feishu:oc_group": "2026-11-28"}
+
+
+async def test_group_facts_are_asked_for_once_a_day(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = await seed(db_engine)
+    await seed_groups(db_engine)
+    factory = make_session_factory(db_engine)
+    model.node.session_purge = 1
+    asked: list[str] = []
+    answer = chats.lookup
+
+    async def lookup(cipher: Any, bot: Any, chat_id: str) -> chats.Info | None:
+        asked.append(chat_id)
+        return await answer(cipher, bot, chat_id)
+
+    monkeypatch.setattr(chats, "lookup", lookup)
+    await runner.run(factory, store, NOW, cipher=CIPHER)
+    assert sorted(asked) == ["oc_ext", "oc_group", "oc_hr", "oc_solo"]
+    asked.clear()
+    await say(db_engine, "oc_group", NOW + timedelta(hours=8), who=("u1", "u2"))
+
+    # 不到 24 小时：沿用上次的结论，不再调飞书。
+    soon = await runner.run(factory, store, NOW + timedelta(hours=23), cipher=CIPHER)
+    assert asked == [] and soon["sources"]["group"]["units"] == 1
+    assert soon["notes"]["group_skipped_external"] == 1
+
+    # 满一天：还有没读的日子的群（这三个一直没读）重查一次。
+    await runner.run(factory, store, NOW + timedelta(hours=24), cipher=CIPHER)
+    assert sorted(asked) == ["oc_ext", "oc_hr", "oc_solo"]
+
+
+async def test_group_facts_are_asked_as_an_employee_who_is_in_the_group(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = await caught_up(db_engine, model)
+    factory = make_session_factory(db_engine)
+    asked: list[tuple[str, str]] = []
+
+    async def lookup(cipher: Any, bot: Any, chat_id: str) -> chats.Info:
+        asked.append((chat_id, bot.bot_key))
+        return chats.Info(name="订单对接", external=False, humans=3)
+
+    monkeypatch.setattr(chats, "lookup", lookup)
+    # 群里先后有调度员和一位已停用的员工；订单助手最近在别的群里说过话。
+    await say(db_engine, "oc_group", YESTERDAY, who=("u1", "u2"))
+    await say(db_engine, "oc_group", YESTERDAY + timedelta(hours=1), bot_key="gone")
+    await say(db_engine, "oc_other", YESTERDAY + timedelta(hours=2), who=("u1", "u2"))
+    await say(
+        db_engine, "oc_other", YESTERDAY + timedelta(hours=3), who=("u1", "u2"), bot_key="alpha"
+    )
+
+    report = await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    # 停用的员工和不在群里的员工都查不到这个群的信息。
+    assert sorted(asked) == [("oc_group", "lead"), ("oc_other", "alpha")]
+    assert report["sources"]["group"]["units"] == 2
+
+
+async def test_dialogs_after_leaving_the_blacklist_are_read_again(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+) -> None:
+    store = await seed(db_engine)
+    await seed_groups(db_engine)
+    factory = make_session_factory(db_engine)
+    model.node.session_purge = 1
+    await runner.run(factory, store, NOW, cipher=CIPHER)
+    assert await runner.exclude_chat(factory, store, "feishu", "oc_group") == 1
+    await say(db_engine, "oc_group", NOW + timedelta(hours=8), f"拉黑期间说的。{TALK}")
+
+    zone = (await runner.load_config(store)).zone
+    earliest = datetime.now(zone).date()
+    assert await runner.include_chat(factory, store, "feishu", "oc_group") is True
+    latest = datetime.now(zone).date()
+
+    async with factory() as session:
+        chat = await session.get(KnowledgeChat, ("feishu", "oc_group"))
+        assert chat is not None and chat.scan_from is not None
+        # 从哪天放出来按真实日期记，后面的日子都从它往后数。
+        freed = chat.scan_from
+    assert earliest <= freed <= latest
+    noon = datetime.combine(freed, time(12), tzinfo=zone)
+    await say(db_engine, "oc_group", noon, f"放出来当天说的。{TALK}")
+    await say(db_engine, "oc_group", noon + DAY, f"放出来之后说的。{TALK}")
+    model.calls.clear()
+
+    report = await runner.run(factory, store, noon + 2 * DAY, cipher=CIPHER)
+
+    assert report["sources"]["group"] == {"units": 1, "batches": 1}
+    (text,) = group_calls(model)
+    assert "放出来之后说的" in text
+    assert "拉黑期间说的" not in text and "放出来当天说的" not in text
+    assert await progress(store) == {"feishu:oc_group": (freed + DAY).isoformat()}
+    assert (await states(db_engine))["oc_group"] == "scanning"
+
+
+async def test_a_backlog_is_read_day_by_day_and_reported_as_unfinished(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+) -> None:
+    store = await caught_up(db_engine, model)
+    factory = make_session_factory(db_engine)
+    for index, word in enumerate(("第一天", "第二天", "第三天")):
+        await say(
+            db_engine, "oc_group", YESTERDAY + index * DAY, f"{word}定的。{TALK}", ("u1", "u2")
+        )
+    # 首次全量还没跑完：读完全部积压才算结束。
+    await store.set(runner.COLD_KEY, True)
+    at = NOW + 3 * DAY
+
+    seen: list[tuple[bool, bool, dict[str, str]]] = []
+    for turn, word in enumerate(("第一天", "第二天", "第三天")):
+        model.calls.clear()
+        report = await runner.run(
+            factory, store, at + timedelta(hours=turn), limit=1, cipher=CIPHER
+        )
+        (text,) = group_calls(model)
+        assert f"{word}定的" in text and report["sources"]["group"]["batches"] == 1
+        seen.append((report["more"], await store.get(runner.COLD_KEY), await progress(store)))
+
+    assert seen == [
+        (True, True, {"feishu:oc_group": "2026-11-28"}),
+        (True, True, {"feishu:oc_group": "2026-11-29"}),
+        (False, False, {"feishu:oc_group": "2026-11-30"}),
+    ]
+
+
+async def test_a_day_with_hardly_a_word_is_passed_over(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+) -> None:
+    store = await caught_up(db_engine, model)
+    factory = make_session_factory(db_engine)
+    await say(db_engine, "oc_group", YESTERDAY, "好的", ("u1", "u2"))
+
+    report = await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    # 几句寒暄不值得起一轮抽取，但这一天算读过了。
+    assert report["notes"]["group_days_thin"] == 1 and "group" not in report["sources"]
+    assert model.calls == [] and report["more"] is False
+    assert await progress(store) == {"feishu:oc_group": "2026-11-28"}
+    again = await runner.run(factory, store, NOW + timedelta(hours=1), cipher=CIPHER)
+    assert "group_days_thin" not in again["notes"]
+
+
+async def test_a_day_whose_messages_expired_is_told_from_the_chat_log(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+) -> None:
+    store = await caught_up(db_engine, model)
+    factory = make_session_factory(db_engine)
+    long_ago = YESTERDAY - 100 * DAY
+    await say(db_engine, "oc_group", YESTERDAY, who=("u1", "u2"))
+    async with factory() as session:
+        alpha = (await session.execute(select(Bot).where(Bot.bot_key == "alpha"))).scalar_one()
+        session.add_all(
+            [
+                ChatLog(
+                    bot_id=alpha.id,
+                    bot_key="alpha",
+                    platform="feishu",
+                    user_name="王小明",
+                    chat_type="group",
+                    chat_id="oc_group",
+                    message_type="text",
+                    message_content=f"退款超过七天归谁定？{TALK}",
+                    response_content="超过七天的由运营负责人定。",
+                    status="success",
+                    request_at=at,
+                    response_at=at + timedelta(minutes=1),
+                )
+                for at in (long_ago, YESTERDAY + timedelta(minutes=5))
+            ]
+        )
+        await session.commit()
+
+    report = await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    assert report["sources"]["group"]["units"] == 2
+    old, recent = group_calls(model)
+    # 入站消息早就清掉了：问的那句从对话记录里补上，否则只剩没头没尾的回答。
+    assert "2026-08-20 这一天" in old
+    assert "王小明：退款超过七天归谁定？" in old
+    assert old.index("归谁定") < old.index("AI 员工「订单助手」：超过七天的由运营负责人定")
+    # 入站消息还在的日子不补，免得同一句话出现两遍。
+    assert "归谁定" not in recent and "AI 员工「订单助手」：超过七天的" in recent
+
+
+async def test_a_group_where_only_one_person_ever_spoke_counts_as_solo(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+) -> None:
+    store = await caught_up(db_engine, model)
+    factory = make_session_factory(db_engine)
+    group_info["oc_quiet"] = chats.Info(name="值班记录", external=False, humans=5)
+    await say(db_engine, "oc_quiet", YESTERDAY, who=("u1", "u1"))
+
+    # 飞书说群里有 5 个人，但说过话的只有一位：和他单独跟员工说话一样，不读。
+    report = await runner.run(factory, store, NOW, cipher=CIPHER)
+    assert report["notes"]["group_skipped_solo"] == 1 and "group" not in report["sources"]
+    assert (await states(db_engine))["oc_quiet"] == "solo" and await progress(store) == {}
+
+    # 有第二个人开口之后就是普通的群，之前没读的日子一起补上。
+    await say(db_engine, "oc_quiet", NOW + timedelta(hours=8), who=("u1", "u2"))
+    later = await runner.run(factory, store, NOW + 2 * DAY, cipher=CIPHER)
+    assert later["sources"]["group"]["units"] == 2
+    assert await progress(store) == {"feishu:oc_quiet": "2026-11-29"}

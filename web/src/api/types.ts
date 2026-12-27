@@ -5,7 +5,7 @@ export type Platform = 'wecom' | 'feishu'
 export interface UserOut {
   id: string; login_name: string | null; display_name: string
   avatar_url: string | null; status: 'active' | 'disabled'; locale: 'zh' | 'ja' | 'en'; role: Role
-  source: 'sync' | 'bootstrap' | 'manual'; team_id: string | null; team_name: string | null
+  source: 'sync' | 'bootstrap' | 'manual' | 'service'; team_id: string | null; team_name: string | null
   // 明细字段只对 ai_committee / platform_admin 下发；列表、详情与 PATCH 回显都按操作者角色裁剪。
   email?: string | null; mobile?: string | null
   position?: string | null; skills?: string | null; bot_accessible?: boolean; manual_fields?: string[]
@@ -28,7 +28,7 @@ export interface PlatformAppOut {
 export type PlatformAppIn = Omit<PlatformAppOut, 'id' | 'version' | 'created_at' | 'updated_at' | 'callback_url'>
 export interface SyncRun { id: number; status: 'running' | 'success' | 'failed' | 'aborted'; started_at: string; finished_at: string | null; stats: Record<string, unknown>; error: string | null; triggered_by: string | null }
 /** 登录方式：扫码平台是否配置；`oidc` 是通用 OIDC 登录按钮上显示的名字，没配为 null。 */
-export interface Providers { wecom: boolean; feishu: boolean; oidc?: string | null; password?: boolean; deployment?: 'standard' | 'quickstart'; first_run_hint?: boolean }
+export interface Providers { wecom: boolean; feishu: boolean; oidc?: string | null; password?: boolean; deployment?: 'standard' | 'quickstart'; public_http?: boolean; assistant_unreachable?: boolean; first_run_hint?: boolean }
 /** 登录页内嵌扫码：飞书扫码组件的授权地址。 */
 export interface FeishuQr { goto: string }
 /** 登录页内嵌扫码：企业微信登录组件（ww.createWWLoginPanel）的参数。 */
@@ -319,6 +319,8 @@ export interface ChatLogOut {
   business_tokens?: BusinessTokenIssue[]
   /** 个人助理调度这位员工的那一轮：不是发起的所有者本人，正文、引用、附件、报错与工具清单都不下发。 */
   content_withheld?: boolean
+  /** 个人助理的内容读不出来：不是所有者本人，或所有者的数据密钥已销毁；正文为空。 */
+  content_locked?: boolean
 }
 export interface BusinessTokenIssue {
   system_key: string; provider: string; audience: string; subject: string

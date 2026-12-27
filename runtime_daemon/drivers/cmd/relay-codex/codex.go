@@ -294,7 +294,7 @@ func lastUserMessage(messages []openai.ChatMessage, sessionDir string) (text str
 			continue
 		}
 		text = msg.ContentString()
-		files := attachments.ExtractAndSave(msg.Content, sessionDir, "codex-img", "codex-file")
+		files, lost := attachments.ExtractAndSave(msg.Content, sessionDir, "codex-img", "codex-file")
 		for _, f := range files {
 			if f.IsImage {
 				images = append(images, f.Path)
@@ -306,6 +306,9 @@ func lastUserMessage(messages []openai.ChatMessage, sessionDir string) (text str
 				}
 				text += fmt.Sprintf("[File: %s]", f.Path)
 			}
+		}
+		if lost != "" {
+			text += "\n" + lost
 		}
 		return
 	}
@@ -325,7 +328,7 @@ func flattenForFreshSession(messages []openai.ChatMessage, sessionDir string) (p
 			continue
 		case "user":
 			text := msg.ContentString()
-			files := attachments.ExtractAndSave(msg.Content, sessionDir, "codex-img", "codex-file")
+			files, lost := attachments.ExtractAndSave(msg.Content, sessionDir, "codex-img", "codex-file")
 			for _, f := range files {
 				if f.IsImage {
 					images = append(images, f.Path)
@@ -335,6 +338,9 @@ func flattenForFreshSession(messages []openai.ChatMessage, sessionDir string) (p
 					}
 					text += fmt.Sprintf("[File: %s]", f.Path)
 				}
+			}
+			if lost != "" {
+				text += "\n" + lost
 			}
 			parts = append(parts, "User: "+text)
 		case "assistant":
@@ -504,19 +510,14 @@ func launchCodex(input codexInput, workingDir string, envExtra map[string]string
 	var waitErrVal error // written once, before close(waitDone)
 	go func() {
 		defer close(lines) // deferred LAST → lines closes only after cmd.Wait()
-		s := bufio.NewScanner(stdoutPipe)
-		// 8MB max token: codex can emit very large single-line JSONL events
-		// (aggregated command output, big agent messages). The previous 1MB cap
-		// made the scanner abort silently mid-stream on oversized lines.
-		s.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-		for s.Scan() {
-			lines <- s.Text()
-		}
-		if err := s.Err(); err != nil {
-			log.Printf("WARNING: codex stdout scan aborted: %v (remaining output lost)", err)
-		}
+		outputErr := proc.ReadLines(stdoutPipe, func() { proc.InterruptGroup(cmd) }, func() { proc.KillGroup(cmd) }, func(line []byte) {
+			lines <- string(line)
+		})
 		stderrDone.Wait()
 		err := proc.Wait(cmd)
+		if outputErr != nil {
+			err = fmt.Errorf("codex was stopped: %w", outputErr)
+		}
 		if err != nil {
 			log.Printf("codex command error: %v", err)
 		}

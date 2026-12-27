@@ -109,6 +109,10 @@ TOASTS: dict[str, dict[str, str]] = {
     "switch_runtime": {"type": "info", "content": "正在切换运行时…"},
     "switch_wait": {"type": "info", "content": "好的，继续等额度恢复"},
     "not_initiator": {"type": "warning", "content": "只有发起人可以确认"},
+    "write_lapsed": {
+        "type": "warning",
+        "content": "这件事已经不由你确认了，这张卡不再生效，没有执行",
+    },
     "stream_stop": {"type": "info", "content": "正在停止…"},
     "stream_stop_denied": {"type": "warning", "content": "只有提问人可以停止"},
     "stream_stop_late": {"type": "info", "content": "这条已经结束了"},

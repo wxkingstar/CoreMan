@@ -256,15 +256,6 @@ func (f *taskFrames) poll(fired bool) []byte {
 	return runtimeFrame("background_tasks", tasksOrEmpty(tasks))
 }
 
-// markSent records that the current table already went out (e.g. inside a
-// background frame).
-func (f *taskFrames) markSent() {
-	if f == nil {
-		return
-	}
-	f.sent = f.tracker.currentVersion()
-}
-
 func (f *taskFrames) stop() {
 	if f != nil && f.timer != nil {
 		f.timer.Stop()
@@ -273,8 +264,9 @@ func (f *taskFrames) stop() {
 }
 
 // startLive moves a process whose turn just ended with background tasks
-// running into the registry and starts its pump.
-func startLive(sessionID string, p *claudeProc, lines <-chan string, model string, opts *liveStart) *liveSession {
+// running into the registry and starts its pump. sent is the version of the
+// task table that went out with the background frame.
+func startLive(sessionID string, p *claudeProc, lines <-chan string, model string, opts *liveStart, sent int) *liveSession {
 	s := &liveSession{
 		id: sessionID, p: p, lines: lines, owner: opts.owner, deadline: opts.deadline,
 		model: model, private: opts.private, done: make(chan struct{}),
@@ -288,13 +280,13 @@ func startLive(sessionID string, p *claudeProc, lines <-chan string, model strin
 	liveSessions.Unlock()
 	running := p.tasks.running()
 	log.Printf("[live] session %s entered the background phase: %d task(s) running, owner=%q deadline=%d", sessionID, len(running), opts.owner, opts.deadline)
-	go s.run()
+	go s.run(sent)
 	return s
 }
 
-func (s *liveSession) run() {
+func (s *liveSession) run(sent int) {
 	frames := newTaskFrames(s.p.tasks)
-	frames.markSent()
+	frames.sent = sent
 	defer frames.stop()
 	var deadline <-chan time.Time
 	if s.deadline > 0 {
@@ -503,7 +495,7 @@ func (s *liveSession) finish() {
 	if chat != nil {
 		if !chat.finished {
 			chat.t.flushAggLog()
-			chat.t.EmitFinishIfNoResult(chat.w, chat.w)
+			chat.t.EmitFinishIfNoResult(chat.w, chat.w, s.p)
 			sessionStore.LogDone(s.id, chat.t.StreamUsage())
 			chat.send([]byte("data: [DONE]\n\n"))
 		}

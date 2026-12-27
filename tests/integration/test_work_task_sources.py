@@ -487,3 +487,20 @@ async def test_the_check_before_a_turn_waits_for_the_task_first(db_session, db_e
         select(WorkTaskEvent.human_text).where(WorkTaskEvent.human_text.contains("撤回了一条消息"))
     )
     assert len(list(said)) == 1
+
+
+async def test_an_edit_that_only_removes_a_mention_does_not_go_back(db_session, monkeypatch):
+    """记下的那版里有 @ 到的人的名字，编辑只去掉了这个 @：内容没变。"""
+    now = datetime.now(UTC)
+    _, origin, worker = await _setup(db_session, now)
+    origin.payload = {
+        "parts": [{"type": "text", "text": "@张三 查一下上周退货率"}],
+        "raw": {"event": {"message": {"mentions": [{"key": "@_user_2", "name": "张三"}]}}},
+    }
+    mark = await db_session.scalar(select(WorkTaskMessage))
+    mark.content = "@张三 查一下上周退货率"
+    await db_session.commit()
+    _probe(monkeypatch, sources.Probe(False, True, "查一下上周退货率"))
+    assert await sources.tick(db_session, now, CIPHER, "") == 0
+    await db_session.commit()
+    assert await _queued(db_session, worker) == []

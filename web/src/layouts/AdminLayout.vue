@@ -48,11 +48,13 @@ export const MENU: readonly MenuItem[] = [
 import AdminNav from './AdminNav.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { Menu as MenuIcon, SwitchButton, Moon, Search } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { auth as authApi } from '@/api/admin'
 import { workTasks } from '@/api/workTasks'
 import { getLocale, setLocale, type Locale } from '@/i18n'
+import { errorMessage } from '@/utils/errors'
 import { DISPLAY_ZONES, displayZone, setDisplayZone } from '@/utils/displayZone'
 import { taskJumpOpen } from '@/utils/taskJump'
 import { useAuthStore } from '@/stores/auth'
@@ -63,10 +65,13 @@ const dark = ref(document.documentElement.classList.contains('dark'))
 const mobileOpen = ref(false)
 const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 const deployment = ref<'standard' | 'quickstart'>('standard')
+const publicHttp = ref(false)
 onMounted(async () => {
   try {
-    deployment.value = (await authApi.providers()).deployment ?? 'standard'
-  } catch { /* 取不到就当标准部署，不显示快速体验版提示 */ }
+    const info = await authApi.providers()
+    deployment.value = info.deployment ?? 'standard'
+    publicHttp.value = info.public_http ?? false
+  } catch { /* 取不到就当标准部署，不显示部署相关的提示 */ }
 })
 // 侧栏「任务」上的数字，和任务列表页「待我处理」是同一个数：列表接口每次都带它，这里只取一行。
 // 进后台取一次，之后每换一个页面取一次；取不到就不显示，也不提示。
@@ -88,7 +93,15 @@ const title = computed(() => t('menu.' + (MENU.find(item => item.path === active
 watch(() => route.path, () => { mobileOpen.value = false; void loadNeedsMe() })
 function toggleDark() { dark.value = !dark.value; document.documentElement.classList.toggle('dark', dark.value); try { localStorage.setItem('coreman.dark', dark.value ? '1' : '0') } catch { /* unavailable storage */ } }
 // 带 logout 标记：只剩统一登录时登录页会自动跳 SSO，退出后不能被静默登录回去。
-async function logout() { await auth.logout(); await router.push({ name: 'login', query: { logout: '1' } }) }
+async function logout() {
+  try {
+    await auth.logout()
+  } catch (e) {
+    ElMessage.error(t('layout.logoutFailed', { why: errorMessage(e) }))
+    return
+  }
+  await router.push({ name: 'login', query: { logout: '1' } })
+}
 </script>
 <template>
   <el-container class="layout">
@@ -183,6 +196,13 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
           type="warning"
           :closable="false"
           :title="t('onboarding.quickstartNotice')"
+        />
+        <el-alert
+          v-if="publicHttp && auth.user?.role === 'platform_admin'"
+          data-test="public-http-notice"
+          type="warning"
+          :closable="false"
+          :title="t('onboarding.publicHttpNotice')"
         />
         <router-view :key="route.path" />
       </el-main>

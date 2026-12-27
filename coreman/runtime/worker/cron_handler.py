@@ -8,6 +8,7 @@ import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +35,7 @@ from coreman.core.cron import outcome
 from coreman.core.cron.access import require_operator
 from coreman.core.cron.delivery import enqueue_result
 from coreman.core.cron.precheck import PrecheckError, PrecheckResult, run_precheck_in_thread
+from coreman.core.db import outage
 from coreman.core.db.models import (
     CHAT_LOG_RUNNING,
     Bot,
@@ -630,21 +632,30 @@ class CronRunHandler:
             # 进程强制取消仍尝试原子结单；事务失败则由看护补齐。
         except TimeoutError:
             status, error = "failed", "timeout"
+        except RelayError as exc:
+            # 原话说得清是超时、断线还是节点不在，留给负责人看；超时与上面的兜底时限记成同一种。
+            timed_out = isinstance(exc.__cause__, TimeoutError | httpx.TimeoutException)
+            status, error = "failed", "timeout" if timed_out else type(exc).__name__
+            detail = ctx.redact(str(exc))
         except Exception as exc:
             status, error = "failed", type(exc).__name__
-        limit_recorded = await self._finish(
-            ctx,
-            status,
-            reply,
-            error,
-            meta,
-            usage,
-            tools,
-            session_id,
-            execution_model,
-            execution_relay_id,
-            detail=detail,
-            seat_id=execution_seat_id,
+        # 一个事务写完全部收尾，写过的由任务与执行的状态挡住：库短暂不可用时等它恢复再写。
+        limit_recorded = await outage.settle(
+            lambda: self._finish(
+                ctx,
+                status,
+                reply,
+                error,
+                meta,
+                usage,
+                tools,
+                session_id,
+                execution_model,
+                execution_relay_id,
+                detail=detail,
+                seat_id=execution_seat_id,
+            ),
+            what="cron_finish",
         )
         if limit_recorded and execution_relay_id is not None:
             await self._after_limit_hit(ctx, execution_relay_id, execution_seat_id)
@@ -743,6 +754,7 @@ class CronRunHandler:
             user_id=str(actor.id),
             context_epoch=binding.context_epoch,
             base_session_id=None,
+            ttl_seconds=bot.sse_timeout_seconds + wecom_policy.CAPABILITY_GRACE,
         )
         rules, note = wecom_guidance(binding, scheduled=True)
         ctx.turn_notes.append(note)
@@ -789,7 +801,8 @@ class CronRunHandler:
                 if isinstance(event, AskUserQuestionEvent):
                     raise CronStreamError(
                         "interactive_answer_required",
-                        partial="".join(parts),
+                        # 提问前写的正文同样进执行记录与 chat_logs，和下面的 reply 过同一道闸门。
+                        partial=ctx.redact("".join(parts).strip()) or "",
                         usage=usage,
                         tools=tools,
                     )

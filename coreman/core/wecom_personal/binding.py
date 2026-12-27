@@ -87,7 +87,9 @@ async def start(cipher: Cipher, row: WecomPersonalBinding) -> None:
     now = _now()
     if row.scan_status == "pending" and row.scan_expires_at and row.scan_expires_at > now:
         return
-    started = row.scan_expires_at - QR_TTL if row.scan_expires_at else None
+    # 只在刚生成二维码后限频。扫过码、核对时延长过截止时间的会话（见 refresh）推不出生成时刻，不限。
+    extended = row.scan_upstream_status == "success"
+    started = row.scan_expires_at - QR_TTL if row.scan_expires_at and not extended else None
     if started is not None and now - started < RESTART_COOLDOWN:
         raise service.PersonalError("too_frequent")
     try:
@@ -259,6 +261,7 @@ async def refresh(
         return _backoff(row, now)
     if result.status == "waiting":
         row.scan_upstream_status = result.upstream_status
+        row.scan_error = None
         row.scan_poll_interval = POLL_SECONDS
         row.scan_next_poll_at = now + timedelta(seconds=POLL_SECONDS)
         return POLL_SECONDS

@@ -11,7 +11,7 @@ from datetime import timedelta
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from coreman.core.assistants import sealed
 from coreman.core.auth.token_providers import IssuedToken
@@ -71,6 +71,7 @@ async def test_private_skill_requires_live_binding(db_session, app, monkeypatch,
         "other",
         "changed",
         "revoked",
+        "retargeted",
         "expired",
         "undelivered",
         "forwarded",
@@ -194,6 +195,16 @@ async def test_private_file_card_roundtrip(client, app, db_engine, db_session, m
                     }
         return httpx.Response(200, json={"code": 0, "data": result})
 
+    async def respond(req):
+        if case == "retargeted" and req.url.path.endswith("/personal_file_decide"):
+            # 等远端答复时，另一个事务改了这个系统的地址。
+            async with app.state.session_factory() as session:
+                await session.execute(
+                    update(BusinessSystem).values(mcp_url="https://other.example.org/mcp")
+                )
+                await session.commit()
+        return answer(req)
+
     calls = []
 
     async def issue(*args, **kwargs):
@@ -203,7 +214,7 @@ async def test_private_file_card_roundtrip(client, app, db_engine, db_session, m
     monkeypatch.setattr(
         browser_files.mcp_client,
         "make_http",
-        lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+        lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
     )
     auth = await headers(app, task, user)
     if managed:
@@ -360,8 +371,13 @@ async def test_private_file_card_roundtrip(client, app, db_engine, db_session, m
         assert not resumed
         return
     accepted = case in ("allow", "upload", "assistant")
-    assert len(calls) == (3 if accepted else 2 if case == "deny" else 1)
+    assert len(calls) == (3 if accepted else 2 if case in ("deny", "retargeted") else 1)
     assert len(resumed) == (1 if accepted else 0)
+    if case == "retargeted":
+        updated = await db_session.scalar(
+            select(OutboxItem).where(OutboxItem.kind == "card_update")
+        )
+        assert "授权结果未确认" in str(updated.payload)
     if resumed:
         await sealed.open_rows(db_session, resumed)
         assert resumed[0].session_key == task.session_key and resumed[0].user_id == user.id
@@ -641,3 +657,69 @@ async def test_assistant_approved_browser_session_chain(
     ) == {"state": "saved"}
     assert len(authority.redeemed) == 2
     assert calls == ["browser_open", "browser_run", "browser_download"]
+
+
+@pytest.mark.parametrize("tool", ["browser_upload", "file_transfer"])
+async def test_losing_the_wait_after_submitting_keeps_the_job(
+    client, app, db_session, monkeypatch, tool
+):
+    monkeypatch.setenv("PRIVATE_MCP_FILES_V2", "true")
+    monkeypatch.setenv("PRIVATE_MCP_SYSTEM_KEY", "files")
+    monkeypatch.setenv("PRIVATE_MCP_TURN_KEY", "k" * 32)
+    _, user, task = await setup(db_session, app)
+    user.email = "ana@example.org"
+    db_session.add(
+        BusinessSystem(
+            key="files",
+            name="BrowserFiles",
+            environment="test",
+            token_delivery="mcp",
+            token_provider="sso",
+            token_audience="mcp",
+            mcp_url="https://example.org/mcp",
+            default_for_all_bots=True,
+        )
+    )
+    event = await db_session.get(InboundEvent, task.inbound_event_id)
+    payload = copy.deepcopy(event.payload)
+    payload["raw"]["header"]["event_type"] = "im.message.receive_v1"
+    event.payload = payload
+    await db_session.commit()
+    calls = []
+
+    def answer(req):
+        name = req.url.path.rsplit("/", 1)[1]
+        calls.append(name)
+        if name == "file_status":
+            raise httpx.ReadTimeout("lost")
+        state = {"state": "ready"} if name == "personal_file_preflight" else {"state": "queued"}
+        return httpx.Response(200, json={"code": 0, "data": {**state, "job_id": "job-1"}})
+
+    async def issue(*args, **kwargs):
+        return IssuedToken("test.payload.signature", 300, int(time.time()) + 300, "bearer")
+
+    class Workspace:
+        async def prepare(self, upload):
+            return {}
+
+    async def workspace_for(*args):
+        return Workspace()
+
+    monkeypatch.setattr(browser_files.service, "issue_short_token", issue)
+    monkeypatch.setattr(browser_files.browser_transfer, "workspace_for", workspace_for)
+    monkeypatch.setattr(
+        browser_files.mcp_client,
+        "make_http",
+        lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
+    )
+    arguments = (
+        {"session_id": 1}
+        if tool == "browser_upload"
+        else {"direction": "to_agent", "entry_id": "f", "workspace_path": "report.csv"}
+    )
+    auth = await headers(app, task, user)
+    params = {"tool": tool, "arguments": arguments}
+    out = value(await client.post(URL, headers=auth, json=rpc("looply_files", params)))
+    assert out["error"] == "outcome_unknown" and out["job_id"] == "job-1"
+    assert "不要重复提交" in out["hint"]
+    assert calls.count(tool) == 1

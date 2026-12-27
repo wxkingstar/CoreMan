@@ -82,13 +82,27 @@ async def handle(
         return "expired"
     if state.expires_at is not None and state.expires_at <= utcnow():
         state.status = "expired"
-        await _update(session, bot, inbound, _note_card("这张确认卡已过期，没有建任务。"))
+        await _update(
+            session,
+            bot,
+            inbound,
+            _note_card("这张确认卡已过期，没有建任务。" + group_create.leftover(draft)),
+        )
         return "expired"
     if verb == "cancel":
         state.status = "cancelled"
-        await _update(session, bot, inbound, _note_card("已取消，没有建任务。"))
+        await _update(
+            session, bot, inbound, _note_card("已取消，没有建任务。" + group_create.leftover(draft))
+        )
         return "work_task_create_cancelled"
     if draft.get("mode") == group_create.MODE:
+        if "group" in draft:
+            # 原来是选要不要建群的卡，已经点过「建群开工」：卡片换掉之前又点到的旧按钮，
+            # 「不建群」的不算，「建群开工」的按备好的名单。
+            if variant != "group":
+                return "ignored"
+            if "bots" not in (action.get("selected") or {}):
+                action = {**action, "selected": {"bots": [b["id"] for b in draft["bots"]]}}
         return await _create_group(session, ctx, bot, inbound, state, user, action)
     if variant == "group":
         # 私聊建任务的卡上选了「建群开工」：只认调度员出卡时备好的名单，按建群流程走。
@@ -131,7 +145,9 @@ async def _create_group(
     user: User,
     action: dict[str, Any],
 ) -> str:
-    selected = action.get("selected")
+    picked = action.get("selected")
+    selected = picked if isinstance(picked, dict) else {}
+    data = state.state
     try:
         async with session.begin_nested():
             row, line = await group_create.create(
@@ -140,13 +156,32 @@ async def _create_group(
                 user,
                 bot,
                 ctx.cipher,
-                selected=selected if isinstance(selected, dict) else {},
+                selected=selected,
                 base_url=ctx.public_base_url,
             )
+    except group_create.GroupUnsettled as exc:
+        # 群可能已经建好：卡不作废，再点一次用同一个去重号（或已知的群）接着做，不另建一个。
+        state.state = {**data, "tried": exc.tried}
+        if not exc.tried.get("chat_id"):
+            limit = utcnow() + group_create.RETRY_WITHIN
+            state.expires_at = min(state.expires_at or limit, limit)
+        notice = (
+            f"还没做完：{exc.message}。请尽快再点一次「建群并开工」，会接着做，不会多建一个群。"
+        )
+        card = group_create.retry_card(state.id, data, selected, notice)
+        await _update(session, bot, inbound, card)
+        return "work_task_group_unsettled"
+    except group_create.GroupLimited as exc:
+        # 限流过一会儿就好：卡不作废。之前若有没等到答复的一次，记下的编号和有效期照旧。
+        notice = f"{exc.message}。请过一会儿再点一次「建群并开工」。"
+        card = group_create.retry_card(state.id, data, selected, notice)
+        await _update(session, bot, inbound, card)
+        return "work_task_group_limited"
     except WorkTaskError as exc:
         # 建群失败（多半是名单或权限问题）：任务一起回滚，这张卡作废，改好后让调度员重新出卡。
         state.status = "cancelled"
         note = f"没有建成：{exc.message}。改好后跟我说一声，我重新出一张卡。"
+        note += group_create.leftover(data)
         await _update(session, bot, inbound, _note_card(note))
         return "work_task_group_failed"
     state.status = "submitted"

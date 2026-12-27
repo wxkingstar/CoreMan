@@ -30,7 +30,9 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BotSkill, Skill, SkillMcpAccount, SkillMcpPool
 from coreman.core.knowledge import installation as installs
 from coreman.core.logging import get_logger
+from coreman.core.public_address import public_http
 from coreman.core.relay.safe_transport import PublicTransport
+from coreman.core.relay.sse import split_lines
 from coreman.core.timeutils import utcnow
 
 log = get_logger(__name__)
@@ -130,6 +132,17 @@ def mount_key(skill: Skill) -> str:
     return MOUNT_PREFIX + (name or skill.id.hex[:12])
 
 
+def mount_keys(skills: list[Skill]) -> list[tuple[str, Skill]]:
+    """各技能的挂载名。换下划线、截断后重名的（a-b 与 a_b），后面的带上技能标识区分。"""
+    out: dict[str, Skill] = {}
+    for skill in skills:
+        key = mount_key(skill)
+        if key in out:
+            key = f"{key[: len(MOUNT_PREFIX) + 27]}_{skill.id.hex[:12]}"
+        out[key] = skill
+    return list(out.items())
+
+
 def issue_capability(cipher: Cipher, *, bot_id: uuid.UUID, skill_id: uuid.UUID) -> str:
     claims = {"bot": str(bot_id), "skill": str(skill_id), "exp": time.time() + CAPABILITY_TTL}
     return cipher.encrypt(json.dumps(claims), CAPABILITY_AAD)
@@ -154,6 +167,7 @@ async def mounted_skills(session: AsyncSession, bot_id: uuid.UUID) -> list[Skill
                 BotSkill.status == "installed",
                 Skill.enabled.is_(True),
                 Skill.deleted_at.is_(None),
+                Skill.install_type == "mcp",
             )
             .order_by(Skill.name)
         )
@@ -169,24 +183,24 @@ async def mount(
     public_base_url: str,
     mcp_supported: bool,
 ) -> None:
-    """把员工装的账号池技能挂进这一轮。"""
-    if not mcp_supported:
+    """把员工装的账号池技能挂进这一轮；平台地址是公网 http 时不挂（见 work_tools）。"""
+    if not mcp_supported or public_http(public_base_url):
         return
     skills = await mounted_skills(session, bot.id)
     if not skills:
         return
     from coreman.core.auth.system_access import MCP_MOUNTS_ENV, token_env_var
 
-    keys = {mount_key(skill) for skill in skills}
+    keyed = mount_keys(skills)
+    keys = {key for key, _ in keyed}
     mounts = [
         m
         for m in json.loads(env.get(MCP_MOUNTS_ENV) or "[]")
         if isinstance(m, dict) and m.get("key") not in keys
     ]
     base = public_base_url.rstrip("/") + API_PATH
-    for skill in skills:
-        key = mount_key(skill)
-        mounts.append({"key": key, "url": f"{base}{skill.id}"})
+    for key, skill in keyed:
+        mounts.append({"key": key, "url": f"{base}{skill.id}", "platform": True})
         env[token_env_var(key)] = issue_capability(cipher, bot_id=bot.id, skill_id=skill.id)
     env[MCP_MOUNTS_ENV] = json.dumps(mounts)
 
@@ -244,7 +258,10 @@ def open_login(cipher: Cipher, token: str) -> dict[str, Any]:
 
 
 async def discover_token_endpoint(issuer: str, mcp_url: str) -> str:
-    """按 RFC 8414 找授权服务器的令牌端点；CLI 没记下发行者时按 MCP 地址的受保护资源元数据找。"""
+    """按 RFC 8414 与 OpenID Connect Discovery 找令牌端点。
+
+    CLI 没记下发行者时按 MCP 地址的受保护资源元数据找。
+    """
     async with client() as http:
         if not issuer:
             parsed = urlsplit(mcp_url)
@@ -257,10 +274,14 @@ async def discover_token_endpoint(issuer: str, mcp_url: str) -> str:
         if parsed.scheme != "https" or not parsed.hostname:
             raise PoolError("找不到这个服务的授权服务器")
         root, path = f"https://{parsed.netloc}", parsed.path.rstrip("/")
-        for url in (
+        urls = [
             f"{root}/.well-known/oauth-authorization-server{path}",
             f"{root}/.well-known/openid-configuration{path}",
-        ):
+        ]
+        if path:
+            # OpenID Connect Discovery 的写法：发行者的路径在前。
+            urls.append(f"{root}{path}/.well-known/openid-configuration")
+        for url in urls:
             try:
                 endpoint = str((await _json(http, url)).get("token_endpoint") or "")
             except PoolError:
@@ -423,7 +444,7 @@ def _reply(response: httpx.Response, want: Any) -> dict[str, Any]:
     kind = response.headers.get("content-type", "")
     candidates: list[Any] = []
     if kind.startswith("text/event-stream"):
-        for line in response.text.splitlines():
+        for line in split_lines(response.text):
             if line.startswith("data:"):
                 try:
                     candidates.append(json.loads(line[5:].strip()))

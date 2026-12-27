@@ -246,7 +246,7 @@ cd "$RELEASE" && .venv/bin/python -m runtime_daemon.install_service --upgrade <�
 1. 校验 SHA256（`--sha256`，缺省读取同目录 `<发布包>.sha256`），不匹配则不做任何改动。
 2. 在服务仍运行时解包到 `stage-*`、在新的 `release-*` 目录建 venv，并自检（导入 Daemon 模块、执行两个驱动的 `--version`）。平台不匹配或包损坏会在此处中止，服务不受影响。
 3. 停止服务 → 把 `config.json` 的 `release` 切到新目录并重写 unit/plist/`supervise.sh` → 启动 → 等待 120 秒内上线。
-4. 未上线（含配置错误）时自动停止、切回旧 `release`、重启旧版本，并删除新目录；命令返回非 0 并说明原因。
+4. 旧服务没有按时停下时放弃升级、重启旧版本；未上线（含配置错误）时自动停止、切回旧 `release`、重启旧版本，并删除新目录；命令返回非 0 并说明原因。
 5. 成功后保留上一个版本目录用于手工回退，删除更早的 `release-*` 与残留 `stage-*`。
 
 ### 提前准备、空闲时切换

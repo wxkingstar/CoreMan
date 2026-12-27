@@ -199,30 +199,26 @@ async def release(
 
     同时是业务系统配套技能的行只去掉全局来源，交给系统授权管。返回被卸载的员工。
     """
-    rows = list(
+    bot_ids = list(
         await session.scalars(
-            select(BotSkill).where(
-                BotSkill.skill_id == skill_id,
-                BotSkill.installed_globally,
-                BotSkill.status != "uninstalled",
-            )
+            select(BotSkill.bot_id)
+            .where(BotSkill.skill_id == skill_id, BotSkill.installed_globally)
+            .order_by(BotSkill.bot_id)
         )
     )
     removed: list[uuid.UUID] = []
-    for row in rows:
-        row.installed_globally = False
-        if keep_installed or row.installed_by_system:
+    for bot_id in bot_ids:
+        # 与安装、卸载、升级同一顺序：先锁员工，再读改安装行。正在收尾的安装等它收完再处理。
+        bot = await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
+        row = await session.get(BotSkill, (bot_id, skill_id), populate_existing=True)
+        if bot is None or row is None:
             continue
-        bot = await session.scalar(select(Bot).where(Bot.id == row.bot_id).with_for_update())
-        if bot is None:
+        # 已卸载的历史行也去掉标记，免得以后再设全局时被当成自动安装的失败行。
+        row.installed_globally = False
+        if row.status == "uninstalled" or keep_installed or row.installed_by_system:
             continue
         await installs.uninstall(session, bot, row, actor)
         removed.append(bot.id)
-    # 已卸载的历史行也去掉标记，免得以后再设全局时被当成自动安装的失败行。
-    for row in await session.scalars(
-        select(BotSkill).where(BotSkill.skill_id == skill_id, BotSkill.installed_globally)
-    ):
-        row.installed_globally = False
     return removed
 
 

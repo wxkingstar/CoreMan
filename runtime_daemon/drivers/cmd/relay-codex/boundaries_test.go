@@ -14,6 +14,7 @@ import (
 )
 
 func TestZeroStdoutAuthErrorPreservesSession(t *testing.T) {
+	withSessionState(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\necho 'authentication failed' >&2\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
@@ -204,6 +205,7 @@ func TestZeroStdoutWithoutMissingRolloutKeepsBinding(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			withSessionState(t)
 			dir := fakeCodex(t, tc.script)
 			rebuilt := 0
 			rec := httptest.NewRecorder()

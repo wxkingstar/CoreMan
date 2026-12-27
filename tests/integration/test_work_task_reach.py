@@ -7,7 +7,7 @@ import uuid
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from coreman.core.bus import outbox
 from coreman.core.db.models import (
@@ -33,7 +33,7 @@ from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_patrol import _finish_runs
 from tests.integration.test_work_task_waiting_digest import TEN, _ask
 from tests.integration.test_work_task_waiting_digest import _click as _park
-from tests.integration.worker_helpers import build_ctx, seed_bot
+from tests.integration.worker_helpers import build_ctx, seed_bot, waits_for_lock
 
 BLIND = "Feishu 230013: Bot has NO availability to this user."
 
@@ -492,3 +492,32 @@ async def test_only_recent_failures_decide_who_sends(db_session):
     first.created_at = utcnow() - timedelta(days=8)
     await _fail(db_session, first)
     assert (await cards.sender(db_session, row, to=bob.id)).id == bot.id
+
+
+@pytest.mark.parametrize("waiting", ["subtasks", "words"])
+async def test_an_unreached_card_does_not_undo_a_pause(
+    db_engine, db_session, monkeypatch, waiting: str
+):
+    """有人正在点「暂停」、还没提交时平台处理没送到的卡：等到锁以后按暂停办。"""
+    row, _, woken = await _unseen(db_session, monkeypatch, "问一")
+    if waiting == "words":
+        row.waiting_on = {"kind": "human", "human_text": "等补充价目表"}
+        await db_session.commit()
+    paused = {"kind": "paused", "human_text": "alice暂停了"}
+    factory = make_session_factory(db_engine)
+
+    async def sweep() -> None:
+        async with factory() as session:
+            assert await reach.tick(session, utcnow(), BASE) == 1
+            await session.commit()
+
+    async with factory() as clicking:
+        await clicking.execute(
+            update(WorkTask)
+            .where(WorkTask.id == row.id)
+            .values(status="waiting", waiting_on=paused)
+        )
+        async with waits_for_lock(clicking, sweep()):
+            await clicking.commit()
+    await db_session.refresh(row)
+    assert row.waiting_on == paused and await woken() == []

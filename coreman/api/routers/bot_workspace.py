@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import client_ip, current_user, get_session
-from coreman.api.errors import ApiError, not_found
+from coreman.api.errors import VERSION_CONFLICT, ApiError, not_found
 from coreman.api.security import verify_csrf
 from coreman.core.assistants.records import is_assistant, unsupported
 from coreman.core.audit import record_audit
@@ -111,7 +111,7 @@ async def invoke(
         return await call_agent(relay, cipher, operation, trusted)
     except AgentError as exc:
         if getattr(exc, "code", None) == "conflict":
-            raise ApiError(409, 409, "文件已被修改，请重新读取后合并您的更改") from exc
+            raise ApiError(409, VERSION_CONFLICT, "文件已被修改，请重新读取后合并您的更改") from exc
         raise ApiError(502, 502, "工作目录操作未完成，请检查运行时在线状态与版本") from exc
 
 

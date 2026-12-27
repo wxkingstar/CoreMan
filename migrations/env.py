@@ -25,7 +25,8 @@ if config.config_file_name is not None:
 
 _url = config.attributes.get("database_url") or os.environ.get("DATABASE_URL")
 if _url:
-    config.set_main_option("sqlalchemy.url", _url)
+    # 配置文件的写法里 % 是插值符号，密码里的 %40 等要写成 %%40 才会原样读回。
+    config.set_main_option("sqlalchemy.url", _url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

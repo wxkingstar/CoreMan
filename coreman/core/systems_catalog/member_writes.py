@@ -47,6 +47,14 @@ POLL_SECONDS = 1.0
 # A confirmed write still without an outcome after this long was cut short (the worker died).
 RUN_LOST = timedelta(minutes=2)
 RESULT_MAX = 4000
+CUT_SHORT = {
+    "status": "unknown",
+    "message": "执行中途被打断，结果未知，可能已经生效。先用读操作核对，不要直接重做。",
+}
+NOT_STARTED = {
+    "status": "failed",
+    "message": "执行前平台进程重启，没有执行，也不会自动执行。需要的话重新提交。",
+}
 BUDGET_WINDOW = timedelta(hours=1)
 # As a task of the MCP Tasks extension: kept as long as the staged write, polled this often.
 TASK_TTL_MS = int(confirm.KEEP.total_seconds() * 1000)
@@ -259,7 +267,7 @@ async def propose(ctx: Context, p: proxy.Prepared, args: proxy.Call) -> dict[str
         "path": p.op["path"],
         "risk": p.op["risk"],
         "env": tower_text.env_of(p.system.base_url, p.system.environment),
-        "op_digest": confirm.op_digest(p.op),
+        "op_digest": confirm.op_digest(p.op, p.defs),
         "path_params": args.path_params,
         "query": args.query,
         "headers": p.headers or None,
@@ -360,10 +368,7 @@ def _outcome(state: InteractionState, now: datetime) -> dict[str, Any] | None:
     if state.status == "submitted":
         started = staged.get("sending_at")
         if isinstance(started, str) and now - aware_utc(datetime.fromisoformat(started)) > RUN_LOST:
-            return {
-                "status": "unknown",
-                "message": "执行中途被打断，结果未知，可能已经生效。先用读操作核对，不要直接重做。",
-            }
+            return dict(CUT_SHORT)
     return None
 
 

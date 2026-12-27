@@ -544,3 +544,16 @@ it('keeps the rows and flags the failure when a timed refresh fails, until one s
   expect(wrapper.find('.cm-state .el-alert').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('第一次列表还没回来就离开，之后不再在后台请求', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  try {
+    let arrive: (rows: never[]) => void = () => {}
+    vi.mocked(runtimeNodes.list).mockImplementationOnce(() => new Promise(resolve => { arrive = resolve }))
+    const wrapper = mountPage('member')
+    wrapper.unmount()
+    arrive([]); await flushPromises()
+    vi.advanceTimersByTime(30_000); await flushPromises()
+    expect(runtimeNodes.list).toHaveBeenCalledTimes(1)
+  } finally { vi.useRealTimers() }
+})

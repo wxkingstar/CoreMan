@@ -7,10 +7,11 @@ import { ArrowRight } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { bots as botsApi, chatLogs } from '@/api/admin'
+import { chatLogs } from '@/api/admin'
 import type { BotOut, ChatLogOut, ChatLogStats } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
 import { useCompactLayout } from '@/composables/useCompactLayout'
+import { allBots } from '@/utils/allBots'
 import { latencyOf, statusType, tokensOf, userOf } from '@/utils/chatLogs'
 import { formatClock, formatDateTime } from '@/utils/format'
 
@@ -108,14 +109,17 @@ function chatTypeLabel(chatType: string | undefined): string {
 }
 
 
+let statsRequest = 0
 async function loadStats(): Promise<void> {
+  const request = ++statsRequest
   statsLoading.value = true
   try {
-    stats.value = await chatLogs.stats(clean(paged.filters))
+    const data = await chatLogs.stats(clean(paged.filters))
+    if (request === statsRequest) stats.value = data
   } catch (e) {
-    fail(e)
+    if (request === statsRequest) fail(e)
   } finally {
-    statsLoading.value = false
+    if (request === statsRequest) statsLoading.value = false
   }
 }
 
@@ -155,6 +159,7 @@ function resetFilters() {
   paged.reset()
   range.value = null
   paged.load()
+  if (tab.value === 'stats') loadStats()
 }
 
 function onPageChange(p: number) {
@@ -171,8 +176,8 @@ function onSizeChange(size: number) {
 onMounted(async () => {
   paged.load()
   try {
-    // scope=all：对话记录本身已按可见性过滤，下拉里列出用户能看到的全部机器人即可。
-    botList.value = (await botsApi.list({ scope: 'all', per_page: 200 })).items
+    // 对话记录本身已按可见性过滤，下拉里列出用户能看到的全部机器人即可。
+    botList.value = await allBots()
   } catch (e) {
     fail(e)
   }
@@ -402,11 +407,14 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
-            prop="bot_name"
             class-name="cm-r1 log-bot"
             :label="t('chatLogs.bot')"
             width="150"
-          />
+          >
+            <template #default="{ row }: { row: ChatLogOut }">
+              {{ row.bot_name || row.bot_key }}
+            </template>
+          </el-table-column>
           <el-table-column
             class-name="cm-r1 cm-grow cm-sub"
             :label="t('chatLogs.user')"
@@ -431,7 +439,7 @@ defineExpose({ paged, openDetail })
             min-width="220"
           >
             <template #default="{ row }: { row: ChatLogOut }">
-              <span class="preview">{{ row.content_withheld ? t('chatLogs.contentWithheld') : (row.message_preview ?? '—') }}</span>
+              <span class="preview">{{ row.content_withheld ? t('chatLogs.contentWithheld') : row.content_locked ? t('chatLogs.contentLocked') : (row.message_preview ?? '—') }}</span>
             </template>
           </el-table-column>
           <el-table-column
@@ -540,9 +548,12 @@ defineExpose({ paged, openDetail })
           <el-table :data="stats?.by_bot ?? []">
             <el-table-column
               min-width="140"
-              prop="bot_name"
               :label="t('chatLogs.bot')"
-            />
+            >
+              <template #default="{ row }">
+                {{ row.bot_name || row.bot_key }}
+              </template>
+            </el-table-column>
             <el-table-column
               prop="total"
               :label="t('chatLogs.total')"

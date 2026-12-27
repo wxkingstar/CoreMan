@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -172,6 +173,30 @@ async def test_look_before_another_system_merges():
     assert "还是草稿" in (await look()).line
     github.pr["state"] = "closed"
     assert "已经关掉了" in (await look()).line
+
+
+@pytest.mark.parametrize("listed", ["checks", "statuses", "workflows"])
+async def test_a_failure_past_the_first_hundred_stops_the_merge(listed: str):
+    """检查超过 100 项、点同意之后没过的排在后面：看得到，不合并。"""
+    steps = Steps()
+    github = steps.github
+    github.pr["mergeable_state"] = "unstable"
+    late = T0 + timedelta(minutes=5)
+    rows = [_check(f"job-{n}", "success", late) for n in range(120)]
+    rows[110] = _check("job-110", "failure", late)
+    if listed == "checks":
+        github.checks[HEAD] = rows
+    elif listed == "statuses":
+        github.statuses[HEAD] = [
+            {"context": r["name"], "state": r["conclusion"], "updated_at": r["completed_at"]}
+            for r in rows
+        ]
+    else:
+        github.no_checks = True
+        github.pushes = [{**row, "head_sha": HEAD} for row in rows]
+    result = await steps.merge()
+    assert isinstance(result, Failed) and "job-110" in result.line
+    assert github.sent("/merge") == []
 
 
 async def test_merge_method_follows_what_the_repo_allows():
@@ -359,6 +384,60 @@ async def test_lost_reply_is_found_under_any_of_his_accounts():
     assert await steps.dispatch() == Later(5)
     await steps.dispatch(5)
     assert steps.memo["run"] == 42 and len(github.runs) == 1
+
+
+async def _killed(steps: Steps, *, received: bool = True, **card: Any) -> None:
+    """落库之后去触发，没来得及再存库进程就被杀：`memo` 退回触发之前存的样子。"""
+    card = {**RELEASE, **card}
+    first = await ship_steps.dispatch(steps.person, card, steps.memo, steps.at, sha=MERGED)
+    assert isinstance(first, Later) and first.seconds == 0 and steps.github.writes == []
+    saved = copy.deepcopy(steps.memo)
+    if received:
+        await ship_steps.dispatch(steps.person, card, steps.memo, steps.at, sha=MERGED)
+        assert len(steps.github.sent("/dispatches")) == 1
+    steps.memo = saved
+
+
+@pytest.mark.parametrize("shared", [True, False])
+async def test_release_triggered_just_before_the_process_died_is_not_sent_again(shared: bool):
+    """触发成功、还没存库就被杀：恢复后跟着那次，不再发一次，几个环境共用一个流程也一样。"""
+    steps = Steps()
+    await _killed(steps, shared=shared)
+    result = await steps.dispatch(300, shared=shared)
+    assert isinstance(result, Later) and steps.memo["run"] == 42
+    assert len(steps.github.sent("/dispatches")) == 1
+
+
+@pytest.mark.parametrize("shared", [True, False])
+async def test_run_not_listed_yet_after_a_restart_is_waited_for(shared: bool):
+    """恢复得很快，刚触发的运行还没列出来：等一会儿再看，不当成没触发。"""
+    steps = Steps()
+    await _killed(steps, shared=shared)
+    hidden, steps.github.runs = steps.github.runs, {}
+    assert await steps.dispatch(60, shared=shared) == Later(5)
+    steps.github.runs = hidden
+    await steps.dispatch(5, shared=shared)
+    assert steps.memo["run"] == 42 and len(steps.github.sent("/dispatches")) == 1
+
+
+async def test_release_that_never_reached_github_is_sent_after_looking():
+    """存了「要触发」、还没触发就被杀：找了一会儿确实没有，才触发，只触发一次。"""
+    steps = Steps()
+    await _killed(steps, received=False, shared=True)
+    assert await steps.dispatch(300, shared=True) == Later(5)
+    assert steps.github.sent("/dispatches") == []
+    await steps.dispatch(180, shared=True)
+    assert steps.memo["run"] == 42 and len(steps.github.sent("/dispatches")) == 1
+
+
+async def test_two_candidates_after_a_restart_are_left_to_a_person():
+    """几个环境共用流程，断开的时候他自己也触发过：分不清哪次是平台发的，请人确认。"""
+    steps = Steps()
+    await _killed(steps, shared=True)
+    steps.github.start("promote.yml")
+    result = await steps.dispatch(300, shared=True)
+    assert isinstance(result, Failed) and "结果不明" in result.line
+    assert len(steps.github.sent("/dispatches")) == 1
 
 
 async def test_workflow_shared_by_environments_never_follows_another_one():

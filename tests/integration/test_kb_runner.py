@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from coreman.core.bots import rules_backup
 from coreman.core.db.models import (
@@ -1458,3 +1460,326 @@ async def test_scheduled_jobs_call_statistics_and_task_steps_are_read(
         await session.commit()
     again = await runner.run(factory, store, NOW + timedelta(days=1))
     assert "usage" not in again["sources"] and "cron" not in again["sources"]
+
+
+def racing_factory(
+    engine: AsyncEngine, when: Callable[[AsyncSession], bool], rival: Callable[[], Awaitable[Any]]
+) -> tuple[async_sessionmaker[AsyncSession], list[Any]]:
+    """会话工厂：第一次遇到 `when` 成立的提交时，让 `rival` 抢在提交之前动手。
+
+    等到 `rival` 做完或被数据库锁挡住才真正提交，提交后再等它做完；它的结果放进返回的列表。
+    """
+    results: list[Any] = []
+    started = False
+
+    class Racing(AsyncSession):
+        async def commit(self) -> None:
+            nonlocal started
+            if started or not when(self):
+                await super().commit()
+                return
+            started = True
+            task = asyncio.ensure_future(rival())
+            async with engine.connect() as probe:
+                while not task.done():
+                    waiting = await probe.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity"
+                            " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        )
+                    )
+                    await probe.rollback()
+                    if waiting:
+                        break
+            await super().commit()
+            results.extend(await asyncio.gather(task, return_exceptions=True))
+
+    return async_sessionmaker(engine, class_=Racing, expire_on_commit=False), results
+
+
+def on_first(model: Model, prompt: str, action: Callable[[], Awaitable[Any]]) -> None:
+    """第一次跑到用这个提示词的回合时做一件事。"""
+    done = False
+
+    async def before(_: int) -> None:
+        nonlocal done
+        if not done and model.calls[-1]["prompt"] == prompt:
+            done = True
+            await action()
+
+    model.before_call = before
+
+
+async def test_item_purged_while_it_is_being_compiled_stays_purged_and_leaves_the_wiki(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+
+    async def purge() -> None:
+        target = next(item for item in await items(db_engine) if item.source_ref == "T-1")
+        assert await runner.purge_items(factory, store, [target.id]) == 1
+
+    on_first(model, wiki.SYSTEM_PROMPT, purge)
+    report = await runner.run(factory, store, NOW)
+
+    gone = next(item for item in await items(db_engine) if item.source_ref == "T-1")
+    assert gone.status == "purged" and gone.text == "" and gone.compiled_at is None
+    assert report["compiled"] == 5
+    assert (await runner.status(factory, store))["purge_pending"] is True
+    # 这一轮已经写进去了：几分钟后的清除回合把它去掉。
+    assert f"K-{gone.id}）" in model.node.files[LEAD_DIR]["docs/roles.md"]
+    cleaned = await runner.run_due(factory, store, NOW + timedelta(minutes=10))
+    assert cleaned is not None and cleaned["mode"] == "purge" and cleaned["purged"] == 1
+    assert f"K-{gone.id}）" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+
+async def test_item_purged_just_before_the_compile_result_is_saved_stays_purged(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    plain = make_session_factory(db_engine)
+
+    async def purge() -> int:
+        target = next(item for item in await items(db_engine) if item.source_ref == "T-1")
+        return await runner.purge_items(plain, store, [target.id])
+
+    factory, results = racing_factory(
+        db_engine, lambda s: any(isinstance(row, KnowledgeItem) for row in s.dirty), purge
+    )
+    await runner.run(factory, store, NOW)
+
+    assert results == [1]
+    gone = next(item for item in await items(db_engine) if item.source_ref == "T-1")
+    assert gone.status == "purged"
+    cleaned = await runner.cleanup(plain, store, NOW + timedelta(minutes=10))
+    assert cleaned is not None and cleaned["purged"] == 1
+    assert f"K-{gone.id}）" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+
+async def test_item_purged_before_its_batch_is_never_sent_to_the_model(
+    db_engine: AsyncEngine, model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    monkeypatch.setattr(wiki, "CHUNK", 1)
+    purged: list[int] = []
+
+    async def purge_last() -> None:
+        purged.append((await items(db_engine))[-1].id)
+        await runner.purge_items(factory, store, purged)
+
+    on_first(model, wiki.SYSTEM_PROMPT, purge_last)
+    report = await runner.run(factory, store, NOW)
+
+    assert report["compiled"] == 5
+    sent = "\n".join(call["content"] for call in model.of(wiki.SYSTEM_PROMPT))
+    assert f'"K-{purged[0]}"' not in sent
+    assert f"K-{purged[0]}）" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+
+def group_calls(model: Model) -> list[dict[str, Any]]:
+    return [call for call in model.of(extract.SYSTEM_PROMPT) if "工作群" in call["content"]]
+
+
+@pytest.mark.parametrize("then_include", [False, True], ids=["blocked", "blocked-then-unblocked"])
+async def test_group_blocked_during_a_run_is_not_read(
+    db_engine: AsyncEngine, model, group_info, then_include: bool
+) -> None:
+    store = await seed(db_engine)
+    await seed_groups(db_engine)
+    factory = make_session_factory(db_engine)
+    model.node.session_purge = 1
+
+    async def block() -> None:
+        assert await runner.exclude_chat(factory, store, "feishu", "oc_group") == 0
+        if then_include:
+            # 移出黑名单只从今天之后读起：手里这份以前的对话仍然不读。
+            assert await runner.include_chat(factory, store, "feishu", "oc_group")
+
+    on_first(model, extract.SYSTEM_PROMPT, block)
+    report = await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    assert report["status"] == "ok" and report["sources"]["group"]["batches"] == 1
+    # 还没交给模型的对话不再发出去，也没有条目。
+    assert group_calls(model) == []
+    assert [item for item in await items(db_engine) if item.source_kind == "group"] == []
+    assert "群聊 2026-11-28" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+    assert report["compiled"] == 6
+
+
+async def test_group_blocked_while_its_dialog_is_being_extracted_leaves_nothing(
+    db_engine: AsyncEngine, model, group_info
+) -> None:
+    store = await seed(db_engine)
+    await seed_groups(db_engine)
+    factory = make_session_factory(db_engine)
+    model.node.session_purge = 1
+
+    async def block(_: int) -> None:
+        if model.calls[-1] in group_calls(model):
+            await runner.exclude_chat(factory, store, "feishu", "oc_group")
+
+    model.before_call = block
+    await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    assert len(group_calls(model)) == 1
+    assert [item for item in await items(db_engine) if item.source_kind == "group"] == []
+    assert "群聊 2026-11-28" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+
+async def test_group_blocked_just_before_its_items_are_saved_gets_them_purged(
+    db_engine: AsyncEngine, model, group_info
+) -> None:
+    store = await seed(db_engine)
+    await seed_groups(db_engine)
+    plain = make_session_factory(db_engine)
+    model.node.session_purge = 1
+
+    factory, results = racing_factory(
+        db_engine,
+        lambda s: any(
+            isinstance(row, KnowledgeItem) and row.source_kind == "group" for row in s.new
+        ),
+        lambda: runner.exclude_chat(plain, store, "feishu", "oc_group"),
+    )
+    await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    # 拉黑要等入库提交完，才看得到并清掉刚入库的那条。
+    assert results == [1]
+    (row,) = [item for item in await items(db_engine) if item.source_kind == "group"]
+    assert row.status == "purged" and row.text == ""
+    assert "群聊 2026-11-28" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+
+async def run_rows(engine: AsyncEngine) -> list[KnowledgeRun]:
+    async with make_session_factory(engine)() as session:
+        return list((await session.execute(select(KnowledgeRun))).scalars())
+
+
+async def test_second_run_is_refused_while_the_first_is_still_collecting(
+    db_engine: AsyncEngine, model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    entered, release = asyncio.Event(), asyncio.Event()
+    collect = runner.collect
+
+    async def slow(*args: Any, **kwargs: Any):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await collect(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "collect", slow)
+    first = asyncio.create_task(runner.run(factory, store, NOW))
+    await entered.wait()
+    try:
+        with pytest.raises(runner.KnowledgeError, match="已有一次"):
+            await runner.run(factory, store, NOW)
+    finally:
+        release.set()
+        report = await first
+
+    assert report["status"] == "ok" and report["extracted"] == 6
+    assert [row.status for row in await run_rows(db_engine)] == ["ok"]
+
+
+async def test_two_runs_starting_at_the_same_moment_leave_only_one(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    plain = make_session_factory(db_engine)
+    factory, results = racing_factory(
+        db_engine,
+        lambda s: any(isinstance(row, KnowledgeRun) for row in s.new),
+        lambda: runner.run(plain, store, NOW),
+    )
+    report = await runner.run(factory, store, NOW)
+
+    assert report["status"] == "ok"
+    (refused,) = results
+    assert isinstance(refused, runner.KnowledgeError) and "已有一次" in str(refused)
+    assert len(await run_rows(db_engine)) == 1
+
+
+async def test_failure_while_collecting_closes_the_run(
+    db_engine: AsyncEngine, model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+
+    async def broken(*args: Any, **kwargs: Any):
+        raise ValueError("读不出来")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "collect", broken)
+        with pytest.raises(ValueError):
+            await runner.run(factory, store, NOW, cold_start=True)
+
+    (row,) = await run_rows(db_engine)
+    assert row.status == "failed" and row.error == "ValueError" and row.finished_at is not None
+    # 占位已经放开，下一次照常跑。
+    assert (await runner.run(factory, store, NOW + timedelta(hours=1)))["status"] == "ok"
+
+
+async def test_item_purged_while_an_unfinished_purge_ends_is_not_left_until_tomorrow(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.run(factory, store, NOW)
+    by_ref = {item.source_ref: item for item in await items(db_engine)}
+    model.purge_works = False
+    on_first(
+        model,
+        wiki.PURGE_PROMPT,
+        lambda: runner.purge_items(factory, store, [by_ref["T-2"].id]),
+    )
+    await runner.purge_items(factory, store, [by_ref["T-1"].id])
+    first = await runner.cleanup(factory, store, NOW + timedelta(minutes=5))
+    assert first is not None and first["purge_left"] == [by_ref["T-1"].id]
+
+    model.purge_works = True
+    again = await runner.cleanup(factory, store, NOW + timedelta(minutes=15))
+    assert again is not None and again["purged"] == 2
+
+
+async def test_item_purged_at_the_very_end_of_a_purge_is_still_picked_up(
+    db_engine: AsyncEngine, model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.run(factory, store, NOW)
+    by_ref = {item.source_ref: item for item in await items(db_engine)}
+    await runner.purge_items(factory, store, [by_ref["T-1"].id])
+    save = store.set
+    late = [by_ref["T-2"].id]
+
+    async def racing_set(key: str, value: Any, *args: Any, **kwargs: Any) -> None:
+        if key == runner.PURGE_KEY and value is False and late:
+            await runner.purge_items(factory, store, [late.pop()])
+        await save(key, value, *args, **kwargs)
+
+    monkeypatch.setattr(store, "set", racing_set)
+    await runner.cleanup(factory, store, NOW + timedelta(minutes=5))
+    again = await runner.cleanup(factory, store, NOW + timedelta(minutes=15))
+
+    assert again is not None and again["purged"] == 1
+    assert f"K-{by_ref['T-2'].id}）" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+
+async def test_weekly_digest_counts_each_run_once(db_engine: AsyncEngine, model) -> None:
+    store = await seed(db_engine)
+    await seed_admins(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.configure(factory, store, review="weekly")
+    start = datetime.now(UTC)
+
+    await runner.run(factory, store, start)
+    model.node.files[ALPHA_DIR]["docs/refund.md"] = "# 退款\n原路退回。\n\n## 时限\n七天内。\n"
+    await runner.run(factory, store, start + timedelta(days=7))
+
+    first, second = await notices(db_engine)
+    assert "运行 1 次" in first and "并入 Wiki 6 条" in first
+    assert "运行 1 次" in second and "并入 Wiki 1 条" in second

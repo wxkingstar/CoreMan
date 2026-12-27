@@ -16,6 +16,7 @@ from typing import Any, Literal
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import WecomPersonalBinding
 from coreman.core.wecom_personal import gateway, service
+from coreman.core.write_outcome import OUTCOME_UNKNOWN, UNKNOWN_HINT
 
 Kind = Literal["read", "write", "send"]
 
@@ -320,8 +321,11 @@ async def dispatch(
                 ),
             }
         path = METHODS[method].path
-        result = await service.call(cipher, row, lambda token: gateway.invoke(token, path, payload))
+        run = gateway.invoke if _kind(method) == "read" else gateway.write
+        result = await service.call(cipher, row, lambda token: run(token, path, payload))
     except gateway.GatewayError as exc:
+        if exc.code == OUTCOME_UNKNOWN:
+            return {"error": OUTCOME_UNKNOWN, "hint": UNKNOWN_HINT}
         service.record_error(row, key, exc)
         return _failure(row, exc)
     service.record(row, key)

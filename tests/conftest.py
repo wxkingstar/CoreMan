@@ -11,6 +11,7 @@ import graphlib
 import json
 import os
 import statistics
+import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -22,6 +23,10 @@ from sqlalchemy import create_engine, make_url, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from coreman.core.db.session import make_engine, make_session_factory
+
+if sys.platform == "darwin":
+    # 系统给的临时目录有五十来个字符，并行时工作目录会超过节点认的路径长度上限（200）。
+    os.environ.setdefault("PYTEST_DEBUG_TEMPROOT", "/tmp")
 
 ROOT = Path(__file__).resolve().parents[1]
 # 每个测试文件在 CI 上的总耗时（秒，各用例 setup+call+teardown 之和），`--shard` 按它分份；

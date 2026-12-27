@@ -170,7 +170,10 @@ async def request_help(
     snapshot = await session.get(Task, task_id)
     if snapshot is None:
         raise ValueError("task cannot delegate")
-    await session.scalar(select(Bot).where(Bot.id == snapshot.bot_id).with_for_update())
+    # 不拦外键检查（`key_share`）：看护先锁求助、再给这位员工写出站消息，拦住就两边互等。
+    await session.scalar(
+        select(Bot).where(Bot.id == snapshot.bot_id).with_for_update(key_share=True)
+    )
     # Keep ledger -> task lock order consistent with close/finalization.
     await session.scalar(
         select(BotCollaboration).where(BotCollaboration.source_task_id == task_id).with_for_update()
@@ -299,7 +302,7 @@ async def send_message(
     if response and (request_item is None or not request_item.payload.get("_feishu_message_id")):
         raise ValueError("request delivery not confirmed")
     reply_mid = (
-        str(request_item.payload["_feishu_message_id"]) if request_item else _origin_message(origin)
+        str(request_item.payload["_feishu_message_id"]) if request_item else origin_message(origin)
     )
     mention = route.source_open_id if response else route.target_open_id
     text = (row.response if response else row.question) or ""
@@ -331,7 +334,7 @@ async def send_message(
             row.request_outbox_id, row.status = item.id, "waiting_helper"
 
 
-def _origin_message(origin: InboundEvent) -> str | None:
+def origin_message(origin: InboundEvent) -> str | None:
     """求助消息回复在哪条消息下面。
 
     求助那一轮可能是点卡片按钮引出的：那条入站事件的 id 是合成的（`action:…`），飞书不认，
@@ -344,9 +347,27 @@ def _origin_message(origin: InboundEvent) -> str | None:
     return card if isinstance(card, str) and card and not card.startswith("action:") else None
 
 
+# 复核没通过的英文原因是给工具返回看的；协作因此停下时，群里和记录里写成中文。
+_STOP_REASONS = {
+    "original human identity changed": "提问人的身份已变更",
+    "original human cannot use peer": "提问人不在参与协作的 AI 员工的可用名单里",
+    "collaboration bot disabled": "参与协作的 AI 员工已停用",
+    "collaboration bot missing": "参与协作的 AI 员工已不存在",
+    "peer does not accept help requests": "对方已关闭「允许其他 AI 员工求助」",
+    "collaboration route disabled": "这两位 AI 员工在本群的协作已关闭",
+    "collaboration verification missing": "协作消息身份暂时无法验证",
+    "request delivery not confirmed": "求助消息没有确认送达",
+}
+
+
+def stop_reason(error: str) -> str:
+    return _STOP_REASONS.get(error, error)
+
+
 async def close(session: AsyncSession, row: BotCollaboration, status: str, error: str) -> None:
     if row.status not in ACTIVE:
         return
+    error = stop_reason(error)
     row.status, row.error = status, error
     for tid in (row.source_task_id, row.helper_task_id, row.resume_task_id):
         if tid:
@@ -513,9 +534,11 @@ async def admit_human(
 ) -> HumanAdmission | None:
     """An authorized human turn replaces pending work in the shared group conversation.
 
-    Bot lock serializes admission with registration/opening. Ledger locks precede task locks,
-    matching completion and reconciliation. No actor change or per-user session partition.
-    Only the conversation the turn belongs to is affected: a Feishu topic is its own session.
+    Bot lock serializes admission with registration/opening; it leaves foreign-key checks alone
+    (`key_share`), because reconciliation inserts rows for this bot while holding ledger locks.
+    Ledger locks precede task locks, matching completion and reconciliation.
+    No actor change or per-user session partition. Only the conversation the turn
+    belongs to is affected: a Feishu topic is its own session.
     """
     key = session_key or chat_id
     # 只在这个群有进行中的协作时接管：没有协作的群照普通群聊排队，不打断别人交代的事。
@@ -531,7 +554,7 @@ async def admit_human(
         .limit(1)
     ):
         return None
-    bot = await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update())
+    bot = await session.scalar(select(Bot).where(Bot.id == bot_id).with_for_update(key_share=True))
     speaker = await resolve_speaker(session, platform="feishu", platform_user_id=pid)
     allowed = set(
         await session.scalars(select(BotAllowedUser.user_id).where(BotAllowedUser.bot_id == bot_id))

@@ -134,12 +134,20 @@ async def preview(
     session: AsyncSession, *, base_url: str, url: str, operator_user_id: str
 ) -> dict[str, Any]:
     """回调的响应体；不是管理台的会话、任务链接时返回空对象（飞书照原样显示链接）。"""
-    target, base = urlsplit(url), urlsplit(base_url)
+    try:
+        target = urlsplit(url)
+    except ValueError:  # 链接是用户发在聊天里的，可能写坏
+        return {}
+    base = urlsplit(base_url)
     if not base.netloc or target.netloc.lower() != base.netloc.lower():
         return {}
     viewer = await _viewer(session, operator_user_id)
     if match := _SESSION.search(target.path):
-        title = await _session_title(session, viewer, uuid.UUID(match.group(1)))
+        try:
+            sid = uuid.UUID(match.group(1))
+        except ValueError:
+            return {}
+        title = await _session_title(session, viewer, sid)
     elif match := _TASK.search(target.path):
         title = await _task_title(session, viewer, match.group(1))
     else:

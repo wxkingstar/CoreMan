@@ -2,10 +2,10 @@
 import LoadState from '@/components/LoadState.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { bots as botsApi } from '@/api/admin'
 import { autoSwitch, type AutoSwitchCandidate, type AutoSwitchEvent, type AutoSwitchGates, type AutoSwitchPending } from '@/api/autoSwitch'
 import type { BotOut } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
+import { allBots } from '@/utils/allBots'
 import { formatDateTime } from '@/utils/format'
 
 /** 自动切换记录：额度用完时平台把员工换到了哪（或「只记录」时会换到哪），以及管理员迁出节点的结果。 */
@@ -136,7 +136,7 @@ onMounted(async () => {
   loadPending()
   // 开关与员工下拉各自加载：哪个失败都不影响列表。
   try { gates.value = await autoSwitch.gates() } catch { /* 顶上那一栏不显示 */ }
-  try { botList.value = (await botsApi.list({ scope: 'all', per_page: 200 })).items } catch { /* 仍可不按员工筛选 */ }
+  try { botList.value = await allBots() } catch { /* 仍可不按员工筛选 */ }
 })
 
 defineExpose({ paged, range })

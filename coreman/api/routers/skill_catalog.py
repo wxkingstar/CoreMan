@@ -33,7 +33,12 @@ from coreman.core.db.models import (
 )
 from coreman.core.knowledge import global_skills, mcp_pool
 from coreman.core.knowledge import skill_policy as policy
-from coreman.core.knowledge.catalog_sync import CatalogAccessError, fetch_catalog, sync_catalog
+from coreman.core.knowledge.catalog_sync import (
+    CatalogAccessError,
+    CatalogPoolError,
+    fetch_catalog,
+    sync_catalog,
+)
 from coreman.core.knowledge.git_auth import SOURCE_TOKEN_AAD, git_username, https_repository
 from coreman.core.masking import mask_secret
 from coreman.core.timeutils import utcnow
@@ -350,6 +355,8 @@ async def sync_source(
             cipher=request.app.state.cipher,
             actor=actor,
         )
+    except CatalogPoolError as exc:
+        raise ApiError(409, 409, str(exc)) from None
     except ValueError:
         raise ApiError(
             409, 409, "同步冲突：来源已变化或技能名称属于其他来源，请检查后重试"
@@ -404,6 +411,13 @@ async def apply_skill(session: AsyncSession, row: Skill, body: SkillIn, request:
             config = json.loads(request.app.state.cipher.decrypt(row.mcp_config_enc, MCP_AAD))
         if config.get("type") not in ("http", "sse"):
             raise ApiError(422, 422, "只有远程（http/sse）MCP 服务可以用 OAuth 授权")
+    # 改成用不了账号池的技能后页面上不再有账号池按钮，留着的账号池就关不掉了。
+    if (
+        not (body.install_type == "mcp" and oauth)
+        and mcp_pool.poolable(row) is None
+        and await mcp_pool.pooled(session, row.id)
+    ):
+        raise ApiError(409, 409, "请先关闭 MCP 账号池")
     for key, value in body.model_dump(exclude={"mcp_config", "mcp_oauth"}).items():
         setattr(row, key, value)
     row.mcp_oauth = oauth

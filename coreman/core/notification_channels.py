@@ -6,6 +6,7 @@ import asyncio
 import html
 import socket
 from email.message import EmailMessage
+from email.policy import default as email_policy
 from urllib.parse import parse_qs, urlsplit
 
 import aiosmtplib
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import OutboxItem, Setting
 from coreman.core.notifications import NotificationError
+from coreman.core.platforms.wecom import RATE_LIMIT_CODES
 from coreman.core.relay.safe_transport import RegisteredTransport, allowed_address, validate_host
 
 
@@ -40,6 +42,17 @@ def validate_wecom_webhook(url: str) -> str:
     if not valid:
         raise ValueError("请输入有效的企业微信群机器人 Webhook 地址（含 key）")
     return url
+
+
+def valid_email(value: str) -> bool:
+    """发信时按 To/From 头解析出来的地址和填的一致才算有效，免得保存成功、发信时才出错。"""
+    if "@" not in value or any(c in value for c in "\r\n<> ,;\x00"):
+        return False
+    try:
+        addresses = email_policy.header_factory("To", value).addresses
+    except Exception:  # noqa: BLE001 标准库遇到残缺地址会抛 AttributeError、IndexError 等
+        return False
+    return [address.addr_spec for address in addresses] == [value]
 
 
 async def send_webhook(item: OutboxItem, cipher: Cipher) -> None:
@@ -72,7 +85,10 @@ async def send_webhook(item: OutboxItem, cipher: Cipher) -> None:
                 # 不回传可能包含 webhook key 的平台错误正文。
                 code = data.get("errcode")
                 label = str(code) if isinstance(code, int) else "unknown"
-                raise NotificationError(f"企微群通知被拒绝（错误码 {label}）")
+                raise NotificationError(
+                    f"企微群通知被拒绝（错误码 {label}）",
+                    rate_limited=isinstance(code, int) and code in RATE_LIMIT_CODES,
+                )
 
 
 async def send_email(session: AsyncSession, item: OutboxItem, cipher: Cipher) -> None:

@@ -5,7 +5,7 @@ import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { departments, teams as teamsApi, users as usersApi } from '@/api/admin'
-import type { DeptNode, Role, TeamOut, UserOut, UserPatch } from '@/api/types'
+import type { DeptNode, Platform, Role, TeamOut, UserOut, UserPatch } from '@/api/types'
 import DeptTree from '@/components/DeptTree.vue'
 import { usePaged } from '@/composables/usePaged'
 import { useCompactLayout } from '@/composables/useCompactLayout'
@@ -20,7 +20,9 @@ const auth = useAuthStore()
 const me = computed(() => auth.user)
 const tab = ref<'users' | 'teams'>('users')
 const teamList = ref<TeamOut[]>([])
-const tree = ref<DeptNode[]>([])
+/** 接了哪些平台这里不知道：两边都取，有部门的才列出来。 */
+const PLATFORMS: Platform[] = ['wecom', 'feishu']
+const trees = ref<{ platform: Platform; nodes: DeptNode[] }[]>([])
 const treeVisible = ref(false)
 
 type UserFilters = { keyword: string; team_id: string | null; role: string | null; status: string | null; unassigned: boolean }
@@ -129,7 +131,8 @@ async function saveEdit() {
 
 async function showTree() {
   try {
-    tree.value = await departments.tree('wecom')
+    const found = await Promise.all(PLATFORMS.map(async (platform) => ({ platform, nodes: await departments.tree(platform) })))
+    trees.value = found.filter((one) => one.nodes.length)
     treeVisible.value = true
   } catch (e) {
     ElMessage.error(errorMessage(e))
@@ -184,7 +187,10 @@ onMounted(async () => {
       <p class="cm-page-intro">
         {{ t('workspace.intro.users') }}
       </p>
-      <el-button @click="showTree">
+      <el-button
+        data-test="dept-tree"
+        @click="showTree"
+      >
         {{ t('users.deptTree') }}
       </el-button>
     </div>
@@ -527,10 +533,21 @@ onMounted(async () => {
 
     <el-drawer
       v-model="treeVisible"
+      data-test="dept-tree-drawer"
       size="560px"
       :title="t('users.deptTree')"
     >
-      <DeptTree :nodes="tree" />
+      <DeptTree
+        v-if="!trees.length"
+        :nodes="[]"
+      />
+      <section
+        v-for="one in trees"
+        :key="one.platform"
+      >
+        <h4>{{ t(`platforms.${one.platform}`) }}</h4>
+        <DeptTree :nodes="one.nodes" />
+      </section>
     </el-drawer>
   </div>
 </template>

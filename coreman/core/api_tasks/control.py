@@ -133,9 +133,9 @@ async def group_states(
 
 async def cancel(session: AsyncSession, client: ApiClient, row: ApiTask) -> bool:
     """取消一条：没结束的这一轮（群承接模式连同确认后的续接轮）都停下。返回是否真的取消了。"""
-    cancelled = False
-    if row.task_id is not None:
-        cancelled = await tasks.request_cancel(session, row.task_id, "api_cancel")
+    from coreman.core.api_tasks import service
+
+    cancelled = await service.cancel(session, row)
     if groups.is_group_row(row):
         from coreman.core.api_tasks.writes import session_key_of
 

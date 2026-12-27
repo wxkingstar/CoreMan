@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 import pytest
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.assistants import followups, gaps
 from coreman.core.db.models import (
@@ -20,6 +20,7 @@ from coreman.core.db.models import (
 )
 from tests.api.conftest import login_existing
 from tests.api.my_assistant_helpers import URL, code
+from tests.integration.first_writer import meanwhile, uncommitted
 from tests.integration.job_helpers import owner_with_key
 
 pytestmark = pytest.mark.usefixtures("assistant_master")
@@ -192,3 +193,24 @@ async def test_unknown_gap_is_404(client: httpx.AsyncClient, db_session: AsyncSe
     for path, body in [("grant", None), ("request", {"reason": "x"}), ("withdraw", None)]:
         r = await client.post(f"{URL}/gaps/G009/{path}", json=body)
         assert r.status_code == 404 and code(r) == "gap_not_found", path
+
+
+@pytest.mark.parametrize("change", [{"enabled": False}, {"allowed_bot_ids": []}])
+async def test_a_system_being_closed_to_the_assistant_is_not_granted(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    change: dict[str, Any],
+) -> None:
+    """管理员正停用这个系统、或把助理移出名单时点一键开通：按改完之后的样子拒绝。"""
+    bot, _ = await _seed(client, db_session, None)
+    async with uncommitted(db_engine) as admin:
+        system = await admin.get_one(BusinessSystem, "orders", with_for_update=True)
+        for name, value in change.items():
+            setattr(system, name, value)
+        await admin.flush()
+        r, waited = await meanwhile(
+            db_engine, admin, lambda _s: client.post(f"{URL}/gaps/G001/grant")
+        )
+    assert waited and r.status_code == 403, r.text
+    assert await _grants(db_session, bot) == []

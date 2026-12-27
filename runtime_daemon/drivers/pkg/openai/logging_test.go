@@ -85,3 +85,15 @@ func TestRedactCollaborationToken(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// Every credential of a turn is replaced, whichever server or script it is for.
+func TestEveryPlatformTokenIsRedacted(t *testing.T) {
+	for _, key := range []string{
+		"COREMAN_COLLABORATION_TOKEN", "COREMAN_BOT_HELP_TOKEN", "COREMAN_FEISHU_PERSONAL_TOKEN", "COREMAN_FEISHU_DOCS_TOKEN",
+		"COREMAN_WECOM_PERSONAL_TOKEN", "COREMAN_SYSTEMS_MCP_TOKEN", "COREMAN_CREDENTIAL_TOKEN", "COREMAN_SCHEDULE_TOKEN", "BOT_TOKEN_DEMO",
+	} {
+		if got := RedactCollaborationToken("Bearer turn-secret", map[string]string{key: "turn-secret"}); got != "Bearer [REDACTED]" {
+			t.Errorf("%s: %q", key, got)
+		}
+	}
+}

@@ -757,7 +757,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "properties": {"type": {"type": "string", "enum": ["bot", "human"]}, "id": _STR},
                 "required": ["type", "id"],
             },
-            "due_at": {"type": "string", "description": "ISO 8601，可选"},
+            "due_at": {"type": "string", "description": "带时区的 ISO 8601，可选"},
             "phase": {"type": "string", "description": "这一步属于哪个阶段，可选"},
             **tiers.CREATE_SCHEMA,
             "verifies": {
@@ -915,7 +915,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "human_text": _STR,
             "plan": {"type": "array", "items": _STR},
             "goal_kind": {"type": "string", "enum": ["operation", "development"]},
-            "due_at": {"type": "string", "description": "截止时间，ISO 8601，可选"},
+            "due_at": {"type": "string", "description": "截止时间，带时区的 ISO 8601，可选"},
             "tech_owner_id": {"type": "string", "description": "换技术负责人时填同事 id，可选"},
             "requirement_owner_ids": {
                 "type": "array",
@@ -1516,6 +1516,8 @@ async def create_task(
             due_at = datetime.fromisoformat(str(args["due_at"]))
         except ValueError:
             raise Invalid("due_at 要是 ISO 8601 时间") from None
+        if due_at.tzinfo is None:
+            raise Invalid("due_at 要带时区，例如 2026-12-05T18:00:00+08:00")
     tested = await _to_retest(session, row, args.get("verifies"), kind)
     watching = args.get("watch") is not None
     if watching:
@@ -3037,6 +3039,11 @@ async def cancel_task(
 ) -> dict[str, Any]:
     child = await _own_child(session, row, me, args, card=True)
     reason = _text(args, "reason", LINE_MAX, "取消原因")
+    if progress.shipping(child):
+        # 平台可能刚做完（合并了、发布触发了）：锁住重读，做完的不再取消。
+        await session.refresh(child, with_for_update=True)
+        if child.status not in WORK_TASK_OPEN:
+            raise Invalid(f"{child.code} 已经结束了")
     asked = child.ask
     platform = ship.dropped(child) if progress.shipping(child) else ""
     from coreman.core.bus import tasks as bus
@@ -3146,11 +3153,13 @@ async def close_task(
         )
     from coreman.core.work_tasks import flow
 
-    platform = [
-        f"{child.code}：{ship.dropped(child)}"
-        for child in await cascade.open_descendants(session, row)
-        if progress.shipping(child)
-    ]
+    platform = []
+    for child in await cascade.open_descendants(session, row):
+        if progress.shipping(child):
+            # 平台可能刚做完一步：锁住重读，按最新的说（见 cascade.close_descendants）。
+            await session.refresh(child, with_for_update=True)
+            if progress.shipping(child):
+                platform.append(f"{child.code}：{ship.dropped(child)}")
     before_ask, before_status = row.ask, row.status
     row.status, row.ask, row.waiting_on, row.closed_at = "cancelled", None, None, task_now()
     add_event(
@@ -3770,3 +3779,24 @@ async def invoke(
 
 
 NAMES = frozenset(DESCRIPTIONS)
+
+# 会改到下面子任务的工具。
+_BELOW = frozenset(
+    {
+        "propose_plan",
+        "restart_task",
+        "cancel_task",
+        "resolve_task",
+        "close_task",
+        "submit_result",  # 收掉没人答的清理问题
+    }
+)
+# update_task 换目标类型、换负责人时，下面还开着的跟着换。
+_RENAMES = ("goal_kind", "tech_owner_id", "requirement_owner_ids")
+
+
+def changes_below(name: str, args: Any) -> bool:
+    """这次调用会不会改到下面的子任务：会的，锁这件事之前先锁它们（见 handover.lock_below）。"""
+    if name == "update_task":
+        return isinstance(args, dict) and any(args.get(key) is not None for key in _RENAMES)
+    return name in _BELOW

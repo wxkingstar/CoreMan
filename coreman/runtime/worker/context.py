@@ -69,6 +69,8 @@ class TaskContext:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_reason: str | None = None
     stream_id: str | None = None
+    # 收尾定下的终稿：等库恢复超过了上限、没写上时，`WorkerService._fail` 拿它补写。
+    final_text: str | None = field(default=None, repr=False)
     # 本轮注入 CLI 的凭据；开流阶段按最终 env 填好，出站文本与对话记录都按它过滤。
     secrets: frozenset[str] = frozenset()
     # 这一轮挂了本人的企业微信工具：对话记录只给本人看。
@@ -85,6 +87,8 @@ class TaskContext:
     # 各能力写给本轮块的状态（授权状态、已保存的凭证、续接阶段等），一条一段。会变的内容只能
     # 放这里，不能拼进 system prompt：稳定段一变，Codex 要换 thread、Claude 要重写缓存。
     turn_notes: list[str] = field(default_factory=list)
+    # 开轮前回头查到触发消息被改过或撤回时的说明。单独存：turn_notes 每次开流都从头攒。
+    trigger_note: str | None = None
     # 调度回合开流时给调度员看的员工名录与任务编号；收尾校验决定用同一份，不重新查。
     dispatch_staff: list[Any] = field(default_factory=list)
     dispatch_codes: set[str] = field(default_factory=set)
@@ -102,7 +106,7 @@ class TaskContext:
     # 外部签发方的业务系统令牌；牵头任务的群公告，键是（员工，群）；调度回合里在群的员工与
     # 查不清的原因，键是（群，发起人）。
     issued_ahead: Prefetched | None = None
-    work_board: dict[tuple[uuid.UUID, str], str] = field(default_factory=dict)
+    work_board: dict[tuple[uuid.UUID, str], str | None] = field(default_factory=dict)
     dispatch_present: dict[tuple[str, uuid.UUID | None], tuple[list[Any], list[str]]] = field(
         default_factory=dict
     )

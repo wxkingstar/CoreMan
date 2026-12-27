@@ -16,10 +16,12 @@ var systemMCPKey = regexp.MustCompile(`^[a-z][a-z0-9_]{0,49}$`)
 
 // SystemMCP is one business system served as an MCP server. An empty URL
 // means the server must be disabled this turn: CoreMan could not issue the
-// speaker's token, or the entry is unusable.
+// speaker's token, or the entry is unusable. Platform marks the tools CoreMan
+// serves itself (task tools, pooled skills) through the same mounts.
 type SystemMCP struct {
-	Key string `json:"key"`
-	URL string `json:"url"`
+	Key      string `json:"key"`
+	URL      string `json:"url"`
+	Platform bool   `json:"platform"`
 }
 
 // SystemMCPName is the server name the agent sees.
@@ -30,8 +32,11 @@ func SystemMCPTokenEnv(key string) string { return SpeakerTokenPrefix + strings.
 
 // SystemMCPs parses COREMAN_SYSTEM_MCPS, which CoreMan sets only for turns on
 // runtimes that declared system_mcp_v1. Entries with an invalid or repeated
-// key are dropped; a mount without an HTTPS URL or without its token comes
-// back with an empty URL so the driver disables it.
+// key are dropped; a mount without a usable URL or without its token comes back
+// with an empty URL so the driver disables it. A business system must be HTTPS,
+// because its token identifies the speaker to a third party. CoreMan's own
+// address may be plain HTTP, like its other MCP servers: the quickstart runs on
+// http://localhost. CoreMan does not mount them when that address is public.
 func SystemMCPs(env map[string]string) []SystemMCP {
 	raw := strings.TrimSpace(env["COREMAN_SYSTEM_MCPS"])
 	if raw == "" {
@@ -52,7 +57,7 @@ func SystemMCPs(env map[string]string) []SystemMCP {
 		seen[m.Key] = true
 		if m.URL != "" {
 			u, err := url.Parse(m.URL)
-			if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || strings.TrimSpace(env[SystemMCPTokenEnv(m.Key)]) == "" {
+			if err != nil || (u.Scheme != "https" && !(m.Platform && u.Scheme == "http")) || u.Host == "" || u.User != nil || strings.TrimSpace(env[SystemMCPTokenEnv(m.Key)]) == "" {
 				log.Printf("system MCP %q disabled: needs an HTTPS url and its token", m.Key)
 				m.URL = ""
 			}

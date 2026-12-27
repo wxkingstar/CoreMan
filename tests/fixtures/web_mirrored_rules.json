@@ -1,0 +1,80 @@
+{
+ "credential_keys": {
+  "wecom": ["bot_id", "secret"],
+  "feishu": ["app_id", "app_secret", "encrypt_key", "verification_token"]
+ },
+ "prompt_segments": [
+  "org_context", "security_policy", "codex_contract", "runtime_mode", "cron_mode", "runtime_tail",
+  "verbosity_1", "verbosity_2", "verbosity_3"
+ ],
+ "backends": {
+  "codex/gpt-5.5": "codex",
+  "opencode/glm-5": "opencode",
+  "antigravity/gemini-4-neon": "antigravity",
+  "antigravity/claude-opus-5-6": "antigravity",
+  "claude-opus-5-6": "claude",
+  "vllm/claude-sonnet-4-6": "claude",
+  "vllm/codex/demo": "claude"
+ },
+ "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+ "effort_catalog": [
+  {"provider": "a", "model": "plain", "supports_xhigh": false, "supports_max": false},
+  {"provider": "a", "model": "only-xhigh", "supports_xhigh": true, "supports_max": false},
+  {"provider": "a", "model": "only-max", "supports_xhigh": false, "supports_max": true},
+  {"provider": "a", "model": "listed-twice", "supports_xhigh": false, "supports_max": false},
+  {"provider": "b", "model": "listed-twice", "supports_xhigh": true, "supports_max": true}
+ ],
+ "effort_fits": {
+  "plain": {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"},
+  "only-xhigh": {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"},
+  "only-max": {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "max"},
+  "listed-twice": {"low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+  "not-in-catalog": {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
+ },
+ "note_paths": ["index.md", "Projects/Alpha.md", "people/Alpha.md", "Projects/Beta plan.md", "archive/index.md"],
+ "note_links": {
+  "index": ["index.md"],
+  "INDEX.md": ["index.md"],
+  "archive/index": ["archive/index.md"],
+  "alpha": ["Projects/Alpha.md", "people/Alpha.md"],
+  "projects/alpha": ["Projects/Alpha.md"],
+  "Beta plan.md": ["Projects/Beta plan.md"],
+  "plan": [],
+  "\\Projects\\\\ Beta plan /": ["Projects/Beta plan.md"],
+  "Ｂｅｔａ plan": ["Projects/Beta plan.md"],
+  "missing": [],
+  "": [],
+  "/": []
+ },
+ "prefs_limits": {"focus_chats": 5, "ignored_chats": 200, "managed_chats": 200},
+ "prefs": {
+  "timezone": "Asia/Singapore", "always_on": false, "work_start": "09:00", "work_end": "18:00",
+  "workdays": [1, 2, 3, 4, 5], "focus_chats": [], "chat_scope": "all", "ignored_chats": [],
+  "managed_chats": [], "digest_times": ["09:30", "17:30"],
+  "quiet_enabled": true, "quiet_start": "22:00", "quiet_end": "08:00"
+ },
+ "prefs_cases": [
+  {"change": {}, "field": null, "code": null},
+  {"change": {"timezone": "Mars/Base"}, "field": "timezone", "code": "invalid_timezone"},
+  {"change": {"work_start": "24:00"}, "field": "work_start", "code": "invalid_work_hours"},
+  {"change": {"work_end": "9:60"}, "field": "work_end", "code": "invalid_work_hours"},
+  {"change": {"work_end": "09:00"}, "field": "work_end", "code": "invalid_work_hours"},
+  {"change": {"work_end": "09:01"}, "field": null, "code": null},
+  {"change": {"workdays": []}, "field": "workdays", "code": "invalid_workdays"},
+  {"change": {"focus_chats": ["demo"]}, "field": "focus_chats", "code": "invalid_chats"},
+  {"change": {"focus_chats": ["oc_1", "oc_2", "oc_3", "oc_4", "oc_5"]}, "field": null, "code": null},
+  {"change": {"focus_chats": ["oc_1", "oc_2", "oc_3", "oc_4", "oc_5", "oc_6"]}, "field": "focus_chats", "code": "too_many_chats"},
+  {"change": {"focus_chats": ["oc_1"], "ignored_chats": ["oc_1"]}, "field": "ignored_chats", "code": "chat_in_both_lists"},
+  {"change": {"chat_scope": "listed", "focus_chats": ["oc_1"], "managed_chats": ["oc_2"]}, "field": "managed_chats", "code": "focus_not_managed"},
+  {"change": {"chat_scope": "listed", "focus_chats": ["oc_1"], "managed_chats": ["oc_1", "oc_2"]}, "field": null, "code": null},
+  {"change": {"digest_times": []}, "field": "digest_times", "code": "invalid_digest_times"},
+  {"change": {"digest_times": ["09:00", "09:00"]}, "field": "digest_times", "code": "invalid_digest_times"},
+  {"change": {"digest_times": ["9:00"]}, "field": "digest_times", "code": "invalid_digest_times"},
+  {"change": {"digest_times": ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00"]}, "field": null, "code": null},
+  {"change": {"digest_times": ["08:00", "09:00", "10:00", "11:00", "12:00", "13:00", "14:00"]}, "field": "digest_times", "code": "invalid_digest_times"},
+  {"change": {"quiet_start": "08:00", "quiet_end": "08:00"}, "field": "quiet_hours", "code": "invalid_quiet_hours"},
+  {"change": {"quiet_enabled": false, "quiet_start": "08:00", "quiet_end": "08:00"}, "field": "quiet_hours", "code": "invalid_quiet_hours"},
+  {"change": {"quiet_end": "8"}, "field": "quiet_hours", "code": "invalid_quiet_hours"},
+  {"change": {"quiet_start": "12:00", "quiet_end": "13:00"}, "field": null, "code": null}
+ ]
+}

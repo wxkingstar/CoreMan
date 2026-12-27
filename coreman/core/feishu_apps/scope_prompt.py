@@ -295,7 +295,10 @@ async def _advance(session: AsyncSession, cipher: Cipher, row: FeishuAppRegistra
 
 
 async def sweep(factory: async_sessionmaker[AsyncSession], cipher: Cipher) -> dict[str, int]:
-    """scheduler：替从卡片发起补齐的创建者取回结果。一行一个事务、跳过别人锁着的行。"""
+    """scheduler：替从卡片发起补齐的创建者取回结果。一行一个事务、跳过别人锁着的行。
+
+    顺带清掉过期的暂存密钥（含管理台扫码后没人接着用的）。
+    """
     polled = 0
     for _ in range(SWEEP_LIMIT):
         async with factory() as session:
@@ -319,4 +322,7 @@ async def sweep(factory: async_sessionmaker[AsyncSession], cipher: Cipher) -> di
             await _advance(session, cipher, row)
             await session.commit()
             polled += 1
+    async with factory() as session:
+        await registrations.expire_secrets(session)
+        await session.commit()
     return {"feishu_app_scopes_polled": polled}

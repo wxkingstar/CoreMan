@@ -99,12 +99,24 @@ def tracked(root: Path, relative: str) -> bool:
         return True
 
 
+def note_fits(entry: Path) -> bool:
+    """说明文件的名字放得下（名字很长的条目加上后缀会超过文件系统的上限）。"""
+    try:
+        os.lstat(entry.parent / (entry.name + STUB_SUFFIX))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def candidates(root: Path, now: float, failed: dict) -> list[tuple[Path, tuple[float, int, int]]]:
     """可以转存的条目，最旧的在前。"""
     found = []
     for name in ROOTS:
         folder = root / name
-        if folder.is_symlink() or not folder.is_dir():
+        # 写不进去的目录留不下说明文件、也删不掉条目，不白传。
+        if folder.is_symlink() or not folder.is_dir() or not os.access(folder, os.W_OK):
             continue
         try:
             entries = sorted(folder.iterdir())
@@ -117,6 +129,7 @@ def candidates(root: Path, now: float, failed: dict) -> list[tuple[Path, tuple[f
                 or entry.name.startswith(".coreman-")
                 or entry.is_symlink()
                 or not (entry.is_dir() or entry.is_file())
+                or not note_fits(entry)
                 or now - failed.get(relative, 0) < RETRY_SECONDS
             ):
                 continue
@@ -329,10 +342,13 @@ def archive_entry(
         try:
             if marker_data(root).get("syncing") or snapshot(entry) != before:
                 return False
-            write_atomic(
-                entry.parent / (entry.name + STUB_SUFFIX),
-                stub(relative, is_dir, before[1], url, expires_at, now),
-            )
+            try:
+                write_atomic(
+                    entry.parent / (entry.name + STUB_SUFFIX),
+                    stub(relative, is_dir, before[1], url, expires_at, now),
+                )
+            except OSError as exc:
+                raise Failed("note: " + type(exc).__name__) from None
             if is_dir:
                 shutil.rmtree(entry, ignore_errors=True)
             else:

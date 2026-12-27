@@ -32,6 +32,10 @@ def test_mask_and_merge() -> None:
     assert merged == {"A": "abcdefgh", "B": "new", "C": "added"}
     with pytest.raises(ValueError, match="C"):
         merge_secret_dict({}, {"C": "••••"})
+    # 只改掉一部分掩码不能当作「没改」，也不能把残缺的掩码存成值。
+    for damaged in ("newvalue••••gh", "ab••••", "ab•••gh"):
+        with pytest.raises(ValueError, match="A"):
+            merge_secret_dict({"A": "abcdefgh"}, {"A": damaged})
 
 
 def test_validate_credentials() -> None:

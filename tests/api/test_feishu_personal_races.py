@@ -126,3 +126,33 @@ async def test_revoke_serializes_with_authorize_or_refresh(
         await asyncio.gather(
             *(t for t in (writer, revoker) if t is not None), return_exceptions=True
         )
+
+
+async def test_concurrent_calls_refresh_once(app, db_session, db_engine, monkeypatch):
+    """两次调用同时遇到令牌到期：刷新令牌只用一次，后到的直接用先到的换好的那份。"""
+    bot, owner, task = await setup(db_session, app)
+    await grant(db_session, app, bot, owner, expires_at=datetime.now(UTC) - timedelta(seconds=1))
+    factory = make_session_factory(db_engine)
+    refreshed, used = [], []
+
+    async def http(method, url, **kwargs):
+        if method == "POST":
+            refreshed.append(kwargs["data"]["refresh_token"])
+            return {"access_token": "new-access", "refresh_token": "new-refresh"}
+        used.append(kwargs["headers"]["Authorization"])
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(service, "_http", http)
+
+    async def read():
+        async with factory() as session:
+            scope = await policy.task_scope(session, task.id, str(owner.id))
+            await service.api_request(
+                session, app.state.cipher, scope, "GET", "/minutes/v1/minutes/minute-one"
+            )
+            await session.commit()
+
+    async with asyncio.timeout(10):
+        await asyncio.gather(read(), read())
+    assert refreshed == ["refresh-secret"]
+    assert used == ["Bearer new-access"] * 2

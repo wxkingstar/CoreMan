@@ -36,17 +36,21 @@ async function sendTest(row: CronOut) {
 }
 function fail(e: unknown) { ElMessage.error(errorMessage(e)) }
 const listLoading = ref(false), listError = ref('')
+let generation = 0
 const { persist: persistQuery } = useListQuery({ page, bot_id: filter }, () => { void load() })
 async function load() {
+  const request = ++generation
   persistQuery(); listLoading.value = true; listError.value = ''
 
   loading.value = true
-  try { const data = await cron.list(page.value, filter.value || undefined); rows.value = data.items; total.value = data.total }
-  catch (e) { listError.value = errorMessage(e); fail(e) } finally { listLoading.value = false; loading.value = false }
+  try { const data = await cron.list(page.value, filter.value || undefined); if (request !== generation) return; rows.value = data.items; total.value = data.total }
+  catch (e) { if (request !== generation) return; listError.value = errorMessage(e); fail(e) } finally { if (request === generation) { listLoading.value = false; loading.value = false } }
 }
+let searches = 0
 async function searchBots(keyword = '') {
-  try { botOptions.value = (await bots.list({ scope: 'mine', keyword, per_page: 100 })).items }
-  catch (e) { fail(e) }
+  const request = ++searches
+  try { const data = await bots.list({ scope: 'mine', keyword, per_page: 100 }); if (request === searches) botOptions.value = data.items }
+  catch (e) { if (request === searches) fail(e) }
 }
 onMounted(() => { void load(); void searchBots() })
 function open(row?: CronOut) { void editor.value?.open(row) }

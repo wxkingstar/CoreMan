@@ -69,11 +69,17 @@ def mention_names(mentions: object) -> dict[str, str]:
     return names
 
 
-def _with_mentions(text: str, names: Mapping[str, str]) -> str:
+def with_mentions(text: str, names: Mapping[str, str]) -> str:
     # 长的先换：@_user_10 不能被 @_user_1 吃掉一截。
     for key in sorted(names, key=len, reverse=True):
         text = text.replace(key, f"@{names[key]}")
     return text
+
+
+def link_markdown(node: Mapping[str, Any]) -> str:
+    """富文本的超链接节点：文字和地址不同就写成 `[文字](地址)`，两样都留给模型。"""
+    text, href = _str(node.get("text")), _str(node.get("href"))
+    return f"[{text}]({href})" if text and href and text != href else text or href
 
 
 def _ms_time(value: object) -> str:
@@ -133,10 +139,9 @@ def _post_segments(content: Mapping[str, Any], names: Mapping[str, str]) -> list
                 continue
             tag = node.get("tag")
             if tag in {"text", "md", "code_block"}:
-                line.append(_with_mentions(_str(node.get("text")), names))
+                line.append(with_mentions(_str(node.get("text")), names))
             elif tag == "a":
-                text, href = _str(node.get("text")), _str(node.get("href"))
-                line.append(f"[{text}]({href})" if text and href and text != href else text or href)
+                line.append(link_markdown(node))
             elif tag == "at":
                 line.append(_at(node, names))
             elif tag == "emotion":
@@ -245,7 +250,7 @@ def _inline(node: Mapping[str, Any], names: Mapping[str, str]) -> str:
         return f"[按钮: {_plain(node.get('text'))}]"
     if tag in _SILENT or tag in {"select_static", "overflow"}:
         return ""
-    return _with_mentions(_plain(node), names)
+    return with_mentions(_plain(node), names)
 
 
 class _CardReader:
@@ -299,7 +304,7 @@ class _CardReader:
                 self.add(_plain(header.get("title")))
             for key in _LABELS:
                 if key in value:
-                    self.add(_with_mentions(_plain(value[key]), self.names))
+                    self.add(with_mentions(_plain(value[key]), self.names))
             for key in _CHILDREN:
                 if key in value:
                     self.walk(value[key], depth + 1)
@@ -387,7 +392,7 @@ def render(
     out = Rendered()
     add = out.segments.append
     if msg_type == "text":
-        add(_with_mentions(_str(content.get("text")), names))
+        add(with_mentions(_str(content.get("text")), names))
     elif msg_type == "post":
         out.segments.extend(_post_segments(content, names))
     elif msg_type == "image":

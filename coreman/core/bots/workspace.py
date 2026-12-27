@@ -41,7 +41,10 @@ async def reserve_workspace(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": f"workspace:{node.id}"},
     )
-    await session.refresh(node)
+    # 等锁期间节点可能正被删除：锁住后重读，没有了按不可用说明。
+    node = await session.get(RuntimeNode, node.id, populate_existing=True)
+    if node is None:
+        raise ApiError(422, 422, "目标运行时未注册或不可用")
     if (node.root_change or {}).get("status") == "pending":
         raise ApiError(409, 409, "项目主目录修改等待 Runtime 确认，请稍后重试")
     path = PurePosixPath(directory)

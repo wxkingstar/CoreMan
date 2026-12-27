@@ -5,8 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { workspace, type WorkspaceInfo, type WorkspaceEntry, type WorkspaceFile, type GitStatus, type GitDiff, type WorkspaceArchive, type BotWorkspaceUsage } from '@/api/workspace'
 import WorkspaceCopiesTable from '@/components/WorkspaceCopiesTable.vue'
 import { formatBytes, formatDateTime } from '@/utils/format'
-import { ApiError } from '@/api/client'
-import { errorMessage } from '@/utils/errors'
+import { errorMessage, isVersionConflict } from '@/utils/errors'
 const props = defineProps<{ botId: string; visible: boolean }>()
 const emit = defineEmits<{ 'update:visible': [boolean] }>()
 const { t } = useI18n()
@@ -49,7 +48,7 @@ async function openFile(p: string) {
 }
 async function save() {
   if (!file.value?.editable || !dirty.value) return
-  await perform(async () => { try { const result = await workspace.write(props.botId, { path: path.value, content: draft.value, expected_hash: file.value!.hash }); file.value!.hash = result.hash; original.value = draft.value; conflict.value = false } catch (e) { if (e instanceof ApiError && e.status === 409) conflict.value = true; throw e } })
+  await perform(async () => { try { const result = await workspace.write(props.botId, { path: path.value, content: draft.value, expected_hash: file.value!.hash }); file.value!.hash = result.hash; original.value = draft.value; conflict.value = false } catch (e) { if (isVersionConflict(e)) conflict.value = true; throw e } })
 }
 function downloadBlob(blob: Blob, name: string) { const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000) }
 async function download(isDraft = false) { await perform(async () => downloadBlob(isDraft ? new Blob([draft.value], { type: 'text/plain;charset=utf-8' }) : await bytes(path.value), path.value.split('/').pop() || 'file')) }

@@ -12,11 +12,13 @@ import { Delete, Loading, UploadFilled, View } from '@element-plus/icons-vue'
 import { http } from '@/api/client'
 import { workTasks, type WorkTaskAttachment } from '@/api/workTasks'
 import { formatBytes, formatClock } from '@/utils/format'
+import LoadState from '@/components/LoadState.vue'
 import WorkTaskAttachmentPreview, { type PreviewKind } from './WorkTaskAttachmentPreview.vue'
 
 const props = defineProps<{ code: string }>()
 const { t } = useI18n()
 const items = ref<WorkTaskAttachment[]>([])
+const loadError = ref('')
 const queue = ref<{ key: number; name: string; size: number }[]>([])
 const dragging = ref(false)
 const removing = ref<number | null>(null)
@@ -204,8 +206,10 @@ function show(item: WorkTaskAttachment & { preview: PreviewKind | null }): void 
 async function load(): Promise<void> {
   try {
     items.value = await workTasks.attachments(props.code)
-  } catch {
-    items.value = []
+    loadError.value = ''
+  } catch (err) {
+    // 取不到不等于没有附件：写明原因，已经列出的留着。
+    loadError.value = err instanceof Error && err.message ? err.message : t('common.loadFailed')
   }
 }
 
@@ -319,6 +323,10 @@ onBeforeUnmount(() => {
     <p class="sub">
       {{ t('workTasks.attachments.hint') }}
     </p>
+    <LoadState
+      :error="loadError"
+      @retry="load"
+    />
 
     <ul
       v-if="files.length || queue.length"

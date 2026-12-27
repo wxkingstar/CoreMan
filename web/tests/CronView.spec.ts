@@ -50,6 +50,15 @@ describe('CronView', () => {
     expect(wrapper.text()).toContain('待发送')
     wrapper.unmount()
   })
+  it('names the channel of a notification test like the run history does', async () => {
+    vi.mocked(cron.notificationTests).mockResolvedValueOnce(['feishu', 'wecom'].map((platform, id) => ({ id, platform, channel: 'app', status: 'pending', attempts: 0, error: null })) as never)
+    const wrapper = mount(CronView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    await wrapper.get('[data-test="test-notification-j1"]').trigger('click'); await flushPromises()
+    const channels = wrapper.findAll('.el-dialog .el-table__body tr').map((tr) => tr.get('td').text())
+    expect(channels).toEqual(['飞书', '企业微信'])
+    wrapper.unmount()
+  })
   it('lets admins only disable a member’s own personal task', async () => {
     vi.mocked(cron.list).mockResolvedValueOnce({ items: [{ ...row, personal: true, prompt: '', can_edit: false, running_task_id: 9 }], total: 1 } as never)
     const wrapper = mount(CronView, { global: { plugins: [ElementPlus, i18n] } })

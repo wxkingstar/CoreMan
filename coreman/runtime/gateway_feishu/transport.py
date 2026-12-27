@@ -104,6 +104,8 @@ IMAGES_PER_REPLY = 9
 CARD_CONTENT_ERRORS = frozenset({-2, 10002, 200220, 200860, 300121, 300301, 300305, 230025, 230099})
 # 机器人无法私信该用户（用户未与机器人建立可达会话等）；真机验证时核对错误码。
 DM_UNREACHABLE = frozenset({230013})
+# `_feed_owner` 的取值：这张群卡片在等人处理，不归任何一轮（任务号从 1 开始）。
+WAITING_FEED = 0
 # 建议追问的有效期：过了这么久点了不再发出，按钮置灰。
 FOLLOWUPS_TTL_SECONDS = 30 * 60
 # 收尾时没有正文可做预览，消息列表显示这一句（盖掉流式期间的进度预览）。
@@ -111,6 +113,14 @@ FINISHED_PREVIEW = "已回复"
 # 不展示思考过程时面板里的那一行（见 _thinking_hidden）。
 HIDDEN_THINKING = "过程不在群里展示，进展看任务页"
 log = get_logger(__name__)
+
+
+def _maybe_sent(exc: FeishuError) -> bool:
+    """这次发送算不上被飞书拒绝：没收到应答、服务端出错（可能已经送达），或限流（稍后再发就好）。
+
+    这时要沿用原来的 uuid 重试；换一种方式另发一条，人会收到两条同样意思的消息。
+    """
+    return exc.rate_limited or exc.code == -1 or exc.server_error or 500 <= exc.code < 600
 
 
 def card_json(content: Any) -> str:
@@ -154,6 +164,7 @@ class FeishuTransport:
         # 流式期间推上去的消息列表预览：变了才改。
         self._previews: dict[int, str] = {}
         # 每张群卡片（biz, 提问人）当前归哪一轮：之后有一轮接管了，前一轮的删卡就不动它。
+        # 「待确认」「等你处理」记成 WAITING_FEED：哪一轮都不能改写、删掉它，点开或处理完才删。
         # 只在内存里：网关重启后不知道归属，删卡照常执行（最多早删一张）。
         self._feed_owner: dict[tuple[str, str], int] = {}
         # 常驻连接（子进程的应用独占锁连接，AUTOCOMMIT）：出站锁在它上面以会话级锁拿一次，
@@ -364,6 +375,9 @@ class FeishuTransport:
                             delivery.retry_at = datetime.now(UTC) + timedelta(seconds=2)
                             await session.commit()
                             continue
+                        if isinstance(exc, FeishuError) and self._wait_out_limit(delivery, exc):
+                            await session.commit()
+                            continue
                         if code == 300317:
                             # 本地序号落后于飞书（接管、回滚）：一次抬高，下一轮就能继续。
                             delivery.sequence += 1000
@@ -376,7 +390,9 @@ class FeishuTransport:
                         delivery.retry_at = datetime.now(UTC) + timedelta(
                             seconds=min(120, 2 ** min(delivery.failures, 7))
                         )
-                        if delivery.failures >= 6 or code in {230013, -2}:
+                        # 走到这里的限流已经推迟满上限：卡片更新不动，改发普通消息。
+                        limited = isinstance(exc, FeishuError) and exc.rate_limited
+                        if delivery.failures >= 6 or limited or code in {230013, -2}:
                             delivery.fallback = True
                         await session.commit()
             await clean_finished(self)
@@ -386,6 +402,33 @@ class FeishuTransport:
             return True
         finally:
             self._round_fenced = False
+
+    def _wait_out_limit(self, delivery: FeishuDelivery, exc: FeishuError) -> bool:
+        """飞书说调得太快：推迟到它给的时间再推，不计失败。不是限流、或推迟满上限返回 False。"""
+        if not exc.rate_limited:
+            return False
+        now = datetime.now(UTC)
+        layout = dict(delivery.layout or {})
+        since = float(layout.get(outbox.LIMITED_SINCE) or 0)
+        if (
+            not since
+            or delivery.retry_at is None
+            or now - delivery.retry_at > outbox.RATE_LIMIT_GIVE_UP
+        ):
+            # 推送成功会清空 retry_at：上一段限流已经过去，这是新的一段。
+            since = now.timestamp()
+        wait = outbox.rate_limit_wait(since, now.timestamp(), exc.retry_after)
+        if wait is None:
+            return False
+        delivery.layout = {**layout, outbox.LIMITED_SINCE: since}
+        delivery.retry_at = now + timedelta(seconds=wait)
+        log.info(
+            "feishu_push_rate_limited",
+            task_id=delivery.task_id,
+            code=exc.code,
+            wait_s=round(wait, 2),
+        )
+        return True
 
     async def sequence(self, task_id: int) -> int:
         async with self.factory() as session:
@@ -445,6 +488,8 @@ class FeishuTransport:
         state = dict(delivery.layout or {})
         preview = liveness.preview(row.activity, datetime.now(UTC)) or "正在处理…"
         biz = feishu_open.chat_biz(chat)
+        if self._feed_owner.get((biz, requester)) == WAITING_FEED:
+            return
         if not state.get("feed"):
             created = await feed.upsert(
                 self,
@@ -1283,7 +1328,9 @@ class FeishuTransport:
                 await session.flush()
                 await outbox.mark_sent(session, item.id)
             except FeishuError as exc:
-                if exc.code in {230013, -2}:
+                if exc.rate_limited:
+                    status = await outbox.rate_limited(session, item, str(exc), exc.retry_after)
+                elif exc.code in {230013, -2}:
                     await outbox.fail(session, item.id, str(exc))
                     status = "failed"
                 else:
@@ -1612,6 +1659,8 @@ class FeishuTransport:
                     key=f"outbox:{item.id}",
                 )
             except FeishuError as exc:
+                if _maybe_sent(exc):
+                    raise
                 log.warning("feishu_new_session_divider_failed", code=exc.code, item_id=item.id)
                 return await self.send(
                     chat,
@@ -1664,13 +1713,14 @@ class FeishuTransport:
                 link=feed.open_link(self, None),
             )
         if made:
+            self._feed_owner[(biz, user)] = WAITING_FEED
             item.payload = {**item.payload, "_feed": {"biz": biz, "user": user}}
 
     async def long_done_feed(self, item: OutboxItem) -> bool:
         """长任务完成提醒：不往会话里再发一条。返回 False 时照旧发 `markdown` 那条。
 
         - 群聊：提问人这个群的消息流卡片改成「已完成」并提醒一次，点开定位到这一轮的回复、
-          顺带删掉卡片；没点开的 24 小时后删。
+          顺带删掉卡片；没点开的 24 小时后删。那张卡片正等他处理时内容不动，只提醒一次。
         - 私聊：收尾时已经把会话临时置顶，那就够了；置顶没成功才发文字。
         """
         meta = item.payload["_long_done"]
@@ -1688,6 +1738,11 @@ class FeishuTransport:
             name = await self.chat_name(chat)
             preview = f"{seconds} · {name}" if name else seconds
         biz = feishu_open.chat_biz(chat)
+        if self._feed_owner.get((biz, user)) == WAITING_FEED:
+            reason = await feed.remind(self, biz_id=biz, user_id=user)
+            if reason not in (feed.NOT_CREATED, "NOT_CREATED"):
+                return reason is None
+            # 那张卡片已经不在了，照常建「已完成」。
         if not await feed.upsert(
             self,
             biz_id=biz,
@@ -1724,9 +1779,10 @@ class FeishuTransport:
         if not isinstance(user, str) or not user or not chat or not mid:
             return
         position = await self.message_position(mid)
-        await feed.upsert(
+        biz = feishu_open.chat_biz(chat)
+        if await feed.upsert(
             self,
-            biz_id=feishu_open.chat_biz(chat),
+            biz_id=biz,
             user_id=user,
             title=f"{self.bot_name}：等你处理",
             preview=f"{meta.get('question') or ''}（{meta.get('code') or ''}）",
@@ -1734,7 +1790,8 @@ class FeishuTransport:
             # 点开就删：人已经看到了；问题答完、事情不再等他时任务平台也会删。
             link=feed.open_link(self, chat, position=position, clear=(item.id, user)),
             notify=True,
-        )
+        ):
+            self._feed_owner[(biz, user)] = WAITING_FEED
 
     async def message_position(self, mid: str) -> str | None:
         """一条消息在会话里的位置（message_position），读不到返回 None。"""
@@ -1776,7 +1833,7 @@ class FeishuTransport:
         """完成提醒要发成会话消息时，引用这一轮的回复卡片来发。
 
         直接发在会话末尾的话，同一会话已经开始下一轮时，这句会落在下一轮的卡片下面，
-        看起来像是下一轮做完了。找不到这一轮的卡片、或引用回复失败，返回 False 照旧发。
+        看起来像是下一轮做完了。找不到这一轮的卡片、或飞书拒绝引用回复，返回 False 照旧发。
         """
         task_id = item.payload["_long_done"].get("task_id")
         if not isinstance(task_id, int):
@@ -1795,6 +1852,8 @@ class FeishuTransport:
                 reply_to=mid,
             )
         except FeishuError as exc:
+            if _maybe_sent(exc):
+                raise
             log.info("feishu_long_done_reply_failed", code=exc.code)
             return False
         return True
@@ -1855,7 +1914,9 @@ class FeishuTransport:
                 return
             sent.payload = {k: v for k, v in sent.payload.items() if k != "_feed"}
             await session.commit()
-        await feed.delete(self, biz_id=str(marker.get("biz")), user_id=str(marker.get("user")))
+        biz, user = str(marker.get("biz")), str(marker.get("user"))
+        await feed.delete(self, biz_id=biz, user_id=user)
+        self._feed_owner.pop((biz, user), None)
 
     async def send_posts(self, chat: str, markdown: str, key: str) -> None:
         for index, chunk in enumerate(split_utf8(markdown)):

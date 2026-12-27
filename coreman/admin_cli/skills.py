@@ -522,6 +522,8 @@ async def create_skill(c: AdminClient, args: argparse.Namespace) -> int:
             body["mcp_config"] = json.loads(read_text(args.mcp_config_file))
         except json.JSONDecodeError as exc:
             raise CliError(f"MCP 配置不是合法 JSON：{exc}") from None
+        if body.setdefault("install_type", "mcp") != "mcp":
+            raise CliError("--mcp-config-file 只用于 MCP 技能，请改成 --install-type mcp")
     if args.security_prompt_file is not None:
         body["security_prompt_template"] = read_text(args.security_prompt_file)
     data = await c.request("POST", SKILLS, body=body)

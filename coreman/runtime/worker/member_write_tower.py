@@ -81,6 +81,8 @@ class MemberWriteExecuteHandler:
                 return "ignored"
             approval = str(state.state.get("approval_id") or "")
             done = await self._execute(session, ctx, cfg, state, approval)
+            if done is None:
+                return "ignored"
             state.status = "submitted"
             state.state = {**state.state, "result": done.outcome}
             await session.commit()
@@ -94,7 +96,7 @@ class MemberWriteExecuteHandler:
         cfg: tower.Config | None,
         state: InteractionState,
         approval: str,
-    ) -> Done:
+    ) -> Done | None:
         if cfg is None:
             return _failed("unavailable", "平台的审批配置已经移除，没有执行。")
         checked = await member_write_cards.check(session, ctx, state)
@@ -114,6 +116,10 @@ class MemberWriteExecuteHandler:
             return _failed("refused", f"Tower 核验没有通过（{exc.code}），没有执行。")
         if redeemed != approval:
             return _failed("refused", "Tower 核验的审批单对不上，没有执行。")
+        # 复查时可能提交过、放掉了行锁：这期间被收口成「没有执行」的不能再发。
+        await session.refresh(state, with_for_update=True)
+        if not member_tower.runnable(state):
+            return None
         # 先落库再调业务系统：中途崩溃、任务重试都不会再执行一遍。
         state.status = "submitted"
         state.state = {**state.state, "sending_at": utcnow().isoformat()}

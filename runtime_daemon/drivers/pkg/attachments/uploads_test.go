@@ -59,12 +59,14 @@ func TestPrepareUploadsKeepsRecentAndDropsExpired(t *testing.T) {
 func TestResentAttachmentIsKeptLonger(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "s1")
 	content := json.RawMessage(`[{"type":"image_url","image_url":{"url":"data:image/png;base64,eA=="}}]`)
-	path := ExtractAndSave(content, dir, "img", "file")[0].Path
+	saved, _ := ExtractAndSave(content, dir, "img", "file")
+	path := saved[0].Path
 	old := time.Now().Add(-uploadRetention - time.Hour)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if again := ExtractAndSave(content, dir, "img", "file")[0].Path; again != path {
+	saved, _ = ExtractAndSave(content, dir, "img", "file")
+	if again := saved[0].Path; again != path {
 		t.Fatalf("path = %s, want %s", again, path)
 	}
 	if info, err := os.Stat(path); err != nil || time.Since(info.ModTime()) > time.Minute {

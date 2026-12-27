@@ -12,19 +12,24 @@ const { t } = useI18n()
 const visible = ref(false), starting = ref(false), busy = ref(false)
 const row = ref<Installed | null>(null), login = ref<McpLogin | null>(null), callback = ref('')
 
+// 发起授权要等运行时启动 CLI，期间可能已关掉、换了技能：只认当前打开的这一次。
+let generation = 0
 async function open(target: Installed) {
-  row.value = target; login.value = null; callback.value = ''; visible.value = true; starting.value = true
-  try { login.value = await skills.mcpLoginStart(props.botId, target.skill_id) }
-  catch (e) { ElMessage.error(errorMessage(e)); visible.value = false }
-  finally { starting.value = false }
+  const request = ++generation
+  const stale = () => request !== generation || !visible.value
+  row.value = target; login.value = null; callback.value = ''; visible.value = true; starting.value = true; busy.value = false
+  try { const data = await skills.mcpLoginStart(props.botId, target.skill_id); if (!stale()) login.value = data }
+  catch (e) { if (stale()) return; ElMessage.error(errorMessage(e)); visible.value = false }
+  finally { if (request === generation) starting.value = false }
 }
 async function complete() {
   if (!row.value || !login.value || !callback.value.trim() || busy.value) return
+  const request = generation
   busy.value = true
   try {
     await skills.mcpLoginComplete(props.botId, row.value.skill_id, { session_id: login.value.session_id, callback_url: callback.value.trim() })
-    ElMessage.success(t('skillEditor.mcpDone')); visible.value = false; emit('authorized')
-  } catch (e) { ElMessage.error(errorMessage(e)) } finally { busy.value = false }
+    ElMessage.success(t('skillEditor.mcpDone')); if (request === generation) visible.value = false; emit('authorized')
+  } catch (e) { ElMessage.error(errorMessage(e)) } finally { if (request === generation) busy.value = false }
 }
 defineExpose({ open })
 </script>

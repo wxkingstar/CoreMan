@@ -5,6 +5,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { bots } from '@/api/admin'
 import type { AllowedUserOut, BotPermissions } from '@/api/types'
+import LoadState from '@/components/LoadState.vue'
 import UserPicker from '@/components/UserPicker.vue'
 
 const props = defineProps<{ botId: string; perms: BotPermissions | null }>()
@@ -12,6 +13,8 @@ const props = defineProps<{ botId: string; perms: BotPermissions | null }>()
 const emit = defineEmits<{ changed: [] }>()
 const { t } = useI18n()
 const busy = ref(false)
+/** 保存是整体替换：没读到现有名单前不显示名单也不给保存，否则会拿空名单盖掉。 */
+const loaded = ref(false), loadError = ref('')
 const allowed = ref<AllowedUserOut[]>([])
 const allowedIds = ref<string[]>([])
 const allowedInitial = computed(() => allowed.value.map((u) => ({ id: u.user_id, display_name: u.display_name, login_name: u.login_name })))
@@ -21,11 +24,13 @@ function fail(e: unknown): void {
 }
 
 async function loadAllowed(): Promise<void> {
+  loadError.value = ''
   try {
     allowed.value = await bots.allowedUsers(props.botId)
     allowedIds.value = allowed.value.map((u) => u.user_id)
+    loaded.value = true
   } catch (e) {
-    fail(e)
+    loadError.value = errorMessage(e)
   }
 }
 
@@ -48,11 +53,22 @@ onMounted(loadAllowed)
 
 <template>
   <section class="cm-panel">
-    <h3>{{ t('bots.detail.allowedUsers') }}<span class="count">（{{ allowed.length }}）</span></h3>
+    <h3>
+      {{ t('bots.detail.allowedUsers') }}<span
+        v-if="loaded"
+        class="count"
+      >（{{ allowed.length }}）</span>
+    </h3>
     <p class="hint">
       {{ t('bots.detail.allowedHint') }}
     </p>
-    <template v-if="perms?.can_edit">
+    <LoadState
+      v-if="!loaded"
+      :loading="!loadError"
+      :error="loadError"
+      @retry="loadAllowed"
+    />
+    <template v-else-if="perms?.can_edit">
       <div class="picker-row">
         <UserPicker
           v-model="allowedIds"

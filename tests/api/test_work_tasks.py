@@ -997,3 +997,39 @@ async def test_handing_an_agent_led_task_to_a_person_from_the_page(
     assert data["handover"] is None
     await db_session.refresh(question)
     assert question.status == "cancelled"
+
+
+async def test_only_changing_hands_counts_as_a_handoff(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """首次指派不算交接；之后真的换了人才算。"""
+    bob, carol = await _member(db_session, "bob"), await _member(db_session, "carol")
+    await login_as(client, db_session, display_name="alice")
+    url = "/api/admin/work-tasks"
+
+    async def finished(*people: User) -> float:
+        body = {"title": "整理名单", "assignee": {"type": "human", "id": str(people[0].id)}}
+        code = (await client.post(url, json=body)).json()["data"]["code"]
+        for person in people[1:]:
+            to = {"assignee": {"type": "human", "id": str(person.id)}}
+            assert (await client.post(f"{url}/{code}/assign", json=to)).status_code == 200
+        row = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
+        assert row is not None
+        row.status, row.closed_at = "done", utcnow()
+        await db_session.commit()
+        return (await client.get(f"{url}/stats")).json()["data"]["handoffs_per_task"]
+
+    assert await finished(bob) == 0
+    assert await finished(bob, carol) == 0.5
+
+
+async def test_the_page_api_wants_a_time_zone_on_deadlines(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, display_name="alice")
+    url, naive = "/api/admin/work-tasks", "2026-12-30T18:00:00"
+    body = {"title": "整理名单", "due_at": naive}
+    assert (await client.post(url, json=body)).status_code == 422
+    made = await client.post(url, json={**body, "due_at": f"{naive}+08:00"})
+    code = made.json()["data"]["code"]
+    assert (await client.patch(f"{url}/{code}", json={"due_at": naive})).status_code == 422

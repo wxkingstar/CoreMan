@@ -83,6 +83,7 @@ NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 HEARTBEAT_HEALTH_DETAIL = "AI 未安装或未登录"
 MAX_POLL_WAIT = 25.0
 MAX_BATCH_FRAMES = 64
+MAX_MODELS = 100
 MAX_BUFFERED_CHUNKS = 128
 
 
@@ -204,14 +205,16 @@ class Capability(BaseModel):
     plan_type: str | None = Field(default=None, max_length=40, pattern=r"^[a-zA-Z0-9_.-]+$")
     account_verified: StrictBool | None = None
     detail: str = Field(default="", max_length=255)
-    models: list[str] = Field(default_factory=list, max_length=100)
+    models: list[str] = Field(default_factory=list)
 
-    @field_validator("models")
+    @field_validator("models", mode="before")
     @classmethod
-    def model_lengths(cls, value: list[str]) -> list[str]:
-        if any(not m or len(m) > 150 for m in value):
-            raise ValueError("模型名称长度无效")
-        return list(dict.fromkeys(value))
+    def known_models(cls, value: object) -> object:
+        # 清单来自 CLI，多少个、多长都不由节点定：不合用的丢掉、多出来的截掉，不让心跳被拒。
+        if not isinstance(value, list):
+            return value
+        names = (m for m in value if isinstance(m, str) and 0 < len(m) <= 150)
+        return list(dict.fromkeys(names))[:MAX_MODELS]
 
 
 class RootChangeResult(BaseModel):
@@ -284,6 +287,12 @@ class HeartbeatIn(BaseModel):
     # 失败、到期时通知管理员；旧节点、没安排过切换时为空。
     release_switch: ReleaseSwitch | None = None
 
+    @field_validator("max_concurrent", mode="before")
+    @classmethod
+    def shown_concurrency(cls, value: object) -> object:
+        # 节点配置里的并发由管理员手写，这里只用于展示：超出的按上限记，不让心跳被拒。
+        return min(value, 256) if isinstance(value, int) else value
+
     @field_validator("release_switch", mode="before")
     @classmethod
     def known_switch(cls, value: object) -> dict[str, str] | None:
@@ -342,9 +351,11 @@ class HeartbeatIn(BaseModel):
 
 
 class PollIn(BaseModel):
-    running: list[uuid.UUID] = Field(default_factory=list, max_length=64)
-    abandoned: list[uuid.UUID] = Field(default_factory=list, max_length=64)
-    slots: int = Field(default=1, ge=0, le=32)
+    # 上限要容得下节点能配的并发，加上不占槽位的调用。
+    running: list[uuid.UUID] = Field(default_factory=list, max_length=1024)
+    abandoned: list[uuid.UUID] = Field(default_factory=list, max_length=1024)
+    # 不设上限：节点有多少空位报多少，一次领几个由 _collect 定。
+    slots: int = Field(default=1, ge=0)
     # 新节点带上最长等待秒数做长轮询；旧节点不带，没有命令时立即返回。
     wait: float = Field(default=0, ge=0, le=MAX_POLL_WAIT)
 
@@ -756,20 +767,31 @@ async def poll(
         )
     for call_id in ended:
         await notify_call(session, call_id, node_id)
+    if ended:
+        await session.commit()  # 与领取分开提交：领取可能因断线整体回滚
     # 先订阅再读库：读库与等待之间写入的命令一定能唤醒本次长轮询。
     wake = subscribe_node(node_id) if body.wait else None
     loop = asyncio.get_running_loop()
     deadline = loop.time() + body.wait
+    gone = False
     try:
         while True:
             if wake is not None:
                 wake.clear()
             draining, cancelled, commands = await _collect(session, request, node_id, body)
+            if commands and await request.is_disconnected():
+                # 节点已断线，应答送不到：提交前整体回滚，调用仍在排队，节点从没见过它。
+                # 领取期间行被锁着，重连后的长轮询会跳过它，所以再唤醒一次。
+                await session.rollback()
+                await notify_node(session, node_id)
+                commands, gone = [], True
             await session.commit()  # 等待期间不占用数据库连接
             remaining = deadline - loop.time()
-            if commands or cancelled or wake is None or remaining <= 0:
+            if gone or commands or cancelled or wake is None or remaining <= 0:
                 break
             await wait_event(wake, min(poll_seconds(), remaining))
+            if await request.is_disconnected():
+                break  # 等待期间断线：不再领取，留给重连后的长轮询
     finally:
         if wake is not None:
             unsubscribe_node(node_id, wake)

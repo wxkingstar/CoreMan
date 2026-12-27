@@ -15,6 +15,7 @@ from coreman.core.bots.events import notify_bot_changed
 from coreman.core.bots.permissions import is_manager
 from coreman.core.bots.secrets import decrypt_json, encrypt_json
 from coreman.core.bus import tasks
+from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     Bot,
     BotSkill,
@@ -104,9 +105,64 @@ def failure_reason(exc: BaseException, *, remote: bool) -> tuple[str, str]:
     return type(exc).__name__, INCOMPLETE
 
 
+async def preset_names(
+    session: AsyncSession, cipher: Cipher, groups: list[str], entered: dict[str, str]
+) -> set[tuple[str, str]]:
+    """来自预设的变量，按（预设, 变量名）列出；同名的人填值优先，不算来自预设。"""
+    return {
+        (group, name)
+        for group in groups
+        for name in await installs.preset_values(session, cipher, [group])
+        if name not in entered
+    }
+
+
+async def refreshed_env(
+    session: AsyncSession,
+    cipher: Cipher,
+    bot: Bot,
+    other: BotSkill,
+    values: dict[str, str],
+    origins: set[tuple[str, str]],
+) -> dict[str, str] | None:
+    """已装技能的变量换上共用预设的当前值；不用换返回 None，来源不同而取值不同报冲突。"""
+    env = decrypt_json(cipher, other.effective_env_enc or "", installs.EFFECTIVE_AAD)
+    stale = {name for name, value in env.items() if name in values and values[name] != value}
+    if not stale:
+        return None
+    conflict = ValueError("installation_environment_conflict")
+    skill = await session.get(Skill, other.skill_id)
+    if skill is None:
+        raise conflict
+    entered = (
+        decrypt_json(cipher, other.user_env_vars_enc, installs.USER_ENV_AAD)
+        if other.user_env_vars_enc
+        else {}
+    )
+    source = await installs.last_data_source(session, cipher, bot.id, skill.id)
+    try:
+        groups = selected_groups(skill, list(other.selected_env_groups), source)
+        shared = origins & await preset_names(session, cipher, groups, entered)
+    except ValueError:
+        raise conflict from None
+    if not stale <= {name for _, name in shared}:
+        raise conflict
+    return {**env, **{name: values[name] for name in stale}}
+
+
 async def checked(
     session: AsyncSession, ctx: TaskContext
-) -> tuple[Bot, Skill, BotSkill, RelayServer, dict[str, Any], SkillApproval | None, dict[str, str]]:
+) -> tuple[
+    Bot,
+    Skill,
+    BotSkill,
+    RelayServer,
+    dict[str, Any],
+    SkillApproval | None,
+    dict[str, str],
+    list[tuple[BotSkill, dict[str, str]]],
+]:
+    """校验并算出这次安装的环境变量；最后一项是要一起换上预设新值的其他已装技能。"""
     bot = await session.scalar(select(Bot).where(Bot.id == ctx.task.bot_id).with_for_update())
     task = await session.scalar(select(Task).where(Task.id == ctx.task.id).with_for_update())
     if bot is None or task is None or task.status not in tasks.ACTIVE or task.cancel_requested_at:
@@ -214,7 +270,10 @@ async def checked(
         raise ValueError("installation_directory_shared")
     groups = selected_groups(skill, inputs["selected_env_groups"], inputs["data_source"])
     values = await installs.preset_values(session, ctx.cipher, groups)
-    values.update(user_inputs(skill, inputs["user_env_vars"]))
+    entered = user_inputs(skill, inputs["user_env_vars"])
+    values.update(entered)
+    origins = await preset_names(session, ctx.cipher, groups, entered)
+    refreshed: list[tuple[BotSkill, dict[str, str]]] = []
     others_rows = await session.scalars(
         select(BotSkill).where(
             BotSkill.bot_id == bot.id,
@@ -225,12 +284,10 @@ async def checked(
     )
     for other in others_rows:
         if other.effective_env_enc:
-            for name, value in decrypt_json(
-                ctx.cipher, other.effective_env_enc, installs.EFFECTIVE_AAD
-            ).items():
-                if name in values and values[name] != value:
-                    raise ValueError("installation_environment_conflict")
-    return bot, skill, row, relay, inputs, approval, values
+            env = await refreshed_env(session, ctx.cipher, bot, other, values, origins)
+            if env is not None:
+                refreshed.append((other, env))
+    return bot, skill, row, relay, inputs, approval, values, refreshed
 
 
 class SkillInstallHandler:
@@ -273,7 +330,7 @@ class SkillInstallHandler:
 
     async def install(self, ctx: TaskContext, progress: dict[str, bool]) -> None:
         async with ctx.session_factory() as session:
-            bot, skill, row, relay, inputs, approval, values = await checked(session, ctx)
+            bot, skill, row, relay, inputs, approval, values, _ = await checked(session, ctx)
             source = await session.get(SkillSource, skill.source_id)
             assert source is not None
             payload: dict[str, Any] = {
@@ -322,7 +379,9 @@ class SkillInstallHandler:
             progress["remote"] = True
             await call_agent(relay, ctx.cipher, "install-skill", payload)
         async with ctx.session_factory() as session:
-            bot, skill, row, relay, inputs, approval, current_values = await checked(session, ctx)
+            bot, skill, row, relay, inputs, approval, current_values, refreshed = await checked(
+                session, ctx
+            )
             if relay.version != relay_version or current_values != values:
                 raise ValueError("installation_configuration_changed_during_execution")
             row.status, row.install_task_id, row.error_message = "installed", None, None
@@ -335,6 +394,9 @@ class SkillInstallHandler:
                 ctx.cipher, inputs["user_env_vars"], installs.USER_ENV_AAD
             )
             row.effective_env_enc = encrypt_json(ctx.cipher, values, installs.EFFECTIVE_AAD)
+            # 共用同一套预设的技能一起换上新值：只换一个，员工的环境变量会互相冲突。
+            for other, env in refreshed:
+                other.effective_env_enc = encrypt_json(ctx.cipher, env, installs.EFFECTIVE_AAD)
             row.security_prompt = inputs["security_prompt"]
             row.approved_databases = inputs["approved_databases"]
             row.approved_by = approval.reviewed_by if approval else None

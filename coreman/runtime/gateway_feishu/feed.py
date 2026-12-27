@@ -192,6 +192,12 @@ async def _update(
     return None
 
 
+async def remind(transport: FeishuTransport, *, biz_id: str, user_id: str) -> str | None:
+    """卡片内容不动，挪到最前并提醒一次；成功返回 None，否则返回失败原因。"""
+    fields = [FIELD_SHOWN_AT, FIELD_SORTED_AT, FIELD_NOTIFY]
+    return await _update(transport, {"biz_id": biz_id}, user_id, fields)
+
+
 async def update_preview(
     transport: FeishuTransport, *, biz_id: str, user_id: str, preview: str
 ) -> None:

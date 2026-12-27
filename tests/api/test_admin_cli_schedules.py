@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
@@ -302,3 +303,22 @@ async def test_api_token_and_api_access_commands(cli, db_session):  # noqa: F811
     )
     assert code == 0, err
     assert await db_session.scalar(select(BotConversationAlias)) is None
+
+
+async def test_a_job_name_wins_over_another_jobs_id_prefix(cli, db_session):  # noqa: F811
+    bot, _, _ = await seed_bot(db_session)
+    db_session.add(UserIdentity(user_id=bot.created_by, platform="wecom", platform_user_id="c1"))
+    common = {
+        "bot_id": bot.id,
+        "created_by": bot.created_by,
+        "cron_expression": "0 9 * * *",
+        "prompt": "p",
+    }
+    other = CronJob(id=uuid.UUID(int=0xA1 << 120), name="别的任务", **common)
+    named = CronJob(name="a1", **common)
+    db_session.add_all([other, named])
+    await db_session.commit()
+    code, out, err = await cli("cron", "delete", "a1", "--yes", "--as", "creator")
+    assert code == 0 and "已删除定时任务 a1" in out, err
+    left = list(await db_session.scalars(select(CronJob.name)))
+    assert left == ["别的任务"]

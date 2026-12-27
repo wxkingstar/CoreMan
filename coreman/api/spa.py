@@ -56,8 +56,12 @@ def mount_spa(app: FastAPI, dist_dir: Path) -> None:
         first = full_path.split("/", 1)[0]
         if first in RESERVED_PREFIXES:
             return JSONResponse(status_code=404, content={"code": 404, "message": "接口不存在"})
-        candidate = (dist_dir / full_path).resolve() if full_path else index
-        if full_path and candidate.is_file() and resolved_dist_dir in candidate.parents:
+        try:
+            candidate = (dist_dir / full_path).resolve() if full_path else index
+            found = bool(full_path) and candidate.is_file()
+        except (OSError, ValueError):  # 路径过长或带空字符：不可能是构建产物
+            found = False
+        if found and resolved_dist_dir in candidate.parents:
             return FileResponse(candidate, headers=NO_FRAME_HEADERS)
         if _looks_like_file(full_path):
             # 前端路由不含点号；隐藏路径（/.git/config、/.env）与带扩展名的路径回退首页会返回 200，

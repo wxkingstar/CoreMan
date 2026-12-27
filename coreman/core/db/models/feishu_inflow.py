@@ -66,7 +66,7 @@ class FeishuGroupAction(Base):
     tool: Mapped[str] = mapped_column(Text)
     target: Mapped[str | None] = mapped_column(Text)
     category: Mapped[str] = mapped_column(Text)
-    # succeeded / failed / pending_confirmation / cancelled
+    # succeeded / failed / unknown（结果未知）/ pending_confirmation / cancelled
     status: Mapped[str] = mapped_column(Text)
     upstream_code: Mapped[int | None] = mapped_column(BigInteger)
     args_hash: Mapped[str] = mapped_column(Text)

@@ -51,7 +51,5 @@ def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     for name in reversed(_LIMITS):
         op.drop_column("systems", name)
-    with op.get_context().autocommit_block():
-        op.drop_index(
-            _INDEX, table_name="system_batch_items", postgresql_concurrently=True, if_exists=True
-        )
+    # 不用 CONCURRENTLY：那要先提交前面的改动，之后任何一步失败都会留下「列已删、版本号还在」。
+    op.drop_index(_INDEX, table_name="system_batch_items", if_exists=True)

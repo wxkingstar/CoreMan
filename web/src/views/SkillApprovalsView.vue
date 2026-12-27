@@ -13,10 +13,12 @@ const staleApproval = computed(() => { const row = selected.value; const current
 const form = reactive({ decision: 'approve' as 'approve' | 'reject', approved_databases: [] as string[], approved_security_prompt: '', comment: '' })
 const fail = (e: unknown) => ElMessage.error(errorMessage(e))
 const listLoading = ref(false), listError = ref('')
+let generation = 0
 const { persist: persistQuery } = useListQuery({ page }, () => { void load() })
 async function load() {
+  const request = ++generation
   persistQuery(); listLoading.value = true; listError.value = ''
- try { const data = await skills.approvals(page.value); rows.value = data.items; total.value = data.total } catch (e) { listError.value = errorMessage(e); fail(e) }  finally { listLoading.value = false }
+ try { const data = await skills.approvals(page.value); if (request !== generation) return; rows.value = data.items; total.value = data.total } catch (e) { if (request !== generation) return; listError.value = errorMessage(e); fail(e) }  finally { if (request === generation) listLoading.value = false }
 }
 function edit(row: Approval) { selected.value = row; Object.assign(form, { decision: 'approve', approved_databases: [...row.requested_databases], approved_security_prompt: row.requested_security_prompt, comment: '' }); visible.value = true }
 async function save() { if (!selected.value || busy.value || staleApproval.value && form.decision === 'approve') return; busy.value = true; try { await skills.review(selected.value, form); visible.value = false; await load() } catch (e) { fail(e) } finally { busy.value = false } }

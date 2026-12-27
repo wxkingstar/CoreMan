@@ -557,14 +557,27 @@ def _texts(block: dict[str, Any]) -> str:
     return ""
 
 
-async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str:
-    """读新版群公告的纯文本（按块一行）；读不到返回空，不影响这一轮。"""
+def _blank(block: dict[str, Any]) -> bool:
+    """只有空白文字的文本块；图片、@人、文档链接等取不出文字的内容不算空。"""
+    body = block.get("text")
+    if block.get("block_type") != 2 or not isinstance(body, dict):
+        return False
+    return all(
+        isinstance(el, dict)
+        and set(el) == {"text_run"}
+        and not str((el["text_run"] or {}).get("content") or "").strip()
+        for el in body.get("elements") or []
+    )
+
+
+async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str | None:
+    """读新版群公告的纯文本（按块一行）；真的没写返回空串；没读到、或写了但取不出文字返回 None。"""
     if not chat_id:
-        return ""
+        return None
     try:
         client = _client(bot, cipher)
     except WorkTaskError:
-        return ""
+        return None
     try:
         body = await client.call(
             "GET",
@@ -573,13 +586,19 @@ async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str:
         )
     except FeishuError as exc:
         log.warning("work_task_group_announcement_read_failed", code=exc.code)
-        return ""
+        return None
     finally:
         await client.aclose()
-    items = (body.get("data") or {}).get("items") or []
-    lines = [_texts(b) for b in items if isinstance(b, dict) and b.get("block_id") != chat_id]
+    data = body.get("data") or {}
+    blocks = [
+        b for b in data.get("items") or [] if isinstance(b, dict) and b.get("block_id") != chat_id
+    ]
     # 按块分行，不用 clip（它会把换行压成空格）。
-    return "\n".join(x for x in lines if x.strip())[:ANNOUNCEMENT_READ_MAX]
+    text = "\n".join(x for b in blocks if (x := _texts(b)).strip())[:ANNOUNCEMENT_READ_MAX]
+    if not text and (data.get("has_more") or not all(_blank(b) for b in blocks)):
+        # 有内容、只是取不出文字：当成空的会让人整篇重写，把它盖掉。
+        return None
+    return text
 
 
 def marked(name: str, mark: str, code: str) -> str:

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 // GenerateChatID returns a fresh `chatcmpl-<hex>` id of the form OpenAI uses.
@@ -136,10 +137,14 @@ func scanJSONObjectEnd(body string, start int) int {
 	return len(body)
 }
 
-// Truncate returns at most maxLen characters of s, appending "..." if cut.
+// Truncate returns at most maxLen bytes of s, cut between characters, with
+// "..." appended if cut.
 func Truncate(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
+	}
+	for maxLen > 0 && !utf8.RuneStart(s[maxLen]) {
+		maxLen--
 	}
 	return s[:maxLen] + "..."
 }

@@ -14,7 +14,11 @@ from coreman.core.platforms.wecom import WeComClient
 
 
 class NotificationError(Exception):
-    pass
+    """`rate_limited`：平台说发得太快，过一会儿再发就好。"""
+
+    def __init__(self, message: str, *, rate_limited: bool = False) -> None:
+        super().__init__(message)
+        self.rate_limited = rate_limited
 
 
 class NotificationSkipped(NotificationError):

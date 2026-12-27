@@ -8,27 +8,32 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from websockets.exceptions import WebSocketException
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.bus import leases, outbox, streams
 from coreman.core.crypto import Cipher, DecryptError
+from coreman.core.db import outage
 from coreman.core.db.models import Bot, TaskStream
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
+from coreman.core.wecom.messages import InboundMessage
 from coreman.core.wecom.stream_render import StreamView, render_wecom_stream
 from coreman.runtime.gateway_common.inbound import enqueue_inbound
 from coreman.runtime.gateway_wecom.correlation import PushCorrelation
 from coreman.runtime.gateway_wecom.inbound import normalize_frame
 from coreman.runtime.gateway_wecom.outbox_consumer import OutboxConsumer
-from coreman.runtime.gateway_wecom.pusher import STREAM_DEAD, StreamPusher
-from coreman.runtime.gateway_wecom.ws_client import WeComWsClient
+from coreman.runtime.gateway_wecom.pusher import STREAM_DEAD, StreamPusher, render_handover
+from coreman.runtime.gateway_wecom.ws_client import DeliveryNotSent, WeComWsClient
 
 if TYPE_CHECKING:  # 服务持有 runner，runner 只在类型层面引用服务，运行期不成环
     from coreman.runtime.gateway_wecom.service import GatewayWecomService
@@ -68,8 +73,12 @@ def fingerprint(secret: str) -> str:
 
 async def load_bot_info(session: AsyncSession, cipher: Cipher, bot_id: uuid.UUID) -> BotInfo | None:
     """读一行 bot 并解密凭证；不存在 / 已停用 / 非企微 / 凭证不可用都返回 None。"""
+    return bot_info(cipher, await session.get(Bot, bot_id, populate_existing=True))
+
+
+def bot_info(cipher: Cipher, bot: Bot | None) -> BotInfo | None:
+    """一行 bot 的运行期快照；用不了的返回 None（见 `load_bot_info`）。"""
     log = get_logger(__name__)
-    bot = await session.get(Bot, bot_id, populate_existing=True)
     if bot is None or not bot.enabled or bot.platform != "wecom":
         return None
     try:
@@ -112,6 +121,9 @@ class BotRunner:
         self.outbox = OutboxConsumer(self)
         self.errcode_grace = ERRCODE_GRACE_SECONDS
         self._log = get_logger(__name__).bind(bot_key=bot.bot_key)
+        # 收到、还没入库的消息（带收到的时刻），由 `_inbound_loop` 按先后逐条写库。
+        self._inbox: asyncio.Queue[tuple[InboundMessage, float]] = asyncio.Queue()
+        self._inbound_task: asyncio.Task[None] | None = None
         self.ws = self._new_client()
 
     @property
@@ -132,15 +144,35 @@ class BotRunner:
     # ---- 生命周期 ---------------------------------------------------------
 
     async def start(self) -> None:
+        self._inbound_task = asyncio.create_task(
+            self._inbound_loop(), name=f"wecom-inbound-{self.bot.bot_key}"
+        )
         await self.ws.start()
 
     async def stop(self) -> None:
+        """断连接，再等已经收到的消息入库（每条的等待都有上限，见 `_store_inbound`）。"""
         await self.ws.stop()
+        task, self._inbound_task = self._inbound_task, None
+        if task is None:
+            return
+        try:
+            await asyncio.wait_for(self._inbox.join(), outage.WAIT_SECONDS)
+        except TimeoutError:
+            # 正在写的那一条已经出队，所以加一。
+            self._log.error("wecom_inbound_abandoned", count=self._inbox.qsize() + 1)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     async def reconnect(self, bot: BotInfo | None = None) -> None:
         """凭证变了：旧连接必须断。熔断过的客户端是一次性的，所以整只换新。"""
         # 换连接期间不能有别的协程正拿着旧的 self.ws 发帧，所以整段在锁里做。
         async with self.lock:
+            if bot and bot.credentials_fingerprint == self.bot.credentials_fingerprint:
+                # 通知和扫描同时发现了这次变更，前一个已经换好：不再多断一次。
+                self.bot = bot
+                return
             await self.ws.stop()
             if bot is not None:
                 self.bot = bot
@@ -173,6 +205,8 @@ class BotRunner:
 
     async def _drain_stream(self, session: AsyncSession, row: TaskStream, now: datetime) -> bool:
         """给一条流补 finish 并记下 offset；返回是否真的把 finish 帧发了出去。"""
+        if row.delivery_mode == "proactive":
+            return await self._drain_handed_over(session, row, now)
         # 已完成的流没什么好「切换中」的（M-a）：补完那帧 finish 就收工。
         suffix = "" if row.is_complete else msg("drain_suffix")
         content = render_wecom_stream(StreamView.from_row(row), now, suffix=suffix)
@@ -206,18 +240,88 @@ class BotRunner:
         self._log.info("stream_finished_for_drain", task_id=row.task_id, offset=offset)
         return pushed
 
+    async def _drain_handed_over(
+        self, session: AsyncSession, row: TaskStream, now: datetime
+    ) -> bool:
+        """worker 已经切了后台、收尾帧还没推：只带到它记下的交接位置，offset 不改写。
+
+        worker 从自己记下的位置接着推，这里多带的会重复、改写的 offset 它也不会再看。
+        """
+        pushed = await self.pusher.send_stream(row, render_handover(row, now), finish=True)
+        if not pushed:
+            await self.pusher.hand_off(session, row, reason="stream_finished_for_drain")
+            return False
+        await streams.mark_pushed(session, row.task_id, row.version)
+        await streams.mark_finish_pushed(session, row.task_id)
+        if row.is_complete:
+            await self.pusher.queue_pending_card(session, row)
+        self._log.info("stream_finished_for_drain", task_id=row.task_id, pushed=True)
+        return True
+
     # ---- 长连接回调 -------------------------------------------------------
 
     async def _on_frame(self, frame: dict[str, Any]) -> None:
-        """收帧任务里同步跑：只做归一化 + 入队，绝不在这里跑对话（背压点）。"""
+        """收帧任务里同步跑：只归一化并排队，不在这里写库——等库期间心跳回执和踢线照样要收。"""
         message = normalize_frame(
             self.bot, frame, gateway_instance=self.service.instance_id, now=datetime.now(UTC)
         )
         if message is None:
             return
-        async with self.factory() as session:
-            await enqueue_inbound(session, self.bot, message, lease_generation=self.generation)
-            await session.commit()
+        self._inbox.put_nowait((message, time.monotonic()))
+
+    async def _inbound_loop(self) -> None:
+        """逐条入库：前一条有了结果才轮到下一条，同一会话的先后不会乱。"""
+        while True:
+            message, received = await self._inbox.get()
+            try:
+                await self._store_inbound(message, received)
+            except Exception:  # noqa: BLE001 一条存不进去不能挡住后面的
+                self._log.exception(
+                    "wecom_inbound_lost", platform_msg_id=message.message_id, kind=message.kind
+                )
+                await self._tell_lost(message)
+            finally:
+                self._inbox.task_done()
+
+    async def _store_inbound(self, message: InboundMessage, received: float) -> None:
+        """写一条入站消息；库暂时不可用就等它恢复，从收到算起最多 `outage.WAIT_SECONDS`。
+
+        企微长连接没有应答，也不会因为我们没存下来而重推。重跑按消息 id 去重，提交生效了但
+        回包丢了也不会多出一条。
+        """
+
+        async def write() -> None:
+            async with self.factory() as session:
+                await enqueue_inbound(session, self.bot, message, lease_generation=self.generation)
+                await session.commit()
+
+        wait = outage.WAIT_SECONDS - (time.monotonic() - received)
+        await outage.retry_deadlock(
+            lambda: outage.retry(write, what="wecom_inbound", wait=wait), what="wecom_inbound"
+        )
+
+    async def _tell_lost(self, message: InboundMessage) -> None:
+        """没能入库的消息或卡片点击：直接经长连接请对方再试一次（此时出站箱也写不进去）。"""
+        text = msg("inbound_lost")
+        body: dict[str, Any]
+        if message.kind == "message":
+            cmd, req_id = "aibot_respond_msg", str(message.reply_context["req_id"])
+            stream = {"id": uuid.uuid4().hex, "finish": True, "content": text}
+            body = {"msgtype": "stream", "stream": stream}
+        elif message.kind == "card_action":
+            # 点击回调只能在 5 秒内更新卡片，早过了：改发一条主动消息。
+            cmd, req_id = "aibot_send_msg", str(uuid.uuid4())
+            body = {"chatid": message.chat_id, "msgtype": "markdown", "markdown": {"content": text}}
+        else:
+            return
+        try:
+            await self.ws.send({"cmd": cmd, "headers": {"req_id": req_id}, "body": body})
+        except (DeliveryNotSent, WebSocketException, OSError) as exc:
+            self._log.warning(
+                "wecom_inbound_lost_untold",
+                platform_msg_id=message.message_id,
+                reason=type(exc).__name__,
+            )
 
     async def _on_state(self, state: str) -> None:
         async with self.factory() as session:

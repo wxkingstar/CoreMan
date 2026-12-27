@@ -58,7 +58,8 @@ func TestPersonalToolsMountOnlyInPrivateChats(t *testing.T) {
 	env := map[string]string{"COREMAN_PLATFORM": "feishu", "COREMAN_CHAT_TYPE": "group",
 		"COREMAN_FEISHU_PERSONAL_URL": "https://p.example.com", "COREMAN_FEISHU_PERSONAL_TOKEN": "t",
 		"COREMAN_SYSTEMS_MCP_URL": "https://s.example.com", "COREMAN_SYSTEMS_MCP_TOKEN": "s",
-		"COREMAN_SYSTEM_MCPS": `[{"key":"erp","url":"https://erp.example.com/mcp"},{"key":"crm","url":""}]`, "BOT_TOKEN_ERP": "e"}
+		"COREMAN_SYSTEM_MCPS": `[{"key":"erp","url":"https://erp.example.com/mcp"},{"key":"crm","url":""},{"key":"own","url":"http://localhost:8080/own/mcp","platform":true},{"key":"plain","url":"http://plain.example.test/mcp"}]`, "BOT_TOKEN_ERP": "e",
+		"BOT_TOKEN_OWN": "o", "BOT_TOKEN_PLAIN": "p"}
 	names := func() string {
 		var out []string
 		for _, s := range turnMCPServers(&openai.ChatCompletionRequest{EnvVars: env}) {
@@ -66,11 +67,11 @@ func TestPersonalToolsMountOnlyInPrivateChats(t *testing.T) {
 		}
 		return strings.Join(out, ",")
 	}
-	if got := names(); got != "coreman_systems,system_erp" {
+	if got := names(); got != "coreman_systems,system_erp,system_own" {
 		t.Fatalf("group: %s", got)
 	}
 	env["COREMAN_CHAT_TYPE"] = "single"
-	if got := names(); got != "coreman_feishu_personal,coreman_systems,system_erp" {
+	if got := names(); got != "coreman_feishu_personal,coreman_systems,system_erp,system_own" {
 		t.Fatalf("private: %s", got)
 	}
 }

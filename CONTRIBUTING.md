@@ -30,10 +30,11 @@ Open <http://localhost:5173/>. The dev proxy forwards `/api` to the backend on p
 
 ## Checks
 
-Before submitting, run the checks relevant to your change:
+Pull requests and pushes to main only run static checks and the tests that guard the main message flow (a message comes in, the answer goes out); the complete suites run once a day on main. So before submitting, run the checks relevant to your change yourself:
 
 ```sh
-uv run pytest
+uv run python scripts/main-flow.py pytest -n auto  # the main message flow, same as CI
+uv run pytest                                      # everything
 uv run ruff check .
 uv run mypy coreman
 cd web
@@ -55,6 +56,8 @@ export TEST_DATABASE_URL=postgresql+asyncpg://coreman:coreman@127.0.0.1:55432/co
 The tests wipe the database `TEST_DATABASE_URL` names. The run is therefore refused at startup, before anything is touched, unless the database name, split on `_` or `-`, has a part that is exactly `test` or `dev`: `coreman_test` and `coreman_dev` pass, `coreman` and `coreman_prod` do not.
 
 Runtime driver changes also require `go test ./...` from `runtime_daemon/drivers`.
+
+The main message flow is described in [docs/message-main-flow.md](docs/message-main-flow.md) (Chinese), and `tests/main_flow.json` lists the tests that guard each step. Update that file when you change a step or rename one of those tests.
 
 Everything the admin console can do must also be possible from the `coreman` CLI. When you add or change an `/api/admin/*`, `/api/me/*` or `/api/self-reminders/*` endpoint, add the matching command or option in `coreman/admin_cli`, document it in [docs/admin-cli.md](docs/admin-cli.md) and test it in the same pull request. `tests/unit/test_cli_coverage.py` fails when an endpoint path or request-body field has no CLI counterpart; endpoints that must not be exposed (for example those only open to the owner's own console login) go into its `ROUTE_EXEMPT` or `FIELD_EXEMPT` table with a reason.
 

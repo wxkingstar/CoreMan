@@ -20,7 +20,9 @@ from coreman.core.db.models import (
     UserIdentity,
     UserReached,
 )
+from coreman.core.db.session import make_session_factory
 from coreman.core.prompting.env_vars import is_reserved_key
+from coreman.runtime.scheduler.cron import run_tick
 from coreman.runtime.worker.card_actions import CardActionHandler
 from coreman.runtime.worker.chat import schedules as chat_schedules
 from tests.api.test_feishu_personal import setup as feishu_setup
@@ -614,3 +616,47 @@ async def test_wecom_group_speaker_confirms_in_the_group(
     assert job.created_by == user.id
     assert (job.target_users, job.target_chats) == ([], ["group-1"])
     assert job.reminder_chat_id == "group-1"
+
+
+async def _drafted(client, app, db_session, db_engine):
+    """一条已生效的任务，外加一张还没点的改名确认卡。"""
+    bot, user, task = await feishu_setup(db_session, app)
+    headers = await auth(app, task, user)
+    await client.post(URL + "/drafts", headers=headers, json=body())
+    await confirm(db_session, db_engine, bot, task)
+    job = await db_session.scalar(select(CronJob))
+    change = body(job_id=str(job.id), name="周报汇总")
+    assert (await client.post(URL + "/drafts", headers=headers, json=change)).status_code == 200
+    # 结束本会话的事务：后面认领时按库里的当前时间判断到没到点。
+    await db_session.commit()
+    return bot, task, job
+
+
+async def test_a_scheduled_run_does_not_void_a_pending_change(client, app, db_session, db_engine):
+    """确认卡发出后任务只是按点跑了一次、没有人改过它：本人点确认应当生效。"""
+    bot, task, job = await _drafted(client, app, db_session, db_engine)
+    await run_due(db_session, db_engine, job)
+    state = await confirm(db_session, db_engine, bot, task)
+    await db_session.refresh(job)
+    assert (state.status, job.name) == ("submitted", "周报汇总")
+
+
+async def test_confirming_while_the_job_runs_says_it_is_running(client, app, db_session, db_engine):
+    bot, task, job = await _drafted(client, app, db_session, db_engine)
+    await run_tick(make_session_factory(db_engine), job.next_run_at)
+    state = await confirm(db_session, db_engine, bot, task)
+    await db_session.refresh(job)
+    assert (state.status, job.name) == ("cancelled", "日报汇总")
+    update = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.kind == "card_update").order_by(OutboxItem.id.desc())
+    )
+    assert "任务正在执行" in str(update.payload)
+
+
+async def test_pausing_the_job_still_voids_a_pending_change(client, app, db_session, db_engine):
+    bot, task, job = await _drafted(client, app, db_session, db_engine)
+    job.enabled = False
+    await db_session.commit()
+    state = await confirm(db_session, db_engine, bot, task)
+    await db_session.refresh(job)
+    assert (state.status, job.name, job.enabled) == ("cancelled", "日报汇总", False)

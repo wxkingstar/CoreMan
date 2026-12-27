@@ -20,7 +20,7 @@ MAX_FINDINGS = 200
 # The ruleset's `#Operation` alias; the success-schema rules use the narrower `#JsonSuccess`.
 METHODS = ("get", "put", "post", "delete", "patch", "head", "options")
 JSON_SUCCESS_METHODS = ("get", "put", "post", "delete", "patch")
-OPERATION_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,99}$")
+OPERATION_ID = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,99}\Z")
 _SUCCESS = re.compile(r"^2\d\d$")
 _TEMPLATE = re.compile(r"\{([^{}/]+)\}")
 _OPENAPI = re.compile(r"^3\.[01]\.\d+")
@@ -225,7 +225,7 @@ class _Linter:
     def root_agent(self) -> None:
         agent = self.doc.get("x-agent")
         where = pointer("x-agent")
-        if agent is None:
+        if "x-agent" not in self.doc:
             self.add(
                 "contract-root-permissions",
                 where,
@@ -237,14 +237,14 @@ class _Linter:
             self.add("contract-root-x-agent", where, "Root x-agent must use the documented keys.")
             agent = agent if isinstance(agent, dict) else {}
         guide = agent.get("guide")
-        if guide is not None and (not isinstance(guide, str) or len(guide) > 2000):
+        if "guide" in agent and (not isinstance(guide, str) or len(guide) > 2000):
             self.add(
                 "contract-root-x-agent",
                 pointer("x-agent", "guide"),
                 "x-agent.guide must be a string of at most 2000 characters.",
             )
         perms = agent.get("permissions")
-        if perms is not None and (
+        if "permissions" in agent and (
             not isinstance(perms, dict)
             or set(perms) - {"operationId", "pointer"}
             or not _non_empty_string(perms.get("operationId"))
@@ -474,14 +474,14 @@ class _Linter:
                 continue
             where = (*here, "responses", code, "content", "application/json")
             schema = media.get("schema") if isinstance(media, dict) else None
-            if not schema:
+            resolved = self.refs.deref(schema)
+            if not schema or resolved == {}:
                 self.add(
                     "contract-success-schema",
                     pointer(*where),
                     "JSON success responses need a schema.",
                 )
                 continue
-            resolved = self.refs.deref(schema)
             if (
                 isinstance(resolved, dict)
                 and resolved.get("type") == "object"
@@ -500,6 +500,8 @@ class _Linter:
         for path, item in paths.items():
             if not isinstance(item, dict):
                 continue
+            if isinstance(item.get("parameters"), list):
+                self.parameter_descriptions(item["parameters"], ("paths", path, "parameters"))
             template = set(_TEMPLATE.findall(path))
             shared = self.path_params(item.get("parameters"), ("paths", path, "parameters"))
             for method in METHODS:

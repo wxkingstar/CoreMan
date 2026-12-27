@@ -13,6 +13,7 @@ from coreman.core.db.models import (
     FeishuSentMessage,
     GroupObserveDecision,
     GroupObserveState,
+    Task,
     TaskStream,
     WorkTask,
     WorkTaskEvent,
@@ -1769,6 +1770,44 @@ async def _stop(db_session, bot, row, user, mode):
         live=True,
         requester_pid="u1",
     )
+
+
+@pytest.mark.parametrize("waited", [False, True], ids=["记下的求助", "上级在等它"])
+async def test_saying_terminate_on_a_subtask_keeps_the_rest_of_the_work(db_session, waited):
+    """「终止 T-子任务」：只取消那一件和它下面的，上级、同级不动；上级在等它的交回上级。"""
+    bot = await dispatcher_bot(db_session, mode="on")
+    helper = await another_bot(db_session, bot, "data_bot", "数据助手")
+    owner = await _person(db_session, "u1", "张三")
+    top, question = await _asked_task(db_session, bot, owner, helper)
+    common = {"status": "in_progress", "platform": "feishu", "chat_id": CHAT, "root_id": top.id}
+    asked = WorkTask(
+        title="求助：库存多少",
+        parent_id=top.id,
+        depth=1,
+        assignee_bot_id=helper.id,
+        principal_user_id=owner.id,
+        **common,
+    )
+    db_session.add(asked)
+    await db_session.flush()
+    below = WorkTask(title="查仓库", parent_id=asked.id, depth=2, **common)
+    db_session.add(below)
+    await db_session.flush()
+    if waited:
+        top.waiting_on = {**top.waiting_on, "codes": [asked.code]}
+    await db_session.commit()
+
+    codes, line = await _stop(db_session, bot, asked, owner, "cancel")
+    await db_session.commit()
+
+    for each in (top, question, asked, below):
+        await db_session.refresh(each)
+    assert codes == [asked.code] and "已终止" in line
+    assert (asked.status, below.status, question.status) == ("cancelled", "cancelled", "todo")
+    turns = await db_session.scalars(
+        select(Task.id).where(Task.session_key == dispatch.work_session_key(top.code))
+    )
+    assert top.status == "waiting" and len(turns.all()) == int(waited)
 
 
 async def test_saying_terminate_cancels_the_task_and_its_open_questions(db_session):

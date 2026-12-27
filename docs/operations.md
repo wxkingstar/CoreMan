@@ -33,7 +33,7 @@ COREMAN_ENV_FILE=/absolute/path/.env ./deploy/coreman upgrade all 3f2c1ab
 **升级失败**时 pending 文件保留，脚本在标准错误输出各容器实际运行的镜像标签、仍关闭自动重启的运行中容器，以及恢复建议：
 
 - `coreman logs <服务>` 查看原因。排空超时表示仍有在途任务，不要直接删除容器或数据卷。
-- 排除问题后重跑同一条命令；已就绪的服务会再次排空再重建，不会强杀在途任务。
+- 排除问题后重跑同一条命令；已就绪的服务会再次排空再重建，不会强杀在途任务。上次停在后换的那一侧时（它还在排空或已退出），脚本会先重建这一侧，再换另一侧；回退同理。
 - 放弃本次升级：`coreman rollback <原部署标签>`（不回退数据库，适用范围见「镜像回退」）。
 - 确认各服务版本一致、排空状态正常后，也可以手工删除 pending 文件。
 
@@ -46,7 +46,7 @@ COREMAN_ENV_FILE=/absolute/path/.env ./deploy/coreman upgrade all 3f2c1ab
 
 只升级部分目标（例如 `upgrade api v2`）成功后同样更新部署标签，其余服务仍运行旧标签；`status` 会提示混合版本，应尽快完成其余目标。
 
-API 升级先重载 Caddy 的指标隔离规则，再迁移并逐台健康升级。worker 先确认另一台就绪，关闭旧容器自动重启，要求旧实例排空，最多等待 7500 秒，再重建；不会因超时强杀在途任务。网关确认备用实例新鲜心跳后排空活跃实例，等待其退出、租约转移且连接 subscribed，随后停止旧服务，并把新的活跃侧写入 `.coreman-gateway-active`；下次反向升级。若两侧均运行，先把备用侧的工作交还活跃侧，再重建备用侧。飞书网关排空时先连后断：备用实例认领交接的租约并连上之后，活跃实例才断开对应连接，切换期间不漏事件；企微不支持同一机器人并存两条连接，仍是先断后连。网关整实例排空按批进行：批间隔 3 秒，每批 bot 数按剩余 bot 与剩余宽限计算（单批最多 10 个），bot 多时也在 120 秒停止宽限内排完，不会落到硬接管。排空期间的自动重启被关闭，避免旧容器退出后又抢回租约；确认排空状态后用 `docker update --restart=unless-stopped <容器>` 恢复预期策略。
+API 升级先重载 Caddy 的指标隔离规则，再迁移并逐台健康升级。worker 先确认另一台就绪，关闭旧容器自动重启，要求旧实例排空，最多等待 7500 秒，再重建；不会因超时强杀在途任务。网关确认备用实例新鲜心跳后排空活跃实例，等待其退出、租约转移且连接 subscribed（排空前就没连上的机器人，例如密钥失效的，只要求租约转移），随后停止旧服务，并把新的活跃侧写入 `.coreman-gateway-active`；下次反向升级。若两侧均运行，先把备用侧的工作交还活跃侧，再重建备用侧。飞书网关排空时先连后断：备用实例认领交接的租约并连上之后，活跃实例才断开对应连接，切换期间不漏事件；企微不支持同一机器人并存两条连接，仍是先断后连。网关整实例排空按批进行：批间隔 3 秒，每批 bot 数按剩余 bot 与剩余宽限计算（单批最多 10 个），bot 多时也在 120 秒停止宽限内排完，不会落到硬接管。排空期间的自动重启被关闭，避免旧容器退出后又抢回租约；确认排空状态后用 `docker update --restart=unless-stopped <容器>` 恢复预期策略。
 
 ### 启动、停止与网关活跃侧
 
@@ -119,6 +119,18 @@ docker compose run --rm setup-info      # 打印管理台地址、用户名、�
 - **升级**：下载新版本的 `compose.yaml` 覆盖（或改其中的镜像标签），再 `docker compose up -d`。
 - **重置**：`docker compose down -v` 会同时删除数据库和 `secrets` 卷。只删 `secrets` 卷而保留 `pgdata` 会让数据库密码对不上，服务无法启动，不要这样做。
 
+## 访问地址与 HTTPS
+
+AI 员工的任务工具和账号池技能由节点经 `PUBLIC_BASE_URL` 调用平台，请求里带着本轮的调用凭证：
+
+- **HTTPS**：正常使用。
+- **http，且只在本机或内网**：正常使用，快速体验版默认的 `http://localhost:8080` 就是这种。包括 `localhost`、内网 IP、不带点的主机名，以及 `.localhost`、`.local`、`.internal`、`.lan`、`.home.arpa` 结尾的名字。节点要升级到支持的版本，旧节点在 http 地址下仍会停用这两类工具。
+- **http，且是公网 IP 或普通域名**：这两类工具停用，免得凭证明文经过公网；管理台顶部会提示平台管理员。平台只看地址、不解析域名，所以只在内网解析的普通域名也算这一类。配置 HTTPS 后把 `PUBLIC_BASE_URL` 改成 https 地址并重启服务，或者改用内网 IP。
+
+个人助理要求更严：它在节点的隔离环境里运行，只能连接 https 域名。平台地址是 http（包括内网和 `http://localhost`）或 https 加 IP 时，个人助理用不了平台工具，仍可以开通；「个人助理」页和「设置」页的个人助理一节会提示平台管理员。
+
+登记的业务系统 MCP 服务不受此影响，地址始终必须是 HTTPS。
+
 ## 镜像回退
 
 ```bash
@@ -126,6 +138,8 @@ docker compose run --rm setup-info      # 打印管理台地址、用户名、�
 ```
 
 两种镜像都须有该保留标签，预检不通过时不做任何改动。回退使用当前 API 镜像中的排空工具，保持旧任务和租约交接，与升级一样经过 pending 与提升；不会执行数据库 downgrade，仅适用于经过兼容性验证的加表、加列或加索引版本。目标版本须具备实例登记与网关排空能力。回退所需的镜像标签应一直保留，不要用 `build --force` 覆盖。
+
+回退后数据库仍停在新版本。之后执行 `up` 时，旧镜像不认识库里的迁移号，迁移那一步会报 `Can't locate revision`；脚本确认是这个原因后跳过迁移、照常启动，并给出提示。其他原因的迁移失败仍会停下。
 
 ### 个人助理版本的升级与回退
 
@@ -315,7 +329,7 @@ Compose 为 PostgreSQL 显式设置 `max_connections=300`、`shared_buffers=256M
 | worker×2 的进程池（启动时按全局并发上限定：每两个并发一条再加 5，最少 10、最多 30；默认并发 30 时各 20） | 40 |
 | worker、网关的 LISTEN 连接与 scheduler 咨询锁连接 | 约 5 |
 | 网关 a/b 接管期间另一侧同时在线 | 约 11 |
-| 飞书网关每个应用一个子进程，各最多 5 条 | 5 × 应用数 |
+| 飞书网关每个应用一个子进程（进程池常驻 2 条，加应用锁和 LISTEN 各 1 条，共 4 条，按 5 条预留） | 5 × 应用数 |
 | runtime 节点在跑对话的瞬时连接、migrate/operations 临时进程、管理员排查 | 按实际预留 |
 
 20 个飞书应用加 30 个 runtime 并发对话约 250 条。worker 实际用的池大小见它启动日志里的 `db_pool_sized`；在设置页改了全局并发上限，池要等 worker 下次启动才跟着变。部署和扩容前按实例数与机器人数量重新计算，并用 `coreman status` 查看当前客户端连接数。需要超过 300 条时同时调整 `max_connections` 与内存参数（每条连接另占数 MB），参数说明见 `deploy/docker-compose.yml` 中 postgres 服务的注释。
@@ -324,7 +338,8 @@ Compose 为 PostgreSQL 显式设置 `max_connections=300`、`shared_buffers=256M
 
 仓库使用 GitHub Actions：
 
-- `CI`（push 与 PR 到 main）：分层 import 门禁、ruff、mypy、pytest（PostgreSQL 16 service，pytest-xdist 按 CPU 数并行、每个 worker 独立库）、前端 lint / 类型检查 / vitest / 构建、Go 驱动 `go vet` 与 `go test -race`、shellcheck、`docker compose config`。
+- `CI`（push 与 PR 到 main）：静态检查（分层 import 门禁、ruff、mypy、迁移头、前端 lint / 类型检查 / 构建、`go vet`、shellcheck、`docker compose config`）加[消息处理主流程](message-main-flow.md)的用例（后端用 PostgreSQL 16 service，pytest-xdist 按 CPU 数并行、每个 worker 独立库）。
+- `Full tests`（每天北京时间 02:43 在 main 上跑一次，也可以在 Actions 页手动触发）：全部 pytest（8 个分片）、vitest、`go test -race`、真实 bubblewrap 沙箱，以及构建镜像并启动整套服务。主流程以外的问题要到这里才会发现；没过时 GitHub 会发邮件，修好后手动再跑一次确认。
 - `Release`（推送 `v*` 标签）：构建 amd64/arm64 的 `ghcr.io/<owner>/coreman-api` 与 `ghcr.io/<owner>/coreman-runtime`，镜像标签为 `v1.2.3`、`1.2.3`、`1.2`，正式版本另打 `latest`；从刚发布的 API 镜像导出 runtime 安装包，连同各自的 `.sha256` 与汇总的 `SHA256SUMS` 附到 GitHub Release。
 - Dependabot 每周检查 Python、npm、Go、GitHub Actions 与容器镜像依赖；PostgreSQL 大版本升级需要迁移数据卷，不会自动提出。
 

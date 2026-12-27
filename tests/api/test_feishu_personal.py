@@ -1,5 +1,6 @@
 """Personal Feishu access is private human task scoped, never admin/group scoped."""
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -10,7 +11,7 @@ import respx
 from sqlalchemy import select
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD
-from coreman.core.db.models import InboundEvent, User, UserIdentity
+from coreman.core.db.models import FeishuPersonalGrant, InboundEvent, User, UserIdentity
 from coreman.core.feishu_personal import permissions, policy, service
 from tests.integration.credential_helpers import resume_task
 from tests.integration.test_chat_handler import chat_task
@@ -614,6 +615,143 @@ async def test_refresh_rejection_clears_credentials(client, app, db_session):
     assert row.status == "expired" and row.token_enc is None
 
 
+TOKEN_URL = "https://open.feishu.cn/open-apis/authen/v2/oauth/token"
+MINUTE_URL = "https://open.feishu.cn/open-apis/minutes/v1/minutes/minute-one"
+ROTATED = {"access_token": "fresh-secret", "refresh_token": "rotated-refresh", "expires_in": 7200}
+
+
+async def read_minute(client, app, task, user):
+    return await client.post(
+        URL,
+        headers=await headers(app, task, user),
+        json=rpc("feishu_read_minutes", {"minute_token": "minute-one"}),
+    )
+
+
+def minute_is_readable(mock):
+    route = mock.get(MINUTE_URL).respond(
+        json={"code": 0, "data": {"minute": {"title": "My meeting"}}}
+    )
+    mock.get(MINUTE_URL + "/artifacts").respond(
+        json={"code": 0, "data": {"transcript": "Speaker: decision"}}
+    )
+    return route
+
+
+@pytest.mark.parametrize(
+    "outage",
+    [
+        httpx.Response(500, json={"code": 20050, "error": "server_error"}),
+        httpx.Response(503, json={"code": 20072, "error": "temporarily_unavailable"}),
+        httpx.Response(200, json={}),
+    ],
+    ids=["500", "503", "no-token-no-error"],
+)
+async def test_an_authorization_service_outage_keeps_the_grant(client, app, db_session, outage):
+    """授权服务短时故障不是拒绝授权：报暂时不可用、授权留着，恢复后不用重新扫码就能读。"""
+    bot, user, task = await setup(db_session, app)
+    row = await grant(
+        db_session, app, bot, user, expires_at=datetime.now(UTC) - timedelta(seconds=1)
+    )
+    before = row.token_enc
+    with respx.mock as mock:
+        mock.post(TOKEN_URL).mock(return_value=outage)
+        out = value(await read_minute(client, app, task, user))
+    assert out["error"] == "upstream_unavailable"
+    await db_session.refresh(row)
+    assert row.status == "connected" and row.token_enc == before
+    with respx.mock as mock:
+        refresh = mock.post(TOKEN_URL).respond(json=ROTATED)
+        minute_is_readable(mock)
+        out = value(await read_minute(client, app, task, user))
+    assert out["artifacts"]["transcript"] == "Speaker: decision"
+    assert "refresh_token=refresh-secret" in refresh.calls[0].request.content.decode()
+
+
+async def test_an_outage_while_confirming_keeps_the_pending_authorization(client, app, db_session):
+    """本人扫码确认时授权服务故障：这次授权流程不作废，恢复后再查一次就能连上。"""
+    bot, user, task = await setup(db_session, app)
+    with respx.mock as mock:
+        mock.post("https://accounts.feishu.cn/oauth/v1/device_authorization").respond(
+            json={
+                "device_code": "device",
+                "verification_uri_complete": "https://accounts.feishu.cn/verify?code=x",
+                "expires_in": 600,
+            }
+        )
+        await start_selected(db_session, app, task, user)
+        mock.post(TOKEN_URL).respond(503, json={"error": "temporarily_unavailable"})
+        out = value(
+            await client.post(
+                URL, headers=await headers(app, task, user), json=rpc("feishu_authorization_status")
+            )
+        )
+    assert out["error"] == "upstream_unavailable"
+    row = await db_session.get(FeishuPersonalGrant, (bot.id, user.id), populate_existing=True)
+    assert row.status == "pending" and row.pending_enc
+
+
+async def reads_again_without_authorizing(client, app, task, user):
+    """不再刷新、不再授权，直接用上次换到的令牌读。"""
+    with respx.mock as mock:
+        route = minute_is_readable(mock)
+        out = value(await read_minute(client, app, task, user))
+    assert out["artifacts"]["transcript"] == "Speaker: decision"
+    assert route.calls[0].request.headers["authorization"] == "Bearer fresh-secret"
+
+
+def stored_tokens(app, row):
+    return json.loads(app.state.cipher.decrypt(row.token_enc, service._aad(row, "token_enc")))
+
+
+async def test_an_unexpected_error_after_refreshing_keeps_the_new_token(client, app, db_session):
+    """刷新令牌一次性使用：换到新令牌后工具意外出错（502、回滚），新令牌也要留下。"""
+    bot, user, task = await setup(db_session, app)
+    row = await grant(
+        db_session, app, bot, user, expires_at=datetime.now(UTC) - timedelta(seconds=1)
+    )
+    with respx.mock as mock:
+        mock.post(TOKEN_URL).respond(json=ROTATED)
+        mock.get(MINUTE_URL).mock(side_effect=RuntimeError("synthetic"))
+        response = await read_minute(client, app, task, user)
+    assert response.status_code == 502
+    await db_session.refresh(row)
+    assert stored_tokens(app, row)["refresh_token"] == "rotated-refresh"
+    await reads_again_without_authorizing(client, app, task, user)
+
+
+@pytest.mark.parametrize("during", ["refresh", "read"])
+async def test_a_cancelled_request_keeps_the_new_token(client, app, db_session, during):
+    """请求在换令牌途中、或换完之后读内容的途中被取消：新令牌都要留下。"""
+    bot, user, task = await setup(db_session, app)
+    row = await grant(
+        db_session, app, bot, user, expires_at=datetime.now(UTC) - timedelta(seconds=1)
+    )
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def paused(request):
+        reached.set()
+        await release.wait()
+        return httpx.Response(200, json=ROTATED)
+
+    with respx.mock(assert_all_called=False) as mock:
+        refresh = mock.post(TOKEN_URL)
+        if during == "refresh":
+            refresh.mock(side_effect=paused)
+        else:
+            refresh.respond(json=ROTATED)
+            mock.get(MINUTE_URL).mock(side_effect=paused)
+        call = asyncio.create_task(read_minute(client, app, task, user))
+        await asyncio.wait_for(reached.wait(), 5)
+        call.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(call, 5)
+    await db_session.refresh(row)
+    assert stored_tokens(app, row)["refresh_token"] == "rotated-refresh"
+    await reads_again_without_authorizing(client, app, task, user)
+
+
 @pytest.mark.parametrize(
     "limited",
     [
@@ -695,3 +833,50 @@ async def test_claude_mcp_metadata_does_not_become_tool_arguments(client, app, d
     body["params"]["_meta"] = "invalid"
     response = await client.post(URL, headers=await headers(app, task, user), json=body)
     assert response.json()["error"]["code"] == -32602
+
+
+async def test_a_dead_token_is_recognised_without_the_error_object(client, app, db_session):
+    bot, user, task = await setup(db_session, app)
+    row = await grant(db_session, app, bot, user)
+    with respx.mock as mock:
+        mock.post("https://open.feishu.cn/open-apis/im/v1/messages/search").mock(
+            return_value=httpx.Response(400, json={"code": 99991668, "msg": "Invalid access token"})
+        )
+        out = value(
+            await client.post(
+                URL,
+                headers=await headers(app, task, user),
+                json=rpc("feishu_search_messages", {"query": "x"}),
+            )
+        )
+    assert out["error"] == "authorization_required"
+    await db_session.refresh(row)
+    assert row.status == "expired"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (400, {"error": "feishu_read_failed", "upstream_code": 230001}),
+        (500, {"error": "upstream_unavailable"}),
+    ],
+)
+async def test_a_refusal_without_the_error_object_keeps_its_code(
+    client, app, db_session, status, expected
+):
+    bot, user, task = await setup(db_session, app)
+    row = await grant(db_session, app, bot, user)
+    with respx.mock as mock:
+        mock.post("https://open.feishu.cn/open-apis/im/v1/messages/search").mock(
+            return_value=httpx.Response(status, json={"code": 230001, "msg": "invalid"})
+        )
+        out = value(
+            await client.post(
+                URL,
+                headers=await headers(app, task, user),
+                json=rpc("feishu_search_messages", {"query": "x"}),
+            )
+        )
+    assert out == expected
+    await db_session.refresh(row)
+    assert row.status == "connected"

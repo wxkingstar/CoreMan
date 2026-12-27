@@ -10,6 +10,7 @@ import re
 
 from coreman.core.bots.rules_backup import SECRET_ASSIGNMENTS, SECRET_TOKENS
 
+# 边界不用 `\b`、`\w` 判断：它们把汉字也算作单词字符，紧挨着中文时会匹配不上。
 # 规则名写进 knowledge_items.dropped_reason 和运行记录，也会告诉修正回合，所以用人话。
 RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("密钥", SECRET_TOKENS),
@@ -18,17 +19,23 @@ RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("手机号", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)|\+\d{1,3}[ -]?\d{7,14}(?!\d)")),
     ("证件号", re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)")),
     ("带参数的链接", re.compile(r"https?://[^\s)）>\]]*\?[^\s)）>\]]+")),
-    ("网络地址", re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])|\blocalhost\b")),
+    (
+        "网络地址",
+        re.compile(
+            r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"
+            r"|(?<![A-Za-z0-9_])localhost(?![A-Za-z0-9_])"
+        ),
+    ),
     (
         "金额",
         re.compile(
             r"[$¥￥€£]\s?\d"
             r"|\d[\d,.]*\s*(?:万|亿)?(?:元|块钱|美元|美金|日元|欧元|英镑|港币)"
-            r"|\d[\d,.]*\s*(?:USD|RMB|CNY|JPY|EUR|GBP|HKD)\b"
+            r"|\d[\d,.]*\s*(?:USD|RMB|CNY|JPY|EUR|GBP|HKD)(?![A-Za-z0-9_])"
         ),
     ),
     # 订单号、单号、账号一类；任务编号、条目编号、日期（2026-11-28）都不到 8 位连续数字。
-    ("长数字", re.compile(r"(?<![\w.-])\d{8,}(?![\w-])")),
+    ("长数字", re.compile(r"(?<![A-Za-z0-9_.-])\d{8,}(?![A-Za-z0-9_-])")),
 )
 
 

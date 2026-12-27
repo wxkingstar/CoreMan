@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Any
 
@@ -457,15 +458,21 @@ async def run_confirmed(
     task: Task,
     items: list[dict[str, Any]],
     files: FileRelay | None,
-) -> tuple[int, str] | list[tuple[list[dict[str, Any]], dict[str, Any] | None] | None]:
+    mark: Callable[[int, str], Awaitable[bool]],
+) -> tuple[int, str] | list[tuple[list[dict[str, Any]], dict[str, Any] | None] | None] | None:
     """确认卡点了确认之后：整批复查，全部通过才按顺序原样执行，遇到失败即停。
 
     复查与批准后执行审批单的那一套相同：所有者对这个助理的授权仍连接着，逐项重新读会话、核对
     锚点与目标（`execute.check_calls`），附件取回并核对大小与 SHA-256。调用方已把批次记为已提交
     并提交了事务（并发点击、重复回调都执行不到这里第二次）。
 
+    Args:
+        mark: 每一项发出前后记进度（`systems_catalog.confirm.mark`）；返回 False 表示这一批已被
+            看护收口，不能再往下发
+
     Returns:
-        `(第几项, 原因代码)`：整批都没有执行；否则是各项的 `(结果, 失败)`，停下之后的项为 None
+        `(第几项, 原因代码)`：整批都没有执行；None：中途被收口；否则是各项的 `(结果, 失败)`，
+        停下之后的项为 None
     """
     scope = await execute.owner_scope(session, bot, task)
     if scope is None:
@@ -482,10 +489,12 @@ async def run_confirmed(
     await session.commit()
     out: list[tuple[list[dict[str, Any]], dict[str, Any] | None] | None] = []
     stopped = False
-    for item in items:
+    for index, item in enumerate(items):
         if stopped:
             out.append(None)
             continue
+        if not await mark(index, "sending"):
+            return None
         done = await execute.perform(
             factory,
             cipher,
@@ -497,5 +506,10 @@ async def run_confirmed(
             files,
         )
         out.append(done)
-        stopped = done[1] is not None
+        failure = done[1]
+        stopped = failure is not None
+        unknown = failure is not None and service.uncertain(str(failure.get("error")))
+        status = "ok" if failure is None else "unknown" if unknown else "failed"
+        if not await mark(index, status):
+            return None
     return out

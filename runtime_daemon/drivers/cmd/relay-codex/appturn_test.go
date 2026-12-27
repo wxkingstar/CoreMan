@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -245,5 +247,25 @@ func TestDisconnectInterruptsTheTurn(t *testing.T) {
 	defer appRunsMu.Unlock()
 	if len(appRuns) != 0 || len(appTurns) != 0 {
 		t.Fatal("run left behind")
+	}
+}
+
+// A retry notice of a personal turn is logged without its text.
+func TestAppTurnPersonalRetryIsNotLogged(t *testing.T) {
+	for _, private := range []bool{true, false} {
+		var output bytes.Buffer
+		old := log.Writer()
+		log.SetOutput(&output)
+		req := appRequest("s-retry")
+		if private {
+			req.EnvVars = personalEnv("single")
+		}
+		runApp(t, appServerStub("", turnBegun+`
+say '{"method":"error","params":{"threadId":"fresh-thread","willRetry":true,"error":{"message":"RETRY-MARKER"}}}'
+say '{"method":"turn/completed","params":{"threadId":"fresh-thread","turn":{"id":"u1","status":"completed"}}}'`), req)
+		log.SetOutput(old)
+		if got := output.String(); !strings.Contains(got, "[CODEX RETRY]") || strings.Contains(got, "RETRY-MARKER") == private {
+			t.Fatalf("private=%v log:\n%s", private, got)
+		}
 	}
 }

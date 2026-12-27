@@ -367,30 +367,19 @@ func launchClaude(args []string, prompt, workingDir string, envVars map[string]s
 	lines := make(chan string, 128)
 	go func() {
 		defer close(lines)
-		s := bufio.NewScanner(stdoutPipe)
-		// 8MB cap, same as channel.go's drainStdout: a single stream-json line
-		// (e.g. a result event with large tool output) can exceed 1MB, and
-		// bufio.ErrTooLong would silently truncate the stream mid-turn.
-		s.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
-		for s.Scan() {
+		p.outputErr = proc.ReadLines(stdoutPipe, func() { proc.InterruptGroup(cmd) }, func() { proc.KillGroup(cmd) }, func(raw []byte) {
 			disarm()
-			line := s.Text()
+			line := string(raw)
 			if p.stdin != nil && !p.observe(line) {
-				continue
+				return
 			}
 			lines <- line
-		}
+		})
 		// stdout EOF: the process has closed stdout, the watchdog's job is
 		// over. Disarm BEFORE cmd.Wait() reaps the child — a timer firing in
 		// the reap window would KillGroup a possibly-recycled PID (the same
 		// hazard proc.WatchDisconnect defends against).
 		disarm()
-		if err := s.Err(); err != nil {
-			// bufio.ErrTooLong (line > 8MB) or a read error: the stream ends
-			// early and the caller may never see a result event (see
-			// EmitFinishIfNoResult for the downstream mitigation).
-			log.Printf("Claude stdout scanner error (stream truncated): %v", err)
-		}
 		stderrDone.Wait()
 		waitErr := proc.Wait(cmd)
 		if waitErr != nil {
@@ -399,6 +388,10 @@ func launchClaude(args []string, prompt, workingDir string, envVars map[string]s
 			if failureReason != "" {
 				waitErr = fmt.Errorf("%s: %w", failureReason, waitErr)
 			}
+		}
+		if p.outputErr != nil {
+			log.Printf("Claude stopped, its output could not be read: %v", p.outputErr)
+			waitErr = fmt.Errorf("Claude was stopped: %w", p.outputErr)
 		}
 		p.markExited(waitErr)
 		sessErrCh <- claudeProcessResult{SessionMissing: sessionMissing, SessionInUse: sessionInUse, BadTurnPoint: badTurnPoint, Err: waitErr}
@@ -704,7 +697,7 @@ func runClaude(args []string, prompt, workingDir string, envVars map[string]stri
 }
 
 func runClaudeAttempt(args []string, prompt, workingDir string, envVars map[string]string, attempt int) (events []claudeEvent, lastText, result string, usage *openai.UsageInfo, rawUsage *claudeUsage, costUSD float64, err error) {
-	_, lines, sessErrCh, err := launchClaude(args, prompt, workingDir, envVars, firstLineTimeout, false)
+	p, lines, sessErrCh, err := launchClaude(args, prompt, workingDir, envVars, firstLineTimeout, false)
 	if err != nil {
 		return
 	}
@@ -756,7 +749,7 @@ func runClaudeAttempt(args []string, prompt, workingDir string, envVars map[stri
 	}
 	// Preserve structured API errors/content already returned by the CLI.
 	// Only an otherwise empty response needs the safe process diagnostic.
-	if lastText == "" && result == "" {
+	if result == "" && (lastText == "" || p.outputErr != nil) {
 		err = completion.Err
 	}
 	return

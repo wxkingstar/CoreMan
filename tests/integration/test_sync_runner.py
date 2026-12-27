@@ -1,7 +1,8 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from coreman.api.errors import ApiError
@@ -91,3 +92,33 @@ async def test_decrypt_failure_finalizes_run(db_engine: AsyncEngine) -> None:
     assert done.status == "failed"
     assert done.error is not None and done.error.startswith("DecryptError")
     assert "sec" not in done.error and done.finished_at is not None
+
+
+async def test_concurrent_starts_leave_one_running(db_engine: AsyncEngine) -> None:
+    factory = make_session_factory(db_engine)
+    app = await _app(factory)
+    async with factory() as first, factory() as second:
+        run = await start_run(factory, app.id, None, session=first)
+        waiting = asyncio.create_task(start_run(factory, app.id, None, session=second))
+        # 第二次要么已经（错误地）建好记录，要么在等第一次提交
+        async with factory() as watcher:
+            async with asyncio.timeout(10):
+                while not waiting.done():
+                    blocked = await watcher.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity"
+                            " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                        )
+                    )
+                    if blocked:
+                        break
+                    # pg_stat_activity 在一个事务里只取一次：不结束事务，之后才开始等的看不到。
+                    await watcher.rollback()
+                    await asyncio.sleep(0.01)
+        await first.commit()
+        with pytest.raises(ApiError) as ei:
+            await waiting
+        assert ei.value.status_code == 409
+        await second.rollback()
+    async with factory() as s:
+        assert list(await s.scalars(select(ContactSyncRun.id))) == [run.id]

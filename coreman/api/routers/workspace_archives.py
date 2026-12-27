@@ -77,7 +77,8 @@ async def owned(
             .join(StoredObject, StoredObject.id == WorkspaceArchive.id)
             .join(Bot, Bot.id == WorkspaceArchive.bot_id)
             .where(WorkspaceArchive.id == identity, Bot.relay_server_id == relay.id)
-            .with_for_update(of=WorkspaceArchive)
+            # 对象记录一起锁：只锁转存的话，等锁期间刚完成的那次写下的大小、校验和看不见。
+            .with_for_update(of=(WorkspaceArchive, StoredObject))
         )
     ).first()
     if row is None:

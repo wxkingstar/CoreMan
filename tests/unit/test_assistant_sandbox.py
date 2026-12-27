@@ -248,6 +248,26 @@ def test_self_test_fails_closed_on_any_check(tmp_path, monkeypatch, failed):
     assert result.code == f"{failed}_check_failed"
 
 
+@pytest.mark.parametrize("command", [["codex", "--version"], ["codex", "app-server", "--help"]])
+@pytest.mark.parametrize("error", [subprocess.TimeoutExpired("codex", 60), OSError("no exec")])
+def test_one_stuck_cli_leaves_the_other_available(tmp_path, monkeypatch, command, error):
+    monkeypatch.setattr(sandbox, "link_cli", lambda *_a, **_k: True)
+    raised = []
+    healthy, _ = fake_runner(ALL_GOOD)
+
+    def runner(argv, **kwargs):
+        if argv[argv.index("--") + 1 :] == command:
+            raised.append(command)
+            raise error
+        return healthy(argv, **kwargs)
+
+    given = inputs(tmp_path)
+    given.clis["codex"] = [Path("/opt/codex")]
+    result = sandbox.self_test(given, system_name="Linux", bwrap="/usr/bin/bwrap", runner=runner)
+    assert result.providers["claude"] is True and result.extensions == {"claude"}
+    assert result.code == "" and raised == [command]
+
+
 def test_self_test_fails_when_the_sandbox_cannot_start(tmp_path):
     runner, _ = fake_runner(ALL_GOOD, start_rc=1)
     result = sandbox.self_test(

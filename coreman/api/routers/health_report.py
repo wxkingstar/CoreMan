@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
@@ -294,19 +295,24 @@ async def health_report(
                         },
                     )
                 finally:
-                    if client is not None:
-                        await client.aclose()
-                    async with request.app.state.session_factory() as audit_session:
-                        await record_audit(
-                            audit_session,
-                            action="bot.health_report_finished",
-                            actor_id=actor_id,
-                            target_type="bot",
-                            target_id=str(bot_id),
-                            diff={"report_id": [None, str(report_id)], "status": [None, status]},
-                            ip=ip,
-                        )
-                        await audit_session.commit()
+                    # 页面断开后每次 await 都会再被取消一次：挡住，终态才写得进审计。
+                    with anyio.CancelScope(shield=True):
+                        if client is not None:
+                            await client.aclose()
+                        async with request.app.state.session_factory() as audit_session:
+                            await record_audit(
+                                audit_session,
+                                action="bot.health_report_finished",
+                                actor_id=actor_id,
+                                target_type="bot",
+                                target_id=str(bot_id),
+                                diff={
+                                    "report_id": [None, str(report_id)],
+                                    "status": [None, status],
+                                },
+                                ip=ip,
+                            )
+                            await audit_session.commit()
 
     return StreamingResponse(
         stream(),

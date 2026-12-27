@@ -182,7 +182,8 @@ func waitClaudeReady(w http.ResponseWriter, r *http.Request, flusher http.Flushe
 		case err := <-ready:
 			if err != nil {
 				log.Printf("claude startup failed: chat=%s session=%s: %v", chatID, sessionID, err)
-				emitStreamError(w, flusher, chatID, created, model, err.Error())
+				emitStreamError(w, flusher, chatID, created, model, sessionID, err.Error())
+				sessionStore.LogDone(sessionID, nil)
 				for range lines {
 				}
 				return false
@@ -293,13 +294,13 @@ processLines:
 				// The turn is over but background tasks still run: answer now
 				// and leave the process to the session's background phase.
 				p := t.proc
-				tasks, _ := p.tasks.snapshot()
+				tasks, sent := p.tasks.snapshot()
 				w.Write(runtimeFrame("background", map[string]any{"tasks": tasksOrEmpty(tasks), "deadline": live.deadline}))
 				flusher.Flush()
 				t.feed(w, flusher, line, includeUsage)
 				t.flushAggLog()
 				sessionStore.LogDone(sessionID, t.StreamUsage())
-				startLive(sessionID, p, lines, model, live)
+				startLive(sessionID, p, lines, model, live, sent)
 				fmt.Fprintf(w, "data: [DONE]\n\n")
 				flusher.Flush()
 				return
@@ -322,7 +323,7 @@ processLines:
 	t.flushAggLog()
 	// Process exited without a result event (crash / scanner truncation): give
 	// the client a terminal finish chunk before [DONE] (A2).
-	t.EmitFinishIfNoResult(w, flusher)
+	t.EmitFinishIfNoResult(w, flusher, handle.current())
 	sessionStore.LogDone(sessionID, t.StreamUsage())
 
 	fmt.Fprintf(w, "data: [DONE]\n\n")
@@ -529,6 +530,7 @@ processLines:
 			text := extractTextFromEvent(&event)
 			if text != "" {
 				fullText.WriteString(text)
+				sessionStore.LogDelta(sessionID, text)
 				safeText := filter.Feed(text)
 				if safeText != "" {
 					log.Printf("[BUFFERED STREAM FALLBACK] %s", openai.PrivateContentPreview(safeText, 200, openai.PersonalPrivate(envVars)))
@@ -562,6 +564,7 @@ processLines:
 				}
 				log.Printf("result reports error (buffered path): subtype=%s is_error=%v chat=%s session=%s",
 					event.Subtype, event.IsError, chatID, sessionID)
+				sessionStore.LogError(sessionID, event.Result)
 				chunk := openai.ChatCompletionResponse{
 					ID: chatID, Object: "chat.completion.chunk", Created: created, Model: model,
 					Choices: []openai.ChatCompletionChoice{{
@@ -591,7 +594,8 @@ processLines:
 	}
 
 	if !sawResult {
-		emitStreamError(w, flusher, chatID, created, model, "incomplete_result: Claude exited without result")
+		emitStreamError(w, flusher, chatID, created, model, sessionID, "incomplete_result: Claude exited without result"+handle.current().outputNote())
+		sessionStore.LogDone(sessionID, finalUsage)
 		return
 	}
 	if remaining, _ := filter.Finish(); remaining != "" && !strings.HasPrefix(remaining, "<tool_call") {
@@ -708,6 +712,8 @@ processLines:
 func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, hasTools bool, workingDir string, envVars map[string]string, sessionID string) {
 	events, lastText, result, usage, rawUsage, costUSD, err := runClaude(args, prompt, workingDir, envVars)
 	if err != nil {
+		sessionStore.LogError(sessionID, err.Error())
+		sessionStore.LogDone(sessionID, nil)
 		openai.WriteError(w, http.StatusInternalServerError, "server_error", err.Error())
 		return
 	}
@@ -767,6 +773,8 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, args []stri
 	}
 
 	if msg == nil || (msg.ContentString() == "" && len(msg.ToolCalls) == 0) {
+		sessionStore.LogError(sessionID, "Empty response from Claude")
+		sessionStore.LogDone(sessionID, usage)
 		openai.WriteError(w, http.StatusInternalServerError, "server_error", "Empty response from Claude")
 		return
 	}
@@ -801,7 +809,8 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, args []stri
 	json.NewEncoder(w).Encode(resp)
 }
 
-func emitStreamError(w http.ResponseWriter, flusher http.Flusher, chatID string, created int64, model, msg string) {
+func emitStreamError(w http.ResponseWriter, flusher http.Flusher, chatID string, created int64, model, sessionID, msg string) {
+	sessionStore.LogError(sessionID, msg)
 	chunk := openai.ChatCompletionResponse{
 		ID: chatID, Object: "chat.completion.chunk", Created: created, Model: model,
 		Choices:     []openai.ChatCompletionChoice{{Index: 0, Delta: openai.NewChatMessage("assistant", "⚠️ "+msg)}},

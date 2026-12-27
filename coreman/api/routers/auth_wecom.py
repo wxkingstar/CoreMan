@@ -8,6 +8,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, select
@@ -24,6 +25,7 @@ from coreman.core.db.models import AuthNonce, PlatformApp, UserIdentity
 from coreman.core.logging import get_logger
 from coreman.core.onboarding import is_completed
 from coreman.core.platforms.wecom import WeComClient, WeComError, oauth_url, qr_login_url
+from coreman.core.public_address import assistant_unreachable, public_http
 
 log = get_logger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -32,7 +34,7 @@ STATE_TTL = timedelta(minutes=10)
 BIND_COOKIE = "coreman_oauth"
 BIND_PATH = "/api/auth/wecom"
 Mode = Literal["qr", "oauth"]
-_SAFE_PATH = re.compile(r"^/(?![/\\])")
+_SAFE_PATH = re.compile(r"^/(?![/\\])[^\x00]*\Z")
 
 
 def _fail(key: str) -> RedirectResponse:
@@ -40,7 +42,8 @@ def _fail(key: str) -> RedirectResponse:
 
 
 def _safe_redirect(value: str | None) -> str:
-    """只接受站内路径：单个 / 开头，且第二个字符不是 / 或 \\（浏览器会把 \\ 归一化成 /）。"""
+    """只接受站内路径：单个 / 开头，且第二个字符不是 / 或 \\（浏览器会把 \\ 归一化成 /），
+    也不含数据库存不了的空字符。"""
     return value if value and _SAFE_PATH.match(value) else "/"
 
 
@@ -94,6 +97,10 @@ async def providers(
             "oidc": oidc,
             "password": password_on,
             "deployment": settings.deployment,
+            # 访问地址是公网 http：任务工具和账号池技能停用，管理台提示管理员改用 HTTPS。
+            "public_http": public_http(settings.public_base_url),
+            # 访问地址不是 https 域名：个人助理用不了平台工具，管理台提示管理员。
+            "assistant_unreachable": assistant_unreachable(settings.public_base_url),
             "first_run_hint": first_run_hint,
         },
     }
@@ -209,12 +216,21 @@ async def _handle_callback(
 ) -> RedirectResponse:
     ip = client_ip(request)
     # 1) state：单次使用 + 10 分钟 TTL。取到就立即删并 commit，任何后续失败都不会让它复活。
-    nonce = await session.get(AuthNonce, {"kind": "wecom_state", "value": state}) if state else None
+    nonce = (
+        (
+            await session.execute(
+                delete(AuthNonce)
+                .where(AuthNonce.kind == "wecom_state", AuthNonce.value == state)
+                .returning(AuthNonce)
+            )
+        ).scalar_one_or_none()
+        if state and "\x00" not in state
+        else None
+    )
+    await session.commit()
     if nonce is None or datetime.now(UTC) - nonce.created_at > STATE_TTL:
         return _fail("invalid_state")
     payload = dict(nonce.payload)
-    await session.delete(nonce)
-    await session.commit()
     # 2) state 必须绑定发起登录的那个浏览器：否则攻击者把自己流程的 code+state 交给受害者，
     # 受害者会静默登录成攻击者账号（登录 CSRF）。绑定校验放在删除 nonce 之后，state 仍单次使用。
     bind = request.cookies.get(BIND_COOKIE)
@@ -230,6 +246,10 @@ async def _handle_callback(
         info = await client.user_info_by_code(code)
     except WeComError as exc:
         log.warning("wecom_login_failed", errcode=exc.errcode, ip=ip)
+        return _fail("wecom_error")
+    except httpx.HTTPError as exc:
+        # 只记类别：异常里带着请求地址，地址里有 secret。
+        log.warning("wecom_login_failed", error=type(exc).__name__, ip=ip)
         return _fail("wecom_error")
     finally:
         await client.aclose()

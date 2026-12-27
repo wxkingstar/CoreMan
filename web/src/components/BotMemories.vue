@@ -18,10 +18,12 @@ const rows = ref<MemoryRow[]>([])
 const selected = ref<MemoryRow | null>(null)
 const form = reactive<MemoryInput>({ file_name: '', content: '' })
 const fail = (error: unknown) => ElMessage.error(errorMessage(error))
+let generation = 0
 async function reload() {
+  const request = ++generation
   loadError.value = ''
   loading.value = true
-  try { rows.value = await memories.list(props.botId, deleted.value) } catch (error) { loadError.value = errorMessage(error); fail(error) } finally { loading.value = false }
+  try { const data = await memories.list(props.botId, deleted.value); if (request === generation) rows.value = data } catch (error) { if (request !== generation) return; loadError.value = errorMessage(error); fail(error) } finally { if (request === generation) loading.value = false }
 }
 onMounted(reload)
 watch(deleted, () => { void reload() })

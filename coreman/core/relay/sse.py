@@ -11,8 +11,38 @@ import base64
 import binascii
 import json
 import re
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
+
+import httpx
+
+# 事件流只按这三种断行。str.splitlines 和 httpx 的 aiter_lines 还会在 U+2028、U+2029、U+0085 等处
+# 断开：它们可以原样出现在 JSON 字符串里，断开后这一条就解析不了、整条丢掉。
+_EOL = re.compile(r"\r\n|\n|\r")
+
+
+def split_lines(text: str) -> list[str]:
+    """把整段事件流切成行（不带行尾）。"""
+    return _EOL.split(text)
+
+
+async def aiter_lines(response: httpx.Response) -> AsyncIterator[str]:
+    """边收边切行（不带行尾）；最后没有换行的半行也给出来。"""
+    parts: list[str] = []
+    held = ""
+    async for text in response.aiter_text():
+        text = held + text
+        # 末尾的 \r 可能是被切开的 \r\n：留到下一段再看。
+        held = "\r" if text.endswith("\r") else ""
+        first, *rest = _EOL.split(text[: len(text) - len(held)])
+        parts.append(first)
+        for line in rest:
+            yield "".join(parts)
+            parts = [line]
+    if tail := "".join(parts):
+        yield tail
+
 
 # codex 后端没有 x_relay_error，只能靠正文里的这两个标记判定异常。
 CODEX_ERROR_MARKERS = ("\n\n[codex error] ", "⚠️ [codex] 进程异常退出")

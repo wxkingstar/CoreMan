@@ -1,10 +1,13 @@
+import asyncio
 import base64
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import httpx
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+import pytest
+import respx
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.api.security import CSRF_COOKIE, SESSION_COOKIE
 from coreman.core.crypto import Cipher
@@ -18,6 +21,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.platforms import wecom
 from tests.api.conftest import MASTER_KEY
+from tests.integration.held_back import release, uncommitted
 
 
 async def _seed(db_session: AsyncSession, *, status: str = "active") -> None:
@@ -55,6 +59,8 @@ async def test_providers(client: httpx.AsyncClient, db_session: AsyncSession) ->
         "oidc": None,
         "password": True,
         "deployment": "standard",
+        "public_http": False,
+        "assistant_unreachable": True,
         "first_run_hint": True,
     }
     await _seed(db_session)
@@ -64,6 +70,8 @@ async def test_providers(client: httpx.AsyncClient, db_session: AsyncSession) ->
         "oidc": None,
         "password": True,
         "deployment": "standard",
+        "public_http": False,
+        "assistant_unreachable": True,
         "first_run_hint": False,
     }
 
@@ -246,3 +254,37 @@ async def test_embedded_qr_returns_panel_params_and_logs_in(
 
 async def test_embedded_qr_without_login_app(client: httpx.AsyncClient) -> None:
     assert (await client.post("/api/auth/wecom/qr")).status_code == 404
+
+
+@pytest.mark.parametrize("failure", [httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout])
+async def test_callback_network_failure_goes_back_to_login(
+    client: httpx.AsyncClient, db_session: AsyncSession, failure: type[httpx.TransportError]
+) -> None:
+    """企业微信接口连不上或超时：回登录页提示重试，而不是停在报错页。"""
+    await _seed(db_session)
+    wecom.clear_token_cache()
+    start = await client.get("/api/auth/wecom/start", params={"mode": "qr"})
+    state = parse_qs(urlparse(start.headers["location"]).query)["state"][0]
+    with respx.mock as router:
+        router.get(f"{wecom.BASE_URL}/cgi-bin/gettoken").mock(side_effect=failure("network"))
+        r = await client.get("/api/auth/wecom/callback", params={"code": "c1", "state": state})
+    assert (r.status_code, r.headers["location"]) == (302, "/login?error=wecom_error")
+
+
+async def test_a_state_being_used_by_another_callback_does_not_log_in_again(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed(db_session)
+    monkeypatch.setattr(wecom.WeComClient, "user_info_by_code", _fake_userinfo("zhangsan"))
+    begun = await client.get("/api/auth/wecom/start", params={"mode": "qr"})
+    state = parse_qs(urlparse(begun.headers["location"]).query)["state"][0]
+    async with uncommitted(db_engine) as gate:
+        await gate.delete(await gate.get_one(AuthNonce, {"kind": "wecom_state", "value": state}))
+        await gate.flush()
+        call = client.get("/api/auth/wecom/callback", params={"code": "code-1", "state": state})
+        [reply] = await release(db_engine, gate, asyncio.ensure_future(call))
+    assert reply.headers["location"] == "/login?error=invalid_state"
+    assert await db_session.scalar(select(func.count()).select_from(AdminSession)) == 0

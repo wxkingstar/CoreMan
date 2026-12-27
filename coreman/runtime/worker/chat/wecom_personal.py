@@ -497,6 +497,7 @@ async def configure(
         user_id=str(scope.user_id),
         context_epoch=row.context_epoch,
         base_session_id=base_session_id,
+        ttl_seconds=intake.bot.sse_timeout_seconds + policy.CAPABILITY_GRACE,
     )
     rules, note = guidance(row, scheduled=False)
     ctx.turn_notes.append(note)

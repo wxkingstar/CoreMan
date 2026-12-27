@@ -336,7 +336,7 @@ async def test_asking_how_far_it_is_gets_the_progress_at_once(
     assert await _ask(db_session, bot, "到哪了", user="ls") is not None
     assert await _ask(db_session, bot, "订单 12 到哪了") is not None
     rows = list(await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send")))
-    told = [r.payload["text"] for r in rows if r.dedupe_key.endswith(":progress")]
+    told = [r.payload["markdown"] for r in rows if r.dedupe_key.endswith(":progress")]
     assert len(told) == 3 and all(msg("progress_asked_tail") in text for text in told)
 
 

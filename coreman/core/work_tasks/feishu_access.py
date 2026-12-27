@@ -44,6 +44,7 @@ from coreman.core.db.models.work_tasks import WORK_FEISHU_GRANT_LIVE
 from coreman.core.feishu_docs import write_policy as wp
 from coreman.core.feishu_docs.write_tools import _created_token
 from coreman.core.feishu_personal import endpoints, policy
+from coreman.core.feishu_personal.errors import UNKNOWN_CODES
 from coreman.core.feishu_personal.files import FileRelay
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call, bounded
@@ -404,7 +405,11 @@ async def wake(
     """在等这张卡的那件事交回员工接着做。它已经不在等这张卡了（被取消、人叫它做了别的）就不动。"""
     from coreman.core.work_tasks import wakeups
 
-    row = await session.get(WorkTask, grant.work_task_id, with_for_update=True)
+    # 前面可能没加锁读过它：锁住重读，人刚点了暂停、取消的以他为准。重读会丢掉没写回的改动，先写回。
+    await session.flush()
+    row = await session.get(
+        WorkTask, grant.work_task_id, with_for_update=True, populate_existing=True
+    )
     if row is None:
         return False
     if progress.is_paused(row):
@@ -713,7 +718,8 @@ async def dispatch(
     try:
         data = await item.run(args, call)
     except PersonalError as exc:
-        _record(session, scope, name, category, target, "failed", digest, exc.upstream_code)
+        status = "unknown" if exc.code in UNKNOWN_CODES else "failed"
+        _record(session, scope, name, category, target, status, digest, exc.upstream_code)
         return _failed(exc)
     _record(session, scope, name, category, target or _created_token(data), "succeeded", digest)
     return bounded({**data, "content_trust": "external_untrusted_data"})

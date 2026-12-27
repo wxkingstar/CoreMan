@@ -15,6 +15,7 @@ const { serverSettings } = vi.hoisted(() => ({
 }))
 
 vi.mock('@/api/admin', () => ({
+  auth: { providers: vi.fn().mockResolvedValue({ wecom: false, feishu: false, assistant_unreachable: true }) },
   settings: { get: vi.fn().mockResolvedValue({ ...serverSettings }), update: vi.fn().mockImplementation(async (b: Record<string, unknown>) => ({ ...serverSettings, ...b })) },
   catalog: { list: vi.fn().mockResolvedValue([{ provider: 'claude', model: 'vllm/claude-sonnet-4-6', retired: false, is_default: true, display_name: null, supports_xhigh: false, supports_max: false, sort_order: 1, backend: 'claude' }]) },
 }))
@@ -57,6 +58,8 @@ describe('SettingsView', () => {
       expect(wrapper.get(`[data-test="${k}"]`).find('.is-disabled').exists()).toBe(false)
     }
     expect(wrapper.find('[data-test="notification-settings"]').exists()).toBe(true)
+    // 决定谁能开通个人助理的地方：平台地址不合要求时提示怎么改。
+    expect(wrapper.get('[data-test="assistant-address-notice"]').text()).toContain('PUBLIC_BASE_URL')
     wrapper.unmount()
   })
 

@@ -22,6 +22,7 @@ from coreman.core.richtext.blocks import (
     parse_json,
     split,
 )
+from coreman.core.richtext.columns import NUMERIC_COLUMNS, format_numeric_column
 from coreman.core.richtext.schema import (
     CARTESIAN,
     ITEMIZED,
@@ -43,6 +44,7 @@ from coreman.core.richtext.schema import (
     RecommendBlock,
     SourcesBlock,
     TableBlock,
+    TableColumn,
     Tag,
     TimelineBlock,
 )
@@ -52,11 +54,12 @@ MAX_TABLE_ROWS = 30
 
 _LEVEL_EMOJI = {"info": "ℹ️", "success": "✅", "warning": "⚠️", "danger": "❗"}
 _STATUS_EMOJI = {"done": "✅", "current": "🔵", "warning": "⚠️", "error": "❌", "pending": "⚪"}
-_NUMERIC_COLUMNS = frozenset({"number", "money", "percent"})
 
 
-def to_markdown(text: str, *, final: bool = True) -> str:
+def to_markdown(text: str, *, final: bool = True, table_rows: int | None = MAX_TABLE_ROWS) -> str:
     """整条回复降级：块换成 Markdown，飞书行内标记去掉标签留文字。
+
+    `table_rows` 见 block_to_markdown。
 
     流式中途（final=False）没写完的块不输出，免得露出半截 JSON；
     解析失败的块按 invalid_to_markdown 处理，信息不丢。
@@ -66,7 +69,7 @@ def to_markdown(text: str, *, final: bool = True) -> str:
         if seg.kind == "markdown":
             parts.append(seg.text)
         elif seg.kind == "block" and seg.model is not None:
-            parts.append(block_to_markdown(seg.block or "", seg.model))
+            parts.append(block_to_markdown(seg.block or "", seg.model, table_rows=table_rows))
         elif seg.kind == "invalid" and seg.text:
             parts.append(invalid_to_markdown(seg.block, seg.text))
     return strip_feishu_inline("\n\n".join(p for p in parts if p.strip()))
@@ -110,8 +113,12 @@ def _loose_timeline(raw: str) -> str | None:
     return "\n".join(lines)
 
 
-def block_to_markdown(kind: str, model: BaseModel) -> str:
+def block_to_markdown(
+    kind: str, model: BaseModel, *, table_rows: int | None = MAX_TABLE_ROWS
+) -> str:
     """单个块降级成 Markdown；按模型类型分派，kind 只是调用处的标注。
+
+    `table_rows` 是 table 块最多列出的行数；飞书装不下会自己拆开，给 None 列出全部。
 
     这里不去掉飞书行内标记：飞书的简化卡片还认它们，要去掉的出口在外面调 strip_feishu_inline。
     """
@@ -123,7 +130,7 @@ def block_to_markdown(kind: str, model: BaseModel) -> str:
         case ChartBlock():
             return _chart(model)
         case TableBlock():
-            return _table(model)
+            return _table(model, table_rows)
         case CalloutBlock():
             return _callout(model)
         case ItemBlock():
@@ -252,16 +259,25 @@ def _chart_rows(block: ChartBlock) -> tuple[list[str], list[list[str]], list[boo
     return header, rows, [True, True] + ([True] if sizes else []) + ([False] if groups else [])
 
 
-def _table(block: TableBlock) -> str:
+def _table(block: TableBlock, limit: int | None) -> str:
     header = [c.title or c.key for c in block.columns]
-    rows = [
-        [_cell(row.get(c.key), c.type, c.decimals, c.prefix) for c in block.columns]
-        for row in block.rows
-    ]
-    numeric = [c.type in _NUMERIC_COLUMNS for c in block.columns]
+    columns = [_column(c, [row.get(c.key) for row in block.rows]) for c in block.columns]
+    rows = list(zip(*columns, strict=True))
+    numeric = [c.type in NUMERIC_COLUMNS for c in block.columns]
     aligns = [c.align for c in block.columns]
-    table = _grid(header, rows, numeric, limit=MAX_TABLE_ROWS, aligns=aligns)
+    table = _grid(header, rows, numeric, limit=limit, aligns=aligns)
     return f"**{block.title}**\n\n{table}" if block.title else table
+
+
+def _column(column: TableColumn, values: Sequence[Any]) -> list[str]:
+    """一列每格的文字；金额、百分比与飞书卡片用同一套写法。"""
+    texts: Sequence[str | None] = [None] * len(values)
+    if column.type in {"money", "percent"}:
+        texts = format_numeric_column(column, values)
+    return [
+        _cell(v, column.decimals, column.prefix) if t is None else t
+        for v, t in zip(values, texts, strict=True)
+    ]
 
 
 def _callout(block: CalloutBlock) -> str:
@@ -353,7 +369,7 @@ def _number(value: float | None, fmt: NumberFormat | None) -> str:
     return f"{sign}{prefix}{text}{unit}"
 
 
-def _cell(value: Any, kind: str, decimals: int | None, prefix: str | None) -> str:
+def _cell(value: Any, decimals: int | None, prefix: str | None) -> str:
     if value is None:
         return ""
     if isinstance(value, bool):
@@ -361,16 +377,15 @@ def _cell(value: Any, kind: str, decimals: int | None, prefix: str | None) -> st
     if isinstance(value, (int, float)):
         text = _plain_number(float(value), 2 if decimals is None else decimals)
         sign, text = ("-", text[1:]) if text.startswith("-") else ("", text)
-        suffix = "%" if kind == "percent" else ""
-        return f"{sign}{prefix or ''}{text}{suffix}"
+        return f"{sign}{prefix or ''}{text}"
     if isinstance(value, list):
-        return "、".join(_cell(v, "text", None, None) for v in value)
+        return "、".join(_cell(v, None, None) for v in value)
     if isinstance(value, dict):
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     return str(value)
 
 
-def _escape_cell(text: str) -> str:
+def escape_cell(text: str) -> str:
     """表格单元格里的 | 会被当成分隔符、换行会断开这一行，都要处理。"""
     return re.sub(r"\s*\r?\n\s*", " ", text).replace("|", "\\|").strip()
 
@@ -380,7 +395,7 @@ def _grid(
     rows: Sequence[Sequence[str]],
     numeric: Sequence[bool],
     *,
-    limit: int,
+    limit: int | None,
     aligns: Sequence[str | None] | None = None,
 ) -> str:
     """GFM 表格；超过 limit 行只列前面的，后面空一行注明总行数（紧跟表格的文字会被当成一行）。"""
@@ -390,13 +405,13 @@ def _grid(
         align = align or ("right" if is_number else None)
         marks.append({"left": ":---", "center": ":---:", "right": "---:"}.get(align or "", "---"))
     lines = [
-        "| " + " | ".join(_escape_cell(h) for h in header) + " |",
+        "| " + " | ".join(escape_cell(h) for h in header) + " |",
         "| " + " | ".join(marks) + " |",
     ]
     for row in rows[:limit]:
-        lines.append("| " + " | ".join(_escape_cell(c) for c in row) + " |")
+        lines.append("| " + " | ".join(escape_cell(c) for c in row) + " |")
     table = "\n".join(lines)
-    return f"{table}\n\n…共 {len(rows)} 行" if len(rows) > limit else table
+    return f"{table}\n\n…共 {len(rows)} 行" if limit and len(rows) > limit else table
 
 
 def _one_line(text: str) -> str:
@@ -431,6 +446,12 @@ def _code_block(text: str, lang: str) -> str:
 _ATTRS = r"""(?:\s+[\w-]+\s*=\s*(?:'[^']*'|"[^"]*"|[^\s'">]+))*\s*"""
 _FONT = re.compile(rf"<font{_ATTRS}>(.*?)</font\s*>", re.IGNORECASE | re.DOTALL)
 _TEXT_TAG = re.compile(rf"<text_tag{_ATTRS}>(.*?)</text_tag\s*>", re.IGNORECASE | re.DOTALL)
+# @所有人：卡片写 id / ids，普通消息写 user_id；标签里的文字一并去掉。
+_AT_ALL = re.compile(
+    r"""<at\s(?=[^<>]*?\b(?:id|ids|user_id)\s*=\s*["']?\s*all\s*["']?[\s/>])"""
+    r"[^<>]*(?:(?<=/)>|>(?:[^<]*</at\s*>)?)",
+    re.IGNORECASE,
+)
 _TICKS = re.compile(r"`+")
 
 
@@ -502,6 +523,19 @@ def strip_feishu_inline(md: str) -> str:
         return md
     return "".join(
         chunk if is_code else _strip_tags(chunk) for is_code, chunk in _prose_and_code(md)
+    )
+
+
+def at_all_as_text(md: str) -> str:
+    """`<at id=all></at>` → `@所有人`：群里没开权限时整条消息发不出去，开了又会打扰全群。
+
+    @ 具体某个人的标签、代码块和行内代码里的内容不动。
+    """
+    if "<at" not in md.lower():
+        return md
+    return "".join(
+        chunk if is_code else _AT_ALL.sub("@所有人", chunk)
+        for is_code, chunk in _prose_and_code(md)
     )
 
 

@@ -347,6 +347,14 @@ class SchedulerService(Service):
                         await session.commit()
                 except Exception as exc:  # noqa: BLE001 Tower 一直出错，也不能挡住后面的清理
                     self._log.warning("member_write_fallback_failed", **failure_fields(exc))
+                try:
+                    async with self._factory() as session:
+                        counts["member_writes_recovered"] = await member_tower.recover_stuck(
+                            session, now
+                        )
+                        await session.commit()
+                except Exception as exc:  # noqa: BLE001 收口出错，也不能挡住后面的清理
+                    self._log.warning("member_write_recover_failed", **failure_fields(exc))
                 from coreman.core.chat import background_runs
 
                 try:

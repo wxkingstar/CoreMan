@@ -443,10 +443,11 @@ class WorkerService(Service):
                     )
                 stream = await streams.get(session, ctx.task.id)
                 if stream is not None and not stream.is_complete:
+                    done = row is not None and row.status == "succeeded"
                     await streams.complete(
                         session,
                         ctx.task.id,
-                        final_text=self._crashed_text(ctx, stream, code),
+                        final_text=self._crashed_text(ctx, stream, code, done=done),
                         bot_id=ctx.task.bot_id,
                     )
                 elif stream is None and row is not None and failed and crashed:
@@ -454,21 +455,25 @@ class WorkerService(Service):
                 await session.commit()
 
         try:
-            await outage.retry_deadlock(
-                lambda: outage.retry(record, what="task_failure", wait=outage.FAIL_RECORD_SECONDS),
-                what="task_failure",
-            )
+            await outage.settle(record, what="task_failure")
         except Exception:  # noqa: BLE001 记不下失败也不能再抛一层
             ctx.log.exception("task_failure_record_failed")
 
-    def _crashed_text(self, ctx: TaskContext, stream: TaskStream, code: str) -> str:
+    def _crashed_text(
+        self, ctx: TaskContext, stream: TaskStream, code: str, *, done: bool = False
+    ) -> str:
         """开流之后崩了的终稿：说明是平台处理出错（带任务编号），不是运行时连接出错。
 
         终稿会整个换掉已经推出去的正文，所以写到一半的内容照留、说明接在后面。只发终稿的轮次
         （旁听、调度，`_observe`）没有给人看过半截内容，不带。
+
+        `done`：任务已经记成功，只是等库恢复超过了上限、终稿没写上。不能说「没有做完，请再发一次」
+        （照做会把做过的事重做一遍）：补上那份终稿，还没定稿就只给已写出的正文。
         """
-        notice = msg(_crash_notice(code), ctx.locale, task_id=ctx.task.id)
         written = "" if stream.reply_context.get("_observe") else stream.pending_text.rstrip()
+        if done and code == outage.ERROR_CODE and (text := ctx.redact(ctx.final_text) or written):
+            return text
+        notice = msg(_crash_notice(code), ctx.locale, task_id=ctx.task.id)
         return f"{written}\n\n{notice}" if written else notice
 
     async def _tell_crashed(

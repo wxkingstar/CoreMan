@@ -491,6 +491,26 @@ async def test_several_bots_wanting_to_speak_leave_it_to_the_most_suitable(db_en
     assert rows[ops.id].outcome == "interject" and rows[ops.id].task_id == turn.id
 
 
+@pytest.mark.parametrize("change", [{"group_observe": "off"}, {"enabled": False}])
+async def test_a_bot_turned_off_while_waiting_leaves_the_message_to_the_other(
+    db_engine, db_session, change
+):
+    sales = await observing_bot(db_session)
+    ops = await another_observing_bot(db_session, sales, "ops_bot", "运维")
+    for bot in (sales, ops):
+        await say(db_session, bot, "om1", "上周退货率多少？有人知道吗")
+        await quiet_down(db_session, bot)
+    (sales_pick,) = await judge(db_engine, db_session, sales, 0.9)
+    (ops_pick,) = await judge(db_engine, db_session, ops, 0.6)
+    for name, value in change.items():
+        setattr(sales, name, value)
+    await db_session.commit()
+    await run_observe(db_engine, db_session, sales_pick, None)
+    await run_observe(db_engine, db_session, ops_pick, None)
+    assert await tasks_of(db_session, sales, "chat") == []
+    assert len(await tasks_of(db_session, ops, "chat")) == 1
+
+
 async def test_a_late_judgement_yields_once_another_bot_has_taken_the_message(
     db_engine, db_session
 ):

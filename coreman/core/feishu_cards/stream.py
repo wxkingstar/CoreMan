@@ -24,12 +24,14 @@ from coreman.core.feishu_cards.compile import (
     _size,
     card_shell,
     count_elements,
+    without_at_all,
 )
 from coreman.core.feishu_cards.components import two_columns
 from coreman.core.feishu_cards.context import RenderContext
 from coreman.core.feishu_cards.sanitize import validate_card
 from coreman.core.logging import get_logger
 from coreman.core.richtext.blocks import split
+from coreman.core.richtext.degrade import at_all_as_text, invalid_to_markdown
 from coreman.core.richtext.schema import FollowupsBlock, HeaderBlock
 
 log = get_logger(__name__)
@@ -109,12 +111,12 @@ def _valid(elements: list[dict[str, Any]]) -> bool:
 
 def _fallback(kind: str, model: Any, raw: str) -> list[dict[str, Any]]:
     """块渲染不合法时的退路：一个 markdown 组件显示它的降级文本。"""
-    content = _degraded(kind, model, raw)[:TEXT_LIMIT] or "…"
+    content = _clip(_degraded(kind, model, raw)) or "…"
     return [{"tag": "markdown", "element_id": "f", "content": content}]
 
 
 def stream_units(text: str) -> list[StreamUnit]:
-    """流式正文 → 单元列表。正文段原样交给打字机（不做规范化，保证前缀稳定）。
+    """流式正文 → 单元列表。正文段只换掉 @所有人 标签就交给打字机（不做规范化，保证前缀稳定）。
 
     流式期间不给提问人：回复按钮先显示成灰字，收尾整卡替换时才变成可点的按钮。
     """
@@ -124,6 +126,7 @@ def stream_units(text: str) -> list[StreamUnit]:
 
     def add_block(elements: list[dict[str, Any]]) -> None:
         index = len(units)
+        elements = without_at_all(elements)
         named = _renamed(elements, f"s{index}")
         units.append(
             StreamUnit(
@@ -143,7 +146,8 @@ def stream_units(text: str) -> list[StreamUnit]:
     for seg in split(text, final=False):
         if seg.kind == "markdown":
             flush_half()
-            units.append(StreamUnit("text", (_text_id(len(units)),), text=seg.text))
+            shown = at_all_as_text(seg.text)
+            units.append(StreamUnit("text", (_text_id(len(units)),), text=shown))
             continue
         if seg.kind == "pending":
             if seg.block and any(k.startswith(seg.block) for k in ("header", "followups")):
@@ -162,7 +166,7 @@ def stream_units(text: str) -> list[StreamUnit]:
             continue
         if seg.kind == "invalid":
             flush_half()
-            content = f"```json\n{seg.text}\n```"[:TEXT_LIMIT]
+            content = _clip(invalid_to_markdown(seg.block, seg.text))
             add_block([{"tag": "markdown", "element_id": "x", "content": content}])
             continue
         if (

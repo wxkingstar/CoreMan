@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, exists, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from coreman.core.contacts.types import Directory, DirectoryUser
 from coreman.core.db.models import (
+    ContactSyncRun,
     Department,
+    PlatformApp,
     Team,
     TeamRule,
     User,
@@ -24,6 +26,8 @@ from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
 DISABLE_LIMIT = 100
+# 另一平台超过这么久没有成功同步，它的在职记录不再作数。
+PRESENCE_TTL = timedelta(days=7)
 
 
 async def _team_rules(session: AsyncSession) -> list[TeamRule]:
@@ -35,6 +39,37 @@ async def _default_team_id(session: AsyncSession) -> uuid.UUID | None:
     """新成员默认团队（已启用的才算）；没设为 None。"""
     stmt = select(Team.id).where(Team.is_default.is_(True), Team.enabled.is_(True))
     return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def _present_elsewhere(session: AsyncSession, platform: str) -> set[uuid.UUID]:
+    """在另一个仍在同步的平台目录里在职的用户：从本平台消失不等于离职，不能停用。
+
+    另一平台的通讯录同步已经关掉时，它留下的身份不会再更新，不能作数；开着但超过
+    PRESENCE_TTL 没有成功过也一样（每次成功都会刷新在职者的 synced_at）。本平台自己也这么久没有
+    成功过时例外：两边都停了很久、刚恢复一边，另一边多半也快恢复，这一次仍按旧记录算。
+    """
+    cutoff = datetime.now(UTC) - PRESENCE_TTL
+    recovering = not await session.scalar(
+        select(
+            exists().where(
+                ContactSyncRun.platform_app_id == PlatformApp.id,
+                PlatformApp.platform == platform,
+                ContactSyncRun.status == "success",
+                ContactSyncRun.finished_at >= cutoff,
+            )
+        )
+    )
+    stmt = select(UserIdentity.user_id).where(
+        UserIdentity.platform != platform,
+        UserIdentity.synced_at.is_not(None) if recovering else UserIdentity.synced_at >= cutoff,
+        UserIdentity.platform.in_(
+            select(PlatformApp.platform).where(
+                PlatformApp.enabled.is_(True),
+                PlatformApp.capabilities.contains(["contact_sync"]),
+            )
+        ),
+    )
+    return set((await session.execute(stmt)).scalars())
 
 
 class SyncAborted(Exception):
@@ -98,13 +133,14 @@ class ContactSyncService:
             stats.departments = len(dept_map)
             rules = await _team_rules(session)
             default_team = await _default_team_id(session)
+            elsewhere = await _present_elsewhere(session, directory.platform)
             seen: set[str] = set()
             for du in directory.users:
                 seen.add(du.platform_user_id)
                 await self._merge_user(
-                    session, directory.platform, du, dept_map, rules, default_team, stats
+                    session, directory.platform, du, dept_map, rules, default_team, elsewhere, stats
                 )
-            await self._disable_missing(session, directory.platform, seen, stats)
+            await self._disable_missing(session, directory.platform, seen, elsewhere, stats)
             if stats.disabled > DISABLE_LIMIT:
                 await session.rollback()
                 raise SyncAborted(
@@ -138,7 +174,10 @@ class ContactSyncService:
             }
             rules = await _team_rules(session)
             default_team = await _default_team_id(session)
-            await self._merge_user(session, platform, du, dept_map, rules, default_team, stats)
+            elsewhere = await _present_elsewhere(session, platform)
+            await self._merge_user(
+                session, platform, du, dept_map, rules, default_team, elsewhere, stats
+            )
             await session.commit()
         log.info(
             "contact_user_merged",
@@ -154,6 +193,7 @@ class ContactSyncService:
         """按 platform_dept_id upsert 部门行，刷新 name/path/sort_order 与 parent_id。
 
         先保证所有行存在，再统一回填 parent_id：目录里父部门可能排在子部门之后。
+        本次目录里没有的部门视为已撤销，连同成员关联（外键级联）一起删掉。
 
         Returns:
             仅包含本次目录中出现的部门（platform_dept_id -> Department）
@@ -197,9 +237,12 @@ class ContactSyncService:
         await session.flush()
         for dd in directory.departments:
             parent_pid = dd.parent_platform_dept_id
-            parent = existing.get(parent_pid) if parent_pid else None
+            parent = existing.get(parent_pid) if parent_pid in by_id else None
             existing[dd.platform_dept_id].parent_id = parent.id if parent else None
         await session.flush()
+        removed = [d.id for k, d in existing.items() if k not in by_id]
+        if removed:
+            await session.execute(delete(Department).where(Department.id.in_(removed)))
         return {k: v for k, v in existing.items() if k in by_id}
 
     async def _find_user(
@@ -262,6 +305,7 @@ class ContactSyncService:
         dept_map: dict[str, Department],
         rules: list[TeamRule],
         default_team: uuid.UUID | None,
+        elsewhere: set[uuid.UUID],
         stats: SyncStats,
     ) -> None:
         """归并单个目录成员：找人或建人、刷新字段、生成 login_name、重建部门关联、命中团队规则。
@@ -283,30 +327,33 @@ class ContactSyncService:
             if user.status == "disabled" and du.active and "status" not in manual:
                 user.status = "active"
                 stats.reactivated += 1
-        if not du.active:
+        # 在这个平台停用、在另一个平台还在职：资料以在职的那边为准，这里只记身份、去掉部门关联。
+        left = not du.active and user.id in elsewhere
+        if not du.active and not left:
             # 目录内明确标记 status=2（禁用）与 _disable_missing 的"目录中消失"同样是一次
             # active→disabled 的转变，都要计入熔断；已经是 disabled 的维持原状不重复计数。
             if was_active:
                 stats.disabled += 1
             user.status = "disabled"
-        user.display_name, user.avatar_url = du.name, du.avatar_url  # 每次刷新
-        if "position" not in manual:
-            user.position = du.position
-        for col in ("email", "mobile"):
-            value = getattr(du, col)
-            if value and getattr(user, col) != value:
-                clash_stmt = select(User.id).where(User.id != user.id)
-                clash_stmt = (
-                    clash_stmt.where(func.lower(User.email) == value.lower())
-                    if col == "email"
-                    else clash_stmt.where(User.mobile == value)
-                )
-                if (await session.execute(clash_stmt)).first():
-                    stats.field_conflicts.append(f"{du.platform_user_id}:{col}")
-                else:
-                    setattr(user, col, value)
+        if not left:
+            user.display_name, user.avatar_url = du.name, du.avatar_url  # 每次刷新
+            if "position" not in manual:
+                user.position = du.position
+            for col in ("email", "mobile"):
+                value = getattr(du, col)
+                if value and getattr(user, col) != value:
+                    clash_stmt = select(User.id).where(User.id != user.id)
+                    clash_stmt = (
+                        clash_stmt.where(func.lower(User.email) == value.lower())
+                        if col == "email"
+                        else clash_stmt.where(User.mobile == value)
+                    )
+                    if (await session.execute(clash_stmt)).first():
+                        stats.field_conflicts.append(f"{du.platform_user_id}:{col}")
+                    else:
+                        setattr(user, col, value)
         await session.flush()  # 拿到 user.id，供下面 login_name 冲突检测、identity/department 使用
-        if user.login_name is None:
+        if user.login_name is None and not left:
             wanted = _login_name_for(du)
             taken = (
                 await session.execute(
@@ -322,7 +369,8 @@ class ContactSyncService:
                 user_id=user.id, platform=platform, platform_user_id=du.platform_user_id
             )
             session.add(ident)
-        ident.profile, ident.synced_at = du.profile, now
+        # synced_at 有值 = 最近一次同步时在该平台在职；停用或消失的清空，供另一平台判断。
+        ident.profile, ident.synced_at = du.profile, now if du.active else None
         if platform == "feishu":
             ident.open_id = du.profile.get("open_id") or None
             ident.union_id = du.profile.get("union_id") or None
@@ -333,7 +381,7 @@ class ContactSyncService:
             )
         )
         paths: list[str] = []
-        for did in du.dept_ids:
+        for did in () if left else du.dept_ids:
             dept = dept_map.get(did)
             if dept is None:
                 continue
@@ -355,9 +403,16 @@ class ContactSyncService:
         await session.flush()
 
     async def _disable_missing(
-        self, session: AsyncSession, platform: str, seen: set[str], stats: SyncStats
+        self,
+        session: AsyncSession,
+        platform: str,
+        seen: set[str],
+        elsewhere: set[uuid.UUID],
+        stats: SyncStats,
     ) -> None:
         """把该平台下不在本次目录中的 identity 对应用户停用；source<>'sync' 的行不改。
+
+        另一平台目录里还在职的人（elsewhere）不停用，只去掉他在本平台的部门关联。
 
         seen 为空集时不能写 `not_in([])`——SQLAlchemy 对空集合的 IN/NOT IN 会告警，
         `-W error` 下变成异常；空集直接不加过滤条件，等价于该平台所有人都已消失。
@@ -372,6 +427,17 @@ class ContactSyncService:
         rows = (await session.execute(stmt)).scalars().all()
         for ident in rows:
             u = ident.user
+            ident.synced_at = None
+            if u.id in elsewhere:
+                await session.execute(
+                    delete(UserDepartment).where(
+                        UserDepartment.user_id == u.id,
+                        UserDepartment.department_id.in_(
+                            select(Department.id).where(Department.platform == platform)
+                        ),
+                    )
+                )
+                continue
             if u.source != "sync" or u.status == "disabled":
                 continue
             u.status = "disabled"

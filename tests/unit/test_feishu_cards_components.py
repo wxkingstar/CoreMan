@@ -13,6 +13,7 @@ from coreman.core.feishu_cards import components as c
 from coreman.core.feishu_cards import style
 from coreman.core.feishu_cards.context import RenderContext
 from coreman.core.feishu_cards.sanitize import CONTAINERS, validate_card
+from coreman.core.richtext.degrade import block_to_markdown
 from coreman.core.richtext.schema import (
     ActionsBlock,
     CalloutBlock,
@@ -654,6 +655,68 @@ def test_table_type_fallbacks() -> None:
     assert [r["c2"] for r in table["rows"]] == ["25%", "12%"]
     assert table["rows"][0]["c3"] == "someone@example.com"
     assert table["rows"][0]["c0"] == "暂无"
+
+
+def _shown(column: dict[str, Any], values: list[Any], *, mobile: bool = False) -> list[str]:
+    """一列数据在飞书卡片里看到的文字（文字列；手机上是记录里「值：」后面的部分）。"""
+    columns = [{"key": "k"}, {"key": "v", "title": "值", **column}, {"key": "a"}, {"key": "b"}]
+    rows = [{"k": f"r{i}", "v": v} for i, v in enumerate(values)]
+    block = TableBlock.model_validate({"columns": columns, "rows": rows})
+    ctx = _ctx()
+    ctx.mobile = mobile
+    [element] = c.render_table(block, ctx)
+    if mobile:
+        lines = element["content"].split("**r")[1:]
+        return [x.split("值：")[1].strip() if "值：" in x else "" for x in lines]
+    assert element["columns"][1]["data_type"] == "lark_md"
+    return [r["c1"] for r in element["rows"]]
+
+
+def _degraded(column: dict[str, Any], values: list[Any]) -> list[str]:
+    """同一列降级成 Markdown 表格后看到的文字。"""
+    block = TableBlock.model_validate(
+        {"columns": [{"key": "v", **column}], "rows": [{"v": v} for v in values]}
+    )
+    lines = block_to_markdown("table", block).splitlines()[2:]
+    return [line.strip("|").strip() for line in lines]
+
+
+MIXED_COLUMNS = [
+    # 比例写法：占位文字、空值、自带百分号的格子、略超 100% 的数都不影响换算。
+    ({"type": "percent"}, [0.123, 0.05], ["12.3%", "5.0%"]),
+    ({"type": "percent"}, [0.123, "-"], ["12.3%", "-"]),
+    ({"type": "percent"}, ["暂无", "0.123"], ["暂无", "12.3%"]),
+    ({"type": "percent"}, [0.123, None], ["12.3%", ""]),
+    ({"type": "percent"}, [0.123, "12%"], ["12.3%", "12.0%"]),
+    ({"type": "percent"}, [0.123, 1.2, "N/A"], ["12.3%", "120.0%", "N/A"]),
+    ({"type": "percent"}, [-0.123, 1.5], ["-12.3%", "150.0%"]),
+    # 百分数写法：小于 1 的格子不能单独放大。
+    ({"type": "percent"}, [25, 0.5, "-"], ["25.0%", "0.5%", "-"]),
+    ({"type": "percent"}, [1.2, 1.4, 0], ["1.2%", "1.4%", "0.0%"]),
+    ({"type": "percent"}, [0.123, 1.6], ["0.1%", "1.6%"]),
+    # 金额：有文字的格子不影响其他格的货币符号与千分位。
+    ({"type": "money"}, [1299.5, "-"], ["$1,299.50", "-"]),
+    (
+        {"type": "money", "prefix": "¥"},
+        ["暂无", "12,000", -8, None],
+        ["暂无", "¥12,000.00", "-¥8.00", ""],
+    ),
+    ({"type": "money", "prefix": "US$", "decimals": 0}, [-1200, 3], ["-US$1,200", "US$3"]),
+    ({"type": "number"}, [12000, "-", 1234.5], ["12,000", "-", "1,234.5"]),
+]
+
+
+@pytest.mark.parametrize(("column", "values", "expected"), MIXED_COLUMNS)
+def test_numeric_columns_read_the_same_in_every_outlet(
+    column: dict[str, Any], values: list[Any], expected: list[str]
+) -> None:
+    assert _shown(column, values) == expected
+    assert _shown(column, values, mobile=True) == expected
+    assert _degraded(column, values) == expected
+
+
+def test_money_column_of_plain_text_stays_text() -> None:
+    assert _shown({"type": "money"}, ["面议", "-"]) == ["面议", "-"]
 
 
 def test_table_number_precision_and_page_size() -> None:

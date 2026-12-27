@@ -35,6 +35,14 @@ BACKOFF_SECONDS = (2, 10, 30, 120, 120, 120)
 MAX_ATTEMPTS = 6
 # begin_attempt 之后这么久还停在 sending，就当网关在等回执时没了（回执超时 10 秒，留足余量）。
 ATTEMPT_LEASE_SECONDS = 30
+# 从第一次被限流起推迟这么久还没发出去就放弃。飞书按 uuid 去重只管 1 小时，加上最长一次等待也要
+# 留在这个窗口里，否则已经发出的前几段会重复。
+RATE_LIMIT_GIVE_UP = timedelta(minutes=30)
+RATE_LIMIT_MAX_WAIT = 600.0
+# 平台没说等多久时的首次与最长间隔。
+RATE_LIMIT_WAITS = (2.0, 60.0)
+# payload 里的内部键：这一条第一次被限流的时刻（epoch 秒）。
+LIMITED_SINCE = "_limited_since"
 ABANDONED_ERROR = "delivery_unknown: gateway lost before acknowledgement"
 _GROUP_PATTERN = re.compile(r"^([0-9]+):")
 log = get_logger(__name__)
@@ -279,6 +287,42 @@ async def defer(session: AsyncSession, item_id: int, seconds: float) -> None:
     )
 
 
+def rate_limit_wait(since: float, now: float, retry_after: float | None) -> float | None:
+    """被限流后再等多少秒；从 `since` 起已经推迟满 `RATE_LIMIT_GIVE_UP` 时返回 None（放弃）。
+
+    平台给了等待时间就照它（封顶 10 分钟），没给就随已经等的时长逐次拉长。
+    """
+    elapsed = now - since
+    if elapsed >= RATE_LIMIT_GIVE_UP.total_seconds():
+        return None
+    if retry_after is not None:
+        return min(RATE_LIMIT_MAX_WAIT, retry_after)
+    first, longest = RATE_LIMIT_WAITS
+    return min(longest, max(first, elapsed))
+
+
+async def rate_limited(
+    session: AsyncSession, item: OutboxItem, error: str, retry_after: float | None
+) -> str:
+    """平台说发得太快：推迟重发，不计失败；推迟满上限才判 failed。返回新状态。"""
+    now = datetime.now(UTC).timestamp()
+    since = float(item.payload.get(LIMITED_SINCE) or now)
+    wait = rate_limit_wait(since, now, retry_after)
+    if wait is None:
+        await fail(session, item.id, f"{error}（持续限流，已放弃）")
+        return "failed"
+    item.payload = {**item.payload, LIMITED_SINCE: since}
+    await session.flush()
+    if item.status == "pending":
+        # 通知发送不经认领，条目一直是 pending：直接推迟。
+        item.not_before = datetime.now(UTC) + timedelta(seconds=wait)
+        await session.flush()
+    else:
+        await defer(session, item.id, wait)
+    log.info("outbox_rate_limited", outbox_id=item.id, wait_s=round(wait, 2))
+    return "pending"
+
+
 async def mark_skipped(session: AsyncSession, item_id: int, reason: str) -> None:
     await session.execute(
         update(OutboxItem)
@@ -302,6 +346,11 @@ async def retry(session: AsyncSession, item_id: int) -> bool:
     ).first()
     if row is None:
         return False
+    item = await session.get(OutboxItem, item_id, populate_existing=True)
+    if item is not None and LIMITED_SINCE in item.payload:
+        # 限流的时限从这次重投重新算。
+        item.payload = {k: v for k, v in item.payload.items() if k != LIMITED_SINCE}
+        await session.flush()
     await notify(session, "outbox_added", {"bot_id": str(row[0])})
     return True
 

@@ -8,8 +8,9 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { credentials, type ApiClient, type ApiClientGroupRoute, type GroupRouteOptions, type JwtKey, type SilentWriteOption } from '@/api/infrastructure'
-import { bots as botsApi, users as usersApi } from '@/api/admin'
+import { users as usersApi } from '@/api/admin'
 import type { UserOut } from '@/api/types'
+import { allBots } from '@/utils/allBots'
 import { formatDateTime } from '@/utils/format'
 import { useAuthStore } from '@/stores/auth'
 const { t } = useI18n()
@@ -31,22 +32,29 @@ const formSession = ref(0)
 const scopes = ['relay', 'org', 'notify', 'push', 'systems', 'memories', 'escalations', 'tasks', 'work_tasks']
 function fail(e: unknown) { if (e !== 'cancel' && e !== 'close') ElMessage.error(errorMessage(e)) }
 const listLoading = ref(false), listError = ref('')
+let generation = 0
 const { persist: persistQuery } = useListQuery({ page, tab }, () => { void load() })
 async function load() {
+  const request = ++generation
   if (!(isPlatformAdmin.value ? ['clients', 'keys'] : ['clients']).includes(tab.value)) tab.value = 'clients'
   persistQuery(); listLoading.value = true; listError.value = ''
 
-  try { const [data, k] = await Promise.all([credentials.clients(page.value), isPlatformAdmin.value ? credentials.keys() : Promise.resolve([])]); rows.value = data.items; total.value = data.total; keys.value = k }
-  catch (e) { listError.value = errorMessage(e); fail(e) }
- finally { listLoading.value = false }
+  try { const [data, k] = await Promise.all([credentials.clients(page.value), isPlatformAdmin.value ? credentials.keys() : Promise.resolve([])]); if (request !== generation) return; rows.value = data.items; total.value = data.total; keys.value = k }
+  catch (e) { if (request !== generation) return; listError.value = errorMessage(e); fail(e) }
+ finally { if (request === generation) listLoading.value = false }
 }
 async function edit(row: ApiClient | null) {
-  formSession.value += 1
+  const session = ++formSession.value
   editing.value = row
   // 已下线的接口组（如旧的 cron）不再提供勾选，编辑时丢弃，保存才不会被后端当作未知接口组拒绝。
   Object.assign(form, row ? { ...row, scopes: row.scopes.filter((s) => scopes.includes(s)), bot_ids: [...(row.bot_ids ?? [])], silent_writes: [...(row.silent_writes ?? [])], task_creator_ids: [...(row.task_creator_ids ?? [])] } : { app_key: '', name: '', scopes: [], bot_ids: [], silent_writes: [], task_creator_ids: [], enabled: true })
   creators.value = []
-  try { creators.value = await Promise.all(form.task_creator_ids.map((id) => usersApi.get(id))) } catch (e) { fail(e) }
+  try {
+    const found = await Promise.all(form.task_creator_ids.map((id) => usersApi.get(id)))
+    // 等待期间可能已换去编辑别的调用方，对不上就不接着填。
+    if (session !== formSession.value) return
+    creators.value = found
+  } catch (e) { fail(e) }
   try { await loadBotOptions() } catch (e) { fail(e) }
   try { silentOptions.value = await credentials.silentWriteOptions() } catch (e) { fail(e) }
   visible.value = true
@@ -87,20 +95,24 @@ const groupForm = reactive({ bot_id: '', silent_only: false, chat_id: '', servic
 const groupBusy = ref(false)
 async function loadBotOptions() {
   if (botOptions.value.length) return
-  const data = await botsApi.list({ scope: 'all', per_page: 200 })
-  botOptions.value = data.items.filter((b) => b.platform === 'feishu').map((b) => ({ id: b.id, label: `${b.name} (${b.bot_key})` }))
+  botOptions.value = (await allBots()).filter((b) => b.platform === 'feishu').map((b) => ({ id: b.id, label: `${b.name} (${b.bot_key})` }))
 }
 async function openGroups(row: ApiClient) {
   groupClient.value = row
+  groupRows.value = []
   Object.assign(groupForm, { bot_id: row.bot_ids[0] ?? '', silent_only: false, chat_id: '', service_user_id: '' })
   try {
     await loadBotOptions()
-    groupRows.value = await credentials.groupRoutes(row.app_key)
+    const routes = await credentials.groupRoutes(row.app_key)
+    if (groupClient.value !== row) return
+    groupRows.value = routes
     await loadGroupOptions()
   } catch (e) { fail(e) }
 }
 async function loadGroupOptions() {
-  groupOptions.value = await credentials.groupRouteOptions(groupForm.bot_id || undefined)
+  const bot = groupForm.bot_id
+  const options = await credentials.groupRouteOptions(bot || undefined)
+  if (bot === groupForm.bot_id) groupOptions.value = options
 }
 async function onGroupBot() {
   try { await loadGroupOptions() } catch (e) { fail(e) }
@@ -118,7 +130,7 @@ async function addGroup() {
   try {
     const row = await credentials.addGroupRoute(client.app_key, { bot_id: groupForm.bot_id, chat_id: groupForm.silent_only ? null : groupForm.chat_id.trim(), service_user_id: groupForm.service_user_id })
     const chatName = row.chat_name ?? groupOptions.value.bot_chats.find((c) => c.chat_id === row.chat_id)?.name ?? null
-    groupRows.value = [...groupRows.value, { ...row, chat_name: chatName }]
+    if (groupClient.value === client) groupRows.value = [...groupRows.value, { ...row, chat_name: chatName }]
     groupForm.chat_id = ''
     ElMessage.success(t('common.saved'))
     await load()

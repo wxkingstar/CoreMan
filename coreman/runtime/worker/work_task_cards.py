@@ -72,16 +72,18 @@ async def handle(
         task_pk = int(str(action["task_id"]).split(":")[1])
     except (KeyError, ValueError, IndexError):
         return "ignored"
-    row = await session.get(WorkTask, task_pk, with_for_update=True)
+    # 群里进展卡上的问题：卡是根任务的，被问的是下面某一件。先锁那一件，根任务等收尾时再锁，
+    # 和网页答复、子任务收尾一样由下往上。
+    shared = action.get("event_key") == cards.PROGRESS_EVENT and bool(ask_id)
+    row = await session.get(WorkTask, task_pk, with_for_update=None if shared else True)
     user = await clicker(session, inbound)
     if action.get("event_key") == due.EVENT_KEY:
         return await _postpone(session, ctx, bot, inbound, row, user, option)
     if action.get("event_key") == aftercare.START_EVENT:
         return await _start_all(session, ctx, bot, inbound, row, user)
-    # 群里进展卡上的问题：卡是根任务的，按问题编号找到被问的那一件。这张卡是整件事共用的，
-    # 出错（答过了、没权限）时不能像单独的提问卡那样整张换成一句结果，只把卡重画一遍。
-    shared = action.get("event_key") == cards.PROGRESS_EVENT
-    if shared and row is not None and ask_id:
+    # 按问题编号找到被问的那一件。进展卡是整件事共用的，出错（答过了、没权限）时不能像单独的
+    # 提问卡那样整张换成一句结果，只把卡重画一遍。
+    if shared and row is not None:
         root = row
         row = await session.scalar(
             select(WorkTask)
@@ -90,6 +92,7 @@ async def handle(
                 WorkTask.ask["id"].astext == ask_id,
             )
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if row is None:
             await progress.refresh(session, root, base_url=ctx.public_base_url)

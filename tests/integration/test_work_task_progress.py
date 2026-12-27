@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import UTC, datetime, timedelta
@@ -40,6 +41,7 @@ from coreman.runtime.gateway_feishu.channel import card_toast
 from coreman.runtime.gateway_feishu.transport import FeishuTransport, card_json, interaction_card
 from coreman.runtime.worker import work_task_cards
 from coreman.runtime.worker.chat import work
+from tests.integration.lockstep import TIMEOUT, waiting_on_locks
 from tests.integration.worker_helpers import seed_bot
 
 BASE = "https://coreman.example.com"
@@ -1820,3 +1822,66 @@ async def test_saying_he_need_not_choose_is_refused(db_session):
         )
         assert made.get("error"), extra
     assert "合计最多 15 条" in made["message"]
+
+
+async def test_a_deadline_without_a_time_zone_is_sent_back(db_session):
+    lead, helper, _, root = await _setup(db_session)
+    work = {**_subtask(helper, "核对退货单"), "due_at": "2026-12-30T18:00:00"}
+    refused = await _tool(db_session, root, lead, "create_task", work)
+    assert refused["error"] == "invalid_arguments" and "时区" in refused["message"]
+    work["due_at"] += "+08:00"
+    made = await _tool(db_session, root, lead, "create_task", work)
+    row = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    assert row.due_at == datetime(2026, 12, 30, 10, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("card", ["sent", "pending", "none"])
+async def test_two_subtasks_moving_at_once_both_show_on_the_card(db_engine, db_session, card: str):
+    """两件子任务几乎同时有进展：最后那张卡（或那次更新）上两件的进展都在。"""
+    lead, helper, _, root = await _setup(db_session)
+    for title in ("接口", "页面"):
+        await _tool(db_session, root, lead, "create_task", _subtask(helper, title))
+    (first,) = await _progress_items(db_session, root)
+    if card == "sent":
+        await _mark_sent(db_session, first, "om_1")
+    elif card == "none":
+        await db_session.delete(first)
+    rows = list(
+        await db_session.scalars(
+            select(WorkTask).where(WorkTask.parent_id == root.id).order_by(WorkTask.id)
+        )
+    )
+    for row in rows:
+        row.status = "in_progress"
+    ids, helper_id = [row.id for row in rows], helper.id
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+
+    async def says(session, row_id: int, words: str) -> None:
+        row = await session.get(WorkTask, row_id, with_for_update=True)
+        bot = await session.get(Bot, helper_id)
+        args = {"human_text": words, "detail": "写到哪了"}
+        made = await agent_tools.invoke(
+            session, row, bot, "update_task", args, chat_task_id=1, base_url=BASE
+        )
+        assert "error" not in made, made
+
+    async def later() -> None:
+        async with factory() as session:
+            await says(session, ids[1], "页面画好了")
+            await session.commit()
+
+    async with asyncio.timeout(TIMEOUT), factory() as session:
+        await says(session, ids[0], "接口写完一半")
+        running = asyncio.create_task(later())
+        try:
+            await waiting_on_locks(db_engine, [running])
+            await session.commit()
+            await running
+        finally:
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+
+    last = (await _progress_items(db_session, root))[-1]
+    shown = "\n".join(_blocks(last))
+    assert "接口写完一半" in shown and "页面画好了" in shown

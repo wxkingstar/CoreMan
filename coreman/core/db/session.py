@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncpg
+from sqlalchemy import event
+from sqlalchemy.engine import Engine, ExceptionContext
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -21,6 +24,27 @@ POOL_SIZE = 5
 MAX_OVERFLOW = 5
 
 
+@event.listens_for(Engine, "handle_error")
+def drop_error_detail(context: ExceptionContext) -> None:
+    """去掉 PostgreSQL 报错里的 DETAIL。
+
+    违反约束时 DETAIL 会列出被拒那一行各列的值，asyncpg 又把它拼进异常文字，会跟着进日志和
+    失败记录；`hide_parameters` 只管 SQLAlchemy 自己附的参数。
+    约束名与错误码在消息和属性里，不受影响。
+    挂在 Engine 类上：进程里所有引擎都生效，不论是不是由 `make_engine` 建的。
+    """
+    cause = context.original_exception.__cause__
+    if not isinstance(cause, asyncpg.PostgresError) or not cause.detail:
+        return
+    detail = f"\nDETAIL:  {cause.detail}"  # 与 asyncpg 拼进 str() 的写法一致
+    cause.detail = None
+    for exc in (context.original_exception, context.sqlalchemy_exception):
+        if exc is not None:
+            exc.args = tuple(
+                arg.replace(detail, "") if isinstance(arg, str) else arg for arg in exc.args
+            )
+
+
 def make_engine(
     url: str,
     *,
@@ -38,7 +62,8 @@ def make_engine(
         pool_size: 池里常驻的连接数
         max_overflow: 常驻连接都借出时最多再开几条，还回即关
     """
-    # hide_parameters：SQL 参数里会有 system_prompt、密文等内容，不能随异常消息进日志。
+    # hide_parameters：SQL 参数里会有 system_prompt、密文等内容，不能随异常消息进日志；
+    # 库报错里的行内容见 `drop_error_detail`。
     return create_async_engine(
         url,
         pool_pre_ping=True,

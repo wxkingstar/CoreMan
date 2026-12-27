@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessage } from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/api/admin', () => ({
@@ -51,5 +51,24 @@ describe('UserPicker', () => {
       global: { plugins: [ElementPlus, i18n] },
     })
     expect(wrapper.findComponent({ name: 'ElSelect' }).props('reserveKeyword')).toBe(false)
+  })
+
+  it('stops offering people as soon as they are excluded, without another search', async () => {
+    const wrapper = mount(UserPicker, { props: { modelValue: [], exclude: [] as string[] }, global: { plugins: [ElementPlus, i18n] } })
+    await (wrapper.vm as unknown as { search: (kw: string) => Promise<void> }).search('同事')
+    const labels = () => wrapper.findAllComponents({ name: 'ElOption' }).map((o) => o.props('label'))
+    expect(labels()).toEqual(['张三 (zhangsan)', '李四 (lisi)'])
+    await wrapper.setProps({ exclude: ['u1'] })
+    expect(labels()).toEqual(['李四 (lisi)'])
+  })
+
+  it('reports a failed search instead of looking like nobody matched', async () => {
+    const error = vi.spyOn(ElMessage, 'error').mockReturnValue({ close: () => {} })
+    const wrapper = mount(UserPicker, { props: { modelValue: [] }, global: { plugins: [ElementPlus, i18n] } })
+    vi.mocked(users.list).mockRejectedValueOnce(new Error('网络不通'))
+    await (wrapper.vm as unknown as { search: (kw: string) => Promise<void> }).search('张').catch(() => {})
+    await flushPromises()
+    expect(error).toHaveBeenCalledWith('网络不通')
+    error.mockRestore()
   })
 })

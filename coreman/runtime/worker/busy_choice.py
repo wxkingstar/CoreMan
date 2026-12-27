@@ -60,7 +60,8 @@ async def handle(
         return await _background_choice(session, target, choice, card)
     if target.payload.get("stale_hold"):
         if choice == busy_choice.DROP:
-            await tasks.finish(session, target.id, status="cancelled", error_code="user_dropped")
+            if not await _drop(session, target):
+                return "late", card("late")
             return "drop", card("dropped")
         if choice in (busy_choice.RESUME, busy_choice.WAIT, busy_choice.STOP):
             await tasks.release_hold(session, target)
@@ -71,7 +72,8 @@ async def handle(
     if choice == busy_choice.ADJUST:
         return await _adjust(session, target, clicker, card)
     if choice == busy_choice.CANCEL:
-        await tasks.finish(session, target.id, status="cancelled", error_code="user_dropped")
+        if not await _drop(session, target):
+            return "late", card("late")
         return "drop", card("dropped")
     if choice == busy_choice.WAIT:
         # 明确说了要等：轮到时不再问一次。
@@ -85,7 +87,8 @@ async def handle(
             # 上一条刚好做完：没有进度可看，这条照常处理。
             return "progress", card("prevdone")
         # 问进度的消息看完就没用了：放弃这条，卡上不再留按钮。
-        await tasks.finish(session, target.id, status="cancelled", error_code="user_dropped")
+        if not await _drop(session, target):
+            return "late", card("late")
         return "progress", busy_choice.progress_card(
             bot.platform, target.id, view, icon_url=icon, locale=ctx.locale
         )
@@ -111,6 +114,15 @@ async def handle(
         # 停下的是已经开跑的：新一轮的本轮块据此告诉模型上一条做到一半被停了，别接着做它。
         target.payload = {**target.payload, "stopped_previous": True}
     return "stop", card("stopped")
+
+
+async def _drop(session: AsyncSession, target: Task) -> bool:
+    """放弃还在排队的这条；点的同时正好开始处理了就不动它，返回 False。"""
+    await session.refresh(target, with_for_update=True)
+    if target.status != "queued":
+        return False
+    await tasks.finish(session, target.id, status="cancelled", error_code="user_dropped")
+    return True
 
 
 async def _adjust(

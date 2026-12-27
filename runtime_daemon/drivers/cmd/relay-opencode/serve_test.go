@@ -42,14 +42,14 @@ func fakeOpencodeMain() bool {
 	}
 	switch os.Args[1] {
 	case "serve":
-		fakeServer(dir)
+		fakeServer(dir, os.Getenv("FAKE_OPENCODE_SCENARIO"))
 	case "run":
 		fakeRun(os.Getenv("FAKE_OPENCODE_SCENARIO"), os.Args[2:])
 	}
 	return true
 }
 
-func fakeServer(dir string) {
+func fakeServer(dir, scenario string) {
 	var mu sync.Mutex
 	inbox, watchers, prompts := []string{}, []chan string{}, 0
 	note := func(format string, args ...any) {
@@ -59,6 +59,14 @@ func fakeServer(dir string) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/event", func(w http.ResponseWriter, r *http.Request) {
+		switch scenario {
+		case "events-refused":
+			http.Error(w, "broken", http.StatusInternalServerError)
+			return
+		case "events-silent":
+			<-r.Context().Done()
+			return
+		}
 		events := make(chan string, 16)
 		mu.Lock()
 		watchers = append(watchers, events)
@@ -120,7 +128,9 @@ func fakeServer(dir string) {
 		}
 		mux.ServeHTTP(w, r)
 	}))
-	fmt.Printf("{\"url\":\"http://%s\"}\n", listener.Addr())
+	if scenario != "silent" {
+		fmt.Printf("{\"url\":\"http://%s\"}\n", listener.Addr())
+	}
 	io.Copy(io.Discard, os.Stdin) //nolint:errcheck
 	note("closed")
 }
@@ -310,6 +320,46 @@ func TestServerThatDoesNotStartFailsTheTurn(t *testing.T) {
 	_, err := launchOpencode(opencodeInput{SessionID: "client"}, "", nil)
 	if err == nil || !strings.Contains(err.Error(), "no space left") {
 		t.Fatal(err)
+	}
+}
+
+// serverThat replaces the server with a program that notes when it was closed.
+func serverThat(t *testing.T, behaviour string) (dir string) {
+	t.Helper()
+	old := serveStartTimeout
+	serveStartTimeout = 2 * time.Second
+	t.Cleanup(func() { serveStartTimeout = old })
+	return fakeServe(t, behaviour)
+}
+
+func TestServerThatFailsToComeUpFailsTheTurn(t *testing.T) {
+	for behaviour, want := range map[string]string{
+		"silent":         "opencode serve did not start",
+		"events-refused": "opencode serve events: 500",
+		"events-silent":  "opencode serve events: no answer within",
+	} {
+		t.Run(behaviour, func(t *testing.T) {
+			dir := serverThat(t, behaviour)
+			failed := make(chan error, 1)
+			go func() {
+				_, err := launchOpencode(opencodeInput{SessionID: "client"}, "", nil)
+				failed <- err
+			}()
+			select {
+			case err := <-failed:
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatal(err)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the turn waits for the server forever")
+			}
+			serverNotes(t, dir)
+			servers.Lock()
+			defer servers.Unlock()
+			if servers.m["client"] != nil {
+				t.Fatal("a server that did not come up takes messages")
+			}
+		})
 	}
 }
 

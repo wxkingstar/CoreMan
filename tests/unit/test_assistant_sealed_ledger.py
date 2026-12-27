@@ -118,9 +118,9 @@ ENTITY_SELECTS = {
     "coreman/core/work_tasks/review_pass.py": 1,
     # 首次授权与上传确认去重，session.scalar 只读状态。
     "coreman/core/feishu_personal/browser_files.py": 1,
-    # 成员本机写操作走 Tower：决定是 session.scalar；改发飞书取整行（公共机器人不是个人助理，
-    # 没有封存的行）
-    "coreman/core/systems_catalog/member_tower.py": 2,
+    # 成员本机写操作走 Tower：决定是 session.scalar；改发飞书、执行中断后收口取整行（公共机器人
+    # 不是个人助理，没有封存的行）
+    "coreman/core/systems_catalog/member_tower.py": 3,
     # 成员本机写操作 Tower 批准后执行：session.scalar（自动还原）
     "coreman/runtime/worker/member_write_tower.py": 1,
     "coreman/runtime/gateway_common/inbound.py": 1,  # session.scalar
@@ -264,8 +264,9 @@ COLUMN_REFERENCES = {
     # 因为节点断了给他排的切换作业做完没有：按明文载荷键 auto.trigger 筛 relay_switch 作业；
     # 个人助理不接任务
     "coreman/core/work_tasks/wakeups.py": 1,
-    # 成员本机写操作改发飞书：按明文键 route、fallback_refused 筛选（成员的确认单不属于个人助理）
-    "coreman/core/systems_catalog/member_tower.py": 2,
+    # 成员本机写操作改发飞书、执行中断后收口：按明文键 route、fallback_refused、result 筛选（成员的
+    # 确认单不属于个人助理）
+    "coreman/core/systems_catalog/member_tower.py": 3,
     # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工；
     # 更新已发的排队卡片：下划线开头的消息编号与 card.task_id 的明文镜像
     "coreman/runtime/gateway_common/inbound.py": 15,

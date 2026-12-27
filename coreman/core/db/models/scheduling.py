@@ -20,10 +20,13 @@ from sqlalchemy import (
     SmallInteger,
     Text,
     Uuid,
+    event,
+    inspect,
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Mapped, Mapper, mapped_column
 
 from coreman.core.db.base import Base, TimestampMixin, enum_check
 
@@ -71,7 +74,30 @@ class CronJob(TimestampMixin, Base):
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_status: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
-    __mapper_args__ = {"version_id_col": version}
+    # 版本号只在任务被改动时加一（见 `_bump_version`），按点执行不算改动。
+    __mapper_args__ = {"version_id_col": version, "version_id_generator": False}
+
+
+# 调度与执行自己写的字段：只变了这些不算任务被改过，等着确认的修改、打开着的编辑页照常有效。
+_RUN_STATE = frozenset(
+    {
+        "next_run_at",
+        "force_run_at",
+        "force_run_by",
+        "running_task_id",
+        "last_run_at",
+        "last_status",
+        "updated_at",
+        "version",
+    }
+)
+
+
+@event.listens_for(CronJob, "before_update")
+def _bump_version(_mapper: Mapper[CronJob], _connection: Connection, job: CronJob) -> None:
+    changed = {attr.key for attr in inspect(job).attrs if attr.history.has_changes()}
+    if changed - _RUN_STATE:
+        job.version += 1
 
 
 class CronRun(Base):

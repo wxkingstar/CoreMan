@@ -435,3 +435,85 @@ def test_reject_kind_of_tower_messages() -> None:
     assert decisions.reject_kind_of("handled") == "handled"
     for other in ("", None, "later", 3):
         assert decisions.reject_kind_of(other) == ""
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_an_approved_write_whose_worker_died_is_settled(
+    app: Any,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    fake: FakeBusinessSystem,  # noqa: F811
+    towered: FakeTower,
+    monkeypatch: pytest.MonkeyPatch,
+    started: bool,
+) -> None:
+    """批准之后执行进程被杀：不再一直回「正在执行」，也不会执行第二遍。"""
+    from coreman.core.systems_catalog import proxy
+    from coreman.runtime.scheduler import reaper
+
+    class WorkerDied(BaseException):
+        pass
+
+    _, _, _, access = await setup(db_session)
+    async with agent(app, access) as client:
+        confirmation = (await call(client, "systems_call", WRITE))["confirmation_id"]
+        await decide(db_session, confirmation, "approved")
+        task = await db_session.scalar(select(Task).where(Task.kind == member_tower.EXECUTE_KIND))
+        assert task is not None
+        task.status = "running"
+        await db_session.commit()
+        if started:
+            send = proxy.send
+
+            async def dies(*args: Any, **kwargs: Any) -> Any:
+                await send(*args, **kwargs)
+                raise WorkerDied
+
+            monkeypatch.setattr(proxy, "send", dies)
+            with pytest.raises(WorkerDied):
+                await MemberWriteExecuteHandler().run(build_ctx(db_engine, task))
+        now = utcnow()
+        task.heartbeat_at = now - timedelta(seconds=61)
+        state = await state_of(db_session, confirmation)
+        long_ago = (now - timedelta(minutes=5)).isoformat()
+        state.state = {
+            **state.state,
+            "decided_at": long_ago,
+            **({"sending_at": long_ago} if started else {}),
+        }
+        await db_session.commit()
+        assert await reaper.reap_lost_tasks(db_session, now) == 1
+        await db_session.commit()
+
+        assert await member_tower.recover_stuck(db_session, now) == 1
+        await db_session.commit()
+
+        result = await call(client, "systems_call_result", {"confirmation_id": confirmation})
+        if started:
+            assert result["status"] == "unknown" and "可能已经生效" in result["message"]
+            assert len(posts(fake)) == 1
+        else:
+            assert result["status"] == "failed" and "没有执行" in result["message"]
+            assert posts(fake) == []
+        approval = state.state["approval_id"]
+        assert towered.reported == [(approval, "failed", result["status"])]
+    # 只收口一次。
+    assert await member_tower.recover_stuck(db_session, now + timedelta(hours=1)) == 0
+
+
+async def test_a_write_still_waiting_to_run_is_left_alone(
+    app: Any,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    fake: FakeBusinessSystem,  # noqa: F811
+    towered: FakeTower,
+) -> None:
+    _, _, _, access = await setup(db_session)
+    async with agent(app, access) as client:
+        confirmation = (await call(client, "systems_call", WRITE))["confirmation_id"]
+        await decide(db_session, confirmation, "approved")
+    later = utcnow() + timedelta(hours=1)
+    assert await member_tower.recover_stuck(db_session, later) == 0
+    assert (await execute(db_session, db_engine)).result == {"member_write": "member_write_ok"}
+    assert await member_tower.recover_stuck(db_session, later) == 0
+    assert len(posts(fake)) == 1

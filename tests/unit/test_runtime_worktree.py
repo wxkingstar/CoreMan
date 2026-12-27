@@ -9,7 +9,7 @@ import time
 import httpx
 import pytest
 
-from runtime_daemon import worktree
+from runtime_daemon import parking, worktree
 from runtime_daemon.agent import Agent
 from runtime_daemon.daemon import Daemon
 
@@ -680,3 +680,76 @@ def test_agent_skips_stale_cleanup_while_a_workspace_operation_runs(tmp_path, re
     assert (tree / "node_modules").exists()
     agent.clean_stale_worktrees([])
     assert not (tree / "node_modules").exists()
+
+
+def broken_lock(repository):
+    """锁文件的位置是个目录：打开时报系统错误，以 root 跑测试也一样。"""
+    (repository / ".git" / "coreman-worktree.lock").mkdir()
+
+
+def test_refresh_goes_on_after_a_repository_that_cannot_be_locked(workspace, remote):
+    api, web = workspace / "repos" / "api", workspace / "repos" / "web"
+    (api / worktree.DIRECTORY).mkdir()
+    tree = worktree.ensure(web, "s1")
+    make_idle(tree)
+    push_upstream(remote, "two\n")
+    broken_lock(api)
+    worktree.refresh(workspace)
+    assert (web / "README.md").read_text() == "two\n"
+    assert not tree.exists()
+
+
+def test_periodic_round_goes_on_after_a_directory_with_a_system_error(
+    tmp_path, remote, monkeypatch, capsys
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("alpha", "gamma"):
+        git(tmp_path, "clone", "-q", str(remote[1]), str(root / name))
+        worktree.ensure(root / name, "s1")
+    (root / "alpha" / ".git" / "coreman-worktree.lock").unlink()
+    broken_lock(root / "alpha")
+    push_upstream(remote, "two\n")
+    agent = Agent(
+        root=root, api_url="http://localhost", token="x" * 32, relay_id="claude", home=tmp_path
+    )
+    monkeypatch.setattr(agent, "assigned_workspaces", lambda: ["alpha", "gamma"])
+    tidied = []
+    monkeypatch.setattr(agent, "tidy_workspaces", tidied.extend)
+    agent.refresh_worktrees()
+    assert (root / "gamma" / "README.md").read_text() == "two\n"
+    assert tidied == ["alpha", "gamma"]
+    out = capsys.readouterr().out
+    assert "worktree_refresh_failed" in out and str(root) not in out
+
+
+def test_parking_and_stale_cleanup_go_on_after_an_unreadable_directory(
+    tmp_path, remote, monkeypatch
+):
+    """`.coreman-worktrees` 读不了（归了别的用户）时，收起与清理也接着处理后面的目录。"""
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("alpha", "gamma"):
+        git(tmp_path, "clone", "-q", str(remote[1]), str(root / name))
+        worktree.ensure(root / name, "s1")
+        (root / name / ".coreman-workspace.json").write_text('{"bot_id": "b"}')
+    agent = Agent(
+        root=root, api_url="http://localhost", token="x" * 32, relay_id="claude", home=tmp_path
+    )
+    monkeypatch.setattr(agent, "parking_busy", set)
+    seen = {"parked": [], "cleaned": []}
+
+    def failing(name, result=None):
+        def work(path, *args):
+            if path.name == "alpha":
+                raise PermissionError(13, "Permission denied")
+            seen[name].append(path.name)
+            return result
+
+        return work
+
+    monkeypatch.setattr(parking, "session_trees", failing("parked", []))
+    monkeypatch.setattr(worktree, "clean_idle", failing("cleaned"))
+    agent.park_worktrees(["alpha", "gamma"])
+    agent.clean_stale_worktrees([])
+    assert seen == {"parked": ["gamma"], "cleaned": ["gamma"]}

@@ -15,11 +15,11 @@ from zoneinfo import ZoneInfo
 import httpx
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.assistants import chat_guard, write_fuse
 from coreman.core.assistants.records import is_assistant
-from coreman.core.crypto import Cipher
+from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import Bot, FeishuPersonalGrant
 from coreman.core.feishu_personal import endpoints, permissions, ratelimit, revocation
 
@@ -27,6 +27,7 @@ from coreman.core.feishu_personal import endpoints, permissions, ratelimit, revo
 from coreman.core.feishu_personal.errors import PersonalError as PersonalError
 from coreman.core.feishu_personal.policy import Scope, app_credentials
 from coreman.core.logging import get_logger
+from coreman.core.write_outcome import NOT_SENT, OUTCOME_UNKNOWN, answered_for_sure
 
 log = get_logger(__name__)
 BASE = "https://open.feishu.cn/open-apis"
@@ -93,6 +94,20 @@ def save_tokens(
         row.authorized_at = datetime.now(UTC)
 
 
+def _coded(url: str, response: httpx.Response, data: dict[str, Any]) -> bool:
+    """业务接口用 4xx 答了错误码（可以不带 error 对象）：交给调用方按错误码处理。
+
+    授权服务不算：换令牌、刷新只认明确带 error 的拒绝。
+    """
+    return (
+        response.status_code < 500
+        and url.startswith(BASE)
+        and not url.startswith(BASE + "/authen/")
+        and isinstance(data.get("code"), int)
+        and data["code"] != 0
+    )
+
+
 async def _http(method: str, url: str, *, seconds: float = 20, **kwargs: Any) -> dict[str, Any]:
     try:
         async with httpx.AsyncClient(
@@ -104,7 +119,7 @@ async def _http(method: str, url: str, *, seconds: float = 20, **kwargs: Any) ->
                 async for chunk in response.aiter_bytes():
                     chunks.extend(chunk)
                     if len(chunks) > 8_000_000:
-                        raise PersonalError("response_too_large")
+                        raise PersonalError("response_too_large", maybe_done=True)
                 try:
                     data = jsonlib.loads(chunks)
                 except ValueError:
@@ -114,13 +129,22 @@ async def _http(method: str, url: str, *, seconds: float = 20, **kwargs: Any) ->
                 limited = ratelimit.detect(response.status_code, data, response.headers)
                 if limited is not None:
                     raise limited
+                maybe_done = not answered_for_sure(response.status_code)
                 if not isinstance(data, dict):
-                    raise PersonalError("upstream_unavailable")
-                if response.status_code >= 400 and not data.get("error"):
-                    raise PersonalError("upstream_unavailable")
+                    raise PersonalError("upstream_unavailable", maybe_done=maybe_done)
+                error = data.get("error")
+                # 授权服务的 error 是字符串，业务接口的是对象。授权服务 5xx（server_error、
+                # temporarily_unavailable）是对方故障，不是拒绝授权。
+                if response.status_code >= 400 and not error and not _coded(url, response, data):
+                    raise PersonalError("upstream_unavailable", maybe_done=maybe_done)
+                # 5xx 带着错误码也断定不了有没有执行。
+                if response.status_code >= 500:
+                    raise PersonalError("upstream_unavailable", maybe_done=maybe_done)
                 return data
     except (httpx.HTTPError, ValueError) as exc:
-        raise PersonalError("upstream_unavailable") from exc
+        raise PersonalError(
+            "upstream_unavailable", maybe_done=not isinstance(exc, NOT_SENT)
+        ) from exc
 
 
 async def lock(session: AsyncSession, bot_id: uuid.UUID, user_id: uuid.UUID) -> None:
@@ -142,6 +166,10 @@ def _credentials(cipher: Cipher, scope: Scope) -> tuple[str, str]:
 async def _locked(
     session: AsyncSession, scope: Scope, app_id: str, secret: str
 ) -> FeishuPersonalGrant | None:
+    """核对过身份的授权行；调用方已拿着 `lock`。
+
+    写这一行的都先拿那把锁，所以这里不再加行锁：加了的话，`_refresh` 的独立事务写不进去。
+    """
     row = (
         await session.scalars(
             select(FeishuPersonalGrant)
@@ -149,7 +177,6 @@ async def _locked(
                 FeishuPersonalGrant.bot_id == scope.bot.id,
                 FeishuPersonalGrant.user_id == scope.user_id,
             )
-            .with_for_update()
             .execution_options(populate_existing=True)
         )
     ).one_or_none()
@@ -176,7 +203,7 @@ async def _row(
 ) -> tuple[FeishuPersonalGrant, str]:
     await lock(session, scope.bot.id, scope.user_id)
     app_id, secret = _credentials(cipher, scope)
-    # Upsert plus row lock serializes authorize, refresh, revoke and reads for this owner.
+    # The advisory lock serializes authorize, refresh, revoke and reads for this owner.
     await session.execute(
         insert(FeishuPersonalGrant)
         .values(
@@ -229,17 +256,22 @@ GROUP_RETENTION_NOTICE = (
 def _state(row: FeishuPersonalGrant, cipher: Cipher) -> dict[str, Any]:
     now = datetime.now(UTC)
     refresh_available = False
+    status = row.status
     if row.status == "connected" and row.token_enc:
-        tokens = jsonlib.loads(cipher.decrypt(row.token_enc, _aad(row, "token_enc")))
-        refresh_available = bool(tokens.get("refresh_token"))
+        try:
+            tokens = jsonlib.loads(cipher.decrypt(row.token_enc, _aad(row, "token_enc")))
+            refresh_available = bool(tokens.get("refresh_token"))
+        except DecryptError:
+            # 令牌读不出来，这份授权已经用不了：显示为要重新授权，撤销照常可用。
+            status = "expired"
     return {
         "retention_notice": RETENTION_NOTICE,
         "access_token_expired": bool(row.expires_at and row.expires_at <= now)
-        if row.status == "connected"
+        if status == "connected"
         else None,
         "refresh_available": refresh_available,
         "checked_at_beijing": now.astimezone(ZoneInfo("Asia/Shanghai")).isoformat(),
-        "status": row.status,
+        "status": status,
         "scopes": row.scopes,
         "authorization_level": row.authorization_level,
         "message_range": row.message_range,
@@ -309,7 +341,7 @@ async def begin_in_flow(
     *,
     message_range: str | None = None,
 ) -> dict[str, Any]:
-    """用到时发起授权：不选档位。已有未过期的授权流程就复用，旧令牌在这里才作废。
+    """用到时发起授权：不选档位。已有未过期的授权流程就复用，拿到新链接后旧令牌才作废。
 
     `message_range` 只有个人助理开通时给（本人在开通卡片上选的）；不给就沿用这一行现有的。
     """
@@ -328,15 +360,16 @@ async def begin_in_flow(
         pending = jsonlib.loads(cipher.decrypt(row.pending_enc, _aad(row, "pending_enc")))
         return {"status": "pending", "authorization_url": pending["url"], "reused": True}
     selected = await _scopes_for_level(row, secret, level)
+    link = await _request_link(row, secret, selected)
+    # 拿到新链接才作废旧令牌：没拿到时旧授权照常可用。
     row.remote_revoked = await _revoke_remote(cipher, row, secret) if row.token_enc else True
-    row.authorization_level, row.requested_scopes = level, selected
-    return await _start_authorization(row, secret, cipher)
+    return _pend(row, cipher, level, selected, link)
 
 
 async def change_message_range(
     session: AsyncSession, cipher: Cipher, scope: Scope, message_range: str
 ) -> dict[str, Any]:
-    """改消息范围并按原档位重新授权：旧令牌当场作废，新授权只申请这个范围要的读权限。
+    """改消息范围并按原档位重新授权：拿到新链接后旧令牌当场作废，新授权只申请这个范围要的读权限。
 
     进行中的授权链接不复用（它申请的是旧范围）。档位沿用现有的；从没授权过的按 `all`。
     """
@@ -347,9 +380,10 @@ async def change_message_range(
     level = row.authorization_level if row.authorization_level in permissions.LEVELS else "all"
     row.message_range = message_range
     selected = await _scopes_for_level(row, secret, level)
+    link = await _request_link(row, secret, selected)
+    # 拿到新链接才作废旧令牌：没拿到时旧授权照常可用。
     row.remote_revoked = await _revoke_remote(cipher, row, secret) if row.token_enc else True
-    row.authorization_level, row.requested_scopes = level, selected
-    return await _start_authorization(row, secret, cipher)
+    return _pend(row, cipher, level, selected, link)
 
 
 async def ensure_grant_row(session: AsyncSession, cipher: Cipher, scope: Scope) -> None:
@@ -383,20 +417,18 @@ async def choose_authorization(
         raise PersonalError("selection_required")
     level = levels[choice]
     selected = await _scopes_for_level(row, secret, level)
-    row.authorization_level = level
-    row.requested_scopes = selected
     # Only this worker-owned path can select a level; MCP has no level argument.
-    return await _start_authorization(row, secret, cipher)
+    link = await _request_link(row, secret, selected)
+    return _pend(row, cipher, level, selected, link)
 
 
-async def _start_authorization(
-    row: FeishuPersonalGrant, secret: str, cipher: Cipher
-) -> dict[str, Any]:
+async def _request_link(row: FeishuPersonalGrant, secret: str, scopes: list[str]) -> dict[str, Any]:
+    """向飞书申请一个授权链接；不改 `row`，失败时现有授权不受影响。"""
     data = await _http(
         "POST",
         "https://accounts.feishu.cn/oauth/v1/device_authorization",
         auth=(row.app_id, secret),
-        data={"client_id": row.app_id, "scope": " ".join(row.requested_scopes)},
+        data={"client_id": row.app_id, "scope": " ".join(scopes)},
     )
     url = data.get("verification_uri_complete", "")
     parsed = urlparse(url)
@@ -413,11 +445,20 @@ async def _start_authorization(
             error=data.get("error"),
             description=data.get("error_description"),
             upstream_code=code,
-            scopes=len(row.requested_scopes),
+            scopes=len(scopes),
         )
         raise PersonalError(
             "authorization_unavailable", upstream_code=code if isinstance(code, int) else None
         )
+    return data
+
+
+def _pend(
+    row: FeishuPersonalGrant, cipher: Cipher, level: str, scopes: list[str], data: dict[str, Any]
+) -> dict[str, Any]:
+    """换成等待本人同意的新授权：本地旧令牌从这里起不再使用。"""
+    url = data["verification_uri_complete"]
+    row.authorization_level, row.requested_scopes = level, scopes
     row.context_epoch = uuid.uuid4()
     row.status = "pending"
     row.token_enc = None
@@ -624,6 +665,56 @@ async def _guard(
     return rules, lookup
 
 
+async def _refresh(
+    session: AsyncSession, cipher: Cipher, row: FeishuPersonalGrant, secret: str, token: str
+) -> None:
+    """用刷新令牌换一份新的，在独立事务里当场提交，再读回 `session` 里的这一行。
+
+    刷新令牌一次性使用：新令牌若跟着 `session` 的事务走，之后的下载、读取出错回滚或进程被
+    重启，旧令牌已作废、新令牌没存下，本人就得重新授权。`session` 一直拿着 `lock`，别的
+    刷新、撤销和授权插不进来。
+
+    Raises:
+        PersonalError: 刷新被拒（授权已标为过期并提交），或上游不可用、限频（授权不变）
+    """
+    # 请求被取消后 `session` 可能先关掉：后面不再碰 `row`。
+    key, app_id = (row.bot_id, row.user_id), row.app_id
+
+    async def work() -> bool:
+        data = await _http(
+            "POST",
+            TOKEN_URL,
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": token,
+                "client_id": app_id,
+                "client_secret": secret,
+            },
+        )
+        refused = bool(data.get("error") or data.get("code"))
+        if not refused and not data.get("access_token"):
+            raise PersonalError("upstream_unavailable")
+        factory = async_sessionmaker(session.bind, class_=type(session), expire_on_commit=False)
+        async with factory() as own:
+            stored = await own.get_one(FeishuPersonalGrant, key)
+            if refused:
+                _clear(stored, "expired")
+            else:
+                data.setdefault("refresh_token", token)
+                save_tokens(cipher, stored, data, secret)
+            await own.commit()
+        return refused
+
+    # watch 引用本模块，只能用到时再导入。
+    from coreman.core.assistants.watch import finish_round
+
+    # 请求被取消时也等新令牌提交完。
+    refused = await finish_round(work())
+    await session.refresh(row)
+    if refused:
+        raise PersonalError("authorization_required")
+
+
 async def _tokens(
     session: AsyncSession,
     cipher: Cipher,
@@ -632,7 +723,7 @@ async def _tokens(
     *,
     refresh: bool = False,
 ) -> tuple[FeishuPersonalGrant, str, dict[str, Any]]:
-    """所有者的授权行与一份没过期的令牌（需要时刷新并落在这一行上）。
+    """所有者的授权行与一份没过期的令牌（需要时刷新，见 `_refresh`）。
 
     Args:
         endpoint: 接下来要调的接口：刷新前后各核对一次这份授权够不够得着它。None 表示不调
@@ -649,22 +740,8 @@ async def _tokens(
         if not tokens.get("refresh_token"):
             _clear(row, "expired")
             raise PersonalError("authorization_required")
-        data = await _http(
-            "POST",
-            TOKEN_URL,
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": tokens["refresh_token"],
-                "client_id": row.app_id,
-                "client_secret": secret,
-            },
-        )
-        if data.get("error") or not data.get("access_token"):
-            _clear(row, "expired")
-            raise PersonalError("authorization_required")
-        data.setdefault("refresh_token", tokens["refresh_token"])
-        save_tokens(cipher, row, data, secret)
-        tokens = data
+        await _refresh(session, cipher, row, secret, tokens["refresh_token"])
+        tokens = jsonlib.loads(cipher.decrypt(row.token_enc, _aad(row, "token_enc")))
     # A refresh may return fewer permissions than before.
     if endpoint is not None:
         _check(row, endpoint)
@@ -683,6 +760,10 @@ def _failure(row: FeishuPersonalGrant, endpoint: endpoints.Endpoint, code: Any) 
     return PersonalError(failed, upstream_code=code if isinstance(code, int) else None)
 
 
+# 只把文件传给飞书备用，别人看不到、本身不算发出：没等到结果也等于什么都没做。
+_STAGING = frozenset(endpoints.ENDPOINTS[key].path for key in ("im.upload_file", "im.upload_image"))
+
+
 async def api_request(
     session: AsyncSession,
     cipher: Cipher,
@@ -695,7 +776,10 @@ async def api_request(
     data: Any = None,
     files: Any = None,
 ) -> dict[str, Any]:
-    """Call a registered endpoint as the owner. `data`/`files` send a multipart upload."""
+    """Call a registered endpoint as the owner. `data`/`files` send a multipart upload.
+
+    写操作发出之后没拿到结果时报 `outcome_unknown`；报 `upstream_unavailable` 的写操作肯定没有执行。
+    """
     endpoint, row, secret, tokens = await _authorize(session, cipher, scope, method, path)
     guarded = await _guard(session, scope, row, endpoint, path, tokens, params, json)
     # 助理共用一个应用，飞书按应用限频：列会话与读历史各记一笔用量，盯消息的循环据此拉长
@@ -716,7 +800,15 @@ async def api_request(
     except ratelimit.RateLimited as exc:
         exc.category = category
         raise
+    except PersonalError as exc:
+        if exc.maybe_done and endpoint.kind != "read" and endpoint.path not in _STAGING:
+            raise PersonalError(OUTCOME_UNKNOWN) from exc
+        raise
     code = response.get("code")
+    if code is None and not response.get("error") and endpoint.kind != "read":
+        # 应答里没有错误码：看不出执行了没有。
+        if endpoint.path not in _STAGING:
+            raise PersonalError(OUTCOME_UNKNOWN)
     if code != 0:
         raise _failure(row, endpoint, code)
 
@@ -889,8 +981,8 @@ async def keep_alive(session: AsyncSession, cipher: Cipher, scope: Scope) -> Non
     """只把所有者的令牌续上，不调任何业务接口。
 
     刷新令牌约 7 天不用就失效：盯消息在不轮询的时候（下班、暂停）每 24 小时调一次。与读写
-    走同一把锁、同一次落库；调用方必须提交。不核对任何接口的权限：授权里没有读会话的权限
-    （所有者没勾，或刷新后权限变少）时令牌照样要续，否则整份授权七天后作废。
+    走同一把锁。不核对任何接口的权限：授权里没有读会话的权限（所有者没勾，或刷新后权限变少）
+    时令牌照样要续，否则整份授权七天后作废。
 
     Raises:
         PersonalError: 没有有效的授权、刷新被拒（授权随之标为过期）、上游不可用或限频

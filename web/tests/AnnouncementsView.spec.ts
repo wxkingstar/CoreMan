@@ -129,6 +129,26 @@ describe('AnnouncementsView', () => {
     wrapper.unmount()
   })
 
+  it('switches an announcement only once however often the button is clicked', async () => {
+    login('ai_committee')
+    let finish!: (value: never) => void
+    vi.mocked(announcements.toggle).mockClear().mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const wrapper = mount(AnnouncementsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    const button = () => wrapper.get('[data-test="toggle-a1"]')
+    void button().trigger('click')
+    void button().trigger('click')
+    await flushPromises()
+    await button().trigger('click')
+    expect(announcements.toggle).toHaveBeenCalledTimes(1)
+    expect(button().attributes('disabled')).toBeDefined()
+    finish({ ...ROW, is_active: false } as never)
+    await flushPromises()
+    expect(button().attributes('disabled')).toBeUndefined()
+    vi.mocked(announcements.toggle).mockClear()
+    wrapper.unmount()
+  })
+
   it('toggles and deletes after confirm', async () => {
     login('ai_committee')
     // 同一文件里的 mock 会跨用例累计调用次数，这里只想数本用例内的刷新。

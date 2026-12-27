@@ -31,6 +31,7 @@ from coreman.core.db.models import (
     UserReached,
 )
 from coreman.core.errors import ApiError
+from coreman.core.platforms.feishu_content import mention_names, with_mentions
 
 MODE = "self_reminder"
 HELP = (
@@ -181,7 +182,8 @@ def _plain_message_parts(message: dict[str, Any]) -> list[dict[str, str]]:
         text = content.get("text")
         if not isinstance(text, str):
             raise ValueError("plain_message_required")
-        # The gateway strips text-message edges; do not otherwise rewrite its text.
+        # The gateway names the people mentioned and strips the edges; nothing else is rewritten.
+        text = with_mentions(text, mention_names(message.get("mentions")))
         return [{"type": "text", "text": text.strip()}]
     if message.get("message_type") != "post":
         raise ValueError("plain_message_required")
@@ -222,7 +224,10 @@ async def verified_origin(
     session: AsyncSession, task: Task, cipher: Cipher, text: str
 ) -> tuple[Bot, User, InboundEvent]:
     event = await session.get(InboundEvent, task.inbound_event_id)
-    bot = await session.get(Bot, task.bot_id, with_for_update=True, populate_existing=True)
+    # 员工和人这两行都不拦外键检查（`key_share`）：「停止」接着要锁求助，而看护是先锁求助、
+    # 再给这位员工和这个人排任务、写出站消息，拦住就两边互等。
+    lock = {"key_share": True}
+    bot = await session.get(Bot, task.bot_id, with_for_update=lock, populate_existing=True)
     if (
         not event
         or not bot
@@ -270,7 +275,7 @@ async def verified_origin(
         raise ValueError("origin")
     speaker = await resolve_feishu_event_speaker(session, bot=bot, event=event, cipher=cipher)
     actor = (
-        await session.get(User, speaker.user_id, with_for_update=True, populate_existing=True)
+        await session.get(User, speaker.user_id, with_for_update=lock, populate_existing=True)
         if speaker.user_id
         else None
     )

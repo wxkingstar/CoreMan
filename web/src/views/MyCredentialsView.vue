@@ -43,8 +43,23 @@ function replaced(row: CredentialItem, added: string[]) {
     .filter(b => added.includes(b.bot_id) && b.env_key === row.env_key)
     .map(b => t('myCredentials.replaces', { bot: b.bot_name, key: b.env_key, label: name(other) })))
 }
-/** 改绑定只更新这一行，不刷新整页、不禁用多选框：下拉框保持打开，可以接着选。 */
-async function changeBots(row: CredentialItem, ids: string[]) {
+/** 选了还没存完的名单（凭证 id → AI 员工 id）：保存是整份覆盖，接着选时要以它为准。 */
+const chosen = ref<Record<string, string[]>>({})
+let saving = false
+/** 改绑定只更新这一行，不刷新整页、不禁用多选框：下拉框保持打开，可以接着选；逐次保存，最后一次选的为准。 */
+async function changeBots(id: string, ids: string[]) {
+  chosen.value[id] = ids
+  if (saving) return
+  saving = true
+  for (let next = id; next; next = Object.keys(chosen.value)[0]) {
+    const latest = chosen.value[next]
+    const row = rows.value.find(r => r.id === next)
+    if (row) await saveBots(row, latest)
+    if (chosen.value[next] === latest) delete chosen.value[next]
+  }
+  saving = false
+}
+async function saveBots(row: CredentialItem, ids: string[]) {
   try {
     const added = ids.filter(id => !boundIds(row).includes(id))
     const notes = replaced(row, added)
@@ -132,14 +147,14 @@ onMounted(load)
       >
         <template #default="{ row }">
           <el-select
-            :model-value="boundIds(row)"
+            :model-value="chosen[row.id] ?? boundIds(row)"
             :data-test="'bots-' + row.id"
             multiple
             filterable
             :reserve-keyword="false"
             :disabled="busy"
             :placeholder="t('myCredentials.unbound')"
-            @update:model-value="(ids: string[]) => changeBots(row, ids)"
+            @update:model-value="(ids: string[]) => changeBots(row.id, ids)"
           >
             <el-option
               v-for="bot in botOptions"

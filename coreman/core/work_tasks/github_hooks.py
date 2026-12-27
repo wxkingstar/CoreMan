@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import fnmatch
+import itertools
 import re
 import uuid
 from collections import Counter
@@ -330,6 +331,23 @@ async def _get(client: httpx.AsyncClient, token: str | None, path: str) -> Any:
             raise Unreadable(f"HTTP {response.status_code}")
         return None
     return response.json()
+
+
+async def _pages(
+    client: httpx.AsyncClient, token: str | None, path: str, key: str
+) -> list[dict[str, Any]] | None:
+    """翻页读完一个列表（`path` 里带着 `per_page=100`，内容在 `key` 下）；拒绝时同 `_get` 返回
+    None，有一页没答上来抛 `Unreadable`：不能拿看到的一半当全部。"""
+    rows: list[dict[str, Any]] = []
+    for page in itertools.count(1):
+        data = await _get(client, token, path if page == 1 else f"{path}&page={page}")
+        if not isinstance(data, dict):
+            return None
+        found = data.get(key) or []
+        rows += found
+        if len(found) < 100:
+            break
+    return rows
 
 
 async def _peek(client: httpx.AsyncClient, token: str | None, path: str) -> Any:
@@ -756,10 +774,10 @@ async def newest_checks(
     counts = Counter(row.get("name") for row in rows)
     if not any(row.get("conclusion") in FAILED and counts[row.get("name")] > 1 for row in rows):
         return rows
-    data = await _get(client, token, f"/repos/{repo}/actions/runs?head_sha={head}&per_page=100")
+    path = f"/repos/{repo}/actions/runs?head_sha={head}&per_page=100"
     runs = {
         str(run.get("id")): (run.get("workflow_id") or run.get("name"), run.get("event"))
-        for run in (data.get("workflow_runs") if isinstance(data, dict) else None) or []
+        for run in await _pages(client, token, path, "workflow_runs") or []
     }
 
     def which(row: dict[str, Any]) -> Any:
@@ -782,8 +800,8 @@ async def _action_jobs(
     有 workflow 没跑完时直接返回 workflow 本身（调用方见到没跑完就接着等）；某个 workflow
     的 job 查不到时整个 workflow 算一项。接口被拒返回 None，没答上来抛 `Unreadable`。
     """
-    data = await _get(client, token, f"/repos/{repo}/actions/runs?head_sha={head}&per_page=100")
-    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    path = f"/repos/{repo}/actions/runs?head_sha={head}&per_page=100"
+    runs = await _pages(client, token, path, "workflow_runs")
     if runs is None:
         return None
     runs = [r for r in runs if not deploy_env(repo, str(r.get("name") or ""), deploy)]
@@ -792,8 +810,10 @@ async def _action_jobs(
     checks: list[dict[str, Any]] = []
     for run in runs:
         path = f"/repos/{repo}/actions/runs/{run.get('id')}/jobs?per_page=100"
-        got = await _peek(client, token, path)
-        jobs = got.get("jobs") if isinstance(got, dict) else None
+        try:
+            jobs = await _pages(client, token, path, "jobs")
+        except Unreadable:
+            jobs = None
         checks += jobs or [run]
     return {"check_runs": checks}
 
@@ -956,10 +976,12 @@ async def _check_runs(
 ) -> list[dict[str, Any]] | None:
     """这个提交上的检查明细；接口被拒、查不到返回 None，一个都没有返回空列表，没答上来抛
     `Unreadable`。"""
-    data = await _get(client, token, f"/repos/{repo}/commits/{head}/check-runs?per_page=100")
-    if data is None:
+    path = f"/repos/{repo}/commits/{head}/check-runs?per_page=100"
+    rows = await _pages(client, token, path, "check_runs")
+    if rows is None:
         data = await _action_jobs(client, token, repo, head, deploy)
-    return list(data.get("check_runs") or []) if isinstance(data, dict) else None
+        rows = None if data is None else list(data.get("check_runs") or [])
+    return rows
 
 
 def _since(ci: dict[str, Any], key: str, now: datetime) -> datetime:
@@ -1323,13 +1345,14 @@ async def _merge_questions(
             WorkTask.ask.is_not(None),
             cast(WorkTask.ask["merge"], Text).ilike(_like(repo, number)),
         )
-        .order_by(WorkTask.id)
+        # 由下往上锁，见 handover.lock_below。
+        .order_by(WorkTask.id.desc())
         .execution_options(populate_existing=True)
     )
-    rows = await session.scalars(stmt.with_for_update() if lock else stmt)
+    found = (await session.scalars(stmt.with_for_update() if lock else stmt)).all()
     return [
         r
-        for r in rows
+        for r in reversed(found)
         if any(
             parse_pr(card.get("pr_url")) == (repo, number)
             for card in merge_review.each(_merge_of(r))
@@ -1561,8 +1584,11 @@ async def _failure(
     client: httpx.AsyncClient, token: str | None, repo: str, run_id: Any
 ) -> list[str]:
     """失败的 job 和步骤（要令牌）。"""
-    data = await _peek(client, token, f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
-    jobs = data.get("jobs") if isinstance(data, dict) else None
+    path = f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
+    try:
+        jobs = await _pages(client, token, path, "jobs")
+    except Unreadable:
+        jobs = None
     out: list[str] = []
     for job in jobs or []:
         if job.get("conclusion") not in FAILED:

@@ -1,0 +1,333 @@
+{
+ "requests": {
+  "AssistantExtensions": {
+   "requests": [
+    {
+     "method": "GET",
+     "route": "/api/admin/assistants/extensions/{}/archive",
+     "path": "/api/admin/assistants/extensions/00000000-0000-4000-8000-000000000009/archive"
+    }
+   ]
+  },
+  "FeishuApp": {
+   "requests": [
+    {
+     "method": "PATCH",
+     "route": "/api/admin/bots/{}/feishu-app/base",
+     "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/base",
+     "body": {
+      "language": "zh_cn",
+      "name": "示例员工",
+      "description": "说明",
+      "help_use": null
+     }
+    },
+    {
+     "method": "PATCH",
+     "route": "/api/admin/bots/{}/feishu-app/bot",
+     "path": "/api/admin/bots/00000000-0000-4000-8000-000000000001/feishu-app/bot",
+     "body": {
+      "language": "zh_cn",
+      "get_started_desc": null,
+      "menu_enabled": false,
+      "menu_display_strategy": 1,
+      "menus": []
+     }
+    }
+   ]
+  },
+  "KnowledgeView": {
+   "requests": [
+    {
+     "method": "POST",
+     "route": "/api/admin/knowledge/chats/exclude",
+     "path": "/api/admin/knowledge/chats/exclude",
+     "body": {
+      "platform": "feishu",
+      "chat_id": "oc_demo"
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/knowledge/chats/include",
+     "path": "/api/admin/knowledge/chats/include",
+     "body": {
+      "platform": "wecom",
+      "chat_id": "oc_demo"
+     }
+    }
+   ]
+  },
+  "LoginScan": {
+   "requests": [
+    {
+     "method": "GET",
+     "route": "/api/auth/wecom/callback",
+     "path": "/api/auth/wecom/callback",
+     "query": "code=code%2F1&state=state-1"
+    }
+   ]
+  },
+  "LoginView": {
+   "requests": [
+    {
+     "method": "GET",
+     "route": "/api/auth/oidc/start",
+     "path": "/api/auth/oidc/start",
+     "query": "redirect=%2Fwork-tasks%3Fa%3D1%26b%3D2"
+    },
+    {
+     "method": "GET",
+     "route": "/api/auth/feishu/start",
+     "path": "/api/auth/feishu/start",
+     "query": "redirect=%2Fwork-tasks%3Fa%3D1%26b%3D2"
+    },
+    {
+     "method": "GET",
+     "route": "/api/auth/wecom/start",
+     "path": "/api/auth/wecom/start",
+     "query": "mode=qr&redirect=%2Fbots"
+    },
+    {
+     "method": "GET",
+     "route": "/api/auth/wecom/start",
+     "path": "/api/auth/wecom/start",
+     "query": "mode=oauth&redirect=%2F"
+    }
+   ]
+  },
+  "RelayLiveStatus": {
+   "requests": [
+    {
+     "method": "GET",
+     "route": "/api/admin/relay-servers/{}/live-status",
+     "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/live-status"
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/relay-servers/{}/agent-probe",
+     "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/agent-probe",
+     "body": {
+      "operation": "probe-rate-limits"
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/relay-servers/{}/agent-probe",
+     "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/agent-probe",
+     "body": {
+      "operation": "health-check"
+     }
+    }
+   ]
+  },
+  "RuntimeEvacuateDialog": {
+   "requests": [
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/{}/evacuate",
+     "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/evacuate",
+     "query": "dry_run=true",
+     "body": {
+      "provider": null,
+      "cross_backend": false
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/{}/evacuate",
+     "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/evacuate",
+     "query": "dry_run=true",
+     "body": {
+      "provider": "claude",
+      "cross_backend": false
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/{}/evacuate",
+     "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/evacuate",
+     "query": "dry_run=true",
+     "body": {
+      "provider": "antigravity",
+      "cross_backend": false
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/{}/evacuate",
+     "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/evacuate",
+     "query": "dry_run=true",
+     "body": {
+      "provider": "codex",
+      "cross_backend": false
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/{}/evacuate",
+     "path": "/api/admin/runtime-nodes/00000000-0000-4000-8000-000000000005/evacuate",
+     "query": "dry_run=true",
+     "body": {
+      "provider": "opencode",
+      "cross_backend": false
+     }
+    }
+   ]
+  },
+  "RuntimeNodesView": {
+   "requests": [
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/install-links",
+     "path": "/api/admin/runtime-nodes/install-links",
+     "body": {
+      "name": "",
+      "workspace_root": "/home/ai",
+      "team_id": null,
+      "visibility": "all",
+      "options": {
+       "control_proxy": "",
+       "environment": "auto",
+       "proxy": "",
+       "claude_path": "",
+       "codex_path": "",
+       "git_hosts": [
+        "github.com"
+       ],
+       "max_concurrent": 10
+      }
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/install-links",
+     "path": "/api/admin/runtime-nodes/install-links",
+     "body": {
+      "name": "",
+      "workspace_root": "/home/ai",
+      "team_id": null,
+      "visibility": "all",
+      "options": {
+       "control_proxy": "",
+       "environment": "host",
+       "proxy": "",
+       "claude_path": "",
+       "codex_path": "",
+       "git_hosts": [
+        "github.com"
+       ],
+       "max_concurrent": 10
+      }
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/install-links",
+     "path": "/api/admin/runtime-nodes/install-links",
+     "body": {
+      "name": "",
+      "workspace_root": "/home/ai",
+      "team_id": null,
+      "visibility": "all",
+      "options": {
+       "control_proxy": "",
+       "environment": "chroot",
+       "proxy": "",
+       "claude_path": "",
+       "codex_path": "",
+       "git_hosts": [
+        "github.com"
+       ],
+       "max_concurrent": 10
+      }
+     }
+    },
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/install-links",
+     "path": "/api/admin/runtime-nodes/install-links",
+     "body": {
+      "name": "",
+      "workspace_root": "/home/ai",
+      "team_id": null,
+      "visibility": "all",
+      "options": {
+       "control_proxy": "",
+       "environment": "nspawn",
+       "proxy": "",
+       "claude_path": "",
+       "codex_path": "",
+       "git_hosts": [
+        "github.com"
+       ],
+       "max_concurrent": 10
+      }
+     }
+    }
+   ]
+  },
+  "SetupRuntimeStep": {
+   "requests": [
+    {
+     "method": "POST",
+     "route": "/api/admin/runtime-nodes/install-links",
+     "path": "/api/admin/runtime-nodes/install-links",
+     "body": {
+      "name": "我的电脑",
+      "workspace_root": "~/CoreMan",
+      "team_id": null,
+      "visibility": "all",
+      "options": {
+       "control_proxy": "",
+       "environment": "auto",
+       "proxy": "",
+       "claude_path": "",
+       "codex_path": "",
+       "git_hosts": [
+        "github.com"
+       ],
+       "max_concurrent": 10
+      }
+     }
+    }
+   ]
+  },
+  "SystemsView": {
+   "requests": [
+    {
+     "method": "POST",
+     "route": "/api/admin/systems/test-access",
+     "path": "/api/admin/systems/test-access",
+     "body": {
+      "system_key": "demo"
+     }
+    }
+   ]
+  },
+  "WorkTaskAttachmentPreview": {
+   "requests": [
+    {
+     "method": "GET",
+     "route": "/api/admin/work-tasks/{}/attachments/{}/download",
+     "path": "/api/admin/work-tasks/T-71/attachments/71/download"
+    }
+   ]
+  },
+  "WorkTaskAttachments": {
+   "requests": [
+    {
+     "method": "GET",
+     "route": "/api/admin/work-tasks/{}/attachments/{}/thumbnail",
+     "path": "/api/admin/work-tasks/T-71/attachments/71/thumbnail"
+    }
+   ]
+  }
+ },
+ "documents": [
+  "/docs/business-system-tasks#承接模式与参数速查",
+  "/integration/api-tasks-agent-guide.md",
+  "/integration/business-system-contract.spectral.yaml",
+  "/integration/business-system-openapi-contract.md"
+ ]
+}
