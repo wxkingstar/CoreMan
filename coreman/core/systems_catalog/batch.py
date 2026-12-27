@@ -1562,13 +1562,18 @@ async def pause(
     session: AsyncSession, cipher: Cipher, state: InteractionState, reason: str, *, chunk: int
 ) -> bool:
     """Stop queueing stretches until the asker decides: show what happened so far with
-    "carry on" and "stop". False (nothing done) when this run task is no longer current."""
+    "carry on" and "stop"; when someone already asked to stop, finish instead. False (nothing
+    done) when this run task is no longer current."""
     locked = await session.get(
         InteractionState, state.id, with_for_update=True, populate_existing=True
     )
     if not _current(locked, chunk):
         return False
     assert locked is not None
+    if locked.state.get(STOP):
+        # 最后一项还在发时已经有人点了停止：当场收尾，不再问要不要继续。
+        await _give_up(session, locked, None, cipher=cipher)
+        return True
     now = utcnow()
     meta = {**locked.state, "paused": {"reason": reason, "at": now.isoformat()}}
     meta.pop("trial", None)

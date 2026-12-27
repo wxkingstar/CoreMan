@@ -230,3 +230,45 @@ async def test_a_batch_notice_goes_out_once_per_batch_and_occasion(
         "B paused:1",
         "B finished:0",
     ]
+
+
+async def test_a_stop_pressed_during_the_failure_that_would_pause_the_batch_ends_it(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    fake: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """连续失败到该暂停的那一项还在发，发起人点了停止：当场收尾，不再问他要不要继续。"""
+    skus = [f"DOWN{n}" for n in range(batch.FAIL_STREAK)] + ["A", "B"]
+    _, _, state = await batches.confirmed(client, app, db_session, db_engine, *skus)
+    send, sent = batch.proxy.send, 0
+
+    async def sending(*args: Any, **kwargs: Any) -> Any:
+        nonlocal sent
+        sent += 1
+        if sent == batch.FAIL_STREAK:
+            async with make_session_factory(db_engine)() as session:
+                row = await session.get(InteractionState, state.id, with_for_update=True)
+                assert row is not None
+                assert await batch.admin_stop(session, app.state.cipher, row, by_asker=True)
+                await session.commit()
+        return await send(*args, **kwargs)
+
+    monkeypatch.setattr(batch.proxy, "send", sending)
+    await batches.run_all(db_session, db_engine)
+
+    assert (
+        await batches.statuses(db_session) == ["http_error"] * batch.FAIL_STREAK + ["skipped"] * 2
+    )
+    # 最后一张卡说明是按他的要求停的，不留暂停卡，也不发「请选择继续或停止」。
+    card = (await batches.updates(db_session))[-1]
+    assert "按发起人的要求停止" in batches.text_of(card)
+    assert batch.STOP not in batches.buttons(card).values()
+    assert not any("已暂停" in text for text in await batches.notices(db_session))
+    # AI 员工那边接着说明，不再一直等着。
+    follow = await db_session.scalar(
+        select(Task).where(Task.dedupe_key == f"systems-write:{state.id}:resume")
+    )
+    assert follow is not None
