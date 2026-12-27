@@ -405,8 +405,6 @@ async def test_private_file_card_roundtrip(client, app, db_engine, db_session, m
 async def test_assistant_browser_remains_on_existing_approval_route(
     client, app, db_session, monkeypatch
 ):
-    from types import SimpleNamespace
-
     from coreman.core.assistants import extension_tools
     from tests.api.test_assistant_extensions import owner_scope
 
@@ -448,7 +446,7 @@ async def test_assistant_browser_remains_on_existing_approval_route(
 
     async def mcp(url, token, tool, arguments, *, approved):
         called.append((token, approved))
-        return SimpleNamespace(ok=True, text="", data={})
+        return extension_tools.mcp_client.ToolResult(True, "")
 
     monkeypatch.setattr(extension_tools, "owner_token", owner_token)
     monkeypatch.setattr(extension_tools.mcp_client, "call_tool", mcp)
