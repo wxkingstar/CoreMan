@@ -106,7 +106,9 @@ async def _start(
 
 
 async def _cards(session: AsyncSession) -> list[OutboxItem]:
-    rows = await session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))
+    rows = await session.scalars(
+        select(OutboxItem).where(OutboxItem.kind == "send").order_by(OutboxItem.id)
+    )
     return [row for row in rows if "card" in row.payload]
 
 
