@@ -33,6 +33,7 @@ from coreman.core.feishu_personal.policy import Scope
 from coreman.core.knowledge import mcp_pool
 from coreman.core.relay.safe_transport import PublicTransport
 from coreman.core.systems_catalog import mcp_client, service
+from coreman.core.write_outcome import OUTCOME_UNKNOWN
 
 WEB = "assistant_web_read"
 LIST = "assistant_mcp_list"
@@ -523,6 +524,8 @@ async def invoke(
             {"name": tool, "arguments": arguments},
             approved=rule,
         )
+        if mcp_pool.maybe_sent(reply):
+            return {"error": OUTCOME_UNKNOWN}
         result = reply.get("result")
         if "error" in reply or not isinstance(result, dict) or result.get("isError"):
             return MCP_FAILURE
@@ -564,4 +567,5 @@ async def invoke(
                 return NOT_PRIVATE
             await session.commit()
     result = await mcp_client.call_tool(release.mcp_url, token, tool, arguments, approved=rule)
-    return {"ok": result.ok, "text": result.text, "data": result.data}
+    unsure = {"maybe_sent": True} if result.unsure and rule["access"] == "write" else {}
+    return {"ok": result.ok, "text": result.text, "data": result.data, **unsure}

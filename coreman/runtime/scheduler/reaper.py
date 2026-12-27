@@ -33,7 +33,7 @@ from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import leases, outbox, streams, tasks
 from coreman.core.bus.notify import notify
 from coreman.core.bus.tasks import ACTIVE
-from coreman.core.chat import chat_logs, interactions, liveness
+from coreman.core.chat import chat_logs, group_observe, interactions, liveness
 from coreman.core.chat.chat_logs import ChatLogEntry, ChatLogWriter
 from coreman.core.config import get_settings
 from coreman.core.db import outage
@@ -279,14 +279,17 @@ async def recover_terminal_streams(session: AsyncSession, now: datetime) -> int:
         await sealed.open_rows(session, [task, stream])
         final = stream.final_text or stream.pending_text or msg("stream_recovered")
         activity = None
-        if task.status != "succeeded":
+        if stream.reply_context.get("_observe"):
+            # 旁听、调度回合写到一半的是给平台看的原始输出，没有定稿就一个字也不发到群里。
+            final = stream.final_text or group_observe.NO_REPLY
+        elif task.status != "succeeded":
             final += "\n\n" + msg("stream_interrupted")
             activity = liveness.interrupted_activity(stream.activity, liveness.REASON_RECOVERED)
         await streams.complete(
             session, task.id, final_text=final, activity=activity, bot_id=task.bot_id
         )
         # 不出声的流（`_silent`，个人助理的子任务）不往会话里补发：结局由对账带回主会话。
-        if stream.reply_context.get("_silent"):
+        if stream.reply_context.get("_silent") or final == group_observe.NO_REPLY:
             continue
         if stream.delivery_mode != "stream" or stream.finish_pushed_at is not None:
             bot = await session.get(Bot, task.bot_id)

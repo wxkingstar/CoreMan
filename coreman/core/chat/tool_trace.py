@@ -62,9 +62,13 @@ _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(\b[\w-]*-(?:token|key|secret)\s*:\s*)[^\s'\"]+", re.I), r"\1***"),
     # 命令行参数：--flag=值、--flag 值。
     (re.compile(rf"(--(?:{_FLAGS}))(?:=|\s+)[^\s'\"]+", re.I), r"\1=***"),
-    # mysql / mysqldump 的 -p口令（紧跟在 -p 后）。
+    # mysql / mysqldump 的 -p口令（紧跟在 -p 后，可带引号；命令放在 JSON 里时引号前有反斜杠）。
     (
-        re.compile(r"((?<![A-Za-z0-9_])mysql(?:dump)?\s(?:[^|;&]*?\s)?-p)[^\s'\"-][^\s'\"]*"),
+        re.compile(
+            r"((?<![A-Za-z0-9_])mysql(?:dump)?\s(?:[^|;&]*?\s)?-p)"
+            r"(?:'[^']+(?:'|$)|\\\"(?:(?!\\\").)+(?:\\\"|$)|\"[^\"]+(?:\"|$)|[^\s'\"\\-][^\s'\"]*)",
+            re.S,
+        ),
         r"\1***",
     ),
     # 环境变量赋值：名字里带口令类的词。

@@ -582,6 +582,46 @@ async def test_source_sync_does_not_strand_an_open_pool(
     assert skill.install_type == "mcp"
 
 
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed_first"])
+@pytest.mark.parametrize("via", ["console", "sync"])
+async def test_accounts_do_not_follow_the_service_to_another_host(
+    client, db_session, db_engine, monkeypatch, upstream, via, closed
+):
+    """令牌是原来那个服务签发的：地址换了主机，池里的账号都要重新授权；同一主机换路径照用。"""
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    path = f"/api/admin/skills/{skill.id}"
+    if closed:
+        off = await client.put(f"{path}/mcp-pool", json={"enabled": False})
+        assert off.status_code == 200, off.text
+
+    async def move(url: str) -> tuple[str, str | None]:
+        config = {**REMOTE, "url": url}
+        await db_session.refresh(skill)
+        if via == "console":
+            body = {"name": skill.name, "source_id": str(skill.source_id), "enabled": True}
+            body |= {"install_type": "mcp", "mcp_oauth": True, "mcp_config": config}
+            done = await client.put(path, json=body, headers={"If-Match": str(skill.revision)})
+        else:
+            source = await db_session.get(SkillSource, skill.source_id, populate_existing=True)
+            entry = {"name": skill.name, "description": "", "version": None}
+            entry |= {"mcp_config": config, "mcp_oauth": True}
+            monkeypatch.setattr(skill_catalog, "fetch_catalog", lambda *args: [entry])
+            done = await client.post(
+                f"/api/admin/skill-sources/{source.id}/sync",
+                headers={"If-Match": str(source.version)},
+            )
+        assert done.status_code == 200, done.text
+        account = await db_session.scalar(
+            select(SkillMcpAccount).execution_options(populate_existing=True)
+        )
+        return account.status, account.last_error
+
+    assert await move(REMOTE["url"] + "/v2") == ("active", None)
+    status, why = await move("https://elsewhere.example.com/mcp")
+    assert status == "invalid" and "地址变了" in why
+    assert await mcp_pool.candidates(db_session, skill.id) == []
+
+
 async def test_leftover_pool_of_a_git_skill_is_not_mounted(
     client, db_session, db_engine, monkeypatch, upstream
 ):

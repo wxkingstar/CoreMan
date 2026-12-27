@@ -780,6 +780,26 @@ async def test_lost_reply_of_a_direct_write_tells_the_model_to_check(client, app
     assert await statuses(db_session) == ["unknown"]
 
 
+async def test_a_write_with_an_unknown_outcome_is_not_repeated_in_the_same_turn(
+    client, app, db_session, monkeypatch
+):
+    """可能已经写进去了：同样的内容再写一次会重复，叫它先核对；也占这一轮的写入额度。"""
+    bot, user, task = await group(db_session, app, f"写到 {DOC}")
+    await connected(db_session, app, bot, user)
+    with respx.mock as mock:
+        route = append(mock).mock(side_effect=httpx.ReadTimeout(""))
+        first = await call(client, app, task, "feishu_append_document", BLOCKS)
+        assert first["error"] == "outcome_unknown"
+        again = await call(client, app, task, "feishu_append_document", BLOCKS)
+        assert again["error"] == "outcome_unknown" and "没有再写" in again["hint"]
+        assert route.call_count == 1
+        monkeypatch.setattr(write_policy, "MAX_WRITES_PER_TURN", 1)
+        other = {**BLOCKS, "document_id": "DocToken5678"}
+        out = await call(client, app, task, "feishu_append_document", other)
+    assert out == {"error": "write_limit_reached"}
+    assert await statuses(db_session) == ["unknown"]
+
+
 @pytest.mark.parametrize(
     ("tool", "arguments"),
     [

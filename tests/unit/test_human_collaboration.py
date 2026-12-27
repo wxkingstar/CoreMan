@@ -120,3 +120,17 @@ def test_partner_keys_are_namespaced(key, valid):
 def test_model_markup_cannot_mention_anyone():
     assert "<at" not in human.sanitize('<at user_id="all"></at>问题')
     assert "问题" in human.sanitize('<at user_id="all"></at>问题')
+
+
+async def test_mention_post_does_not_ping_everyone():
+    """正文是模型写的：@ 所有人只留文字，平台加的那个 @ 照常提醒本人。"""
+    api = RecordingAPI()
+    item = OutboxItem(
+        id=5,
+        target={"chat_id": "group", "message_id": "origin"},
+        payload={"markdown": '做完了 <at user_id="all"></at>', "_mention_user_id": "owner-id"},
+    )
+    await transport(api)._send_item(item)
+    content = json.loads(api.calls[-1][2]["json"]["content"])["zh_cn"]["content"]
+    assert content[0] == [{"tag": "at", "user_id": "owner-id"}]
+    assert "做完了" in content[1][0]["text"] and "<at" not in content[1][0]["text"]

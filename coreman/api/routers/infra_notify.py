@@ -105,7 +105,8 @@ async def notify_user(
         item = (
             await session.execute(select(OutboxItem).where(OutboxItem.dedupe_key == key))
         ).scalar_one()
-        if item.target != target or item.payload != payload:
+        # 发出去之后平台会在载荷里记内部键（如飞书消息号），不算内容变了。
+        if item.target != target or outbox.public_payload(item.payload) != payload:
             raise ApiError(409, 409, "request_id 已用于不同的通知内容")
     await session.commit()
     return {

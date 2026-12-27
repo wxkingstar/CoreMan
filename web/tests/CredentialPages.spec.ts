@@ -197,6 +197,16 @@ describe('API client credentials', () => {
       expect(wrapper.get('[data-test="client-groups"]').text()).toContain('(1)')
     })
 
+    it('drops the chosen group when another employee is picked', async () => {
+      const wrapper = await openGroups()
+      await pick(wrapper, 'group-chat', 'oc_sales')
+      await pick(wrapper, 'group-user', 'svc-1')
+      expect(add(wrapper).attributes('disabled')).toBeUndefined()
+      await pick(wrapper, 'group-bot', 'b2')
+      expect(select(wrapper, 'group-chat').props('modelValue')).toBe('')
+      expect(add(wrapper).attributes('disabled')).toBeDefined()
+    })
+
     it('keeps the service account that was already chosen and trims a typed group id', async () => {
       const wrapper = await openGroups()
       await pick(wrapper, 'group-user', 'svc-1')

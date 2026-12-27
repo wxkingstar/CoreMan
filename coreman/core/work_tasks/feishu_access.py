@@ -690,26 +690,29 @@ async def dispatch(
             return _failed(exc)
         return bounded({**data, "content_trust": "external_untrusted_data"})
     digest = wp.args_hash(arguments)
-    done = await session.scalar(
-        select(FeishuGroupAction.target)
-        .where(
-            FeishuGroupAction.task_id == scope.task.id,
-            FeishuGroupAction.chat_id == marker(scope.grant),
-            FeishuGroupAction.tool == name,
-            FeishuGroupAction.args_hash == digest,
-            FeishuGroupAction.status == "succeeded",
+    done = (
+        await session.execute(
+            select(FeishuGroupAction.status, FeishuGroupAction.target)
+            .where(
+                FeishuGroupAction.task_id == scope.task.id,
+                FeishuGroupAction.chat_id == marker(scope.grant),
+                FeishuGroupAction.tool == name,
+                FeishuGroupAction.args_hash == digest,
+                FeishuGroupAction.status.in_(wp.MAYBE_DONE),
+            )
+            .order_by(FeishuGroupAction.status == "unknown")
+            .limit(1)
         )
-        .limit(1)
-    )
+    ).first()
     if done is not None:
-        return {"status": "already_done", "target": done}
+        return wp.already(done.status, done.target)
     count = await session.scalar(
         select(func.count())
         .select_from(FeishuGroupAction)
         .where(
             FeishuGroupAction.task_id == scope.task.id,
             FeishuGroupAction.chat_id == marker(scope.grant),
-            FeishuGroupAction.status == "succeeded",
+            FeishuGroupAction.status.in_(wp.MAYBE_DONE),
         )
     )
     if (count or 0) >= wp.MAX_WRITES_PER_TURN:

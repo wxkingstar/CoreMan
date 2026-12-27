@@ -51,7 +51,7 @@ from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import bounded, sent_text
 from coreman.core.richtext.blocks import has_blocks
-from coreman.core.richtext.degrade import to_markdown
+from coreman.core.richtext.degrade import at_all_as_text, to_markdown
 from coreman.runtime.gateway_feishu import feed, mentions
 from coreman.runtime.gateway_feishu.cards import (
     BACKGROUND_PANEL_ID,
@@ -1385,7 +1385,8 @@ class FeishuTransport:
                 rows.append([{"tag": "at", "user_id": item.payload["_mention_user_id"]}])
             # post 不认 ```card:``` 块（后台任务回合常带建议追问）：先降级成 Markdown，不露 JSON。
             body = item.payload["markdown"]
-            rows.append([{"tag": "md", "text": to_markdown(body) if has_blocks(body) else body}])
+            body = at_all_as_text(to_markdown(body) if has_blocks(body) else body)
+            rows.append([{"tag": "md", "text": body}])
             direct = item.target.get("user_id")
             mid = await self.send(
                 str(direct or item.target.get("chat_id") or ""),

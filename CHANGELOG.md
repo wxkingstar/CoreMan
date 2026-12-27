@@ -89,6 +89,17 @@ From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with t
 
 ### Fixed
 
+- A group turn that was cut off while it was being finished no longer has its unfinished internal output posted to the group when the platform completes it afterwards.
+- Repeating a notification request with the same `request_id` after it was delivered on Feishu returns the original notification instead of a 409.
+- Quoted MySQL passwords (`-p'…'`, `-p"…"`) are masked in the tool steps of chat logs like unquoted ones.
+- Requests made with an AI employee's token no longer return the instructions and results of a person's own reminders and scheduled tasks, as is already the case for run history and chat logs.
+- An approved write through an MCP account pool, or an MCP service called as the person, that was sent without a clear answer is reported to the personal assistant as "outcome unknown, check first" instead of a failure to submit again.
+- A Feishu document write whose outcome is unknown is not sent again with the same content in the same turn, and counts towards the write limit of the turn.
+- Results of background tasks that mention the requester can no longer notify everyone in the group.
+- When the address of an MCP service moves to another host, the accounts in its pool have to be authorized again; their tokens are not sent to the new host.
+- An attachment that was only half written because the disk was full is stored again when it is resent.
+- Picking another AI employee while adding a group for a caller clears the group that was chosen for the previous one.
+- `scripts/main-flow.py pytest` fails when a listed test was skipped or filtered out, as the Go part already did.
 - WeCom: asking "how far are you" while an AI employee works on your request is answered with the progress instead of an empty message.
 - Writes to Feishu that end in a server error, with or without an error code, are reported as "outcome unknown, check first" instead of failed, so that they are not simply done again. The confirmation card of Alibaba Cloud writes says the same when no answer came back.
 - A group announcement that holds only pictures, mentions or other content without plain text is no longer taken for an empty one, which could lead to it being overwritten.
