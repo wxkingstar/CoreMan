@@ -233,7 +233,7 @@ export const SAMPLES = {
     registration: [[ITEM]], cancelRegistration: [[ITEM]], overview: [[BOT]],
     updateBase: [[BOT, { language: 'zh_cn', name: '示例', description: '说明', help_use: 'https://example.com/help' }]],
     uploadAvatar: [[BOT, image]],
-    updateBot: [[BOT, { language: 'zh_cn', get_started_desc: '你好', menu_enabled: true, menu_display_strategy: 1, menus: [{ menu_id: 'm1', parent_menu_id: null, name: '帮助', kind: 'link', pc_url: 'https://example.com', mobile_url: 'https://example.com', event_key: null, sort: 1 }] }]],
+    updateBot: [[BOT, { language: 'zh_cn', get_started_desc: '你好', menu_enabled: true, menu_display_strategy: 1, menus: [{ menu_id: 'm1', parent_menu_id: null, name: '帮助', kind: 'link', pc_url: 'https://example.com', mobile_url: 'https://example.com', event_key: null, sort: 1, i18n_name: { zh_cn: '帮助', en_us: 'Help' }, icon_file_key: 'demo_icon', ud_icon: { token: 'home_outlined', color: 'blue' } }] }]],
     visibility: [[BOT]],
     updateVisibility: [[BOT, { visible_to_all: false, add_user_ids: [USER], remove_user_ids: [OTHER], add_department_ids: [TEAM], remove_department_ids: [ITEM] }]],
     publish: [[BOT, { version: '1.0.1', changelog: '更新', remark: '说明' }]],

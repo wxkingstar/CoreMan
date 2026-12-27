@@ -2370,20 +2370,37 @@
        "pc_url": "https://example.com",
        "mobile_url": "https://example.com",
        "event_key": null,
-       "sort": 1
+       "sort": 1,
+       "i18n_name": {
+        "zh_cn": "帮助",
+        "en_us": "Help"
+       },
+       "icon_file_key": "demo_icon",
+       "ud_icon": {
+        "token": "home_outlined",
+        "color": "blue"
+       }
       }
      ]
     }
    }
+  ],
+  "optional": [
+   "menus[].i18n_name",
+   "menus[].icon_file_key",
+   "menus[].ud_icon"
   ],
   "nullable": [
    "get_started_desc",
    "menu_display_strategy",
    "menu_enabled",
    "menus[].event_key",
+   "menus[].icon_file_key",
    "menus[].mobile_url",
    "menus[].parent_menu_id",
-   "menus[].pc_url"
+   "menus[].pc_url",
+   "menus[].ud_icon",
+   "menus[].ud_icon.color"
   ],
   "values": {
    "menu_display_strategy": [
