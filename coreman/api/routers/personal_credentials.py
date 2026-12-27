@@ -519,9 +519,11 @@ async def update_item(
     if row is None or row.user_id != actor.id:
         raise not_found("凭证不存在")
     value = _clean(row.env_key, body.value)
-    await store.update_value(
+    row = await store.update_value(
         session, request.app.state.cipher, credential_id=row.id, user_id=actor.id, value=value
     )
+    if row is None:
+        raise not_found("凭证不存在")
     await _audit(session, actor, "personal_credential.updated", None, row.env_key)
     await _wake_tasks(session, actor, row.id)
     await session.commit()

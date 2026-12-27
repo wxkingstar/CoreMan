@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, exists, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from coreman.core.contacts.types import Directory, DirectoryUser
 from coreman.core.db.models import (
+    ContactSyncRun,
     Department,
     PlatformApp,
     Team,
@@ -25,6 +26,8 @@ from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
 DISABLE_LIMIT = 100
+# 另一平台超过这么久没有成功同步，它的在职记录不再作数。
+PRESENCE_TTL = timedelta(days=7)
 
 
 async def _team_rules(session: AsyncSession) -> list[TeamRule]:
@@ -41,11 +44,24 @@ async def _default_team_id(session: AsyncSession) -> uuid.UUID | None:
 async def _present_elsewhere(session: AsyncSession, platform: str) -> set[uuid.UUID]:
     """在另一个仍在同步的平台目录里在职的用户：从本平台消失不等于离职，不能停用。
 
-    另一平台的通讯录同步已经关掉时，它留下的身份不会再更新，不能作数。
+    另一平台的通讯录同步已经关掉时，它留下的身份不会再更新，不能作数；开着但超过
+    PRESENCE_TTL 没有成功过也一样（每次成功都会刷新在职者的 synced_at）。本平台自己也这么久没有
+    成功过时例外：两边都停了很久、刚恢复一边，另一边多半也快恢复，这一次仍按旧记录算。
     """
+    cutoff = datetime.now(UTC) - PRESENCE_TTL
+    recovering = not await session.scalar(
+        select(
+            exists().where(
+                ContactSyncRun.platform_app_id == PlatformApp.id,
+                PlatformApp.platform == platform,
+                ContactSyncRun.status == "success",
+                ContactSyncRun.finished_at >= cutoff,
+            )
+        )
+    )
     stmt = select(UserIdentity.user_id).where(
         UserIdentity.platform != platform,
-        UserIdentity.synced_at.is_not(None),
+        UserIdentity.synced_at.is_not(None) if recovering else UserIdentity.synced_at >= cutoff,
         UserIdentity.platform.in_(
             select(PlatformApp.platform).where(
                 PlatformApp.enabled.is_(True),

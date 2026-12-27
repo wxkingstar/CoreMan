@@ -215,15 +215,20 @@ async def _handle_callback(
     ip = client_ip(request)
     # 1) state：单次使用 + 10 分钟 TTL。取到就立即删并 commit，任何后续失败都不会让它复活。
     nonce = (
-        await session.get(AuthNonce, {"kind": "wecom_state", "value": state})
+        (
+            await session.execute(
+                delete(AuthNonce)
+                .where(AuthNonce.kind == "wecom_state", AuthNonce.value == state)
+                .returning(AuthNonce)
+            )
+        ).scalar_one_or_none()
         if state and "\x00" not in state
         else None
     )
+    await session.commit()
     if nonce is None or datetime.now(UTC) - nonce.created_at > STATE_TTL:
         return _fail("invalid_state")
     payload = dict(nonce.payload)
-    await session.delete(nonce)
-    await session.commit()
     # 2) state 必须绑定发起登录的那个浏览器：否则攻击者把自己流程的 code+state 交给受害者，
     # 受害者会静默登录成攻击者账号（登录 CSRF）。绑定校验放在删除 nonce 之后，state 仍单次使用。
     bind = request.cookies.get(BIND_COOKIE)

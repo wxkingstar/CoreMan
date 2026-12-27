@@ -12,7 +12,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json, encrypt_json
@@ -86,6 +86,11 @@ async def start(
     observe: bool = False,
     visibility: bool = False,
 ) -> FeishuAppRegistration:
+    # 同时点两次时排队：后到的看得到先到的二维码，才能把它作废。
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"feishu-app-registration:{user.id}"},
+    )
     await _rate_limit(session, user)
     # 同一个人同一目标只保留一个进行中的二维码。
     await session.execute(

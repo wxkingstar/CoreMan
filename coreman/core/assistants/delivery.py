@@ -16,7 +16,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -161,11 +161,13 @@ async def state(
     `lock=True` 时取行锁并持有到事务结束；别处正锁着（另一个进程在为他入队，或顺带检查正在
     调飞书）就返回 None，调用方这一次什么都不做。
     """
-    await session.execute(
-        insert(AssistantDelivery)
-        .values(bot_id=bot_id)
-        .on_conflict_do_nothing(index_elements=[AssistantDelivery.bot_id])
-    )
+    # 先看有没有：行正被别处改着时，ON CONFLICT 会等到对方提交，走不到下面的 SKIP LOCKED。
+    if await session.scalar(select(exists().where(AssistantDelivery.bot_id == bot_id))) is False:
+        await session.execute(
+            insert(AssistantDelivery)
+            .values(bot_id=bot_id)
+            .on_conflict_do_nothing(index_elements=[AssistantDelivery.bot_id])
+        )
     stmt = (
         select(AssistantDelivery)
         .where(AssistantDelivery.bot_id == bot_id)

@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import sealed, write_fuse
@@ -39,6 +39,12 @@ async def mark(
 ) -> dict[str, Any]:
     call = Call(session, cipher, scope)
     bot_id = scope.bot.id
+    if not done:
+        # 还没打过的消息没有行可锁：同一位助理的标记逐个来，不会重复打，也不会超过上限。
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"assistant-marks:{bot_id}"},
+        )
     row = await session.get(AssistantMark, (bot_id, message_id), with_for_update=True)
     if done:
         if row is None:

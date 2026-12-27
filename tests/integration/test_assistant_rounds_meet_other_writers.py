@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, time, timedelta
 
 import pytest
@@ -105,6 +106,39 @@ async def test_an_assistant_another_process_is_working_on_is_passed_over(
     await rounds(db_session)
     assert api.paths() == ["/im/v1/messages/mget"]
     assert len(await handovers(db_session, who.bot)) == 1
+
+
+async def test_a_check_reading_feishu_does_not_hold_up_handovers(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧进程的顺带检查停在读飞书那一步：新进程跳过这位助理，别人的交回、检查照常。"""
+    api = watch_helpers.install(monkeypatch)
+    who = await watch_helpers.assistant(db_session, "a")
+    db_session.add(
+        AssistantInbox(bot_id=who.bot.id, level="immediate", message_id="om_1", status="delivered")
+    )
+    await boxed(db_session, who.bot, "om_2")
+    factory, now = make_session_factory(db_engine), utcnow() + timedelta(minutes=1)
+    reached, go = asyncio.Event(), asyncio.Event()
+
+    async def before(_hit: watch_helpers.Hit) -> None:
+        reached.set()
+        await go.wait()
+
+    api.before = before
+    checking = asyncio.create_task(delivery_checks.tick(factory, CIPHER, now))
+    try:
+        async with asyncio.timeout(10):
+            await reached.wait()
+            other = await watch_helpers.assistant(db_session, "b")
+            await boxed(db_session, other.bot, "om_3")
+            await delivery.tick(factory, now)
+            await delivery_checks.tick(factory, CIPHER, now)
+        assert await handovers(db_session, who.bot) == []
+        assert len(await handovers(db_session, other.bot)) == 1
+    finally:
+        go.set()
+        await checking
 
 
 async def test_each_assistant_gets_its_own_handover(db_session: AsyncSession) -> None:
@@ -362,6 +396,52 @@ async def test_a_card_already_on_its_way_out_is_not_recorded_as_skipped(
     await outbox.mark_sent(db_session, item.id)
     await db_session.commit()
     assert {found.id: found.status for found in await sent(db_session, bot)}[item.id] == "sent"
+
+
+async def test_an_urgent_card_closed_while_it_is_being_sent_ends_up_marked_as_done(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """网关从领走到记下消息编号是一个事务：关闭等它提交，再把刚发出的卡片改成已处理。"""
+    bot, _ = await ready(db_session)
+    row = await followups.add(db_session, bot.id, category="decide", title="选供应商")
+    await urgent(db_session, bot, "同事正在等回复", row.seq)
+    prefs = await settings.get(db_session, bot.id)
+    assert await digest.send_urgent(db_session, bot, prefs, AFTERNOON)
+    await db_session.commit()
+
+    async def delivered(gateway: AsyncSession) -> None:
+        assert item is not None
+        item.payload = {**item.payload, "_feishu_message_id": "om_card"}
+        await gateway.flush()
+        await outbox.mark_sent(gateway, item.id)
+
+    async with uncommitted(db_engine) as gateway:
+        item = await outbox.claim_next(gateway, bot_id=bot.id)
+        _, waited = await meanwhile(
+            db_engine, gateway, lambda s: followups.close(s, bot.id, row.seq), delivered
+        )
+    assert waited
+    card, closed = await sent(db_session, bot)
+    assert (card.status, closed.kind) == ("sent", "card_update")
+    assert closed.target["message_id"] == "om_card"
+
+
+async def test_an_item_the_owner_is_closing_keeps_his_reason_when_its_message_is_recalled(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, _ = await ready(db_session)
+    await followups.add(
+        db_session, bot.id, category="decide", title="选供应商", origin_message_id="om_x"
+    )
+    await db_session.commit()
+    async with uncommitted(db_engine) as page:
+        await followups.close(page, bot.id, 1, code="others_done")
+        closed, waited = await meanwhile(
+            db_engine, page, lambda s: followups.close_for_message(s, bot.id, "om_x")
+        )
+    assert waited and closed == []
+    row = await followups.get(db_session, bot.id, 1)
+    assert (row.status, row.close_code) == ("done", "others_done")
 
 
 async def shown(session: AsyncSession, bot: Bot, message_id: str, key: str) -> None:

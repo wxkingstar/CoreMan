@@ -101,6 +101,9 @@ async def test_skipping_just_as_it_times_out_is_answered_once(
         )
     )
     assert len(list(sent)) == 1
+    # 已经定下的结局不被改写。
+    row = await db_session.get(AssistantSettings, bot.id, populate_existing=True)
+    assert row is not None and row.cold_start_outcome == "timeout"
 
 
 # 重新生成口吻页 ----------------------------------------------------------------------------------

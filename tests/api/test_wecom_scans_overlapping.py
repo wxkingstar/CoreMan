@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     User,
     UserIdentity,
     UserReached,
+    WecomBotProvision,
     WecomPersonalBinding,
 )
 from coreman.core.db.session import make_session_factory
@@ -135,6 +136,35 @@ async def test_closing_the_window_while_the_first_code_is_made_cancels_it(
     assert waited and closed.json()["data"]["scan"]["status"] == "cancelled"
     row = await stored(db_session, user)
     assert row.scan_status == "cancelled" and row.scan_enc is None
+
+
+async def test_two_codes_for_a_new_bot_at_once_leave_only_the_later_one(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """扫码新建员工的二维码同时要了两次：先要的那张作废，不会两张都能扫。"""
+    fake = provisions._fake(monkeypatch)
+    await provisions._member(client, db_session)
+    held = Held(await fake.generate(), await fake.generate())
+    monkeypatch.setattr(scan, "generate", held)
+
+    first, second, _ = await _meanwhile(
+        db_engine,
+        held,
+        client.post(provisions.BASE, json={}),
+        client.post(provisions.BASE, json={}),
+    )
+
+    assert (first.status_code, second.status_code) == (201, 201)
+    statuses = dict(
+        (await db_session.execute(select(WecomBotProvision.id, WecomBotProvision.status))).all()
+    )
+    assert {str(key): value for key, value in statuses.items()} == {
+        first.json()["data"]["id"]: "cancelled",
+        second.json()["data"]["id"]: "pending",
+    }
 
 
 async def test_one_persons_slow_code_does_not_hold_up_another(

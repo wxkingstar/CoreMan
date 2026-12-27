@@ -8,7 +8,7 @@ from datetime import timedelta
 from typing import Any
 
 import respx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
@@ -96,6 +96,33 @@ async def test_clicking_again_replaces_the_link_and_each_scan_reports_its_result
         "去飞书确认",
         "权限补上了",
     ]
+
+
+async def test_double_clicking_keeps_one_scan_and_the_success_on_the_card(
+    app: Any, db_session: AsyncSession, db_engine: AsyncEngine, monkeypatch: Any
+) -> None:
+    """连点两下、同时处理：只留一个有效链接，确认成功之后卡片不会又被另一个的过期盖掉。"""
+    bot, _, task = await scopes._creator_setup(db_session, app)
+    scopes._app_lacks(monkeypatch, scopes.MISSING)
+    fake = scopes._fake_scan(monkeypatch)
+
+    async def click(session: AsyncSession, n: int) -> str:
+        mine = await session.get_one(Bot, bot.id)
+        return await scope_prompt.handle(
+            session, app.state.cipher, mine, scopes._click(n), scopes._action(task)
+        )
+
+    async with uncommitted(db_engine) as first:
+        assert await click(first, 1) == "feishu_app_scopes_started"
+        done, _ = await alongside(db_engine, first, lambda s: click(s, 2))
+    assert done == "feishu_app_scopes_started"
+    rows = await db_session.scalars(select(FeishuAppRegistration.status))
+    assert sorted(rows) == ["cancelled", "pending"]
+    fake.results += [SUCCEEDED, registration.Poll("expired")]
+    await db_session.execute(update(FeishuAppRegistration).values(next_poll_at=None))
+    await db_session.commit()
+    await scope_prompt.sweep(app.state.session_factory, app.state.cipher)
+    assert "权限补上了" in (await cards(db_session, "card_update"))[-1]
 
 
 async def test_an_employee_being_edited_still_gets_the_granted_permissions(

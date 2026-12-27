@@ -12,7 +12,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import exists, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -570,7 +570,11 @@ async def _enroll(session: AsyncSession) -> None:
         .from_select(
             ["bot_id"],
             select(Bot.id).where(
-                Bot.kind == "assistant", Bot.enabled.is_(True), Bot.assistant_state == "active"
+                Bot.kind == "assistant",
+                Bot.enabled.is_(True),
+                Bot.assistant_state == "active",
+                # 已有的行不再插：正被别处改着时，ON CONFLICT 会等到对方提交。
+                ~exists().where(AssistantDelivery.bot_id == Bot.id),
             ),
         )
         .on_conflict_do_nothing(index_elements=[AssistantDelivery.bot_id])
