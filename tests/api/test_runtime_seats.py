@@ -7,7 +7,8 @@ import pytest
 from sqlalchemy import select
 
 from coreman.api.routers import runtime_seats
-from coreman.core.db.models import AuditLog, RuntimeAccount, RuntimeNode
+from coreman.core.db.models import AuditLog, RelayServer, RuntimeAccount, RuntimeNode
+from coreman.core.db.session import make_session_factory
 from coreman.core.relay.agent_client import AgentError
 from coreman.core.relay.quota import Quota, QuotaWindow, save_quota
 from tests.api.conftest import login_as
@@ -804,3 +805,41 @@ async def test_import_claude_token_updates_quota_without_returning_secret(
     assert token not in str(node.capabilities)
     audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "runtime.seat_login"))
     assert audit and token not in str(audit.diff)
+
+
+def while_the_node_works(monkeypatch, db_engine, change, answer):
+    """节点正在办席位操作时，另一处改了库并提交；随后节点应答 `answer`。"""
+
+    async def agent(relay, cipher, operation, payload=None):
+        async with make_session_factory(db_engine)() as other:
+            await change(other)
+            await other.commit()
+        return {"success": True, **answer}
+
+    monkeypatch.setattr(runtime_seats, "call_agent", agent)
+
+
+async def test_a_seat_removed_on_the_node_is_removed_here_despite_another_change(
+    client, db_session, db_engine, monkeypatch
+):
+    node, relay = await prepare(client, db_session)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seats": seats()},
+    }
+    relay.seat_quotas = {SEAT: {}, "default": {}}
+    await db_session.commit()
+
+    async def pause_another(session):
+        (await session.get(RelayServer, relay.id)).paused_seats = ["default"]
+
+    while_the_node_works(monkeypatch, db_engine, pause_another, {"seats": seats(extra=False)})
+    response = await client.delete(f"{base(node)}/{SEAT}")
+    assert response.status_code == 200, response.text
+    assert [s["id"] for s in response.json()["data"]["seats"]] == ["default"]
+    await db_session.refresh(node)
+    await db_session.refresh(relay)
+    assert [s["id"] for s in node.capabilities["claude"]["seats"]] == ["default"]
+    # 两边的改动都在。
+    assert (list(relay.seat_quotas), relay.paused_seats) == (["default"], ["default"])
+    assert "runtime.seat_remove" in set(await db_session.scalars(select(AuditLog.action)))
