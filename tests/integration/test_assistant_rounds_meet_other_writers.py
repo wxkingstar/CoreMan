@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, time, timedelta
 
 import pytest
@@ -105,6 +106,39 @@ async def test_an_assistant_another_process_is_working_on_is_passed_over(
     await rounds(db_session)
     assert api.paths() == ["/im/v1/messages/mget"]
     assert len(await handovers(db_session, who.bot)) == 1
+
+
+async def test_a_check_reading_feishu_does_not_hold_up_handovers(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧进程的顺带检查停在读飞书那一步：新进程跳过这位助理，别人的交回、检查照常。"""
+    api = watch_helpers.install(monkeypatch)
+    who = await watch_helpers.assistant(db_session, "a")
+    db_session.add(
+        AssistantInbox(bot_id=who.bot.id, level="immediate", message_id="om_1", status="delivered")
+    )
+    await boxed(db_session, who.bot, "om_2")
+    factory, now = make_session_factory(db_engine), utcnow() + timedelta(minutes=1)
+    reached, go = asyncio.Event(), asyncio.Event()
+
+    async def before(_hit: watch_helpers.Hit) -> None:
+        reached.set()
+        await go.wait()
+
+    api.before = before
+    checking = asyncio.create_task(delivery_checks.tick(factory, CIPHER, now))
+    try:
+        async with asyncio.timeout(10):
+            await reached.wait()
+            other = await watch_helpers.assistant(db_session, "b")
+            await boxed(db_session, other.bot, "om_3")
+            await delivery.tick(factory, now)
+            await delivery_checks.tick(factory, CIPHER, now)
+        assert await handovers(db_session, who.bot) == []
+        assert len(await handovers(db_session, other.bot)) == 1
+    finally:
+        go.set()
+        await checking
 
 
 async def test_each_assistant_gets_its_own_handover(db_session: AsyncSession) -> None:
