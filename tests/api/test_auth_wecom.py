@@ -1,3 +1,4 @@
+import asyncio
 import base64
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
@@ -5,8 +6,8 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 import respx
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.api.security import CSRF_COOKIE, SESSION_COOKIE
 from coreman.core.crypto import Cipher
@@ -20,6 +21,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.platforms import wecom
 from tests.api.conftest import MASTER_KEY
+from tests.integration.held_back import release, uncommitted
 
 
 async def _seed(db_session: AsyncSession, *, status: str = "active") -> None:
@@ -265,3 +267,22 @@ async def test_callback_network_failure_goes_back_to_login(
         router.get(f"{wecom.BASE_URL}/cgi-bin/gettoken").mock(side_effect=failure("network"))
         r = await client.get("/api/auth/wecom/callback", params={"code": "c1", "state": state})
     assert (r.status_code, r.headers["location"]) == (302, "/login?error=wecom_error")
+
+
+async def test_a_state_being_used_by_another_callback_does_not_log_in_again(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    db_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed(db_session)
+    monkeypatch.setattr(wecom.WeComClient, "user_info_by_code", _fake_userinfo("zhangsan"))
+    begun = await client.get("/api/auth/wecom/start", params={"mode": "qr"})
+    state = parse_qs(urlparse(begun.headers["location"]).query)["state"][0]
+    async with uncommitted(db_engine) as gate:
+        await gate.delete(await gate.get_one(AuthNonce, {"kind": "wecom_state", "value": state}))
+        await gate.flush()
+        call = client.get("/api/auth/wecom/callback", params={"code": "code-1", "state": state})
+        [reply] = await release(db_engine, gate, asyncio.ensure_future(call))
+    assert reply.headers["location"] == "/login?error=invalid_state"
+    assert await db_session.scalar(select(func.count()).select_from(AdminSession)) == 0
