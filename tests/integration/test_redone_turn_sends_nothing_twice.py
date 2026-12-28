@@ -31,8 +31,10 @@ from tests.integration.test_reply_attachments import (
 from tests.integration.test_steering import (
     SteerRelay,
     _cards,
+    _notices,
     _seed,
     _start,
+    _tell,
     fast,  # noqa: F401 不等真实的轮询间隔
 )
 from tests.integration.worker_helpers import build_ctx, seed_bot
@@ -134,7 +136,7 @@ class RepeatingRelay(SteerRelay):
 async def _card_shown(session: AsyncSession, count: int, turn: asyncio.Task[None]) -> OutboxItem:
     """等到第 `count` 张「还没读到」的卡排好。"""
     async with asyncio.timeout(10):
-        while len(cards := await _cards(session)) < count:
+        while len(cards := await _notices(session)) < count:
             assert not turn.done()
             await asyncio.sleep(0.01)
     return cards[-1]
@@ -157,7 +159,7 @@ async def test_a_card_is_settled_once_for_each_note_that_was_read(
             again = await _redo(db_session, head)
             turn = asyncio.create_task(run(db_engine, again, relay))
             await asyncio.wait_for(relay.streaming.wait(), 10)
-        await _say(db_session, bot, f"补充 {nth}")
+        await _tell(db_engine, db_session, bot, f"补充 {nth}")
         card = await _card_shown(db_session, nth, turn)
         card.status, card.payload = "sent", {**card.payload, "_feishu_message_id": f"om_{nth}"}
         await db_session.commit()
@@ -165,7 +167,9 @@ async def test_a_card_is_settled_once_for_each_note_that_was_read(
         await asyncio.wait_for(turn, 10)
 
     updates = await db_session.scalars(
-        select(OutboxItem).where(OutboxItem.kind == "card_update").order_by(OutboxItem.id)
+        select(OutboxItem)
+        .where(OutboxItem.dedupe_key.endswith(":steer_read"))
+        .order_by(OutboxItem.id)
     )
     assert [item.target["message_id"] for item in updates] == ["om_1", "om_2"]
 
@@ -197,7 +201,7 @@ async def test_a_note_still_unread_after_a_redo_is_not_explained_again(
     image = {"type": "image", "ref": {"url": media.add("/p1", PNG, aeskey=KEY), "aeskey": KEY}}
     relay = SteerRelay(wait=99, reads=False)
     head, turn = await _start(db_engine, db_session, relay, bot, media=media)
-    note = await _say(db_session, bot, parts=[image])
+    note = await _tell(db_engine, db_session, bot, parts=[image])
     await told(note)
     relay.release.set()
     await asyncio.wait_for(turn, 10)
@@ -208,7 +212,7 @@ async def test_a_note_still_unread_after_a_redo_is_not_explained_again(
     await told(note)
     relay.release.set()
     await asyncio.wait_for(turn, 10)
-    assert len(await _cards(db_session)) == 1
+    assert len(await _notices(db_session)) == 1
 
     # 还是这一轮，换一条补充：照样告诉他一声。
     await tasks.finish(db_session, note.id, status="cancelled", error_code="user_dropped")
@@ -217,9 +221,9 @@ async def test_a_note_still_unread_after_a_redo_is_not_explained_again(
     relay = SteerRelay(wait=99, reads=False)
     turn = asyncio.create_task(run_with_media(db_engine, again, relay, media))
     await asyncio.wait_for(relay.streaming.wait(), 10)
-    other = await _say(db_session, bot, "按仓库分")
+    other = await _tell(db_engine, db_session, bot, "按仓库分")
     await told(other)
     relay.release.set()
     await asyncio.wait_for(turn, 10)
-    keys = [item.payload["card"]["task_id"] for item in await _cards(db_session)]
+    keys = [item.payload["card"]["task_id"] for item in await _notices(db_session)]
     assert len(keys) == 2 and str(note.id) in keys[0] and str(other.id) in keys[1]

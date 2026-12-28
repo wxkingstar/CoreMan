@@ -362,7 +362,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "这个应用是个人助理，只支持私聊，我已经退出刚才的群。有事请直接私聊我。"
         ),
         "busy_title": "上一条还在处理",
-        "busy_ask": "要先停下它，马上处理这条吗？",
+        "busy_ask": "这条要怎么处理？",
         "busy_default": "不选的话，上一条做完会接着处理这条；等得久的话，开工前会再问你一次。",
         "busy_stale_title": "这些消息等了 {m} 分钟，还要处理吗？",
         "busy_stale_more": "……前面还有 {n} 条",
@@ -411,6 +411,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "busy_adjust_title": "好的，正在停下",
         "busy_adjust_desc": "停下后照你补充的接着改。",
         "progress_asked_tail": "还在做，做完会直接回复你。",
+        "busy_opt_steer": "现在就告诉它",
         "busy_opt_wait": "等它做完，再做这条",
         "busy_opt_progress": "看看进度",
         "busy_opt_cancel": "放弃执行这条",
@@ -432,6 +433,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "busy_elapsed_sec": "{s} 秒",
         "busy_stopped_title": "好的，先做这条",
         "busy_stopped_desc": "上一条已停下。",
+        "busy_steer_title": "好的，马上告诉它",
+        "busy_steer_desc": "它做完手上这一步就会看到，照着调整。没赶上的话，做完后单独处理。",
+        "busy_steer_rest_title": "好的，马上告诉它",
+        "busy_steer_rest_desc": "它做完手上这一步就会看到你刚补的话。之前选了等的，仍排在后面。",
         "busy_wait_title": "好的，排在后面",
         "busy_wait_desc": "上一条还在处理中，做完就接着处理这条。",
         "busy_wait_summary": "⏳ 上一条处理中，做完接着处理这条",
@@ -1031,7 +1036,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "先ほどのグループからは退出しました。ご用の際は直接メッセージをお送りください。"
         ),
         "busy_title": "前のメッセージを処理中です",
-        "busy_ask": "前の作業を止めて、すぐにこちらに対応しますか？",
+        "busy_ask": "このメッセージをどうしますか？",
         "busy_default": (
             "選ばない場合は、前の作業が終わり次第こちらに対応します。"
             "長く待った場合は、始める前にもう一度確認します。"
@@ -1098,6 +1103,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "busy_adjust_title": "止めています",
         "busy_adjust_desc": "止まり次第、追加の内容に沿って続けます。",
         "progress_asked_tail": "まだ作業中です。終わり次第お返事します。",
+        "busy_opt_steer": "今すぐ伝える",
         "busy_opt_wait": "終わってからこちらを",
         "busy_opt_progress": "進捗を見る",
         "busy_opt_cancel": "こちらは取りやめる",
@@ -1119,6 +1125,16 @@ MESSAGES: dict[str, dict[str, str]] = {
         "busy_elapsed_sec": "{s}秒",
         "busy_stopped_title": "こちらを先に対応します",
         "busy_stopped_desc": "前の作業は止めました。",
+        "busy_steer_title": "すぐに伝えます",
+        "busy_steer_desc": (
+            "いまのステップが終わり次第確認し、内容に合わせて調整します。"
+            "間に合わない場合は、終わってから個別に対応します。"
+        ),
+        "busy_steer_rest_title": "すぐに伝えます",
+        "busy_steer_rest_desc": (
+            "いまのステップが終わり次第、追加の内容を確認します。"
+            "先に「終わってから」を選んだものは、そのまま順番を待ちます。"
+        ),
         "busy_wait_title": "順番に対応します",
         "busy_wait_desc": "前の作業はまだ処理中です。終わり次第、こちらに対応します。",
         "busy_wait_summary": "⏳ 前の作業を処理中。終わり次第こちらに対応します",

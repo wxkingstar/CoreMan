@@ -37,6 +37,7 @@ from tests.integration.test_steering import (
     _cards,
     _seed,
     _start,
+    _tell,
     fast,  # noqa: F401 不等真实的轮询间隔
 )
 from tests.integration.worker_helpers import seed_bot
@@ -136,7 +137,7 @@ async def test_a_note_withdrawn_as_the_model_reads_it_does_not_join_the_turn(
     bot = await _seed(db_session)
     relay = SteerRelay(wait=99)
     head, turn = await _start(db_engine, db_session, relay, bot)
-    note = await _say(db_session, bot, "只看本月的")
+    note = await _tell(db_engine, db_session, bot, "只看本月的")
     await asyncio.wait_for(relay.steered.wait(), TIMEOUT)
 
     async with make_session_factory(db_engine)() as clicking:
@@ -159,7 +160,7 @@ async def test_a_joined_note_keeps_what_a_tool_call_just_recorded_on_the_turn(
     bot = await _seed(db_session)
     relay = SteerRelay(wait=99)
     head, turn = await _start(db_engine, db_session, relay, bot)
-    await _say(db_session, bot, "只看本月的")
+    await _tell(db_engine, db_session, bot, "只看本月的")
     await asyncio.wait_for(relay.steered.wait(), TIMEOUT)
 
     async with make_session_factory(db_engine)() as tool:

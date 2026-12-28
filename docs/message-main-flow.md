@@ -150,7 +150,7 @@ uv run python scripts/main-flow.py go            # Go 驱动
 | 68 | 开了旁听的机器人：@ 它的照样回答，没 @ 的只记账 | coreman/runtime/gateway_common/inbound.py _ingest | 开了旁听的群里，@ 它也不回；或每句闲聊都回 |
 | 69 | 别的机器人发的消息，不当普通用户消息处理 | coreman/runtime/gateway_common/inbound.py _ingest | 两个机器人在群里互相回复，停不下来 |
 | 70 | 定会话键（私聊、群、话题各自一个），区分命令和普通消息，建任务 | coreman/runtime/gateway_common/inbound.py _enqueue_task；coreman/core/chat/topics.py key_for | 话题和群主聊天串上下文，把别处的内容答到这里；「停止」「新会话」作用到错误的会话 |
-| 71 | 同一人上一条没做完：新消息排后面，并给一张选择卡 | coreman/runtime/gateway_common/inbound.py _queue_behind_own | 补一句话就把正在做的那条直接顶掉，前一个问题没有答案 |
+| 71 | 同一人上一条没做完：新消息排后面，并给一张选择卡；不点就等上一条做完 | coreman/runtime/gateway_common/inbound.py _queue_behind_own | 补一句话就把正在做的那条直接顶掉，前一个问题没有答案 |
 | 72 | 群里别人的事没做完：新消息排后面，不打断 | coreman/runtime/gateway_common/inbound.py _queue_behind_others | 群里一个人 @ 它，另一个人正在等的回答被中断 |
 | 73 | 能不能插进正在跑的那一轮：只有同一个人的普通消息才行 | coreman/runtime/gateway_common/inbound.py _steers | 别人的话混进这个人的一轮，答案串人；或带附件的话并进去后丢了附件 |
 | 74 | 话题里第一次找它：先问要不要带群里的上下文，再来一条就放行 | coreman/runtime/gateway_common/inbound.py _enqueue_task | 话题里首次提问不等选择就开跑、缺上下文；或一直挂着不答 |
@@ -184,7 +184,7 @@ uv run python scripts/main-flow.py go            # Go 驱动
 | 92 | 有没答完的提问卡时，新问题不会被当成答案吞掉 | coreman/runtime/worker/chat/intake.py _pending_answer | 卡片还挂着时发的新问题被当成答案吞掉，用户收不到回答 |
 | 93 | 员工没配运行时或运行时已停用，直接说明 | coreman/runtime/worker/chat/intake.py _intake | 没有可用运行时却继续派发，用户看到内部错误或没有任何回应 |
 | 94 | 开跑前看账号额度：够用就放行，都用完就排队等 | coreman/runtime/worker/chat/capacity.py _capacity_before_turn | 误判会让所有消息都不开跑；该等时不等则直接报额度错误 |
-| 95 | 「上一条还在处理」卡片的选择：等、停下上一条、放弃这条，只认本人 | coreman/runtime/worker/busy_choice.py handle | 点“停下”没停、点“放弃”照样跑，或别人能停掉我的消息 |
+| 95 | 「上一条还在处理」卡片的选择：现在就告诉它、等、停下上一条、放弃这条，只认本人 | coreman/runtime/worker/busy_choice.py handle | 点“停下”没停、点“放弃”照样跑，或别人能停掉我的消息 |
 | 96 | 同一人连发的排队消息合成一轮，不并别人的 | coreman/runtime/worker/chat/queued_batch.py gather、apply | 连发几条只答一条，或内容丢失；并进别人的消息则以错误身份执行 |
 | 97 | 排太久的消息先问还要不要，过期了告诉用户 | coreman/runtime/worker/chat/queued_batch.py hold_if_stale、tell_expired | 确认后不跑，或过期后无声消失，用户收不到回答 |
 | 98 | 会话还有后台任务在跑：本人的消息接进去，别人的等 | coreman/runtime/worker/chat/handler.py _hold_for_background、_resend_live | 新消息和后台进程抢会话，回答丢失或打断后台工作 |
@@ -298,7 +298,7 @@ uv run python scripts/main-flow.py go            # Go 驱动
 | 181 | 写库时数据库短暂断开，等恢复后重写 | coreman/runtime/worker/stream_writer.py StreamWriter.flush | 数据库抖一下，正在生成的回答就中断报错 |
 | 182 | 数据库短暂不可用：平台回 503，读到一半的流等恢复后接着读，节点也不取消 | coreman/api/errors.py；transport.py ReverseStream.read_batch；runtime_daemon/daemon.py hold_control_lease | 数据库重启几秒，所有正在回答的消息全部失败 |
 | 183 | 凭证出站前先打码 | coreman/runtime/worker/stream_writer.py StreamWriter.visible | 凭证明文出现在聊天和对话记录里 |
-| 184 | 回答途中同一人补的话：不占位置领取，送进正在跑的那一轮，只答一次 | coreman/runtime/worker/chat/steering.py；coreman/core/relay/client.py steer；runtime_daemon/daemon.py execute_steer | 补充的话没进这一轮，或读过之后又单独答一遍 |
+| 184 | 回答途中同一人补的话，点了「现在就告诉它」：不占位置领取，送进正在跑的那一轮，只答一次 | coreman/runtime/worker/chat/steering.py；coreman/core/relay/client.py steer；runtime_daemon/daemon.py execute_steer | 补充的话没进这一轮，或读过之后又单独答一遍 |
 | 185 | 到了硬性时限或长时间没动静就停掉，保留正文并说明原因 | coreman/runtime/worker/background.py tick；chat/converse.py _converse | 一直转圈，没有任何结论 |
 | 186 | 失败分类：运行时报错、空回复、连接中断、被停止各有说明，已写出的正文保留 | coreman/runtime/worker/chat/classify.py _classify | 失败时收到空白，或只有一句笼统的「连接错误」，原因和半截正文都丢了 |
 | 187 | 额度用完换成人话，按失败收尾 | coreman/runtime/worker/chat/classify.py；finalize.py _postprocess_rate_limit | 用户看到一句英文额度告示还打着完成标记，也不知道该怎么办 |

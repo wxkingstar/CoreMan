@@ -74,6 +74,7 @@ TOASTS: dict[str, dict[str, str]] = {
         "type": "warning",
         "content": "没有开工：只有这件事的发起人、代表人、执行人、验收人或管理员能点",
     },
+    "busy_steer": {"type": "success", "content": "好的，马上告诉它"},
     "busy_wait": {"type": "success", "content": "好的，排在后面"},
     "busy_stop": {"type": "info", "content": "正在停下上一条…"},
     "busy_adjust": {"type": "info", "content": "正在停下…"},

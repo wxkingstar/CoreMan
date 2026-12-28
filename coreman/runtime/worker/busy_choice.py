@@ -1,4 +1,4 @@
-"""「上一条还在处理」卡片的点击：等它做完再做这条、停下上一条先做这条、看看上一条的进度（看完这条就放弃），或者放弃这条。
+"""「上一条还在处理」卡片的点击：现在就告诉它、等它做完再做这条、停下上一条先做这条、看看上一条的进度（看完这条就放弃），或者放弃这条。
 
 只认发这条消息的本人点；别人点了不回卡（回了就等于替他把卡改掉）。
 """
@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
-from coreman.core.chat import busy_choice, topics
+from coreman.core.chat import busy_choice, steering, topics
 from coreman.core.db.models import Bot, Task
 from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.chat.queued_batch import MERGED
@@ -71,13 +71,17 @@ async def handle(
         return "late", card("late")
     if choice == busy_choice.ADJUST:
         return await _adjust(session, target, clicker, card)
+    if choice == busy_choice.STEER:
+        return await _steer(session, target, clicker, card)
     if choice == busy_choice.CANCEL:
         if not await _drop(session, target):
             return "late", card("late")
         return "drop", card("dropped")
     if choice == busy_choice.WAIT:
-        # 明确说了要等：轮到时不再问一次。
-        target.payload = {**target.payload, "busy_wait": True}
+        # 明确说了要等：轮到时不再问一次。卡片管着的几条都算，已经要插话的不动。
+        for row in await steering.queued_from(session, target, clicker):
+            if not steering.joinable(row):
+                row.payload = {**row.payload, steering.WAIT_KEY: True}
         return "wait", card("wait", msg("busy_wait_summary", ctx.locale))
     if choice == busy_choice.PROGRESS:
         view = await busy_choice.progress_snapshot(
@@ -123,6 +127,28 @@ async def _drop(session: AsyncSession, target: Task) -> bool:
         return False
     await tasks.finish(session, target.id, status="cancelled", error_code="user_dropped")
     return True
+
+
+async def _steer(
+    session: AsyncSession, target: Task, clicker: str, card: Callable[[str], dict[str, Any]]
+) -> tuple[str, dict[str, Any] | None]:
+    """现在就告诉它：标上插话，由正在跑的那一轮送进去；没赶上就照常单独处理。
+
+    卡片管着的几条一起送。之前选过等的留在后面，只送后来补的；没有后来补的，就是改主意要送它。
+    """
+    if not await steering.working_for(session, target.bot_id, str(target.session_key), clicker):
+        return "late", card("prevdone")
+    rows = [
+        row for row in await steering.queued_from(session, target, clicker) if steering.offered(row)
+    ]
+    fresh = [row for row in rows if not steering.set_aside(row)]
+    if not rows:
+        return "late", card("late")
+    for row in fresh or rows:
+        # 选过了：之后再发的另发一张卡。
+        payload = {k: v for k, v in row.payload.items() if k != "busy_offer"}
+        row.payload = {**payload, steering.STEER_KEY: True}
+    return "steer", card("steer_rest" if fresh and len(fresh) < len(rows) else "steer")
 
 
 async def _adjust(
