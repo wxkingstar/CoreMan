@@ -190,7 +190,6 @@ async def test_earlier_batches_records_still_count(db_session) -> None:
     lead, _, alice, root = await _setup(db_session)
     await _tool(db_session, root, lead, "update_task", {"detail": "x", "created": ["旧批的单据"]})
     later = WorkTask(
-        code="T-99",
         title="第二批",
         source=root.source,
         status="in_progress",
