@@ -1,7 +1,8 @@
-"""中途插话：AI 正在做这个人交代的事时，他又补一句，直接送进正在跑的那一轮。
+"""中途插话：AI 正在做这个人交代的事时，他又补一句，可以送进正在跑的那一轮。
 
-新消息照旧入队（所以不会丢），只是标上 `steer`、不发「上一条还在处理」的选择卡。跑那一轮的
-worker 把它送给驱动（见 `runtime/worker/chat/steering.py`），模型读到了才按并进那一轮结掉；
+新消息照旧排队（所以不会丢），能插话的标上 `steerable`，「上一条还在处理」的选择卡上多一个
+「现在就告诉它」；他点了才标上 `steer`，不点就等上一条做完。跑那一轮的 worker 把标了的
+送给驱动（见 `runtime/worker/chat/steering.py`），模型读到了才按并进那一轮结掉；
 没读到就还在队列里，等那一轮结束后照常处理。只有声明了 `turn_steer_v1` 的节点能做。
 """
 
@@ -33,8 +34,12 @@ CAPABILITY = "turn_steer_v1"
 # 插话能带图片、文件（驱动的 `POST /steer` 认 `content`）；引用也要它，被引用的可能是图片。
 MEDIA_CAPABILITY = "turn_steer_media_v1"
 _MEDIA = frozenset({"text", "image", "file", "quote"})
-# 排队的消息上的标记：可以插进正在跑的那一轮。
+# 排队的消息上的标记：要插进正在跑的那一轮。
 STEER_KEY = "steer"
+# 能插话，等他在选择卡上点「现在就告诉它」。
+STEERABLE_KEY = "steerable"
+# 他点过「等它做完，再做这条」。
+WAIT_KEY = "busy_wait"
 _NOT_PLAIN = (
     "origin",
     "collaboration_id",
@@ -60,6 +65,19 @@ def is_plain(task: Task) -> bool:
 def joinable(task: Task) -> bool:
     """排队的这条能不能插进正在跑的那一轮；等他确认还要不要做的不行。"""
     return bool(task.payload.get(STEER_KEY)) and not task.payload.get("stale_hold")
+
+
+def offered(task: Task) -> bool:
+    """能插话、他还没点「现在就告诉它」的。"""
+    payload = task.payload
+    return bool(payload.get(STEERABLE_KEY)) and not (
+        payload.get(STEER_KEY) or payload.get("stale_hold")
+    )
+
+
+def set_aside(task: Task) -> bool:
+    """他选了等上一条做完的：后面补的话可以越过它先送。"""
+    return bool(task.payload.get(WAIT_KEY)) and not joinable(task)
 
 
 def needs(parts: list[dict[str, Any]], context: dict[str, Any]) -> str | None:
@@ -123,7 +141,7 @@ async def can_join(
     """这个人新发的一句能不能插进会话里正在跑的那一轮。
 
     那一轮得是他自己交代的：它用的是他的身份和凭证。他前面还有不能插话的消息在排队时也不插，
-    先后顺序不能乱。个人助理的命令留给它们自己那一轮。
+    先后顺序不能乱；他明确选了等的那些除外。个人助理的命令留给它们自己那一轮。
     """
     bot = await session.get(Bot, bot_id)
     if not sender or bot is None or bot.relay_server_id is None:
@@ -134,7 +152,9 @@ async def can_join(
     if not await supported(session, relay, capability):
         return False
     running, waiting = await _his(session, bot_id, session_key, sender)
-    return any(is_plain(task) for task in running) and all(joinable(task) for task in waiting)
+    return any(is_plain(task) for task in running) and all(
+        joinable(task) or offered(task) or set_aside(task) for task in waiting
+    )
 
 
 async def working_for(
@@ -145,6 +165,37 @@ async def working_for(
         return False
     running, _waiting = await _his(session, bot_id, session_key, sender)
     return any(is_plain(task) for task in running)
+
+
+async def can_offer(
+    session: AsyncSession, bot_id: uuid.UUID, session_key: str, sender: str
+) -> bool:
+    """这个人排着的消息里有没有能插话的：选择卡上要不要「现在就告诉它」。"""
+    _running, waiting = await _his(session, bot_id, session_key, sender)
+    return any(offered(task) for task in waiting)
+
+
+async def queued_from(session: AsyncSession, target: Task, sender: str) -> list[Task]:
+    """选择卡管着的消息：发卡的那条，和这个人之后又发的、还在排队的。锁住，按先后返回。"""
+    rows = list(
+        await session.scalars(
+            select(Task)
+            .where(
+                Task.bot_id == target.bot_id,
+                Task.session_key == target.session_key,
+                Task.kind == "chat",
+                Task.status == "queued",
+                Task.cancel_requested_at.is_(None),
+                Task.id >= target.id,
+                Task.payload["platform_user_id"].astext == sender,
+            )
+            .order_by(Task.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    )
+    await sealed.open_rows(session, rows)
+    return rows
 
 
 async def _his(

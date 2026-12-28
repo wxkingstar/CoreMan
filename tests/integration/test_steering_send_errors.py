@@ -9,13 +9,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from tests.fakes.fake_media import FakeMedia
 from tests.fakes.fake_relay import FakeRelay
-from tests.integration.test_busy_merge import _claim, _row, _say, _sent
+from tests.integration.test_busy_merge import _claim, _row, _sent
 from tests.integration.test_chat_handler import run, stream_of
 from tests.integration.test_chat_handler_media import KEY, PNG
 from tests.integration.test_steering import (
     SteerRelay,
     _seed,
     _start,
+    _tell,
     fast,  # noqa: F401 不等真实的轮询间隔
 )
 
@@ -43,7 +44,7 @@ async def test_a_note_is_sent_again_after_a_failed_connection(
     bot = await _seed(db_session)
     relay = DroppingRelay(drops=1)
     first, turn = await _start(db_engine, db_session, relay, bot)
-    note = await _say(db_session, bot, "只看本月的")
+    note = await _tell(db_engine, db_session, bot, "只看本月的")
     # 没再送成也别一直挂着：到时放它说完，由下面的断言报出来。
     asyncio.get_running_loop().call_later(5, relay.release.set)
     await asyncio.wait_for(turn, 10)
@@ -63,7 +64,7 @@ async def test_a_note_that_never_gets_through_waits_for_the_next_turn(
     bot = await _seed(db_session)
     relay = DroppingRelay(drops=10_000)
     first, turn = await _start(db_engine, db_session, relay, bot)
-    note = await _say(db_session, bot, "只看本月的")
+    note = await _tell(db_engine, db_session, bot, "只看本月的")
     asyncio.get_running_loop().call_later(5, relay.release.set)
     await asyncio.wait_for(turn, 10)
 
@@ -95,7 +96,9 @@ async def test_an_unexpected_error_while_preparing_a_note_is_tried_again(
     image = {"type": "image", "ref": {"url": media.add("/p1", PNG, aeskey=KEY), "aeskey": KEY}}
     relay = SteerRelay()
     first, turn = await _start(db_engine, db_session, relay, bot, media=media)
-    note = await _say(db_session, bot, parts=[image, {"type": "text", "text": "照图上的改"}])
+    note = await _tell(
+        db_engine, db_session, bot, parts=[image, {"type": "text", "text": "照图上的改"}]
+    )
     asyncio.get_running_loop().call_later(5, relay.release.set)
     await asyncio.wait_for(turn, 10)
 

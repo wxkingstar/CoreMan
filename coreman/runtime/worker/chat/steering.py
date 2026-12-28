@@ -140,7 +140,10 @@ class Steering:
         return True
 
     async def _waiting(self) -> list[tuple[Task, str | None]]:
-        """提问人排着的、能插进来的话；遇到不能插的（语音、命令）就停，先后不乱。"""
+        """提问人排着的、要插进来的话；遇到别的（还没选、语音、命令）就停，先后不乱。
+
+        他选了等上一条做完的跳过：那条留到后面单独做，不挡着后面补的话。
+        """
         task = self.ctx.task
         async with self.ctx.session_factory() as session:
             rows = list(
@@ -162,6 +165,8 @@ class Steering:
             await sealed.open_rows(session, rows)
         out: list[tuple[Task, str | None]] = []
         for row in rows:
+            if steering.set_aside(row):
+                continue
             if row.id in self._left or not self._takes(row):
                 break
             if row.payload.get("work_task_id"):

@@ -157,7 +157,7 @@ async def test_words_are_not_slipped_into_a_turn_the_platform_started(db_session
     row.payload = {**row.payload, **mark}
     await db_session.commit()
     second = await steering._say(db_session, bot, "只看本月的")
-    assert "steer" not in second.payload and second.status == "queued"
+    assert "steerable" not in second.payload and second.status == "queued"
 
 
 def _click_event() -> InboundEvent:

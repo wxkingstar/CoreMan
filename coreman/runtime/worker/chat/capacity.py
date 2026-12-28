@@ -63,6 +63,7 @@ INTERRUPTED_TRACE_CALLS = 20
 # 续跑任务载荷里不带的键：这些描述原任务在队列里的位置（自己也会重新记）。
 QUEUE_STATE_KEYS = (
     "busy_offer",
+    "steerable",
     "interrupted_previous_task",
     "background_waited",
     # 排在别人的后台阶段后面（`background_hold` 是那次后台阶段，`background_offer` 是给这条
