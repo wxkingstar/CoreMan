@@ -37,10 +37,11 @@
   - 2.x：凭据和会话存在同一个数据库里，库里存的凭据优先于环境变量，数据目录里的 `auth.json` 会被复制进库（都已实测），所以不再改 `XDG_DATA_HOME`。驱动把当前席位的 Key 以 `cred_coreman<Key 指纹>` 为 ID 导入数据库（`opencode auth import`，导入用的临时文件随即删除），再 `opencode auth switch` 设为当前凭据；席位的 `auth.json` 没变时不再跑 CLI。换了 Key 就是新的 ID，重新导入。MCP 技能的 OAuth 令牌也在库里，各席位共用。
 - MCP 技能授权用 `opencode mcp auth skill_<名字>`，流程与 Claude / Codex 相同。
 - 换运行时（OpenCode → OpenCode）时，源节点把会话导出（1.x `opencode export`，2.x `opencode session export`）成 `<会话>/opencode_import.json`，随绑定搬到目标节点；目标节点的驱动续聊前导入，保留会话 ID。1.x 已有同 ID 会话时合并，不丢消息；2.x 会跳过已有的会话（`Session already exists`），驱动这时先删掉本机的旧副本（只删导出里那个、也正是绑定的会话）再导入，以搬来的为准。跨后端换（如 Claude → OpenCode）时与其他后端一样用文本续接。
+- **一次性回合清理（`session-purge`）**：OpenCode 2.x 支持按绑定会话 ID 调用 `opencode session delete <sessionID> --standalone` 删除数据库里的会话及子会话并清理驱动会话目录（`ping` 上报 `session_purge: 1`）；1.x 不支持（上报 `0`）。「给我的建议」在没有可用的 Claude / Codex 公用运行时时，会回退选用健康、有余量且支持 `session_purge` 的 OpenCode 2.x 公用运行时。
 - OpenCode 没有自带记忆，与 Codex 一样在提示里写明 `.coreman-memory/` 的位置。
 
 ## 环境变量
 
 机器人与技能的环境变量里不能出现 `OPENCODE_` 开头的变量（会改写 CLI 的配置与权限），请求会被拒绝；驱动也会丢掉这类变量和 `XDG_DATA_HOME`。
 
-需要数据库迁移 `0072`，API、worker 与运行时节点都要升级。支持 2.x 与 OpenCode Go 额度只需升级运行时节点。支持只登录 Google AI 套餐的节点要升级 API、worker 与该节点，先升服务端。
+需要数据库迁移 `0072`，API、worker 与运行时节点都要升级。支持 2.x 与 OpenCode Go 额度只需升级运行时节点。支持只登录 Google AI 套餐的节点要升级 API、worker 与该节点，先升服务端。支持「给我的建议」使用 OpenCode 2.x 需要同时升级调度进程（scheduler）与运行时节点。

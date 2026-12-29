@@ -68,6 +68,8 @@ MAX_ATTEMPTS = 2
 STALE = timedelta(minutes=25)
 ZONE = ZoneInfo("Asia/Shanghai")
 LANGUAGES = {"zh": "简体中文", "ja": "日本語", "en": "English"}
+# 能跑「给我的建议」的运行时类型，按优先顺序排。
+PROVIDERS = ("claude", "codex", "opencode")
 
 SYSTEM_PROMPT = """你是一位教同事用好 AI 员工的教练。你会收到一位同事最近两周和公司 AI 员工的对话，\
 以及代码统计的使用数据。请写一份只给 TA 本人看的建议，帮 TA 更省力地把事办成。
@@ -355,7 +357,7 @@ async def _counts(session: AsyncSession, user_id: uuid.UUID, now: datetime) -> t
 async def pick(session: AsyncSession, now: datetime) -> rounds.Backend | None:
     """选一个有余量、能删对话记录的公用运行时。
 
-    先 Claude 再 Codex；同类里先挑能用目录默认模型的，再挑 7 天用得最少的。
+    先 Claude 再 Codex 最后 OpenCode；同类里先挑能用目录默认模型的，再挑 7 天用得最少的。
     """
     relays = (
         await session.scalars(
@@ -365,7 +367,7 @@ async def pick(session: AsyncSession, now: datetime) -> rounds.Backend | None:
                 RelayServer.assistant_pool.is_(False),
                 RelayServer.visibility == "all",
                 RelayServer.health_status == "healthy",
-                RelayServer.model_provider.in_(rounds.PROVIDERS),
+                RelayServer.model_provider.in_(PROVIDERS),
             )
         )
     ).all()
@@ -375,7 +377,7 @@ async def pick(session: AsyncSession, now: datetime) -> rounds.Backend | None:
         provider = relay.model_provider
         used = rounds.used(relay.rate_limit_7d_used_pct, relay.rate_limit_7d_resets_at, now)
         off_default = default_model(provider, catalog) not in effective_models(relay, catalog)
-        return rounds.PROVIDERS.index(provider), off_default, used
+        return PROVIDERS.index(provider), off_default, used
 
     for relay in sorted(relays, key=order):
         models = effective_models(relay, catalog)
