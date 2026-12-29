@@ -65,6 +65,7 @@ Outcome = Literal[
     "not_requester",
     # 发在群里的任务提问卡：点的人不是被问的人。
     "not_asked",
+    "busy_steer",
     "busy_wait",
     "busy_stop",
     "busy_adjust",
@@ -130,6 +131,7 @@ Outcome = Literal[
 ]
 _BUSY_KEYS = frozenset(
     {
+        busy_choice.STEER,
         busy_choice.WAIT,
         busy_choice.STOP,
         busy_choice.PROGRESS,

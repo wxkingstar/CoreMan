@@ -348,6 +348,7 @@ class ConverseStage(ChatStageBase):
         elif isinstance(event, RelayErrorEvent):
             out.relay_error = True
             out.relay_error_text += event.text
+            out.relay_error_code = event.code or out.relay_error_code
             writer.add_text(event.text)
         elif isinstance(event, UsageEvent):
             out.usage_events += 1

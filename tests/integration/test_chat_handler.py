@@ -366,6 +366,54 @@ async def test_error_finish_records_model_failure(
     assert relay_row.last_model_failure == relay_row.model_health
 
 
+@pytest.mark.parametrize("scenario", ["codex_refused_text", "codex_refused_code"])
+@pytest.mark.parametrize("before", ["healthy", "down"])
+async def test_a_policy_refusal_fails_only_this_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession, scenario: str, before: str
+) -> None:
+    """模型的安全策略拒答说明不了运行时好坏：这一轮失败并写明原因，健康记录原样不动。"""
+    bot, relay_row, _ = await seed_bot(db_session)
+    relay_row.model_provider = "codex"
+    relay_row.health_status = before
+    relay_row.model_health = {"status": before, "observed_at": "2026-01-01T00:00:00+00:00"}
+    await db_session.commit()
+
+    task = await chat_task(db_session, bot, "a")
+    await run(db_engine, task, FakeRelay(scenario))
+
+    result = await tasks.get(db_session, task.id)
+    assert result is not None and result.status == "failed"
+    assert result.error_code == "model_refused"
+    log = (await db_session.execute(select(ChatLog).where(ChatLog.task_id == task.id))).scalar_one()
+    assert log.status == "error" and "被模型安全策略拒答" in (log.error_message or "")
+    final = (await stream_of(db_session, task.id)).final_text or ""
+    assert "我先看一下改动" in final and msg("model_refused") in final
+    assert "[codex error]" not in final
+    await db_session.refresh(relay_row)
+    assert relay_row.health_status == before and relay_row.health_fail_count == 0
+    assert relay_row.model_health == {
+        "status": before,
+        "observed_at": "2026-01-01T00:00:00+00:00",
+    }
+    assert relay_row.last_model_failure is None
+
+
+@pytest.mark.parametrize(
+    ("scenario", "code"),
+    [("codex_failed", "model_request_failed"), ("codex_rate_limit", "quota_limited")],
+)
+async def test_other_codex_errors_still_mark_the_runtime_down(
+    db_engine: AsyncEngine, db_session: AsyncSession, scenario: str, code: str
+) -> None:
+    bot, relay_row, _ = await seed_bot(db_session)
+    relay_row.model_provider = "codex"
+    await db_session.commit()
+    await run(db_engine, await chat_task(db_session, bot, "a"), FakeRelay(scenario))
+    await db_session.refresh(relay_row)
+    assert relay_row.health_status == "down"
+    assert relay_row.model_health["error_code"] == code
+
+
 @pytest.mark.parametrize("node_error", sorted(NODE_ERRORS))
 @pytest.mark.parametrize("previous_status", [None, "healthy", "down"])
 async def test_runtime_interruption_does_not_change_model_health(

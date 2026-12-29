@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from coreman.core.db.models import (
     OutboxItem,
+    RelayServer,
     RuntimeNode,
     Task,
     User,
@@ -17,6 +18,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import agent_tools, execute, service
+from tests.fakes import fake_relay
 from tests.integration.test_work_task_execution import _run
 from tests.integration.worker_helpers import seed_bot
 
@@ -288,3 +290,19 @@ async def test_picked_handler_keeps_the_choices(db_engine, db_session, monkeypat
     await db_session.commit()
     row = await _fresh(db_session, row)
     assert [o["label"] for o in row.ask["options"]] == ["保留", "删掉"]
+
+
+async def test_a_policy_refusal_is_named_on_the_task_and_not_retried(
+    db_engine, db_session, monkeypatch
+):
+    """被模型拒答的一轮多半先写了几句进度：任务上写的是拒答，不是那几句；重来也一样，不自动重来。"""
+    bot, row, _, _, _, _ = await _started(db_session)
+    (await db_session.get(RelayServer, bot.relay_server_id)).model_provider = "codex"
+    relay = fake_relay.FakeRelay("codex_refused_text")
+    done, _ = await _run(db_engine, db_session, monkeypatch, "", relay)
+    assert done.status == "failed" and done.error_code == "model_refused"
+
+    row = await _fresh(db_session, row)
+    assert row.status == "waiting"
+    assert row.waiting_on["human_text"].startswith("卡住了：被模型安全策略拒答")
+    assert await _queued(db_session, row) == []
