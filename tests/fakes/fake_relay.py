@@ -93,6 +93,11 @@ def _normal(*, actual_model: str | None = None) -> list[str]:
     ]
 
 
+REFUSED = (
+    "\n\n[codex error] This content was flagged for possible cybersecurity risk. "
+    "If this seems wrong, try rephrasing your request."
+)
+
 SCENARIOS: dict[str, Callable[[], list[str]]] = {
     "normal": _normal,
     "normal_observed_model": lambda: _normal(actual_model="claude-observed"),
@@ -222,6 +227,28 @@ SCENARIOS: dict[str, Callable[[], list[str]]] = {
     "codex_rate_limit": lambda: [
         _text("\n\n[codex error] You’ve hit your usage limit. Try again at 3:00 PM."),
         FINISH,
+        DONE,
+    ],
+    # 模型的安全策略拒答：先说了一句进度，再报错收尾。旧驱动只有报错原文。
+    "codex_refused_text": lambda: [
+        _text("我先看一下改动"),
+        _text(REFUSED),
+        _chunk(None, finish="error"),
+        DONE,
+    ],
+    # 新驱动另带 CLI 的错误类别：原文换了措辞也认得出。
+    "codex_refused_code": lambda: [
+        _text("我先看一下改动"),
+        _chunk(
+            {"role": "assistant", "content": "\n\n[codex error] The wording has changed."},
+            extra={"x_codex_error_info": "cyberPolicy"},
+        ),
+        _chunk(None, finish="error"),
+        DONE,
+    ],
+    "codex_failed": lambda: [
+        _text("\n\n[codex error] stream disconnected before completion"),
+        _chunk(None, finish="error"),
         DONE,
     ],
     "slow": lambda: SCENARIOS["normal"](),

@@ -63,7 +63,13 @@ async def _ask(
 
 
 async def _click(
-    engine: AsyncEngine, session: AsyncSession, bot: Bot, target: Task, key: str
+    engine: AsyncEngine,
+    session: AsyncSession,
+    bot: Bot,
+    target: Task,
+    key: str,
+    *,
+    message_id: str = "",
 ) -> None:
     message = InboundMessage(
         platform=bot.platform,
@@ -78,7 +84,12 @@ async def _click(
             "card_type": "button_interaction",
             "event_key": key,
         },
-        reply_context={"chat_id": "group", "chat_type": "group", "req_id": "r1"},
+        reply_context={
+            "chat_id": "group",
+            "chat_type": "group",
+            "req_id": "r1",
+            **({"message_id": message_id} if message_id else {}),
+        },
     )
     snapshot = SimpleNamespace(id=bot.id, bot_key=bot.bot_key, welcome_message=None)
     assert await enqueue_inbound(session, snapshot, message, lease_generation=1)

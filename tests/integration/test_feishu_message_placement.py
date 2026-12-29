@@ -214,7 +214,7 @@ async def test_only_an_unanswered_message_in_this_very_topic_skips_the_question(
 async def test_quoting_something_from_another_talk_gets_a_turn_of_its_own(
     db_session: AsyncSession, quoted: str, joins: bool
 ) -> None:
-    """它正在话题里做这个人的事，他又引用一条消息说话：引用的是这段对话里的，补进正在做的这一轮；
+    """它正在话题里做这个人的事，他又引用一条消息说话：引用的是这段对话里的，可以补进正在做的这一轮；
     引用的是它在群主聊天区的回答、它发的通知、别的机器人的回答，说的就不是这件事，自己排一轮。"""
     bot = await _feishu_bot(db_session, steer=True)
     other = await _bot_like(db_session, bot, "other-bot", [])
@@ -264,10 +264,12 @@ async def test_quoting_something_from_another_talk_gets_a_turn_of_its_own(
         if "card" in item.payload
     ]
     if joins:
-        # 标上「可以补进正在跑的那一轮」，worker 据此送进去，也不用他选。
-        assert said.payload["steer"] is True and cards == []
+        # 选择卡上有「现在就告诉它」，他点了才送进去。
+        assert said.payload["steerable"] is True
+        assert busy_choice.STEER in json.dumps(cards)
         return
-    assert "steer" not in said.payload
+    assert "steerable" not in said.payload
+    assert busy_choice.STEER not in json.dumps(cards)
     assert [card["task_id"] for card in cards] == [busy_choice.card_task_id(said.id)]
     assert cards[0]["header"]["title"]["content"] == msg("busy_title")
     await _done(db_session, running)

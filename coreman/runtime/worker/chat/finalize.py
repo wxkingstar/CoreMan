@@ -701,6 +701,7 @@ class FinalizeStage(ChatStageBase):
             elif (
                 owned
                 and not out.cancelled
+                and not out.refused
                 and not isinstance(
                     out.error,
                     (

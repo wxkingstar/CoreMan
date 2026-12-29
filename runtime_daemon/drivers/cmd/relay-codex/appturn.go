@@ -444,8 +444,9 @@ func steer(sessionID, steerID string, msg openai.ChatMessage) error {
 }
 
 type appTurnError struct {
-	Message string  `json:"message"`
-	Details *string `json:"additionalDetails"`
+	Message string          `json:"message"`
+	Details *string         `json:"additionalDetails"`
+	Info    json.RawMessage `json:"codexErrorInfo"`
 }
 
 // owns tells the turn's own thread from its subagents'.
@@ -510,6 +511,13 @@ func (e *appTurnError) text() string {
 	return e.Message
 }
 
+// info is Codex's category of the error; the ones that carry details are
+// objects and are left out.
+func (e *appTurnError) info() (name string) {
+	_ = json.Unmarshal(e.Info, &name)
+	return name
+}
+
 // markRead reports a steered message the model has now read, once.
 func (r *appRun) markRead(steerID string) {
 	r.mu.Lock()
@@ -537,6 +545,9 @@ func (r *appRun) completed(n appNotice) {
 		message := "turn " + n.Turn.Status
 		if n.Turn.Error != nil {
 			message = n.Turn.Error.text()
+			if info := n.Turn.Error.info(); info != "" {
+				event["error_info"] = info
+			}
 		}
 		event["type"], event["message"] = "turn.failed", message
 	}

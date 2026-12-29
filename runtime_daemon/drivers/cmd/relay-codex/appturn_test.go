@@ -269,3 +269,19 @@ say '{"method":"turn/completed","params":{"threadId":"fresh-thread","turn":{"id"
 		}
 	}
 }
+
+// The platform tells a refusal by the model's safety policy from a broken model
+// by Codex's own category, not by the wording.
+func TestFailedAppTurnCarriesTheErrorCategory(t *testing.T) {
+	failed := func(info string) string {
+		return runApp(t, appServerStub("", turnBegun+`say '{"method":"turn/completed","params":{"threadId":"fresh-thread","turn":{"id":"u1","status":"failed","error":{"message":"FLAGGED"`+info+`}}}}'`), appRequest("s-info"))
+	}
+	if body := failed(`,"codexErrorInfo":"cyberPolicy"`); !strings.Contains(body, "[codex error] FLAGGED") || !strings.Contains(body, `"x_codex_error_info":"cyberPolicy"`) {
+		t.Errorf("category missing in:\n%s", body)
+	}
+	for _, info := range []string{"", `,"codexErrorInfo":null`, `,"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":502}}`} {
+		if body := failed(info); !strings.Contains(body, "[codex error] FLAGGED") || strings.Contains(body, "x_codex_error_info") {
+			t.Errorf("%s: unexpected stream:\n%s", info, body)
+		}
+	}
+}

@@ -393,7 +393,14 @@ probe:
 			// Structured failures keep the binding: codex reports a missing
 			// rollout with zero stdout (handled in the probe above), so an
 			// error event here is not evidence that the thread is gone.
-			textDelta("\n\n[codex error] " + errMsg)
+			emit(openai.ChatCompletionResponse{
+				ID: chatID, Object: "chat.completion.chunk", Created: created, Model: model,
+				XCodexErrorInfo: ev.ErrorInfo,
+				Choices: []openai.ChatCompletionChoice{{
+					Index: 0,
+					Delta: openai.NewChatMessage("assistant", "\n\n[codex error] "+errMsg),
+				}},
+			})
 			sessionStore.LogError(sessionID, errMsg)
 			emittedAnyContent = true
 		}
