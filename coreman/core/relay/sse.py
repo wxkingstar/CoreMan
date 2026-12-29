@@ -149,9 +149,14 @@ class UsageEvent:
 
 @dataclass(frozen=True)
 class RelayErrorEvent:
-    """relay 以正文形式回传的错误（x_relay_error 或 codex 标记）。"""
+    """relay 以正文形式回传的错误（x_relay_error 或 codex 标记）。
+
+    code 是 Codex 自己给的错误类别（relay 扩展字段 `x_codex_error_info`）；没有类别、驱动还没
+    升级时是空串。
+    """
 
     text: str
+    code: str = ""
 
 
 @dataclass(frozen=True)
@@ -426,7 +431,8 @@ class SseParser:
                 m in content for m in ERROR_MARKERS.get(self.backend, ())
             ):
                 self.saw_error = True
-                out.append(RelayErrorEvent(content))
+                info = chunk.get("x_codex_error_info")
+                out.append(RelayErrorEvent(content, info if isinstance(info, str) else ""))
                 return out
             self.counts["text"] += 1
             out.append(TextDelta(content))

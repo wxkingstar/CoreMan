@@ -90,6 +90,7 @@ From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with t
 
 ### Fixed
 
+- A Codex turn refused by the model's safety policy (`cyberPolicy`) no longer marks the whole runtime as failing or raises a runtime alert. Only that turn fails, with the error code `model_refused`, and the reply and the task say that the model refused, so the task can be reassigned to an AI employee on another model. The Codex driver passes the error category on as `x_codex_error_info`; with drivers that are not upgraded yet the refusal is recognised by its text.
 - A group turn that was cut off while it was being finished no longer has its unfinished internal output posted to the group when the platform completes it afterwards.
 - Repeating a notification request with the same `request_id` after it was delivered on Feishu returns the original notification instead of a 409.
 - Quoted MySQL passwords (`-p'…'`, `-p"…"`) are masked in the tool steps of chat logs like unquoted ones.

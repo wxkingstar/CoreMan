@@ -39,6 +39,8 @@ type codexEvent struct {
 	Usage    *codexUsage     `json:"usage,omitempty"`
 	Message  string          `json:"message,omitempty"`
 	Error    json.RawMessage `json:"error,omitempty"`
+	// ErrorInfo is the category of a turn.failed, see appTurnError.info.
+	ErrorInfo string `json:"error_info,omitempty"`
 }
 
 // codexItem covers every concrete `item` payload codex emits. Different item
