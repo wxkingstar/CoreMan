@@ -305,6 +305,18 @@ def test_node_capability_and_login_required_expose_only_external_models() -> Non
     ]
 
 
+@pytest.mark.parametrize("cap", [{"installed": True, "login": "required"}, {"installed": False}])
+@pytest.mark.parametrize("bindings", [None, []])
+def test_without_a_binding_a_signed_out_node_lists_the_same_models(cap, bindings) -> None:
+    """没配置外部供应商：节点掉登录或没装，模型集和默认模型都与不看节点时一样。"""
+    relay = _relay()
+    node = _node({"opencode": {**cap, "custom_provider_v1": True}})
+    expected = effective_models(relay, CATALOG)
+    assert expected and effective_models(relay, CATALOG, bindings, node=node) == expected
+    default = relay_default_model(relay, CATALOG)
+    assert relay_default_model(relay, CATALOG, bindings, node=node) == default
+
+
 def test_external_models_have_no_extended_efforts() -> None:
     model = "opencode/ext/gw/gpt-5.4"
     assert supports_effort(model, "high", CATALOG)

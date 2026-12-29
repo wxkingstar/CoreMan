@@ -117,11 +117,18 @@ def usable_catalog(
     return [r for r in catalog if not r.model.startswith(OPENCODE_GO)]
 
 
-def subscription_models_allowed(relay: RelayServer, node: RuntimeNode | None = None) -> bool:
-    """该实例是否暴露节点本地订阅模型：管理员没有关闭，且节点 CLI 不是未登录/未安装。"""
+def subscription_models_allowed(
+    relay: RelayServer,
+    node: RuntimeNode | None = None,
+    bindings: Sequence[RelayProviderBinding] | None = None,
+) -> bool:
+    """该实例是否暴露节点本地订阅模型：管理员没有关闭；绑了外部供应商的，节点 CLI 还得已登录。
+
+    没绑外部供应商的实例不看登录态：节点临时掉登录时，员工的模型照样能保存、能选。
+    """
     if relay.allow_subscription_models is False:
         return False
-    if node is None:
+    if node is None or not bindings:
         return True
     cap = (node.capabilities or {}).get(relay.model_provider)
     if not isinstance(cap, dict):
@@ -153,7 +160,7 @@ def effective_models(
     外部模型不进入 inherit 自动继承集，必须通过 `relay_provider_bindings` 显式放行。
     """
     out: list[str] = []
-    if subscription_models_allowed(relay, node):
+    if subscription_models_allowed(relay, node, bindings):
         out.extend(_subscription_models(relay, catalog))
     out.extend(ext_models_for_relay(relay, bindings, node=node))
     return list(dict.fromkeys(out))
@@ -190,7 +197,7 @@ def relay_default_model(
 
     `include_external=False` 给订阅模型的自动切换用：绝不把订阅模型自动改写成外部模型。
     """
-    if subscription_models_allowed(relay, node):
+    if subscription_models_allowed(relay, node, bindings):
         return reported_default_model(relay.model_provider, relay.supported_models, catalog)
     if not include_external:
         return None
