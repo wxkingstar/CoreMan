@@ -450,6 +450,9 @@ DESCRIPTIONS = {
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么"
         "（只写缺什么、要谁补上）。"
         f"问合并每个 PR 都必须写 touches_money：{merge_review.MONEY_HOW}"
+        f"每个 PR 还要写 changes（≤{merge_review.CHANGES_MAX} 字：改了什么、影响谁，不写 PR 标题）"
+        f"和 untested（≤{merge_review.UNTESTED_MAX} 字：哪些没测到，都测到了写「没有」），"
+        "直接显示在卡上；都写了的，context 在卡上收起来，点开才看得到。"
         "开发类的 PR 要先过了需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
         "同步主干、改测试）要评审员只评审新增的改动、重出报告再问。"
@@ -727,6 +730,11 @@ MONEY_SCHEMA = {
     },
     "money_note": {"type": "string", "description": "touches_money=true 时：一句话说明"},
 }
+# 合并卡上每个 PR 自己的两句（见 merge_review.Links）。
+SAID_SCHEMA = {
+    "changes": {"type": "string", "description": "合并卡：这个 PR 改了什么、影响谁，一句话"},
+    "untested": {"type": "string", "description": "合并卡：哪些没测到；都测到了写「没有」"},
+}
 SCHEMAS: dict[str, dict[str, Any]] = {
     "request_feishu_access": {
         "type": "object",
@@ -832,6 +840,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "report_commit": _STR,
             "light": {"type": "boolean"},
             **MONEY_SCHEMA,
+            **SAID_SCHEMA,
             "release_repo": _STR,
             "release_env": _STR,
             "release_tag": _STR,
@@ -851,6 +860,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                         "report_url": _STR,
                         "report_commit": _STR,
                         **MONEY_SCHEMA,
+                        **SAID_SCHEMA,
                         "release_repo": _STR,
                         "release_env": _STR,
                         "release_tag": _STR,

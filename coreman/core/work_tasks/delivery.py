@@ -1076,11 +1076,31 @@ def unmerged(root: WorkTask) -> dict[str, Any]:
     return {"stage": history[-1]["stage"], "history": history, "pr_url": url}
 
 
-def line(root: WorkTask) -> str:
-    """进展卡上的一行：走到哪一步了。"""
-    if root.goal_kind != "development":
-        return ""
-    stage = (root.delivery or {}).get("stage") or "developing"
-    at = ORDER.index(stage) if stage in ORDER else 0
-    steps = [f"**{STAGES[s]}**" if i == at else STAGES[s] for i, s in enumerate(ORDER)]
-    return "**阶段**：" + " → ".join(steps)
+# 卡上的阶段条：八个阶段并成五段，手机上一行放得下。
+SEGMENTS = ("开发", "测试", "验收", "批准合并", "上线")
+_SEGMENT = {
+    "developing": 0,
+    "pr_open": 1,
+    "testing": 1,
+    "accepted": 3,
+    "merge_approved": 3,
+    "merged": 4,
+    "release_approved": 4,
+    "released": 5,
+}
+
+
+def segment(root: WorkTask, ask: dict[str, Any] | None = None) -> int:
+    """现在走到阶段条的第几段，全走完是段数。正在问人的（`ask`）以问的事为准；上一批已经上线、
+    又有 PR 开着的，按开着的那些算，不停在「已上线」。"""
+    ask = ask or {}
+    if ask.get("acceptance") is not None:
+        return 2
+    if ask.get("merge"):
+        return 3
+    if ask.get("release"):
+        return 4
+    stage = str((root.delivery or {}).get("stage") or "developing")
+    if stage == "released" and (left := unmerged(root)):
+        stage = str(left["stage"])
+    return _SEGMENT.get(stage, 0)

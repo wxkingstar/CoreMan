@@ -330,7 +330,7 @@ async def test_a_batch_with_nothing_open_carries_no_pr(dev: Dev):  # noqa: F811
     assert dev.row.title.endswith("退…（第 2 批）") and len(dev.row.title) == service.TITLE_MAX
     assert dev.row.delivery == {"earlier": [old.id]}
     assert "从上一批带过来" not in dev.row.brief and "还没合并的 PR" not in dev.row.brief
-    assert delivery.line(dev.row) == delivery.line(WorkTask(goal_kind="development"))
+    assert delivery.segment(dev.row) == 0
 
 
 async def test_files_watchers_and_github_news_go_along(dev: Dev):  # noqa: F811

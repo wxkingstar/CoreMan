@@ -15,6 +15,8 @@ const lines = computed(() => {
   const { merge, release } = props
   const held = merge?.held
   return [
+    merge?.changes && t('workTasks.askChanges', { text: merge.changes }),
+    merge?.untested && t('workTasks.askUntested', { text: merge.untested }),
     merge?.changed && t('workTasks.askChanged', { text: merge.changed }),
     merge?.migrations?.length && t('workTasks.askMigrations', { files: merge.migrations.join('、') }),
     merge?.money && t(held ? 'workTasks.askMoneyOnly' : 'workTasks.askMoney', { note: merge.money }),

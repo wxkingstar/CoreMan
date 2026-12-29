@@ -128,7 +128,7 @@ async def test_development_task_ends_only_when_released(
     assert (
         await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
     )["ok"]
-    assert "**已开 PR**" in delivery.line(row)
+    assert delivery.SEGMENTS[delivery.segment(row)] == "测试"
     await _accept(db_session, row, lead, turn, alice)
 
     # 拍板人必须在这件事里回答过问题。
@@ -457,7 +457,7 @@ async def test_merge_waits_for_the_requirement_owner_to_accept(
     assert nope["error"] == "invalid_arguments" and "accepted" in nope["message"]
     accepted = await _use(db_session, row, lead, turn, "record_stage", stage)
     assert accepted["ok"] and row.delivery["accepted_by"] == str(bob.id)
-    assert "**需求方验收**" in delivery.line(row)
+    assert delivery.SEGMENTS[delivery.segment(row)] == "批准合并"
     assert (await _use(db_session, row, lead, turn, "ask_human", ask)).get("code")
 
 
