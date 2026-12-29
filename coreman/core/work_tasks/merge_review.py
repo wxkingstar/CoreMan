@@ -551,6 +551,9 @@ MONEY_HOW = (
     "（一句话：改了哪个金额、会影响谁），显示在卡上，这次只合并，上线另外问一次。"
 )
 MONEY_NOTE_MAX = 100
+# 合并卡上每个 PR 直接写出来的两句，长的背景收起来也看得到。
+CHANGES_MAX = 60
+UNTESTED_MAX = 120
 
 
 @dataclass(frozen=True)
@@ -562,6 +565,14 @@ class Links:
     light: bool = False
     # 涉及钱、价格、预约报价的一句说明；不涉及是空的。
     money: str = ""
+    # 改了什么、影响谁；哪些没测到（都测到了写「没有」）。没写的是空的。
+    changes: str = ""
+    untested: str = ""
+
+    def said(self) -> dict[str, str]:
+        """员工写给放行人看的两句；没写的不带。"""
+        both = {"changes": self.changes, "untested": self.untested}
+        return {key: text for key, text in both.items() if text}
 
 
 def links(args: dict[str, Any]) -> Links | None:
@@ -584,7 +595,16 @@ def links(args: dict[str, Any]) -> Links | None:
     if light:
         if preview_url and not preview_url.startswith(("https://", "http://")):
             raise ValueError("preview_url 要以 https:// 开头")
-        return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], "", "", True, _money(args))
+        return Links(
+            pr_url[:URL_MAX],
+            preview_url[:URL_MAX],
+            "",
+            "",
+            True,
+            _money(args),
+            changes=_said(args, "changes", CHANGES_MAX),
+            untested=_said(args, "untested", UNTESTED_MAX),
+        )
     if not preview_url.startswith(("https://", "http://")):
         raise ValueError(
             "合并前要给分支测试环境的 URL（preview_url，人点开就能验证这个分支）；"
@@ -606,7 +626,16 @@ def links(args: dict[str, Any]) -> Links | None:
         report_url[:URL_MAX],
         report_commit,
         money=_money(args),
+        changes=_said(args, "changes", CHANGES_MAX),
+        untested=_said(args, "untested", UNTESTED_MAX),
     )
+
+
+def _said(args: dict[str, Any], key: str, limit: int) -> str:
+    text = " ".join(str(args.get(key) or "").split())
+    if len(text) > limit:
+        raise ValueError(f"{key} 最多 {limit} 字，现在 {len(text)} 字：细节写在 context 里")
+    return text
 
 
 def _money(args: dict[str, Any]) -> str:
@@ -634,6 +663,7 @@ async def merged_facts(found: Links, pr: PullRequest) -> dict[str, Any]:
         "head": pr.head,
         "merged": True,
         "money": found.money,
+        **found.said(),
         **await _tables(found.pr_url),
         **_into(pr),
     }
@@ -662,6 +692,7 @@ async def facts(found: Links) -> dict[str, Any]:
             # 改到迁移的走不了轻量通道，上面已经看过。
             "migrations": [],
             "money": found.money,
+            **found.said(),
             **_into(pr),
         }
     note = ""
@@ -684,6 +715,7 @@ async def facts(found: Links) -> dict[str, Any]:
         "base": pr.base if pr else "",
         **({"report_note": note} if note else {}),
         "money": found.money,
+        **found.said(),
         **await _tables(found.pr_url),
         **_into(pr),
     }

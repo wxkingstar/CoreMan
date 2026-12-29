@@ -422,8 +422,73 @@ async def awaited_users(session: AsyncSession, root: WorkTask) -> set[uuid.UUID]
 
 def _bar(done: int, total: int) -> str:
     filled = round(BAR_CELLS * done / total) if total else 0
+    if done < total:
+        filled = min(filled, BAR_CELLS - 1)  # 652/660 四舍五入是满的：没做完至少空一格
     # 实心、空心用同一套方块：▓ 和 ░ 在手机上一个是斜纹块、一个是带间隙的方框，看着不是一条。
     return "■" * filled + "□" * (BAR_CELLS - filled)
+
+
+STAGES_ID = "stages"
+
+
+def stage_bar(root: WorkTask, ask: dict[str, Any] | None, *, held: bool) -> dict[str, Any] | None:
+    """阶段条：走过的绿、现在这段橙（在等人）或蓝、后面的灰。不是开发类的没有。"""
+    if root.goal_kind != "development":
+        return None
+    at = delivery.segment(root, ask)
+
+    def cell(n: int, name: str) -> dict[str, Any]:
+        color = "green" if n < at else ("orange" if held else "blue") if n == at else "grey"
+        shown = f"**{name}**" if n == at else name
+        return {
+            "tag": "column",
+            "width": "weighted",
+            "weight": 1,
+            "background_style": f"{color}-100",
+            "padding": "2px 0px 2px 0px",
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": f"<font color='{color}'>{shown}</font>",
+                    "text_align": "center",
+                    "text_size": "notation",
+                }
+            ],
+        }
+
+    return {
+        "tag": "column_set",
+        "element_id": STAGES_ID,
+        "flex_mode": "none",
+        "horizontal_spacing": "4px",
+        "columns": [cell(n, name) for n, name in enumerate(delivery.SEGMENTS)],
+    }
+
+
+def _waiting_tag(people: list[str]) -> dict[str, Any]:
+    """标题后面的标签：在等谁；人多的只写第一位和人数。"""
+    text = f"等{people[0]}" + (f"等 {len(people)} 人" if len(people) > 1 else "")
+    return {
+        "tag": "text_tag",
+        "text": {"tag": "plain_text", "content": clip(text, 20)},
+        "color": "orange",
+    }
+
+
+def _waits_for(asks: list[dict[str, Any]]) -> str:
+    """标题栏上写在等什么：都是同一种才写明，混着几种的只说在等人。"""
+
+    def what(ask: dict[str, Any]) -> str:
+        if ask.get("merge"):
+            return "等批准合并"
+        if ask.get("release"):
+            return "等批准发布"
+        if ask.get("acceptance") is not None:
+            return "等验收"
+        return "等人处理"
+
+    kinds = {what(ask) for ask in asks}
+    return kinds.pop() if len(kinds) == 1 else "等人处理"
 
 
 async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Rendered | None:
@@ -490,6 +555,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         await feishu_user_id(session, root.principal_user_id) if root.principal_user_id else None
     )
     questions: list[tuple[WorkTask, dict[str, Any], str, list[str]]] = []
+    pending: list[dict[str, Any]] = []
+    people: list[str] = []  # 标题栏上写在等谁
     for item in [] if closed else await pending_asks(session, root):
         ask = item.ask or {}
         to = ask.get("to_user_id")
@@ -499,20 +566,24 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             else None
         )
         person = name_of(await session.get(User, uuid.UUID(to))) if to else ""
+        pending.append(ask)
+        if person and person not in people:
+            people.append(person)
         if found is None:
             # 被问的人不在这个群：问题私聊发给他了，这里只写在等谁。
             text = item.title if ask.get("own") else question_of(ask)
             line = f"🟡 等 **{person}** {awaited(ask)}（已私信）：{text}"
             private.append(clip(line, LINE_MAX))
             continue
-        mention, people = found
-        allowed = await cards.answerers(session, ask, people, principal)
+        mention, open_ids = found
+        allowed = await cards.answerers(session, ask, open_ids, principal)
         if rings(ask):
             # 他说了自己做的：卡上留着「已完成」，不为它把卡挪到最新、再 @ 他一次。
             attn.append(f"ask:{ask.get('id')}")
         questions.append((item, ask, mention, allowed))
     # 都是问同一个人：在「现在要你定」那一行点一次名，不在每个问题前面重复。
     one = questions[0][2] if len({q[2] for q in questions}) == 1 else ""
+    bar = stage_bar(root, pending[0] if pending else None, held=bool(pending))
     for number, (item, ask, mention, allowed) in enumerate(questions, start=1):
         need += cards.ask_elements(
             item,
@@ -522,6 +593,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             allowed=allowed,
             on=root,
             base_url=base_url,
+            stages=[bar] if bar and number == 1 else None,
         )
     waiting = root.waiting_on or {}
     # 在等谁：卡住了交到谁手上就点谁，没写时点代表人。卡住要人处理或指定处理人时，上面已经
@@ -531,7 +603,10 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         found = (
             await cards.group_mention(session, root, bot_id, owner) if bot_id is not None else None
         )
-        who = found[0] if found else f"**{name_of(await session.get(User, owner))}**"
+        name = name_of(await session.get(User, owner))
+        who = found[0] if found else f"**{name}**"
+        if name and name not in people:
+            people.append(name)
         text = clip(str(waiting.get("human_text") or "等你处理"), LINE_MAX)
         attn.append(f"wait:{text}")
         # 写操作的确认卡只认点击，在群里回复不算。
@@ -551,7 +626,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         or held_by_person(root)
         or any(kind == "waiting_human" for _, kind in step_states)
     ):
-        state, template = "等人处理", "orange"
+        # 除了问人的，还有别的停在人手上：不只写那一种。
+        other = bool(waiting.get("kind") == "human" and need and not questions)
+        state, template = "等人处理" if other else _waits_for(pending), "orange"
     else:
         state, template = "进行中", "blue"
     progress = f" {_bar(steps_done, steps_total)} {steps_done}/{steps_total}" if steps_total else ""
@@ -578,18 +655,26 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         if left := await aftercare.offered(session, root):
             elements.append(aftercare.start_button(root, len(left)))
             attn.append("follow")
-    elif root.summary:
-        elements.append({"tag": "markdown", "content": f"**目标**：{root.summary}"})
-    stage = delivery.line(root)
-    if stage:
-        elements.append({"tag": "markdown", "content": stage})
+    goal = f"**目标**：{root.summary}" if root.summary and root.status != "done" else ""
+    # 有要人定的事：先画它，目标和其他进展收在下面；没有的照原来的顺序全部展开。
+    rest = elements
     if need:
         elements.append({"tag": "markdown", "content": f"**现在要你定** {one}".rstrip()})
         elements += need
+        if bar and not questions:
+            elements.append(bar)
+        if private:
+            elements.append({"tag": "markdown", "content": "\n".join(["**也在等人**", *private])})
+            private = []
+        rest = []
+    if goal:
+        rest.append({"tag": "markdown", "content": goal})
+    if bar and not need:
+        elements.append(bar)
     if doing or private:
-        elements.append({"tag": "markdown", "content": "\n".join(["**正在做**", *private, *doing])})
+        rest.append({"tag": "markdown", "content": "\n".join(["**正在做**", *private, *doing])})
     if plan:
-        elements.append(
+        rest.append(
             {
                 "tag": "markdown",
                 "content": "\n".join(["**接下来**", *(f"☐ {clip(x, LINE_MAX)}" for x in plan)]),
@@ -597,16 +682,14 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         )
     if finished and root.status == "done":
         # 办完了：结果在上面，明细不再逐条列。
-        elements.append(
-            {"tag": "markdown", "content": f"共 {steps_done} 步，都做完了，明细见任务页"}
-        )
+        rest.append({"tag": "markdown", "content": f"共 {steps_done} 步，都做完了，明细见任务页"})
     elif finished:
         shown = finished[-MAX_DONE:]
         earlier = len(finished) - len(shown)
         title = f"**已完成（{len(finished)}）**" + (
             f"，更早的 {earlier} 件见任务页" if earlier else ""
         )
-        elements.append({"tag": "markdown", "content": "\n".join([title, *shown])})
+        rest.append({"tag": "markdown", "content": "\n".join([title, *shown])})
     if not closed:
         latest = await session.scalar(
             select(WorkTaskEvent)
@@ -620,7 +703,13 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         )
         if latest is not None:
             line = f"最新：{clip(latest.human_text, LINE_MAX)}（{clock(latest.created_at, now)}）"
-            elements.append({"tag": "markdown", "content": f"<font color='grey'>{line}</font>"})
+            rest.append({"tag": "markdown", "content": f"<font color='grey'>{line}</font>"})
+    if need and rest:
+        counts = [f"正在做 {len(doing)} 件"] if doing else []
+        counts += [f"已完成 {len(finished)} 件"] if finished else []
+        hint = f"（{'，'.join(counts)}）" if counts else ""
+        title = f"**{'目标和其他进展' if goal else '其他进展'}**{hint}"
+        elements.append(cards._panel(title, rest, expanded=False))
     url = f"{base_url.rstrip('/')}/work-tasks/{root.code}"
     elements.append({"tag": "markdown", "content": f"[在任务页查看 {root.code}]({url})"})
     paused = is_paused(root)
@@ -655,6 +744,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             "template": template,
             "title": {"tag": "plain_text", "content": clip(f"{root.code} {root.title}", 60)},
             "subtitle": {"tag": "plain_text", "content": f"{state}{progress}"},
+            **({"text_tag_list": [_waiting_tag(people)]} if people and not closed else {}),
         },
         "body": {"elements": elements},
     }
@@ -694,6 +784,18 @@ def fit_card(
         )
 
     if fits():
+        return card
+
+    # 阶段条换回一行字，元素少十几个。
+    for i, element in enumerate(elements):
+        if element.get("element_id") == STAGES_ID:
+            names = [column["elements"][0]["content"] for column in element["columns"]]
+            elements[i] = {"tag": "markdown", "content": "**阶段**：" + " → ".join(names)}
+            if fits():
+                return card
+
+    # 「等谁」正文里也写着。
+    if card["header"].pop("text_tag_list", None) and fits():
         return card
 
     # 每题省掉一个 column_set 和两个 column，控件本身、顺序及提交按钮保持不变。

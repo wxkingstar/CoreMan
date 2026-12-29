@@ -65,6 +65,9 @@ export interface WorkTaskAskMerge {
     wait?: string }
   /** 涉及钱、价格、预约报价的一句说明；不涉及是空的，以前的卡没有。 */
   money?: string
+  /** 员工写给放行人看的两句：改了什么、影响谁；哪些没测到。没写的没有。 */
+  changes?: string
+  untested?: string
   /** 改到的数据库迁移文件；没能读到改了哪些文件的写 migrations_unknown。 */
   migrations?: string[]
   migrations_unknown?: boolean
