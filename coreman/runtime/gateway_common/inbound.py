@@ -395,9 +395,8 @@ async def _enqueue_task(
         and await _steers(session, bot, message, new)
     )
     if steer:
-        # 正在做的就是这个人交代的事：这句补进那一轮，不发选择卡。没赶上就排在它后面照常处理。
-        new.payload["serialize_session"] = True
-        new.payload[steering.STEER_KEY] = True
+        # 正在做的就是这个人交代的事：选择卡上多给一个「现在就告诉它」，不点就等上一条做完。
+        new.payload[steering.STEERABLE_KEY] = True
     if (
         message.chat_type == "group"
         and new.kind == "chat"
@@ -423,11 +422,10 @@ async def _enqueue_task(
     if task is not None and migration is not None:
         await _notice_migrating(session, bot, message, new.session_key, migration)
     if task is not None and offer:
-        await _offer_busy_choice(session, bot, message, task.id, event_id)
+        await _offer_busy_choice(session, bot, message, task.id, event_id, steer=steer)
     elif (
         task is not None
         and migration is None
-        and not steer
         and message.platform == "feishu"
         and new.kind == "chat"
         and new.payload.get("serialize_session")
@@ -637,7 +635,13 @@ async def _queue_behind_own(
 
 
 async def _offer_busy_choice(
-    session: AsyncSession, bot: InboundBot, message: InboundMessage, task_id: int, event_id: int
+    session: AsyncSession,
+    bot: InboundBot,
+    message: InboundMessage,
+    task_id: int,
+    event_id: int,
+    *,
+    steer: bool,
 ) -> None:
     from coreman.core.chat import busy_choice
 
@@ -652,7 +656,7 @@ async def _offer_busy_choice(
         markdown=message.platform == "feishu",
     )
     payload: dict[str, Any] = {
-        "card": busy_choice.offer_card(message.platform, task_id, progress=progress)
+        "card": busy_choice.offer_card(message.platform, task_id, progress=progress, steer=steer)
     }
     message_id = message.reply_context.get("message_id")
     if message.platform == "feishu" and message_id:
@@ -727,6 +731,7 @@ async def _refresh_busy_choice(
     )
     progress = busy_choice.view_text(view, markdown=True)
     progress += "\n" + msg("busy_refresh_ahead", n=ahead)
+    steer = await steering.can_offer(session, bot.id, str(task.session_key), sender)
     await outbox.add(
         session,
         bot_id=bot.id,
@@ -734,7 +739,7 @@ async def _refresh_busy_choice(
         kind="card_update",
         dedupe_key=f"inbound:{event_id}:busy_refresh",
         target={"message_id": message_id, "chat_id": message.chat_id, "task_id": card_id},
-        payload={"card": busy_choice.offer_card("feishu", offered, progress=progress)},
+        payload={"card": busy_choice.offer_card("feishu", offered, progress=progress, steer=steer)},
     )
 
 

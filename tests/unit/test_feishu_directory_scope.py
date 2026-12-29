@@ -250,7 +250,7 @@ async def test_partial_scope_group_expansion_missing_permission_fails_closed(mon
         await client.aclose()
 
 
-@pytest.mark.parametrize("code", [-1, 503])
+@pytest.mark.parametrize("code", [-1, 503, 40003])
 async def test_group_scope_probe_transient_error_is_not_downgraded(monkeypatch, code):
     client = FeishuClient("test", "synthetic")
     group_called = False

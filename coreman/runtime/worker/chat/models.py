@@ -15,6 +15,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.prompting import Speaker
 from coreman.core.relay.client import ChatRequest
+from coreman.core.relay.refusal import is_refusal
 from coreman.core.relay.sse import UsageEvent
 from coreman.runtime.worker.background import TimeoutSupervisor
 from coreman.runtime.worker.stream_writer import StreamWriter
@@ -107,6 +108,8 @@ class Outcome:
     relay_error: bool = False
     # 驱动报错的原话：健康记录按里面的诊断码归类（登录过期、账号受限等）。
     relay_error_text: str = ""
+    # 驱动报错自带的类别（见 `RelayErrorEvent.code`）。
+    relay_error_code: str = ""
     ask_user: bool = False
     questions: list[dict[str, Any]] = field(default_factory=list)
     cancelled: bool = False
@@ -127,6 +130,11 @@ class Outcome:
     live_join_tasks: list[dict[str, Any]] = field(default_factory=list)
     # 驱动拒收（409）：`live_owner_mismatch` / `not_live`，还没开始执行，可以调整后重发。
     live_conflict: str | None = None
+
+    @property
+    def refused(self) -> bool:
+        """这一轮是被模型的安全策略拒答的，不是运行时出错。"""
+        return self.relay_error and is_refusal(self.relay_error_code, self.relay_error_text)
 
     @property
     def counted(self) -> int:

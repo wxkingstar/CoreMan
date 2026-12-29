@@ -1,4 +1,5 @@
-"""上一条还在处理时又来了新消息：新消息先排队，卡片让发消息的人选「等它做完」「停下上一条」还是「放弃这条」。
+"""上一条还在处理时又来了新消息：新消息先排队，卡片让发消息的人选「等它做完」「停下上一条」还是「放弃这条」；
+能中途插话时（见 `steering`）还可以选「现在就告诉它」。
 
 不点也行：新消息本来就排在后面，上一条做完自动接着处理；只有点「停下」才会动正在跑的任务。
 「看看进度」读上一条的实时状态换成一张进度卡，同时放弃这条：问进度的消息看完就没用了，
@@ -26,6 +27,7 @@ CARD_PREFIX = "busy@"
 STOP = "busy_stop"
 WAIT = "busy_wait"
 PROGRESS = "busy_progress"
+STEER = "busy_steer"
 RESUME = "busy_resume"
 DROP = "busy_drop"
 CANCEL = "busy_cancel"
@@ -75,9 +77,9 @@ def parse_card_task_id(value: str) -> int | None:
 
 
 def offer_card(
-    platform: str, task_id: int, *, progress: str = "", locale: str = "zh"
+    platform: str, task_id: int, *, progress: str = "", steer: bool = False, locale: str = "zh"
 ) -> dict[str, Any]:
-    """`progress` 是发卡时上一条已经跑了一阵的进度说明，放在问句前面。"""
+    """`progress` 是发卡时上一条已经跑了一阵的进度说明，放在问句前面；`steer` 是能不能中途插话。"""
     tid = card_task_id(task_id)
     if platform == "wecom":
         sub = msg("busy_default", locale)
@@ -90,6 +92,11 @@ def offer_card(
             },
             "sub_title_text": f"{progress}\n{sub}" if progress else sub,
             "button_list": [
+                *(
+                    [{"text": msg("busy_opt_steer", locale), "style": 2, "key": STEER}]
+                    if steer
+                    else []
+                ),
                 {"text": msg("busy_opt_wait", locale), "style": 1, "key": WAIT},
                 {"text": msg("busy_opt_stop", locale), "style": 2, "key": STOP},
                 {"text": msg("busy_opt_progress", locale), "style": 2, "key": PROGRESS},
@@ -125,6 +132,7 @@ def offer_card(
                     + "</font>",
                 },
                 # 竖着排、撑满宽度：手机上三个并排会把文字截成「停下，先做…」。
+                *([button(STEER, "busy_opt_steer", "default")] if steer else []),
                 button(WAIT, "busy_opt_wait", "primary"),
                 button(STOP, "busy_opt_stop", "default"),
                 button(PROGRESS, "busy_opt_progress", "default"),
