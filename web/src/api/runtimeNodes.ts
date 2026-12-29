@@ -27,6 +27,8 @@ export interface Capability {
   claude_token_import_v1?: boolean
   /** Claude 驱动能让带后台任务的进程长驻、由平台看着做完；旧版 Daemon 缺省。 */
   claude_background_sessions_v1?: boolean
+  /** 节点支持自定义外部模型供应商（按轮下发 provider_config）；旧版 Daemon 缺省。 */
+  custom_provider_v1?: boolean
 }
 /** 节点上的 CLI 发起的登录：Claude 要把浏览器页面上的认证码贴回来，Codex 在浏览器里输入 user_code。 */
 export interface SeatLogin {

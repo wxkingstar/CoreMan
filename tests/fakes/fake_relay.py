@@ -246,6 +246,12 @@ SCENARIOS: dict[str, Callable[[], list[str]]] = {
         _chunk(None, finish="error"),
         DONE,
     ],
+    # 外部供应商的网关限流，OpenCode 驱动回传的样子。
+    "opencode_usage_limit": lambda: [
+        _text("\n\n[opencode error] Usage limit reached for this gateway key."),
+        _chunk(None, finish="error"),
+        DONE,
+    ],
     "codex_failed": lambda: [
         _text("\n\n[codex error] stream disconnected before completion"),
         _chunk(None, finish="error"),

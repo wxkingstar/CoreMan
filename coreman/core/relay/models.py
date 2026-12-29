@@ -12,7 +12,14 @@ from collections.abc import Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import EFFORT_LEVELS, ModelCatalog, RelayServer
+from coreman.core.db.models import (
+    EFFORT_LEVELS,
+    ModelCatalog,
+    RelayProviderBinding,
+    RelayServer,
+    RuntimeNode,
+)
+from coreman.core.relay.custom_providers import ext_models_for_relay
 from coreman.core.runtime_nodes.common import BACKENDS as BACKENDS
 from coreman.core.runtime_nodes.common import Backend as Backend
 
@@ -110,15 +117,53 @@ def usable_catalog(
     return [r for r in catalog if not r.model.startswith(OPENCODE_GO)]
 
 
-def effective_models(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> list[str]:
-    """relay 的有效模型集：inherit 取 provider 下未退役的全部，restricted 取白名单与目录的交集；
-    都不含节点登录的套餐用不了的模型。"""
+def subscription_models_allowed(
+    relay: RelayServer,
+    node: RuntimeNode | None = None,
+    bindings: Sequence[RelayProviderBinding] | None = None,
+) -> bool:
+    """该实例是否暴露节点本地订阅模型：管理员没有关闭；绑了外部供应商的，节点 CLI 还得已登录。
+
+    没绑外部供应商的实例不看登录态：节点临时掉登录时，员工的模型照样能保存、能选。
+    """
+    if relay.allow_subscription_models is False:
+        return False
+    if node is None or not bindings:
+        return True
+    cap = (node.capabilities or {}).get(relay.model_provider)
+    if not isinstance(cap, dict):
+        return True
+    if cap.get("installed") is False:
+        return False
+    return cap.get("login") != "required"
+
+
+def _subscription_models(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> list[str]:
+    """本地订阅可用模型：inherit 取 provider 未退役全部，restricted 取白名单交集。"""
     catalog = usable_catalog(relay.model_provider, relay.supported_models, catalog)
     mine = [r for r in catalog_sorted(catalog) if r.provider == relay.model_provider]
     if relay.supported_models_mode == "restricted":
         known = {r.model for r in mine}  # 含已退役
         return [m for m in (relay.supported_models or []) if m in known]
     return [r.model for r in mine if not r.retired]
+
+
+def effective_models(
+    relay: RelayServer,
+    catalog: Sequence[ModelCatalog],
+    bindings: Sequence[RelayProviderBinding] | None = None,
+    *,
+    node: RuntimeNode | None = None,
+) -> list[str]:
+    """relay 的有效模型集：订阅模型（视开关与节点登录态）加显式绑定的外部模型。
+
+    外部模型不进入 inherit 自动继承集，必须通过 `relay_provider_bindings` 显式放行。
+    """
+    out: list[str] = []
+    if subscription_models_allowed(relay, node, bindings):
+        out.extend(_subscription_models(relay, catalog))
+    out.extend(ext_models_for_relay(relay, bindings, node=node))
+    return list(dict.fromkeys(out))
 
 
 def default_model(provider: str, catalog: Sequence[ModelCatalog]) -> str | None:
@@ -140,15 +185,31 @@ def reported_default_model(
     return default_model(provider, [r for r in usable if r.model in (reported or [])])
 
 
-def relay_default_model(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> str | None:
-    """这个实例的默认模型，见 reported_default_model。"""
-    return reported_default_model(relay.model_provider, relay.supported_models, catalog)
+def relay_default_model(
+    relay: RelayServer,
+    catalog: Sequence[ModelCatalog],
+    bindings: Sequence[RelayProviderBinding] | None = None,
+    *,
+    node: RuntimeNode | None = None,
+    include_external: bool = True,
+) -> str | None:
+    """这个实例的默认模型：有订阅模型时沿用目录规则，否则退回绑定的第一个外部模型。
+
+    `include_external=False` 给订阅模型的自动切换用：绝不把订阅模型自动改写成外部模型。
+    """
+    if subscription_models_allowed(relay, node, bindings):
+        return reported_default_model(relay.model_provider, relay.supported_models, catalog)
+    if not include_external:
+        return None
+    ext = ext_models_for_relay(relay, bindings, node=node)
+    return ext[0] if ext else None
 
 
 def supports_effort(model: str, effort: str, catalog: Sequence[ModelCatalog]) -> bool:
     """该模型是否支持这个思考档位：xhigh / max 看目录标记，其余档位都支持。
 
-    同一 model 可挂在多个 provider 下，任一行支持即可。
+    同一 model 可挂在多个 provider 下，任一行支持即可；外部模型不在目录里，xhigh / max 都不支持
+    （驱动也不把档位传给外部供应商，用模型自己的默认）。
     """
     if effort == "xhigh":
         return any(r.model == model and r.supports_xhigh for r in catalog)

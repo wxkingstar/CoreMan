@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots.relay_policy import backend_unavailable_reason
-from coreman.core.db.models import RelayServer, RuntimeNode
+from coreman.core.db.models import RelayProviderBinding, RelayServer, RuntimeNode
 
 # 节点明确报告没装或没登录的 AI：这种实例不出现在可选列表里（同一台机器可能只登了一种 AI）。
 UNSELECTABLE_REASONS = ("not_installed", "login_required")
@@ -23,8 +23,12 @@ def relay_label(relay: RelayServer, node: RuntimeNode | None) -> str:
     return f"{node.name} / {relay.model_provider}" if node else relay.name
 
 
-def signed_in(relay: RelayServer, node: RuntimeNode | None) -> bool:
-    return backend_unavailable_reason(relay, node) not in UNSELECTABLE_REASONS
+def signed_in(
+    relay: RelayServer,
+    node: RuntimeNode | None,
+    bindings: Sequence[RelayProviderBinding] | None = None,
+) -> bool:
+    return backend_unavailable_reason(relay, node, bindings=bindings) not in UNSELECTABLE_REASONS
 
 
 async def load_nodes(

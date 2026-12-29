@@ -33,6 +33,7 @@ from coreman.core.prompting.system_prompt import (
     new_identity_tag,
 )
 from coreman.core.relay.client import ChatRequest, RelayClient
+from coreman.core.relay.custom_providers import resolve_provider_config
 from coreman.core.relay.models import backend_of
 from coreman.core.relay.sse import FinishEvent, RelayErrorEvent, TextDelta, ToolUseStart, UsageEvent
 
@@ -205,6 +206,9 @@ async def health_report(
                         )
                         env.update(access.env)
                         backend = backend_of(current_bot.model, relay.model_provider)
+                        provider_config = await resolve_provider_config(
+                            fresh, relay, current_bot.model, request.app.state.cipher
+                        )
                         tag = new_identity_tag()
                         chat = ChatRequest(
                             model=current_bot.model,
@@ -230,6 +234,7 @@ async def health_report(
                             backend=backend,
                             env_vars=env,
                             max_turns=8,
+                            provider_config=provider_config,
                         )
                         bot_version = current_bot.version
                         await fresh.commit()

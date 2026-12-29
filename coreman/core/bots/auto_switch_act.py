@@ -48,6 +48,7 @@ from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay import accounts, seat_probe, seat_switch
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.capacity import Capacity, of_account
+from coreman.core.relay.custom_providers import is_ext_model
 from coreman.core.relay.labels import load_nodes
 from coreman.core.settings_store import SettingsStore
 from coreman.core.timeutils import utcnow
@@ -1038,6 +1039,9 @@ async def ensure_capacity(
     async with factory() as session:
         bot = await session.get(Bot, bot_id)
         if bot is None or bot.relay_server_id is None or auto_switch.setting_of(bot) == "off":
+            return Act("off")
+        if is_ext_model(bot.model):
+            # 外部供应商的额度与节点上的订阅账号无关：不等、不换。
             return Act("off")
         relay, origin, room = await _current(session, bot.relay_server_id, now)
         if relay is None or origin is None or relay.runtime_node_id is None:

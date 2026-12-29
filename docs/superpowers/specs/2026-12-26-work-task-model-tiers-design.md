@@ -128,7 +128,7 @@
 | `tier` | 这一轮按哪一档算的（修正之后） |
 | `model` / `effort` | 这一轮实际用的，所有任务轮次都记 |
 | `planned_model` / `planned_effort` | 按档位应该用的；只记录时与实际不同 |
-| `model_note` | 与档位不一致的原因：`observed`（只记录）、`pinned`、`floor`（被提档）、`no_model`、`cache_warm`（等缓存过期）、`backend_changed`、`model_gone`、`kept`（沿用锁定的模型） |
+| `model_note` | 与档位不一致的原因：`observed`（只记录）、`pinned`、`external`（用的是外部供应商的模型）、`floor`（被提档）、`no_model`、`cache_warm`（等缓存过期）、`backend_changed`、`model_gone`、`kept`（沿用锁定的模型） |
 
 都是可空列，旧数据不回填。`tier`、`run_tier` 加取值约束。
 

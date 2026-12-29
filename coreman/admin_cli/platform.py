@@ -1,4 +1,4 @@
-"""平台管理：平台设置、模型目录与价格、平台应用、接口调用方、审计日志、统计、对话记录、任务平台、仓库放行与个人助理。"""
+"""平台管理：平台设置、模型目录与价格、外部模型供应商、平台应用、接口调用方、审计日志、统计、对话记录、任务平台、仓库放行与个人助理。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,16 @@ from typing import Any
 from uuid import UUID
 
 from coreman.admin_cli import output
-from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
+from coreman.admin_cli.base import (
+    add_yes,
+    changed,
+    group,
+    leaf,
+    on_off,
+    pairs,
+    read_text,
+    require_yes,
+)
 from coreman.admin_cli.client import PAGE_SIZE, AdminClient, CliError, one, parse
 from coreman.core.db.models import (
     CAPABILITIES,
@@ -32,6 +41,7 @@ ALERTS = "/api/admin/alert-settings"
 SMTP = "/api/admin/notification-settings"
 CATALOG = "/api/admin/model-catalog"
 PRICES = "/api/admin/model-prices"
+MODEL_PROVIDERS = "/api/admin/model-providers"
 APPS = "/api/admin/platform-apps"
 CLIENTS = "/api/admin/api-clients"
 JWT_KEYS = "/api/admin/jwt-keys"
@@ -49,6 +59,7 @@ LONG_TEXT = 80
 def register(sub: Any) -> None:
     register_settings(sub)
     register_models(sub)
+    register_model_providers(sub)
     register_apps(sub)
     register_clients(sub)
     register_audit(sub)
@@ -497,6 +508,180 @@ async def price_set(c: AdminClient, args: argparse.Namespace) -> int:
     else:
         print(f"已保存 {provider}/{args.model} 自 {args.effective_from} 起的价格")
     return 0
+
+
+# ---- 外部模型供应商 ----
+
+
+PROTOCOLS = ("openai_chat", "openai_responses", "anthropic")
+
+
+def register_model_providers(sub: Any) -> None:
+    ops = group(sub, "model-providers", "外部模型供应商：企业自建网关或第三方模型 API")
+    leaf(ops, "list", "列出外部模型供应商", model_providers_list)
+    p = leaf(ops, "show", "查看供应商（密钥与请求头已脱敏）", model_providers_show)
+    p.add_argument("slug", metavar="供应商", help="标识或 id")
+    p = leaf(
+        ops, "create", "新建供应商（之后用 runtimes provider-bind 绑定）", model_providers_create
+    )
+    p.add_argument("slug", metavar="标识", help="小写字母、数字、下划线与连字符，最长 50 位")
+    provider_options(p, required=True)
+    p = leaf(ops, "set", "修改供应商（只改给出的字段）", model_providers_set)
+    p.add_argument("provider", metavar="供应商", help="标识或 id")
+    p.add_argument("--slug", help="新标识（已有实例绑定时不能改）")
+    provider_options(p, required=False)
+    p = leaf(ops, "delete", "删除供应商（仍有实例绑定时拒绝）", model_providers_delete)
+    p.add_argument("provider", metavar="供应商", help="标识或 id")
+    add_yes(p)
+    p = leaf(ops, "test", "发一次最小请求测试连通性（未通过时退出码为 1）", model_providers_test)
+    p.add_argument("provider", metavar="供应商", help="标识或 id")
+    p.add_argument("--protocol", choices=PROTOCOLS, help="默认用第一个已配置的协议")
+    p.add_argument("--model", help="模型 ID，默认用登记的第一个")
+
+
+def provider_options(p: argparse.ArgumentParser, *, required: bool) -> None:
+    p.add_argument("--name", required=required, help="显示名称")
+    p.add_argument(
+        "--endpoint",
+        action="append",
+        required=required,
+        metavar="协议=地址",
+        help="协议为 openai_chat、openai_responses 或 anthropic，可重复；set 时替换全部地址",
+    )
+    p.add_argument(
+        "--api-key-file", required=required, metavar="文件", help="API Key；- 表示从标准输入读"
+    )
+    p.add_argument(
+        "--headers-file",
+        metavar="文件",
+        help='自定义请求头，JSON 对象，如 {"X-Tenant": "a"}；替换全部，{} 清空',
+    )
+    p.add_argument(
+        "--model",
+        action="append",
+        metavar="ID[=显示名称]",
+        help="提供的模型，可重复；set 时替换全部",
+    )
+    p.add_argument("--active", type=on_off, metavar="on|off", help="启用或停用")
+
+
+def provider_changes(args: argparse.Namespace) -> dict[str, Any]:
+    updates = changed(args, {"name": "display_name", "slug": "slug", "active": "is_active"})
+    if args.endpoint is not None:
+        updates["endpoints"] = pairs(args.endpoint)
+    if args.api_key_file is not None:
+        updates["api_key"] = read_text(args.api_key_file).strip()
+    if args.headers_file is not None:
+        try:
+            headers = json.loads(read_text(args.headers_file))
+        except json.JSONDecodeError:
+            raise CliError("--headers-file 的内容不是合法的 JSON") from None
+        if not isinstance(headers, dict):
+            raise CliError("--headers-file 应为 JSON 对象")
+        updates["extra_headers"] = headers
+    if args.model is not None:
+        updates["models"] = [
+            {"id": model_id, "display_name": name or None}
+            for model_id, _, name in (item.partition("=") for item in args.model)
+        ]
+    return updates
+
+
+async def find_model_provider(c: AdminClient, ref: str) -> dict[str, Any]:
+    rows = await c.get(MODEL_PROVIDERS)
+    found = [r for r in rows if ref in (r["slug"], r["id"])]
+    return one(found, ref, "外部模型供应商", lambda r: r["slug"])
+
+
+async def model_providers_list(c: AdminClient, args: argparse.Namespace) -> int:
+    rows = await c.get(MODEL_PROVIDERS)
+    if args.json:
+        output.dump(rows)
+    else:
+        output.table(
+            rows,
+            [
+                ("标识", "slug"),
+                ("名称", "display_name"),
+                ("协议", lambda r: list(r["endpoints"])),
+                ("模型", lambda r: [m["id"] for m in r["models"]]),
+                ("启用", "is_active"),
+            ],
+            empty="（没有外部模型供应商）",
+        )
+    return 0
+
+
+async def model_providers_show(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await find_model_provider(c, args.slug)
+    if args.json:
+        output.dump(data)
+        return 0
+    output.fields(
+        data,
+        [
+            ("标识", "slug"),
+            ("名称", "display_name"),
+            ("启用", "is_active"),
+            ("API Key", "api_key_masked"),
+            ("请求头", "extra_headers"),
+            ("地址", "endpoints"),
+        ],
+    )
+    for model in data["models"]:
+        name = f"（{model['display_name']}）" if model.get("display_name") else ""
+        print(f"  - {model['id']}{name}")
+    return 0
+
+
+async def model_providers_create(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.request("POST", MODEL_PROVIDERS, body=provider_changes(args))
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已新建外部模型供应商 {data['slug']}")
+    return 0
+
+
+async def model_providers_set(c: AdminClient, args: argparse.Namespace) -> int:
+    updates = provider_changes(args)
+    if not updates:
+        raise CliError("没有要修改的字段，见 --help")
+    current = await find_model_provider(c, args.provider)
+    if "endpoints" in updates and "extra_headers" not in updates:
+        # 换地址时接口要求重新给出请求头；本来就没有的，替人写明没有。
+        if current["has_extra_headers"]:
+            raise CliError("改地址须用 --headers-file 重新给出自定义请求头（不要了就给 {}）")
+        updates["extra_headers"] = {}
+    body = {**updates, "version": current["version"]}
+    data = await c.request("PATCH", f"{MODEL_PROVIDERS}/{current['id']}", body=body)
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已更新外部模型供应商 {data['slug']}：{'、'.join(updates)}")
+    return 0
+
+
+async def model_providers_delete(c: AdminClient, args: argparse.Namespace) -> int:
+    row = await find_model_provider(c, args.provider)
+    require_yes(args, f"删除外部模型供应商 {row['slug']}")
+    await c.request("DELETE", f"{MODEL_PROVIDERS}/{row['id']}")
+    print(f"已删除外部模型供应商 {row['slug']}")
+    return 0
+
+
+async def model_providers_test(c: AdminClient, args: argparse.Namespace) -> int:
+    row = await find_model_provider(c, args.provider)
+    body = changed(args, {"protocol": "protocol", "model": "model_id"})
+    data = await c.request("POST", f"{MODEL_PROVIDERS}/{row['id']}/test", body=body)
+    if args.json:
+        output.dump(data)
+    else:
+        print(
+            f"{row['slug']}（{data['protocol']}，{data['model_id']}）："
+            f"{'通过' if data['ok'] else '未通过'}，{data['message']}"
+        )
+    return 0 if data["ok"] else 1
 
 
 # ---- 平台应用 ----

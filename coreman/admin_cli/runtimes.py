@@ -12,6 +12,7 @@ from typing import Any
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
 from coreman.admin_cli.client import AdminClient, CliError, one, parse
+from coreman.admin_cli.platform import PROTOCOLS, find_model_provider
 from coreman.core.relay.sse import aiter_lines
 
 NODES = "/api/admin/runtime-nodes"
@@ -205,6 +206,34 @@ def register_runtimes(sub: Any) -> None:
     )
     backend_args(p)
     p.add_argument("enabled", type=on_off, metavar="on|off", help="on 加入，off 移出")
+
+    backend_args(leaf(ops, "providers", "AI 实例绑定的外部模型供应商", list_bindings))
+    p = leaf(ops, "provider-bind", "给 AI 实例绑定外部模型供应商（目前仅 opencode）", bind_provider)
+    binding_args(p, required=True)
+    p = leaf(ops, "provider-set", "修改绑定（只改给出的字段）", set_binding)
+    binding_args(p, required=False)
+    p = leaf(ops, "provider-unbind", "解除绑定（用着它的 AI 员工随即不能对话）", unbind_provider)
+    backend_args(p)
+    p.add_argument("slug", metavar="供应商", help="外部模型供应商的标识或 id")
+    add_yes(p)
+    p = leaf(
+        ops,
+        "subscription-models",
+        "AI 实例是否提供节点登录的订阅模型；关掉后只剩绑定的外部模型",
+        subscription_models,
+    )
+    backend_args(p)
+    p.add_argument("enabled", type=on_off, metavar="on|off")
+
+
+def binding_args(p: argparse.ArgumentParser, *, required: bool) -> None:
+    backend_args(p)
+    p.add_argument("slug", metavar="供应商", help="外部模型供应商的标识或 id")
+    p.add_argument(
+        "--model", action="append", required=required, metavar="ID", help="放行的模型，可重复"
+    )
+    p.add_argument("--protocol", choices=PROTOCOLS, help="默认按供应商已配置的地址选")
+    p.add_argument("--active", type=on_off, metavar="on|off", help="启用或停用这个绑定")
 
 
 def register_queue(sub: Any) -> None:
@@ -1236,4 +1265,88 @@ async def assistant_pool(c: AdminClient, args: argparse.Namespace) -> int:
     else:
         state = "已加入" if data["assistant_pool"] else "已移出"
         print(f"{node['name']} 的 {args.provider} {state}个人助理池")
+    return 0
+
+
+BINDING_OPTIONS = {"model": "allowed_models", "protocol": "protocol", "active": "is_active"}
+
+
+async def find_binding(c: AdminClient, relay_id: str, ref: str) -> dict[str, Any]:
+    rows = await c.get(f"{RELAYS}/{relay_id}/provider-bindings")
+    found = [r for r in rows if ref in (r["provider_slug"], r["provider_id"])]
+    return one(found, ref, "绑定的外部模型供应商", lambda r: r["provider_slug"])
+
+
+async def list_bindings(c: AdminClient, args: argparse.Namespace) -> int:
+    _, relay_id = await find_relay(c, args)
+    rows = await c.get(f"{RELAYS}/{relay_id}/provider-bindings")
+    if args.json:
+        output.dump(rows)
+        return 0
+    output.table(
+        rows,
+        [
+            ("供应商", "provider_slug"),
+            ("协议", "protocol"),
+            ("放行的模型", "allowed_models"),
+            ("启用", "is_active"),
+            ("供应商启用", "provider_active"),
+            ("AI 员工可选的模型", "effective_models"),
+        ],
+        empty="（没有绑定外部模型供应商）",
+    )
+    return 0
+
+
+async def bind_provider(c: AdminClient, args: argparse.Namespace) -> int:
+    node, relay_id = await find_relay(c, args)
+    provider = await find_model_provider(c, args.slug)
+    body = {"provider_id": provider["id"], **changed(args, BINDING_OPTIONS)}
+    data = await c.request("POST", f"{RELAYS}/{relay_id}/provider-bindings", body=body)
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"{node['name']} 的 {args.provider} 已绑定 {provider['slug']}（{data['protocol']}）")
+    return 0
+
+
+async def set_binding(c: AdminClient, args: argparse.Namespace) -> int:
+    updates = changed(args, BINDING_OPTIONS)
+    if not updates:
+        raise CliError("没有要修改的字段，见 --help")
+    node, relay_id = await find_relay(c, args)
+    row = await find_binding(c, relay_id, args.slug)
+    path = f"{RELAYS}/{relay_id}/provider-bindings/{row['id']}"
+    data = await c.request("PATCH", path, body=updates)
+    if args.json:
+        output.dump(data)
+    else:
+        print(
+            f"已更新 {node['name']} 的 {args.provider} 与 {row['provider_slug']} 的绑定："
+            f"{'、'.join(updates)}"
+        )
+    return 0
+
+
+async def unbind_provider(c: AdminClient, args: argparse.Namespace) -> int:
+    node, relay_id = await find_relay(c, args)
+    row = await find_binding(c, relay_id, args.slug)
+    require_yes(args, f"解除 {node['name']} 的 {args.provider} 与 {row['provider_slug']} 的绑定")
+    await c.request("DELETE", f"{RELAYS}/{relay_id}/provider-bindings/{row['id']}")
+    print(f"已解除 {node['name']} 的 {args.provider} 与 {row['provider_slug']} 的绑定")
+    return 0
+
+
+async def subscription_models(c: AdminClient, args: argparse.Namespace) -> int:
+    node, relay_id = await find_relay(c, args)
+    data = await c.request(
+        "PUT",
+        f"{RELAYS}/{relay_id}/subscription-models",
+        body={"allow_subscription_models": args.enabled},
+    )
+    if args.json:
+        output.dump(data)
+    else:
+        state = "提供" if data["allow_subscription_models"] else "不再提供"
+        print(f"{node['name']} 的 {args.provider} {state}订阅模型")
     return 0

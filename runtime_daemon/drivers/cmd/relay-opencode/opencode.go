@@ -57,7 +57,7 @@ func resolveUploadDir(workingDir, sessionsAbsDir, sessionID string) string {
 func cleanEnv(extra map[string]string) []string {
 	var env []string
 	for _, e := range os.Environ() {
-		if strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") || strings.HasPrefix(e, "OPENCODE_CONFIG_CONTENT=") || strings.HasPrefix(e, "OPENCODE_PERMISSION=") || strings.HasPrefix(e, seatHomeEnv+"=") {
+		if strings.HasPrefix(e, "COREMAN_CA_FILE=") || strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") || strings.HasPrefix(e, "COREMAN_EXT_API_KEY=") || strings.HasPrefix(e, "OPENCODE_CONFIG_CONTENT=") || strings.HasPrefix(e, "OPENCODE_PERMISSION=") || strings.HasPrefix(e, seatHomeEnv+"=") {
 			continue
 		}
 		env = append(env, e)
@@ -70,6 +70,9 @@ func cleanEnv(extra map[string]string) []string {
 	wecom := openai.WecomPersonalEnabled(extra)
 	docs := openai.FeishuDocsEnabled(extra)
 	for k, v := range extra {
+		if k == "COREMAN_EXT_API_KEY" || k == "COREMAN_CA_FILE" {
+			continue // only the per-turn provider proxy / driver env owns these
+		}
 		if (strings.HasPrefix(k, "COREMAN_FEISHU_PERSONAL_") && !feishu) || (strings.HasPrefix(k, "COREMAN_WECOM_PERSONAL_") && !wecom) || (strings.HasPrefix(k, "COREMAN_FEISHU_DOCS_") && !docs) {
 			continue
 		}
@@ -254,14 +257,19 @@ func buildInput(req *openai.ChatCompletionRequest, model, session, uploadDir, sy
 		out.Args = append(out.Args, "--session", session)
 	}
 	bare := cliModel(model)
+	providerTurn := false
+	if providerModel := opencodeProviderModel(req.ProviderConfig); providerModel != "" {
+		bare = providerModel
+		providerTurn = true
+	}
 	switch {
-	case modern && bare != "" && req.Effort != "":
+	case modern && bare != "" && req.Effort != "" && !providerTurn:
 		out.Variant = req.Effort
 		out.Args = append(out.Args, "--model", bare+"#"+req.Effort)
 	case bare != "":
 		out.Args = append(out.Args, "--model", bare)
 	}
-	if !modern && req.Effort != "" {
+	if !modern && req.Effort != "" && !providerTurn {
 		out.Args = append(out.Args, "--variant", req.Effort)
 	}
 
@@ -279,6 +287,9 @@ func buildInput(req *openai.ChatCompletionRequest, model, session, uploadDir, sy
 	out.Env = map[string]string{"OPENCODE_CONFIG_CONTENT": config}
 	for k, v := range literals {
 		out.Env[k] = v
+	}
+	if req.ProviderConfig != nil && req.ProviderConfig.ProxyNonce != "" {
+		out.Env["COREMAN_EXT_API_KEY"] = req.ProviderConfig.ProxyNonce
 	}
 	return out
 }

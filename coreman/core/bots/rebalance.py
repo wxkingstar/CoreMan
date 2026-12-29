@@ -69,6 +69,7 @@ from coreman.core.db.models import (
     Bot,
     BotMember,
     ChatLog,
+    RelayProviderBinding,
     RelayServer,
     RuntimeAccountReading,
     RuntimeNode,
@@ -78,6 +79,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import get_logger
 from coreman.core.relay import accounts
 from coreman.core.relay.capacity import UNMETERED, of_account
+from coreman.core.relay.custom_providers import is_ext_model, load_bindings, load_bindings_for_relay
 from coreman.core.relay.labels import load_nodes
 from coreman.core.relay.models import effective_models, load_catalog, relay_default_model
 from coreman.core.work_tasks.runtime_switch import _restore_model
@@ -427,11 +429,15 @@ def _window(
     return float(used), reset
 
 
-def usable_relay(relay: RelayServer, node: RuntimeNode | None) -> bool:
+def usable_relay(
+    relay: RelayServer,
+    node: RuntimeNode | None,
+    bindings: Sequence[RelayProviderBinding] | None = None,
+) -> bool:
     """这个实例现在能接员工：节点可用、AI 装好登录好、席位没暂停、最近没失败。"""
     return (
         auto_switch.usable(node)
-        and backend_unavailable_reason(relay, node) is None
+        and backend_unavailable_reason(relay, node, bindings) is None
         and relay.health_status not in _UNHEALTHY
     )
 
@@ -670,6 +676,7 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
         pool.hours_before = list(pool.hours)
     out = Plan(names=names, computed_at=now)
     catalog = await load_catalog(session)
+    bindings_by_relay = await load_bindings(session, {r.id for r in relays})
     movable: list[Bot] = []
     for bot in bots:
         if is_assistant(bot):
@@ -729,7 +736,7 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
                 messages=messages,
                 current=current,
                 here=here,
-                current_ok=usable_relay(current, here_node),
+                current_ok=usable_relay(current, here_node, bindings_by_relay.get(current.id, [])),
                 options=options,
                 hours=hourly,
             )
@@ -749,12 +756,20 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
             tier=seat.at.tier if seat.at else None,
         )
         if result.changed:
+            target_bindings = bindings_by_relay.get(result.to_relay.id, [])
+            target_node = nodes.get(result.to_relay.runtime_node_id)
             restored = await _restore_model(session, seat.bot, result.to_relay, catalog)
-            models = effective_models(result.to_relay, catalog)
+            models = effective_models(result.to_relay, catalog, target_bindings, node=target_node)
             result.model_to = restored or (
                 seat.bot.model
                 if seat.bot.model in models
-                else relay_default_model(result.to_relay, catalog)
+                else relay_default_model(
+                    result.to_relay,
+                    catalog,
+                    target_bindings,
+                    node=target_node,
+                    include_external=is_ext_model(seat.bot.model),
+                )
             )
         out.rows.append(result)
     for row_ in out.rows:
@@ -769,7 +784,9 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
         (
             p
             for p in pools.values()
-            if p.bots_before or p.bots_after or _has_room(p, of_relay, by_id, nodes)
+            if p.bots_before
+            or p.bots_after
+            or _has_room(p, of_relay, by_id, nodes, bindings_by_relay)
         ),
         key=lambda p: (_rank(p.provider), p.account),
     )
@@ -1174,12 +1191,13 @@ def _has_room(
     of_relay: Mapping[uuid.UUID, Pool],
     by_id: Mapping[uuid.UUID, RelayServer],
     nodes: Mapping[uuid.UUID | None, RuntimeNode],
+    bindings_by_relay: Mapping[uuid.UUID, Sequence[RelayProviderBinding]],
 ) -> bool:
     """没有员工的账号也列出来，只要它有能用的实例（可以往里放人）。"""
     for relay_id in pool.relays:
         relay = by_id[relay_id]
         node = nodes.get(relay.runtime_node_id) if relay.runtime_node_id else None
-        if usable_relay(relay, node):
+        if usable_relay(relay, node, bindings_by_relay.get(relay.id, [])):
             return True
     return False
 
@@ -1256,7 +1274,15 @@ async def _queue_one(
             model = move.model
             if model is not None and target is not None:
                 catalog = await load_catalog(session)
-                if model not in effective_models(target, catalog):
+                target_bindings = await load_bindings_for_relay(session, target.id)
+                target_node = (
+                    await session.get(RuntimeNode, target.runtime_node_id)
+                    if target.runtime_node_id
+                    else None
+                )
+                if model not in effective_models(
+                    target, catalog, target_bindings, node=target_node
+                ):
                     model = None
             await validate_switch(
                 session, bot=bot, target=target, model=model, actor=actor, member_ids=member_ids

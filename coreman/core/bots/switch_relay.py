@@ -46,6 +46,7 @@ from coreman.core.errors import VERSION_CONFLICT, ApiError
 from coreman.core.knowledge import memory_transfer
 from coreman.core.knowledge.installation import reinstall_after_switch
 from coreman.core.relay.agent_client import waiting_for_nodes
+from coreman.core.relay.custom_providers import is_ext_model, load_bindings_for_relay
 from coreman.core.relay.models import (
     backend_of,
     effective_models,
@@ -156,6 +157,10 @@ async def validate_switch(
             if stale_copies.covering(left, target.runtime_node_id, directory):
                 raise SwitchError(409, LEFT_BEHIND_MESSAGE)
     catalog = await load_catalog(session)
+    target_bindings = await load_bindings_for_relay(session, target.id)
+    target_node = (
+        await session.get(RuntimeNode, target.runtime_node_id) if target.runtime_node_id else None
+    )
     if not same_relay:
         try:
             await validate_backend_ready(session, target)
@@ -183,11 +188,18 @@ async def validate_switch(
             # 领域服务对外只抛 SwitchError：worker 不该认识 API 的异常类型。
             raise SwitchError(exc.status_code, exc.message) from exc
         new_model = model
-    elif bot.model in effective_models(target, catalog):
+    elif bot.model in effective_models(target, catalog, target_bindings, node=target_node):
         new_model = bot.model
     else:
         # 跨 provider 换机（claude ↔ codex）时原模型必然落空，退回目标 provider 的默认模型。
-        picked = relay_default_model(target, catalog)
+        # 订阅模型的自动切换（unattended）绝不改写成外部付费模型。
+        picked = relay_default_model(
+            target,
+            catalog,
+            target_bindings,
+            node=target_node,
+            include_external=is_ext_model(bot.model) or not unattended,
+        )
         if picked is None:
             raise SwitchError(422, "目标运行时没有可用模型")
         new_model = picked

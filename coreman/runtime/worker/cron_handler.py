@@ -68,6 +68,11 @@ from coreman.core.prompting import (
 from coreman.core.prompting.rich_cards import rich_cards_prompt, with_reply_images
 from coreman.core.relay.accounts import active_seat, note_limit_hit
 from coreman.core.relay.client import ChatRequest, IncompleteResultError, RelayError
+from coreman.core.relay.custom_providers import (
+    CustomProviderError,
+    is_ext_model,
+    resolve_provider_config,
+)
 from coreman.core.relay.models import backend_of
 from coreman.core.relay.sse import (
     ActualModelEvent,
@@ -520,6 +525,13 @@ class CronRunHandler:
                         prompt += "\n\n" + result.prompt_appendix
                 run.prompt = prompt
                 tag = identity_tag(ctx.cipher, session_id)
+                try:
+                    provider_config = await resolve_provider_config(
+                        session, relay, bot.model, ctx.cipher
+                    )
+                except CustomProviderError as exc:
+                    # 外部供应商不可用（未绑定/已停用/旧节点）时绝不静默回退到订阅账号。
+                    raise CronStreamError("external_provider_unavailable", str(exc)) from exc
                 request = ChatRequest(
                     model=bot.model,
                     backend=backend,
@@ -530,6 +542,7 @@ class CronRunHandler:
                     worktree=bot.dev_mode,
                     user_content=sanitize_user_input(prompt),
                     turn_context=build_turn_context(tag=tag, speaker=speaker, notes=ctx.turn_notes),
+                    provider_config=provider_config,
                     system_prompt=build_system_prompt(
                         segments=await load_segments(ctx.settings_store),
                         backend=backend,
@@ -905,7 +918,12 @@ class CronRunHandler:
                 return False
             if task.cancel_requested_at is not None:
                 status, error, reply, detail = "failed", "cancelled", "", None
-            if error == RATE_LIMITED_CODE and execution_relay_id is not None:
+            if (
+                error == RATE_LIMITED_CODE
+                and execution_relay_id is not None
+                # 外部供应商的限流不是节点订阅账号的。
+                and not is_ext_model(execution_model or "")
+            ):
                 # 撞限也是一次观测：给跑这次执行的席位的账号记下「已用完」。
                 # _consume 不带回流里的席位帧，所以按开始执行时的当前席位记（`seat_id`）。
                 await note_limit_hit(session, execution_relay_id, seat_id)

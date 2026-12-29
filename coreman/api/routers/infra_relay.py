@@ -17,6 +17,7 @@ from coreman.api.errors import ApiError
 from coreman.api.infra_auth import require_scope, signed_client
 from coreman.core.crypto import DecryptError
 from coreman.core.db.models import RelayServer, RuntimeNode
+from coreman.core.relay.custom_providers import load_bindings
 from coreman.core.relay.models import effective_models, load_catalog
 from coreman.core.relay.observations import HealthObservation, save_health, telemetry_view
 from coreman.core.relay.quota import Quota, save_quota
@@ -106,20 +107,27 @@ async def health(
 )
 async def servers(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     stmt = (
-        select(RelayServer, RuntimeNode.capabilities, RuntimeNode.heartbeat_at)
+        select(RelayServer, RuntimeNode)
         .outerjoin(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
         .where(RelayServer.is_active, RelayServer.runtime_node_id.is_not(None))
         .order_by(RelayServer.name)
     )
     catalog = await load_catalog(session)
+    rows = (await session.execute(stmt)).all()
+    bindings = await load_bindings(session, {r.id for r, _ in rows})
     data = []
-    for r, capabilities, heartbeat_at in (await session.execute(stmt)).all():
+    for r, node in rows:
+        relay_bindings = bindings.get(r.id, [])
+        capabilities = node.capabilities if node is not None else None
+        heartbeat_at = node.heartbeat_at if node is not None else None
+        eff = effective_models(r, catalog, relay_bindings, node=node)
         item = {
             key: getattr(r, key)
             for key in (
                 "name",
                 "model_provider",
                 "supported_models_mode",
+                "allow_subscription_models",
                 "description",
                 "is_active",
                 "health_status",
@@ -139,8 +147,8 @@ async def servers(session: AsyncSession = Depends(get_session)) -> dict[str, Any
             runtime_node_id=str(r.runtime_node_id),
             relay_url=r.relay_url,
             configured_supported_models=r.supported_models,
-            effective_supported_models=effective_models(r, catalog),
-            supported_models=effective_models(r, catalog),
+            effective_supported_models=eff,
+            supported_models=eff,
             team=str(r.team_id) if r.team_id else None,
             client_metadata=client_metadata(capabilities, r.model_provider, heartbeat_at),
             **telemetry_view(r),

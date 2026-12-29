@@ -55,7 +55,7 @@ func LogRequestBody(body []byte) {
 		log.Printf("Request body received (%d bytes)", len(body))
 		return
 	}
-	logBody := SanitizeEnvVarsInLog(string(body))
+	logBody := SanitizeProviderConfigInLog(SanitizeEnvVarsInLog(string(body)))
 	if len(logBody) <= 4096 {
 		log.Printf("Raw request body (%d bytes): %s", len(body), logBody)
 	} else {

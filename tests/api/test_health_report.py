@@ -194,3 +194,44 @@ async def test_health_request_body_for_an_ordinary_bot_has_no_sandbox_fields(
     monkeypatch.setattr(health_report, "make_client", lambda _: Fake())
     await client.post(f"/api/admin/bots/{bot.id}/health-report")
     assert "sandbox" not in sent[0] and "transcript" not in sent[0]
+
+
+async def test_health_report_passes_provider_config_for_external_model(
+    client, db_session, monkeypatch
+):
+    bot = await prepare(client, db_session)
+    bot.model = "claude/ext/gw/claude-sonnet-4-6"
+    await db_session.commit()
+    config = {
+        "slug": "gw",
+        "protocol": "anthropic",
+        "base_url": "https://gw.example.com/anthropic",
+        "api_key": "sk-ext-secret",
+        "model_id": "claude-sonnet-4-6",
+        "allowed_models": ["claude-sonnet-4-6"],
+        "extra_headers": {},
+    }
+    resolved = []
+
+    async def fake_resolve(session, relay, model, cipher, **kwargs):
+        resolved.append((relay.id, model))
+        return config
+
+    monkeypatch.setattr(health_report, "resolve_provider_config", fake_resolve)
+    sent = []
+
+    class Fake:
+        async def chat_stream(self, request, **kwargs):
+            sent.append(request)
+            yield TextDelta("检查正常")
+            yield FinishEvent("stop")
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(health_report, "make_client", lambda _: Fake())
+    response = await client.post(f"/api/admin/bots/{bot.id}/health-report")
+    assert response.status_code == 200 and "event: done" in response.text, response.text
+    assert resolved == [(bot.relay_server_id, "claude/ext/gw/claude-sonnet-4-6")]
+    assert sent[0].provider_config == config
+    assert sent[0].to_body()["provider_config"] == config

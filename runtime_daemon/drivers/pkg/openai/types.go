@@ -44,6 +44,45 @@ type ChatCompletionRequest struct {
 	LiveOwner    string `json:"live_owner,omitempty"`
 	LiveDeadline int64  `json:"live_deadline,omitempty"`
 	LiveJoin     bool   `json:"live_join,omitempty"`
+	// ProviderConfig, when present, overrides this turn's upstream model
+	// endpoint and credentials with a platform-bound external provider. The
+	// relay registers a loopback proxy for the turn and the CLI only ever sees
+	// that proxy's URL and a random placeholder token.
+	ProviderConfig *ProviderConfig `json:"provider_config,omitempty"`
+}
+
+// Provider protocols understood by relays and the loopback proxy.
+const (
+	ProviderProtocolAnthropic       = "anthropic"
+	ProviderProtocolOpenAIResponses = "openai_responses"
+	ProviderProtocolOpenAIChat      = "openai_chat"
+)
+
+// ProviderConfig is the platform-issued external model provider for one turn.
+// BaseURL, APIKey and ExtraHeaders are authoritative for this turn only: they
+// are never written to any CLI configuration file on the node.
+type ProviderConfig struct {
+	Slug          string            `json:"slug,omitempty"`
+	Protocol      string            `json:"protocol"`
+	BaseURL       string            `json:"base_url"`
+	APIKey        string            `json:"api_key"`
+	ModelID       string            `json:"model_id"`
+	AllowedModels []string          `json:"allowed_models,omitempty"`
+	ExtraHeaders  map[string]string `json:"extra_headers,omitempty"`
+	// CAFile is the node's merged trust bundle path for the loopback proxy's
+	// upstream TLS client. Filled by the daemon per external-provider turn;
+	// never inherited through driver/CLI environment variables.
+	CAFile string `json:"ca_file,omitempty"`
+
+	// Runtime-only routing state filled by the relay after extproxy registers
+	// this turn's loopback route. Never parsed from or written to JSON.
+	ProxyBaseURL string `json:"-"`
+	ProxyNonce   string `json:"-"`
+}
+
+// ProtocolIsOpenAI reports whether the protocol speaks the OpenAI wire API.
+func (c *ProviderConfig) ProtocolIsOpenAI() bool {
+	return c != nil && (c.Protocol == ProviderProtocolOpenAIResponses || c.Protocol == ProviderProtocolOpenAIChat)
 }
 
 type StreamOptions struct {
