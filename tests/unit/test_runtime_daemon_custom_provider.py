@@ -144,4 +144,3 @@ def test_start_driver_env_has_no_provider_trust_variable(node, tmp_path, monkeyp
         env = captured["env"]
         assert "COREMAN_CA_FILE" not in env
         assert env["SSL_CERT_FILE"] == "/host/ca.pem"
-

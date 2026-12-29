@@ -37,7 +37,7 @@ function provider(over: Partial<ModelProviderOut> = {}): ModelProviderOut {
     slug: 'deepseek',
     display_name: 'DeepSeek',
     endpoints: { openai_chat: 'https://api.deepseek.com/v1' },
-    models: [{ id: 'deepseek-chat', display_name: 'DeepSeek Chat', supports_xhigh: false, supports_max: false }],
+    models: [{ id: 'deepseek-chat', display_name: 'DeepSeek Chat' }],
     api_key_masked: 'sk••••xx',
     has_api_key: true,
     extra_headers: {},
@@ -120,12 +120,12 @@ describe('ModelProvidersView', () => {
     wrapper.unmount()
   })
 
-  it('requires at least one endpoint and creates a provider with model capabilities', async () => {
+  it('requires at least one endpoint and creates a provider with its models', async () => {
     vi.mocked(modelProviders.list).mockResolvedValue([])
     const error = vi.spyOn(ElMessage, 'error').mockImplementation(() => ({ close: () => {} }) as never)
     const wrapper = await mountView()
     const vm = wrapper.vm as unknown as {
-      form: { slug: string; display_name: string; endpoints: Record<string, string>; api_key: string; extra_headers: Record<string, string>; models: { id: string; display_name: string; supports_xhigh: boolean; supports_max: boolean }[] }; dialogVisible: boolean
+      form: { slug: string; display_name: string; endpoints: Record<string, string>; api_key: string; extra_headers: Record<string, string>; models: { id: string; display_name: string }[] }; dialogVisible: boolean
       openCreate: () => void; addModel: () => void; submitForm: () => Promise<void>
     }
     vm.openCreate()
@@ -145,7 +145,6 @@ describe('ModelProvidersView', () => {
     vm.addModel()
     vm.form.models[0].id = 'glm-4.6'
     vm.form.models[0].display_name = 'GLM 4.6'
-    vm.form.models[0].supports_xhigh = true
     vi.mocked(modelProviders.create).mockResolvedValue(provider({ id: 'p3', slug: 'newapi' }))
     vi.mocked(modelProviders.list).mockResolvedValue([provider({ id: 'p3', slug: 'newapi' })])
     await vm.submitForm()
@@ -153,7 +152,7 @@ describe('ModelProvidersView', () => {
     expect(modelProviders.create).toHaveBeenCalledWith({
       slug: 'newapi', display_name: 'New API', endpoints: { openai_chat: 'https://gw.example/v1' },
       api_key: 'sk-new', extra_headers: {},
-      models: [{ id: 'glm-4.6', display_name: 'GLM 4.6', supports_xhigh: true, supports_max: false }],
+      models: [{ id: 'glm-4.6', display_name: 'GLM 4.6' }],
       is_active: true,
     })
     expect(vm.dialogVisible).toBe(false)

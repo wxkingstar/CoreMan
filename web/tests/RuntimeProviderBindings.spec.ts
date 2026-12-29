@@ -28,8 +28,8 @@ function provider(over: Partial<ModelProviderOut> = {}): ModelProviderOut {
       openai_chat: 'https://gw.example/v1/chat',
     },
     models: [
-      { id: 'claude-x', display_name: 'Claude X', supports_xhigh: true, supports_max: false },
-      { id: 'gpt-x', display_name: null, supports_xhigh: false, supports_max: true },
+      { id: 'claude-x', display_name: 'Claude X' },
+      { id: 'gpt-x', display_name: null },
     ],
     api_key_masked: 'sk••••xx',
     has_api_key: true,

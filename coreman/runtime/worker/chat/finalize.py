@@ -194,6 +194,9 @@ class FinalizeStage(ChatStageBase):
         if ctx.task.payload.get("api_client"):
             # 业务系统发起的主轮撞额度时排队重跑（见 `_queue_for_quota`），不给额度表和切换卡。
             return verdict, None
+        if pre.request.provider_config is not None:
+            # 外部供应商自己的限流：留着网关的原话，订阅额度表和切换卡都帮不上。
+            return verdict, None
         if parse_client_session_key(pre.intake.session_key) is not None:
             # 业务系统任务的续接轮（求助、凭证、选择卡）不发切换卡，但仍把撞限原文改写成可读说明。
             if verdict.error_code == RATE_LIMITED_CODE and is_rate_limited(verdict.final_text):

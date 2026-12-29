@@ -89,14 +89,10 @@ def _provider(**overrides: object) -> ModelProvider:
             {
                 "id": "claude-sonnet-4-6",
                 "display_name": "Sonnet 4.6",
-                "supports_xhigh": False,
-                "supports_max": True,
             },
             {
                 "id": "gpt-5.4",
                 "display_name": None,
-                "supports_xhigh": True,
-                "supports_max": False,
             },
         ],
         "is_active": True,
@@ -202,8 +198,6 @@ def test_model_normalization_and_allowed_subset() -> None:
             {
                 "id": " m1 ",
                 "display_name": "Model 1",
-                "supports_xhigh": True,
-                "supports_max": 0,
             }
         ]
     )
@@ -211,8 +205,6 @@ def test_model_normalization_and_allowed_subset() -> None:
         {
             "id": "m1",
             "display_name": "Model 1",
-            "supports_xhigh": True,
-            "supports_max": False,
         }
     ]
     with pytest.raises(CustomProviderError):
@@ -313,17 +305,12 @@ def test_node_capability_and_login_required_expose_only_external_models() -> Non
     ]
 
 
-def test_external_model_effort_flags() -> None:
-    provider = _provider()
-    binding = _binding(provider)
-    sonnet = "opencode/ext/gw/claude-sonnet-4-6"
-    gpt = "opencode/ext/gw/gpt-5.4"
-    assert supports_effort(sonnet, "max", CATALOG, [binding])
-    assert not supports_effort(sonnet, "xhigh", CATALOG, [binding])
-    assert supports_effort(gpt, "xhigh", CATALOG, [binding])
-    assert not supports_effort(gpt, "max", CATALOG, [binding])
-    assert fit_effort(sonnet, "xhigh", CATALOG, [binding]) == "high"
-    assert fit_effort(gpt, "max", CATALOG, [binding]) == "xhigh"
+def test_external_models_have_no_extended_efforts() -> None:
+    model = "opencode/ext/gw/gpt-5.4"
+    assert supports_effort(model, "high", CATALOG)
+    assert not supports_effort(model, "xhigh", CATALOG)
+    assert not supports_effort(model, "max", CATALOG)
+    assert fit_effort(model, "max", CATALOG) == "high"
 
 
 def _request(model: str, provider_config: dict | None = None) -> ChatRequest:

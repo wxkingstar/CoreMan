@@ -61,8 +61,6 @@ async function load() {
 interface ModelRow {
   id: string
   display_name: string
-  supports_xhigh: boolean
-  supports_max: boolean
 }
 
 interface ProviderForm {
@@ -135,8 +133,6 @@ function openEdit(row: ModelProviderOut) {
     models: (row.models ?? []).map(model => ({
       id: model.id,
       display_name: model.display_name ?? '',
-      supports_xhigh: !!model.supports_xhigh,
-      supports_max: !!model.supports_max,
     })),
     is_active: row.is_active,
   })
@@ -144,7 +140,7 @@ function openEdit(row: ModelProviderOut) {
 }
 
 function addModel() {
-  form.models.push({ id: '', display_name: '', supports_xhigh: false, supports_max: false })
+  form.models.push({ id: '', display_name: '' })
 }
 
 function onExtraHeadersInvalid(message: string) {
@@ -180,7 +176,7 @@ function buildModels(): ProviderModelEntry[] | null {
     const id = row.id.trim()
     const displayName = row.display_name.trim()
     if (!id) {
-      if (displayName || row.supports_xhigh || row.supports_max) {
+      if (displayName) {
         ElMessage.error(t('modelProviders.form.modelIdRequired'))
         return null
       }
@@ -194,8 +190,6 @@ function buildModels(): ProviderModelEntry[] | null {
     models.push({
       id,
       display_name: displayName || null,
-      supports_xhigh: row.supports_xhigh,
-      supports_max: row.supports_max,
     })
   }
   return models
@@ -625,18 +619,6 @@ defineExpose({
                   :placeholder="t('modelProviders.form.modelDisplayName')"
                 />
               </div>
-              <el-checkbox
-                v-model="model.supports_xhigh"
-                :disabled="saving"
-              >
-                {{ t('modelProviders.form.supportsXhigh') }}
-              </el-checkbox>
-              <el-checkbox
-                v-model="model.supports_max"
-                :disabled="saving"
-              >
-                {{ t('modelProviders.form.supportsMax') }}
-              </el-checkbox>
               <el-button
                 type="danger"
                 plain

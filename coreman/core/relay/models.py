@@ -19,11 +19,7 @@ from coreman.core.db.models import (
     RelayServer,
     RuntimeNode,
 )
-from coreman.core.relay.custom_providers import (
-    ext_models_for_relay,
-    is_ext_model,
-    parse_ext_model,
-)
+from coreman.core.relay.custom_providers import ext_models_for_relay
 from coreman.core.runtime_nodes.common import BACKENDS as BACKENDS
 from coreman.core.runtime_nodes.common import Backend as Backend
 
@@ -202,41 +198,12 @@ def relay_default_model(
     return ext[0] if ext else None
 
 
-def _ext_model_flags(
-    model: str, bindings: Sequence[RelayProviderBinding] | None
-) -> dict[str, object] | None:
-    parsed = parse_ext_model(model)
-    if parsed is None or not bindings:
-        return None
-    _, slug, model_id = parsed
-    for binding in bindings:
-        provider = binding.__dict__.get("provider")
-        if provider is None or getattr(provider, "slug", None) != slug:
-            continue
-        for entry in provider.models or []:
-            if isinstance(entry, dict) and entry.get("id") == model_id:
-                return entry
-    return None
-
-
-def supports_effort(
-    model: str,
-    effort: str,
-    catalog: Sequence[ModelCatalog],
-    bindings: Sequence[RelayProviderBinding] | None = None,
-) -> bool:
+def supports_effort(model: str, effort: str, catalog: Sequence[ModelCatalog]) -> bool:
     """该模型是否支持这个思考档位：xhigh / max 看目录标记，其余档位都支持。
 
-    同一 model 可挂在多个 provider 下，任一行支持即可；外部模型看绑定的供应商模型登记。
+    同一 model 可挂在多个 provider 下，任一行支持即可；外部模型不在目录里，xhigh / max 都不支持
+    （驱动也不把档位传给外部供应商，用模型自己的默认）。
     """
-    if is_ext_model(model):
-        if effort == "xhigh":
-            entry = _ext_model_flags(model, bindings)
-            return bool(entry and entry.get("supports_xhigh"))
-        if effort == "max":
-            entry = _ext_model_flags(model, bindings)
-            return bool(entry and entry.get("supports_max"))
-        return True
     if effort == "xhigh":
         return any(r.model == model and r.supports_xhigh for r in catalog)
     if effort == "max":
@@ -244,15 +211,10 @@ def supports_effort(
     return True
 
 
-def fit_effort(
-    model: str,
-    effort: str,
-    catalog: Sequence[ModelCatalog],
-    bindings: Sequence[RelayProviderBinding] | None = None,
-) -> str:
+def fit_effort(model: str, effort: str, catalog: Sequence[ModelCatalog]) -> str:
     """模型支持的、不超过 effort 的最高档位（与 Claude Code 对不支持档位的处理一致）。"""
     for level in reversed(EFFORT_LEVELS[: EFFORT_LEVELS.index(effort) + 1]):
-        if supports_effort(model, level, catalog, bindings):
+        if supports_effort(model, level, catalog):
             return level
     return effort
 

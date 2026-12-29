@@ -30,6 +30,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskRun,
 )
+from coreman.core.relay.custom_providers import is_ext_model
 from coreman.core.relay.models import effective_models, fit_effort, load_catalog
 from coreman.core.settings_store import SettingsStore
 
@@ -46,6 +47,7 @@ REASON_MAX = 60
 # 这一轮和档位不一致的原因（`work_task_runs.model_note`）。
 OBSERVED = "observed"  # 只记录，没有生效
 PINNED = "pinned"  # 员工固定了模型
+EXTERNAL = "external"  # 员工用的是外部供应商的模型，不换到订阅模型
 FLOOR = "floor"  # 开发员工不用快速档，按标准档算
 NO_MODEL = "no_model"  # 目录里没有这一档能用的模型，照员工配置
 CACHE_WARM = "cache_warm"  # 要升档，等缓存过期再换模型
@@ -162,9 +164,10 @@ async def choose(
     row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
     if row is None or row.tier is None or row.assignee_bot_id != bot.id:
         return plain
-    if bot.model_pinned:
+    if bot.model_pinned or is_ext_model(bot.model):
         recorded = None if mode == "off" else row.tier
-        return replace(plain, tier=recorded, note=PINNED if recorded else None, tiered=True)
+        reason = PINNED if bot.model_pinned else EXTERNAL
+        return replace(plain, tier=recorded, note=reason if recorded else None, tiered=True)
     catalog = await load_catalog(session, relay.model_provider)
     tier = floored(row.tier, bot)
     target, marked = _target(tier, bot, relay, catalog)

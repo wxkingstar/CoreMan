@@ -150,14 +150,7 @@ def normalize_models(models: Sequence[Any] | None) -> list[dict[str, Any]]:
         if display is not None:
             if not isinstance(display, str) or len(display) > 200:
                 raise CustomProviderError(f"模型 {model_id} 的显示名称不合法")
-        out.append(
-            {
-                "id": model_id,
-                "display_name": display,
-                "supports_xhigh": bool(data.get("supports_xhigh", False)),
-                "supports_max": bool(data.get("supports_max", False)),
-            }
-        )
+        out.append({"id": model_id, "display_name": display})
     return out
 
 

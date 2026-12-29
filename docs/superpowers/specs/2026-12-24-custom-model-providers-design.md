@@ -102,7 +102,7 @@ Go 驱动是**被动、无状态的执行器**，不是由 Go 主动去拉取平
 | `endpoints` | `JSONB` | 该供应商支持的协议与对应地址映射（至少填一项），key 仅限 `anthropic` / `openai_responses` / `openai_chat`，value 为 `http(s)://` URL，例如 `{"anthropic": "https://api.example.com/anthropic", "openai_chat": "https://api.example.com/v1"}` |
 | `api_key_enc` | `Text` | AES-256-GCM 密文（`Cipher.encrypt(..., "model_providers.api_key_enc")`） |
 | `extra_headers_enc` | `Text` nullable | 可选自定义请求头 JSON 密文（如需额外鉴权头） |
-| `models` | `JSONB` | 该供应商下管理员登记的模型列表（`[{id, display_name, supports_xhigh, supports_max}]`） |
+| `models` | `JSONB` | 该供应商下管理员登记的模型列表（`[{id, display_name}]`） |
 | `is_active` | `Boolean` | 总开关，关闭后所有绑定实例立即停用该供应商 |
 | `version` | `Integer` | 乐观锁 |
 | `created_at` / `updated_at` | `Timestamp` | 时间戳 |

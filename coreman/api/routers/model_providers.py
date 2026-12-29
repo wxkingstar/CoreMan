@@ -56,8 +56,6 @@ SECRET_FIELDS = ("api_key", "extra_headers")
 class ModelEntryIn(BaseModel):
     id: str = Field(min_length=1, max_length=200)
     display_name: str | None = Field(default=None, max_length=200)
-    supports_xhigh: bool = False
-    supports_max: bool = False
 
 
 class ProviderIn(BaseModel):
@@ -315,7 +313,9 @@ async def update_provider(
                 new_headers_enc = None
             else:
                 if endpoints_changed and any(is_masked(v) for v in body.extra_headers.values()):
-                    raise CustomProviderError("修改协议地址后必须重新填写自定义请求头，不能沿用脱敏值")
+                    raise CustomProviderError(
+                        "修改协议地址后必须重新填写自定义请求头，不能沿用脱敏值"
+                    )
                 if endpoints_changed:
                     # New address: never merge credentials saved for the old one.
                     headers = validate_extra_headers(dict(body.extra_headers))

@@ -442,12 +442,7 @@ async def resolve_turn_model(
     effort = bot.effort_level
     if effort is not None and chosen != bot.model:
         provider_catalog = [r for r in catalog if r.provider == target_relay.model_provider]
-        target_bindings = (
-            relay_bindings
-            if target_relay.id == relay.id
-            else await load_bindings_for_relay(session, target_relay.id)
-        )
-        effort = fit_effort(chosen, effort, provider_catalog, target_bindings)
+        effort = fit_effort(chosen, effort, provider_catalog)
     return target_relay, chosen, effort
 
 

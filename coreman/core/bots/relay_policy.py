@@ -139,5 +139,5 @@ async def validate_model_for_relay(
         allowed = [r.model for r in catalog if not r.retired]
     if model not in allowed:
         raise ApiError(422, 422, "模型不在目标运行时的有效模型集内" if relay else "模型不在目录中")
-    if effort and not supports_effort(model, effort, catalog, bindings):
+    if effort and not supports_effort(model, effort, catalog):
         raise ApiError(422, 422, f"该模型不支持 {effort}")

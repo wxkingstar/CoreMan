@@ -425,3 +425,11 @@ def test_the_tier_is_listed_only_for_the_lead():
     assert "tier" in fields("restart_task", tiered=True)
     assert not {"tier", "tier_reason"} & fields("create_task")
     assert "tier" not in fields("restart_task")
+
+
+async def test_external_model_is_not_swapped_for_a_subscription_model(db_session):
+    bot, relay, _, row = await _ready(db_session)
+    bot.model = "opencode/ext/gw/m1"
+    await db_session.commit()
+    choice = await _pick(db_session, bot, relay, row)
+    assert (choice.model, choice.lock, choice.note) == (None, None, tiers.EXTERNAL)

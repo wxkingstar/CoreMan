@@ -51,8 +51,6 @@ export type ProviderProtocol = 'anthropic' | 'openai_responses' | 'openai_chat'
 export interface ProviderModelEntry {
   id: string
   display_name?: string | null
-  supports_xhigh: boolean
-  supports_max: boolean
 }
 
 export interface ModelProviderOut {

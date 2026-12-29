@@ -51,20 +51,14 @@ def provider_payload(slug: str = "gw") -> dict:
             {
                 "id": "claude-sonnet-4-6",
                 "display_name": "Sonnet 4.6",
-                "supports_xhigh": False,
-                "supports_max": True,
             },
             {
                 "id": "claude-opus-4-6",
                 "display_name": "Opus 4.6",
-                "supports_xhigh": False,
-                "supports_max": True,
             },
             {
                 "id": "gpt-5.4",
                 "display_name": "GPT 5.4",
-                "supports_xhigh": True,
-                "supports_max": False,
             },
         ],
     }
@@ -386,7 +380,9 @@ async def test_binding_compatibility_and_prohibitions(
         f"{opencode_base}/{opencode.json()['data']['id']}",
         json={"protocol": "openai_responses"},
     )
-    assert responses.status_code == 200 and responses.json()["data"]["protocol"] == "openai_responses"
+    assert (
+        responses.status_code == 200 and responses.json()["data"]["protocol"] == "openai_responses"
+    )
 
     # 个人助理池 / 助理专用节点禁止绑定。
     _, pool_relay = await _custom_relay(db_session, assistant_pool=True)
@@ -395,9 +391,7 @@ async def test_binding_compatibility_and_prohibitions(
         json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
     )
     assert pooled.status_code == 422
-    _, sandbox_relay = await _custom_relay(
-        db_session, extra_caps={"assistant_sandbox_v1": True}
-    )
+    _, sandbox_relay = await _custom_relay(db_session, extra_caps={"assistant_sandbox_v1": True})
     sandboxed = await client.post(
         f"/api/admin/relay-servers/{sandbox_relay.id}/provider-bindings",
         json={"provider_id": provider["id"], "allowed_models": ["claude-sonnet-4-6"]},
@@ -800,4 +794,6 @@ async def test_provider_endpoint_change_requires_reentered_credentials(
     await db_session.refresh(row)
     assert decrypt_api_key(app.state.cipher, row.api_key_enc) == "sk-brand-new-999999"
     assert row.endpoints["anthropic"] == "https://new-gw.example.com/anthropic"
-    assert decrypt_extra_headers(app.state.cipher, row.extra_headers_enc) == {"X-Tenant": "tenant-b"}
+    assert decrypt_extra_headers(app.state.cipher, row.extra_headers_enc) == {
+        "X-Tenant": "tenant-b"
+    }

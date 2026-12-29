@@ -1052,8 +1052,6 @@ async def _external_only_relay(session: AsyncSession, *, name: str = "ext-only")
             {
                 "id": "ext-model",
                 "display_name": "Ext",
-                "supports_xhigh": False,
-                "supports_max": False,
             }
         ],
         is_active=True,

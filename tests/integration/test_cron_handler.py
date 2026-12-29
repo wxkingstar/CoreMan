@@ -1158,8 +1158,6 @@ async def _attach_external_model(
             {
                 "id": "claude-sonnet-4-6",
                 "display_name": "Sonnet 4.6",
-                "supports_xhigh": False,
-                "supports_max": False,
             }
         ],
         is_active=True,
@@ -1242,3 +1240,36 @@ async def test_cron_external_model_unavailable_fails_without_fallback(
     assert run.error_message.startswith("external_provider_unavailable:")
     refreshed = await db_session.get(Task, task.id, populate_existing=True)
     assert refreshed is not None and refreshed.status == "failed"
+
+
+@pytest.mark.parametrize("external", [True, False])
+async def test_cron_gateway_limit_is_not_the_subscription_accounts(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    external: bool,
+) -> None:
+    """外部供应商的限流不把节点的订阅账号记成用完；订阅模型撞限照旧记。"""
+    now = datetime.now(UTC)
+    row = await job(db_session, now, target_chats=["test-group"])
+    await _attach_external_model(db_session, row.bot_id)
+    if not external:
+        bot = await db_session.get(Bot, row.bot_id)
+        assert bot is not None
+        bot.model = "opencode/opencode-go/kimi-k3"
+        await db_session.commit()
+    marked: list[object] = []
+
+    async def note(_session: AsyncSession, relay_id: uuid.UUID, _seat: str | None) -> None:
+        marked.append(relay_id)
+
+    monkeypatch.setattr("coreman.runtime.worker.cron_handler.note_limit_hit", note)
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    fake = FakeRelay("opencode_usage_limit")
+    await CronRunHandler().run(
+        build_ctx(db_engine, task, relay_client_factory=lambda _: fake.client())
+    )
+    run = await db_session.scalar(select(CronRun))
+    assert run is not None and run.status == "failed"
+    assert bool(marked) is not external

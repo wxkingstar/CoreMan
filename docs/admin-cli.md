@@ -493,9 +493,16 @@ coreman runtimes bot-usage node-1 claude --days 7  # 绑定的 AI 员工及各�
 coreman runtimes status node-1 claude              # 实时状态与进行中的任务
 coreman runtimes session node-1 claude <会话 id>    # 跟看一次会话的事件流，Ctrl-C 结束
 coreman runtimes assistant-pool node-1 claude on   # 加入个人助理池；off 移出
+coreman runtimes providers node-1 opencode         # 绑定的外部模型供应商
+coreman runtimes provider-bind node-1 opencode gw --model model-a [--protocol openai_chat]
+coreman runtimes provider-set node-1 opencode gw --model model-a --model model-b    # 或 --protocol、--active off
+coreman runtimes provider-unbind node-1 opencode gw --yes
+coreman runtimes subscription-models node-1 opencode off   # 不再提供节点登录的订阅模型，只剩外部模型
 ```
 
 `assistant-pool` 需要 AI 委员会或平台管理员角色。只有能隔离运行、节点上没有普通员工、且与普通员工的节点不是同一个系统用户的实例才能加入，不满足时原样报原因。移出不改绑：已在上面的助理留在原处，非所有者的助理下一轮暂停并私聊通知所有者，直到管理员改绑。
+
+`providers`、`provider-bind`、`provider-set`、`provider-unbind` 与 `subscription-models` 需要 AI 委员会或平台管理员角色，目前只有 `opencode` 实例能绑定。
 
 `backends`、`models` 与 `bot-usage` 任何成员可用（只列可见的实例）；`probe`、`agent-probe`、`usage`、`status` 需要 AI 委员会或平台管理员角色。`session` 的查看权限与管理后台的会话查看页一致：自己的私聊自己可看；管理员可看群聊与企微私聊，飞书私聊和以本人身份运行的定时任务谁都不能代看。
 
@@ -734,6 +741,24 @@ coreman models price-set demo-model --from 2026-01-01 --input 4        # 改已�
 模型出新版本时用 `replace`：新模型不在目录里会自动新增（排在被替换模型的位置，思考档位按内置资料预填，可用 `--xhigh`、`--max` 指定），被替换的模型全部退役，用它们的 AI 员工和白名单运行时一起换到新模型，新模型不支持原来的思考档位时降到它支持的最高档。被替换的模型里有默认模型时新模型自动成为默认，也可用 `--default` 指定。不加 `--yes` 只预览会改动的 AI 员工、运行时和默认模型。管理台「模型目录」每行的「换新版本」做同样的事。
 
 价格单位是美元 / 百万 Token，`--provider` 缺省时按模型名判断后端。
+
+## 外部模型供应商
+
+需要 AI 委员会或平台管理员角色。用途与限制见 [features/custom-model-providers.md](features/custom-model-providers.md)。
+
+```bash
+coreman model-providers list
+coreman model-providers show gw                 # 密钥与请求头已脱敏
+coreman model-providers create gw --name 企业网关 --endpoint openai_chat=https://gw.example.com/v1 \
+  --api-key-file - --model model-a=模型甲 --model model-b [--headers-file headers.json]
+coreman model-providers set gw --model model-a --model model-c    # 给了 --model 就替换全部模型
+coreman model-providers set gw --endpoint openai_chat=https://new.example.com/v1 --api-key-file key.txt
+coreman model-providers set gw --active off
+coreman model-providers test gw [--protocol openai_chat] [--model model-a]    # 未通过时退出码为 1
+coreman model-providers delete gw --yes         # 仍有实例绑定时拒绝
+```
+
+API Key 与自定义请求头只从文件或标准输入读。改地址必须同时重新给 API Key；原来有自定义请求头的还要用 `--headers-file` 重新给出（不要了就给 `{}`）。绑定到实例用 `coreman runtimes provider-bind`。
 
 ## 平台应用
 
