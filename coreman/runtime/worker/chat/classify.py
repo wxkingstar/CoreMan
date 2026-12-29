@@ -22,6 +22,7 @@ from coreman.core.relay.client import (
     RelayInterruptedError,
     WorkspacePrepareError,
 )
+from coreman.core.relay.refusal import MODEL_REFUSED_CODE, MODEL_REFUSED_MESSAGE
 from coreman.core.runtime_nodes.transport import NODE_DRAINING
 from coreman.core.wecom.cards import question_brief
 from coreman.runtime.worker.chat.base import ChatStageBase
@@ -79,6 +80,17 @@ class ClassifyStage(ChatStageBase):
             return self._cancelled(ctx, pre, out, text)
         if out.collaboration_handoff:
             return Verdict("success", "succeeded", None, None, "")
+        if out.refused:
+            # 报错原文换成说得清的一句；拒答之前已经写出的部分照留。
+            kept = text.replace(out.relay_error_text.strip(), "").strip()
+            notice = msg("model_refused", locale)
+            return Verdict(
+                "error",
+                "failed",
+                MODEL_REFUSED_CODE,
+                MODEL_REFUSED_MESSAGE,
+                f"{kept}\n\n{notice}" if kept else notice,
+            )
         if out.relay_error:
             return Verdict(
                 "error",

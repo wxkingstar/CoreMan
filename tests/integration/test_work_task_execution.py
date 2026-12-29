@@ -26,7 +26,7 @@ from tests.fakes import fake_relay
 from tests.integration.worker_helpers import build_ctx, seed_bot
 
 
-async def _run(db_engine, db_session, monkeypatch, answer: str):
+async def _run(db_engine, db_session, monkeypatch, answer: str, relay=None):
     monkeypatch.setitem(
         fake_relay.SCENARIOS,
         "work_answer",
@@ -43,7 +43,7 @@ async def _run(db_engine, db_session, monkeypatch, answer: str):
     await db_session.commit()
     turn = await tasks.claim(db_session, lane="normal", instance_id="worker-test")
     await db_session.commit()
-    relay = fake_relay.FakeRelay("work_answer")
+    relay = relay or fake_relay.FakeRelay("work_answer")
     ctx = build_ctx(db_engine, turn, relay_client_factory=lambda _r: relay.client())
     await ChatTaskHandler().run(ctx)
     await ctx.chat_logs.drain(5)

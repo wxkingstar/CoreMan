@@ -45,6 +45,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskRun,
 )
+from coreman.core.relay.refusal import MODEL_REFUSED_CODE
 from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import work_writes
 from coreman.core.work_tasks import (
@@ -1643,6 +1644,9 @@ async def _settle_turn(
     first = next((line.strip() for line in body.splitlines() if line.strip()), "")
     # 编号按要求写成了任务页链接：判断开头和记成一句话时都只看编号。
     first = _LINKED.sub(r"\1", first)
+    if error_code == MODEL_REFUSED_CODE:
+        # 拒答前多半已经写了几句进度，第一行看不出原因：任务上写明是拒答，好改派。
+        first = error_message or first
     now = datetime.now(UTC)
     if progress.is_paused(row):
         # 暂停着有人接着找它：话答完了，任务不动，回复末尾写明还暂停着。
