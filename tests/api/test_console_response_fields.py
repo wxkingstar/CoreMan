@@ -351,6 +351,7 @@ ITEMS = {
 MERGE_EXTRAS = {
     *("light", "lines", "files", "patch", "release", "held", "migrations", "changed"),
     *("report_note", "waived", "disputed", "into", "accepted", "merged", "more"),
+    *("changes", "untested"),
 }
 RELEASE_EXTRAS = {
     *("tag", "report_url", "plan", "evidence", "workflow", "more"),
