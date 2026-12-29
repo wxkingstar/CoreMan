@@ -255,3 +255,60 @@ async def test_prefers_a_claude_runtime_that_has_the_default_model(db_session, m
     full = await relay("b", 40)
     backend = await usage_advice.pick(db_session, now)
     assert backend is not None and (backend.relay.id, backend.model) == (full.id, default)
+
+
+async def test_selects_an_opencode_runtime_when_claude_and_codex_are_absent(
+    db_session, model
+) -> None:
+    opencode = await add_node_relay(
+        db_session, name="oc", provider="opencode", health_status="healthy"
+    )
+    backend = await usage_advice.pick(db_session, datetime.now(UTC))
+    catalog = await load_catalog(db_session)
+    assert backend is not None
+    assert (backend.relay.id, backend.provider, backend.model) == (
+        opencode.id,
+        "opencode",
+        default_model("opencode", catalog),
+    )
+
+
+async def test_opencode_ranks_after_claude_and_codex(db_session, model) -> None:
+    now = datetime.now(UTC)
+    opencode = await add_node_relay(
+        db_session,
+        name="oc",
+        provider="opencode",
+        health_status="healthy",
+        rate_limit_7d_used_pct=0,
+    )
+    codex = await add_node_relay(
+        db_session,
+        name="cx",
+        provider="codex",
+        health_status="healthy",
+        rate_limit_7d_used_pct=50,
+    )
+    claude = await add_node_relay(
+        db_session,
+        name="cl",
+        provider="claude",
+        health_status="healthy",
+        rate_limit_7d_used_pct=60,
+    )
+    backend = await usage_advice.pick(db_session, now)
+    assert backend is not None and backend.relay.id == claude.id
+    claude.health_status = "down"
+    await db_session.commit()
+    backend = await usage_advice.pick(db_session, now)
+    assert backend is not None and backend.relay.id == codex.id
+    codex.health_status = "down"
+    await db_session.commit()
+    backend = await usage_advice.pick(db_session, now)
+    assert backend is not None and backend.relay.id == opencode.id
+
+
+async def test_opencode_that_cannot_purge_is_not_selected(db_session, model) -> None:
+    await add_node_relay(db_session, name="oc", provider="opencode", health_status="healthy")
+    model["purge"] = False
+    assert await usage_advice.pick(db_session, datetime.now(UTC)) is None

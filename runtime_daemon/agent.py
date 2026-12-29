@@ -799,6 +799,11 @@ class Agent:
             raise OperationError("会话标识无效")
         workspace = self.workspace(str(data.get("working_dir") or ""))
         project = self.project_dir_for(workspace) if self.provider == "claude" else None
+        if self.provider == "opencode":
+            from .seats import opencode_generation
+
+            if opencode_generation() < 2:
+                raise OperationError("当前 OpenCode 版本不支持删除会话记录")
         removed = 0
         for sid in sessions:
             targets: list[Path] = []
@@ -807,6 +812,30 @@ class Agent:
                 rollout = self.codex_rollout(sid)
                 if rollout is not None:
                     targets.append(rollout)
+            elif self.provider == "opencode":
+                # 会话记录在 OpenCode 自己的库里：先按绑定删掉库里的会话，再删本机目录。
+                from . import state_mirror
+                from .seats import cli_env, opencode_command
+
+                session = self.opencode_session(sid)
+                if session is not None:
+                    try:
+                        result = subprocess.run(
+                            opencode_command("session", "delete", session),
+                            cwd=self.home,
+                            env=cli_env(dict(os.environ)),
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            timeout=60,
+                        )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        raise OperationError("删除会话记录失败") from exc
+                    if result.returncode == 0:
+                        removed += 1
+                    elif not state_mirror.missing_session(
+                        result.returncode, result.stdout, result.stderr, session
+                    ):
+                        raise OperationError("删除会话记录失败")
             if project is not None:
                 targets += [project / f"{sid}.jsonl", project / sid]
             if self.sessions_dir is not None:
@@ -1831,6 +1860,7 @@ class Agent:
         kind = data.get("type")
         if kind == "ping":
             from . import delta, envsync, state_mirror
+            from .seats import opencode_generation
 
             return {
                 "success": True,
@@ -1896,7 +1926,12 @@ class Agent:
                 # 记忆放在工作目录的 .coreman-memory/，Claude 与 Codex 共用。
                 "memory_layout": 2,
                 # 能按会话删掉一次性回合留下的对话记录（知识库的抽取回合用）。
-                "session_purge": 1 if self.provider in ("claude", "codex") else 0,
+                "session_purge": (
+                    1
+                    if self.provider in ("claude", "codex")
+                    or (self.provider == "opencode" and opencode_generation() >= 2)
+                    else 0
+                ),
                 # 本机发布包的源码摘要与 cli-bin 里找得到的命令：巡检用来核对节点是否升到最新包。
                 "source_digest": package_digest(),
                 "cli_commands": [name for name in CLI_COMMANDS if shutil.which(name)],
