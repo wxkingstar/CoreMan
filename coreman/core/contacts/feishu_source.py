@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, TypeGuard
 
 from coreman.core.contacts.types import Directory, DirectoryDept, DirectoryUser
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
@@ -60,7 +60,7 @@ def parse_feishu_directory(
 _SCOPE_DENIED_CODES = frozenset({40004, 40014, 41050, 99991640, 99991672, 99991679})
 
 
-def _valid_identifier(value: Any) -> bool:
+def _valid_identifier(value: Any) -> TypeGuard[str]:
     return isinstance(value, str) and bool(value) and not any(c in value for c in "/?#")
 
 
