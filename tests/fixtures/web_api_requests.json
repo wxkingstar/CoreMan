@@ -3353,6 +3353,227 @@
    "type"
   ]
  },
+ "modelProviders.modelProviders.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/model-providers",
+    "path": "/api/admin/model-providers",
+    "body": {
+     "slug": "gw",
+     "display_name": "示例网关",
+     "endpoints": {
+      "anthropic": "https://a.example.com",
+      "openai_responses": "https://r.example.com/v1",
+      "openai_chat": "https://c.example.com/v1"
+     },
+     "api_key": "x",
+     "extra_headers": {
+      "X-Demo": "x"
+     },
+     "models": [
+      {
+       "id": "demo-model",
+       "display_name": "示例模型"
+      }
+     ],
+     "is_active": true
+    }
+   }
+  ],
+  "optional": [
+   "endpoints.anthropic",
+   "endpoints.openai_chat",
+   "endpoints.openai_responses",
+   "extra_headers",
+   "models[].display_name"
+  ],
+  "nullable": [
+   "extra_headers",
+   "models[].display_name"
+  ]
+ },
+ "modelProviders.modelProviders.get": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/model-providers/{}",
+    "path": "/api/admin/model-providers/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "modelProviders.modelProviders.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/model-providers",
+    "path": "/api/admin/model-providers"
+   }
+  ]
+ },
+ "modelProviders.modelProviders.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/model-providers/{}",
+    "path": "/api/admin/model-providers/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "modelProviders.modelProviders.test": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/model-providers/{}/test",
+    "path": "/api/admin/model-providers/00000000-0000-4000-8000-000000000009/test",
+    "body": {
+     "protocol": "openai_chat",
+     "model_id": "demo-model"
+    }
+   }
+  ],
+  "optional": [
+   "model_id",
+   "protocol"
+  ],
+  "nullable": [
+   "model_id",
+   "protocol"
+  ],
+  "values": {
+   "protocol": [
+    "anthropic",
+    "openai_chat",
+    "openai_responses"
+   ]
+  }
+ },
+ "modelProviders.modelProviders.update": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/model-providers/{}",
+    "path": "/api/admin/model-providers/00000000-0000-4000-8000-000000000009",
+    "body": {
+     "slug": "gw",
+     "display_name": "示例网关",
+     "endpoints": {
+      "anthropic": "https://a.example.com",
+      "openai_responses": "https://r.example.com/v1",
+      "openai_chat": "https://c.example.com/v1"
+     },
+     "api_key": "x",
+     "extra_headers": {
+      "X-Demo": "x"
+     },
+     "models": [
+      {
+       "id": "demo-model",
+       "display_name": "示例模型"
+      }
+     ],
+     "is_active": true,
+     "version": 7
+    }
+   }
+  ],
+  "optional": [
+   "api_key",
+   "display_name",
+   "endpoints",
+   "endpoints.anthropic",
+   "endpoints.openai_chat",
+   "endpoints.openai_responses",
+   "extra_headers",
+   "is_active",
+   "models",
+   "models[].display_name",
+   "slug",
+   "version"
+  ],
+  "nullable": [
+   "extra_headers",
+   "models[].display_name"
+  ]
+ },
+ "modelProviders.providerBindings.create": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/relay-servers/{}/provider-bindings",
+    "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/provider-bindings",
+    "body": {
+     "provider_id": "00000000-0000-4000-8000-000000000009",
+     "protocol": "openai_chat",
+     "allowed_models": [
+      "demo-model"
+     ],
+     "is_active": true
+    }
+   }
+  ],
+  "optional": [
+   "is_active",
+   "protocol"
+  ],
+  "nullable": [
+   "protocol"
+  ]
+ },
+ "modelProviders.providerBindings.list": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/relay-servers/{}/provider-bindings",
+    "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/provider-bindings"
+   }
+  ]
+ },
+ "modelProviders.providerBindings.remove": {
+  "requests": [
+   {
+    "method": "DELETE",
+    "route": "/api/admin/relay-servers/{}/provider-bindings/{}",
+    "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/provider-bindings/00000000-0000-4000-8000-000000000009"
+   }
+  ]
+ },
+ "modelProviders.providerBindings.setSubscriptionModels": {
+  "requests": [
+   {
+    "method": "PUT",
+    "route": "/api/admin/relay-servers/{}/subscription-models",
+    "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/subscription-models",
+    "body": {
+     "allow_subscription_models": false
+    }
+   }
+  ]
+ },
+ "modelProviders.providerBindings.update": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/relay-servers/{}/provider-bindings/{}",
+    "path": "/api/admin/relay-servers/00000000-0000-4000-8000-000000000004/provider-bindings/00000000-0000-4000-8000-000000000009",
+    "body": {
+     "protocol": "openai_chat",
+     "allowed_models": [
+      "demo-model"
+     ],
+     "is_active": true
+    }
+   }
+  ],
+  "optional": [
+   "allowed_models",
+   "is_active",
+   "protocol"
+  ],
+  "nullable": [
+   "protocol"
+  ]
+ },
  "myAssistant.myAssistant.accessLog": {
   "requests": [
    {

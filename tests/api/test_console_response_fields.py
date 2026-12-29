@@ -74,6 +74,7 @@ async def test_runtime_pages(client: httpx.AsyncClient, db_session: AsyncSession
         "claude_setup_token_v1": True,
         "claude_token_import_v1": True,
         "claude_background_sessions_v1": True,
+        "custom_provider_v1": True,
     }
     await other_relay(
         db_session, "node-2", "codex", used=(5, 5), capabilities={"codex": backend(**reported)}

@@ -179,5 +179,6 @@ def test_health_probe_matches_the_driver_sample(daemon, monkeypatch) -> None:
 
 def test_every_request_field_is_in_a_sample() -> None:
     """给 ChatRequest 加了字段，要在上面的样例请求里填上，驱动那边才会核对到。"""
-    covered = {*TURN, *JOINED, *ASSISTANT}
+    # provider_config 只发给 OpenCode 驱动，守护进程不让它进 Claude 驱动。
+    covered = {*TURN, *JOINED, *ASSISTANT, "provider_config"}
     assert [f.name for f in dataclasses.fields(ChatRequest) if f.name not in covered] == []

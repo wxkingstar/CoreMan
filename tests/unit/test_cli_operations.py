@@ -30,6 +30,9 @@ TODO = "管理台能做、命令行还不能：补上命令后把这一条删掉
 # 「方法 路径」→ 没有专用命令的原因。整条路径都不做命令的写在 test_cli_coverage 的 ROUTE_EXEMPT。
 OPERATION_EXEMPT = {
     "GET /api/admin/bots/models": "管理台列表筛选框的候选；命令行直接写模型名",
+    "GET /api/admin/model-providers/{provider_id}": (
+        "列表已带全部字段，model-providers show 从列表里取"
+    ),
     "GET /api/admin/platform-apps/{app_id}": "列表已带全部字段，apps show 从列表里取",
     "GET /api/admin/runtime-nodes/{node_id}/{provider}/session/{session_id}": (
         "给浏览器看的网页；命令行用同一路径下的 events"

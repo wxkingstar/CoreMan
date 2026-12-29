@@ -28,6 +28,7 @@ const COMPUTED: Record<string, string[]> = {
   'assistant.recent.{}': ['dispatch', ...Object.values(PROXIED_TOOLS)],
   'myWecom.kinds.{}': ['read', 'write', 'send'],
   'runtimeNodes.visibility{}': ['All', 'Private', 'Admins'],
+  'modelProviders.protocols.{}': ['openai_chat', 'openai_responses', 'anthropic'],
   // 飞书开放平台的应用版本审核状态，接口原样透传。
   'feishuApp.versionStatus.{}': ['0', '1', '2', '3', '4'],
   'workTasks.eventTags.{}': eventKinds.map((kind) => eventTag(kind)?.label ?? kind),
