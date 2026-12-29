@@ -15,7 +15,7 @@ const { t } = useI18n()
 const ACTION_PREFIXES = [
   'announcement.', 'api_client.', 'api_task.', 'api_token.', 'assistant.', 'auth.', 'batch_alert.', 'bot.',
   'catalog.', 'cron.', 'env_preset.', 'feishu_app.', 'feishu_doc_consent.', 'jwt_key.', 'knowledge.',
-  'memory.', 'model_price.', 'notifications.', 'oauth.', 'onboarding.', 'personal_credential.',
+  'memory.', 'model_price.', 'model_provider.', 'notifications.', 'oauth.', 'onboarding.', 'personal_credential.',
   'platform_app.', 'relay.', 'repo_gate.', 'runtime.', 'settings.', 'skill.', 'skill_source.', 'system.',
   'system_access.', 'system_batch.', 'team.', 'user.', 'wecom_bot.', 'work_task.', 'workspace.',
   'workspace_copy.',
@@ -23,8 +23,8 @@ const ACTION_PREFIXES = [
 // 同样取自 record_audit(target_type=...)：这是精确匹配，拼错就查不到，所以给下拉。
 const TARGET_TYPES = [
   'announcement', 'api_client', 'api_token', 'bot', 'bot_alert_source', 'cron_job', 'feishu_app_registration',
-  'jwt_key', 'knowledge', 'model_catalog', 'model_price', 'oauth_client', 'oauth_grant', 'outbox',
-  'platform_app', 'process_instance', 'relay', 'relay_server', 'repo_gate', 'runtime_install_link',
+  'jwt_key', 'knowledge', 'model_catalog', 'model_price', 'model_provider', 'oauth_client', 'oauth_grant', 'outbox',
+  'platform_app', 'process_instance', 'relay', 'relay_provider_binding', 'relay_server', 'repo_gate', 'runtime_install_link',
   'runtime_node', 'runtime_rebalance', 'runtime_session', 'settings', 'skill', 'skill_config', 'skill_source',
   'system', 'system_batch', 'task', 'team', 'user', 'wecom_bot_provision', 'work_task',
 ]

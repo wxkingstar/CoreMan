@@ -550,7 +550,7 @@ cmd_contact_sync() { compose run --rm migrate /app/.venv/bin/python -m coreman.c
 ADMIN_COMMANDS=(
   skills bots approvals systems teams users cron announcements reminders me runtimes queue settings
   models apps clients audit stats chats tasks repo-gates assistants onboarding whoami api
-  wecom-bots tower assistant-keys
+  wecom-bots tower assistant-keys model-providers
 )
 
 is_admin_command() {

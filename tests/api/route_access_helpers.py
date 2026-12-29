@@ -116,8 +116,10 @@ ROLE_NEEDS = ("page", "in_person", "not_bot", "leads", "managers", "admin", "in_
 UUID_PARAMS = (
     "account_id",
     "app_id",
+    "binding_id",
     "call_id",
     "identity",
+    "provider_id",
     "release_id",
     "skill_id",
     "task_id",

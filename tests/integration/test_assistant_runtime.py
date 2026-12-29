@@ -272,10 +272,11 @@ async def test_ordinary_bind_and_switch_only_add_a_node_lock_and_one_lookup(
             s for s in statements if "pg_advisory_xact_lock" not in s and "assistant_pool" not in s
         ]
         # 其余语句只可能是原有路径上switch 原有的读取：节点、创建人、模型目录，和他有没有哪份
-        # 目录换走时没带走文件（stale_copies.uncopied），不能有别的。
+        # 目录换走时没带走文件（stale_copies.uncopied），以及目标绑的外部供应商，不能有别的。
         assert all(
             s.startswith(("SELECT runtime_nodes.", "SELECT users.", "SELECT model_catalog."))
             or ("FROM workspace_copies JOIN relay_servers" in s)
+            or s.startswith("SELECT relay_provider_bindings.")
             for s in rest
         ), [x[:60] for x in rest]
         return lock, lookup, len(rest)

@@ -379,12 +379,27 @@
 "PATCH /api/admin/model-catalog/{provider}/{model:path}" = "managers"
 "DELETE /api/admin/model-catalog/{provider}/{model:path}" = "managers"
 
+[model_providers]
+"GET /api/admin/model-providers" = "managers"
+"POST /api/admin/model-providers" = "managers"
+"GET /api/admin/model-providers/{provider_id}" = "managers"
+"PATCH /api/admin/model-providers/{provider_id}" = "managers"
+"DELETE /api/admin/model-providers/{provider_id}" = "managers"
+"POST /api/admin/model-providers/{provider_id}/test" = "managers"
+
 [relay_servers]
 "GET /api/admin/relay-servers" = { need = "login", lists = { relay = "login", private-relay = "own" } }  # 管理角色也看不到别人私有的
 "GET /api/admin/relay-servers/bot-usage" = "login"  # 对他不可见的实例不返回
 "GET /api/admin/relay-servers/{relay_id}/models" = { need = "own", object = "private-relay" }  # 公开的谁都能看；私有的只有所有者
 "POST /api/admin/relay-servers/{relay_id}/probe" = "managers"
 "PUT /api/admin/relay-servers/{relay_id}/assistant-pool" = "managers"
+
+[provider_bindings]
+"GET /api/admin/relay-servers/{relay_id}/provider-bindings" = "managers"
+"POST /api/admin/relay-servers/{relay_id}/provider-bindings" = "managers"
+"PATCH /api/admin/relay-servers/{relay_id}/provider-bindings/{binding_id}" = "managers"
+"DELETE /api/admin/relay-servers/{relay_id}/provider-bindings/{binding_id}" = "managers"
+"PUT /api/admin/relay-servers/{relay_id}/subscription-models" = "managers"
 
 [relay_agent]
 "GET /api/admin/relay-servers/{relay_id}/today-usage" = "managers"

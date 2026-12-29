@@ -14,7 +14,16 @@ from coreman.core.bots.auto_switch import card_target, plan_switch
 from coreman.core.bus import tasks
 from coreman.core.chat import bot_collaboration, interactions
 from coreman.core.cloud_proxy import confirm as cloud_confirm
-from coreman.core.db.models import Bot, OutboxItem, RelayServer, RuntimeNode, Task, Team, User
+from coreman.core.db.models import (
+    Bot,
+    OutboxItem,
+    RelayServer,
+    RuntimeAccount,
+    RuntimeNode,
+    Task,
+    Team,
+    User,
+)
 from coreman.core.db.session import make_session_factory
 from coreman.core.feishu_docs import resume as doc_resume
 from coreman.core.i18n.messages import msg
@@ -324,7 +333,9 @@ async def test_external_model_never_waits_for_or_switches_the_subscription_seat(
     """外部供应商的模型与节点的订阅账号无关：账号用完、网关限流都不换席位。"""
     bot, _, _ = await seed_bot(db_session)
     _, agent = await spare_seat(db_session, monkeypatch, bot)
-    await account_quota(db_session, "claude", "a@example.com", used=(100, 100))
+    spent = await db_session.get(RuntimeAccount, ("claude", "a@example.com"))
+    assert spent is not None
+    spent.exhausted_until = datetime.now(UTC) + timedelta(hours=3)
     bot.model = "opencode/ext/gw/m1"
     await db_session.commit()
     for trigger, hit in (("pre_turn", False), ("limit_hit", True)):

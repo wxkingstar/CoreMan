@@ -14,6 +14,7 @@ import type * as healthReport from '@/api/healthReport'
 import type * as infrastructure from '@/api/infrastructure'
 import type * as knowledge from '@/api/knowledge'
 import type * as memories from '@/api/memories'
+import type * as modelProviders from '@/api/modelProviders'
 import type * as myAssistant from '@/api/myAssistant'
 import type * as onboarding from '@/api/onboarding'
 import type * as personalCredentials from '@/api/personalCredentials'
@@ -300,6 +301,18 @@ export const SAMPLES = {
     importArchive: [[new File(['x'], 'demo.zip'), { dryRun: true, overwrite: false }], [new File(['x'], 'demo.zip'), { dryRun: false, overwrite: true, expect: DIGEST }]],
     exportArchive: [[]],
   } satisfies Calls<typeof myAssistant.myAssistant>,
+  'modelProviders.modelProviders': {
+    list: [[]], get: [[ITEM]],
+    create: [[{ slug: 'gw', display_name: '示例网关', endpoints: { anthropic: 'https://a.example.com', openai_responses: 'https://r.example.com/v1', openai_chat: 'https://c.example.com/v1' }, api_key: 'x', extra_headers: { 'X-Demo': 'x' }, models: [{ id: 'demo-model', display_name: '示例模型' }], is_active: true }]],
+    update: [[ITEM, { slug: 'gw', display_name: '示例网关', endpoints: { anthropic: 'https://a.example.com', openai_responses: 'https://r.example.com/v1', openai_chat: 'https://c.example.com/v1' }, api_key: 'x', extra_headers: { 'X-Demo': 'x' }, models: [{ id: 'demo-model', display_name: '示例模型' }], is_active: true, version: VERSION }]],
+    remove: [[ITEM]], test: [[ITEM, { protocol: 'openai_chat', model_id: 'demo-model' }]],
+  } satisfies Calls<typeof modelProviders.modelProviders>,
+  'modelProviders.providerBindings': {
+    list: [[RELAY]],
+    create: [[RELAY, { provider_id: ITEM, protocol: 'openai_chat', allowed_models: ['demo-model'], is_active: true }]],
+    update: [[RELAY, ITEM, { protocol: 'openai_chat', allowed_models: ['demo-model'], is_active: true }]],
+    remove: [[RELAY, ITEM]], setSubscriptionModels: [[RELAY, false]],
+  } satisfies Calls<typeof modelProviders.providerBindings>,
   'onboarding.onboarding': { status: [[]], complete: [[]] } satisfies Calls<typeof onboarding.onboarding>,
   'personalCredentials.personalCredentials': {
     request: [[ITEM]], submit: [[ITEM, { DEMO_KEY: 'x' }], [ITEM, { DEMO_KEY: 'x' }, { OTHER_KEY: OTHER }]], confirm: [[ITEM, 'nonce-1']], cancel: [[ITEM]],
