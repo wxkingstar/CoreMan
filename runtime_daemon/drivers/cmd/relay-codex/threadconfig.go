@@ -22,6 +22,9 @@ func threadConfig(req *openai.ChatCompletionRequest, mounts []platformMCP, skill
 	if req.Effort != "" {
 		config["model_reasoning_effort"] = req.Effort
 	}
+	if maxContextTokens := maxContextTokensOf(req); maxContextTokens > 0 {
+		config["model_auto_compact_token_limit"] = maxContextTokens
+	}
 	var dirs []string
 	for _, dir := range req.AddDirs {
 		if dir != "" {

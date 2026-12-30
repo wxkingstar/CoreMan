@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -235,6 +236,10 @@ type opencodeInput struct {
 	// its attachments are written: messages may be added while it runs (2.x,
 	// see serve.go).
 	SessionID, Uploads string
+	// MaxContextTokens is the caller's context limit, 0 when unset. On 2.x a
+	// resumed session at or above it is compacted on its private server before
+	// the prompt runs (see compaction.go).
+	MaxContextTokens int
 }
 
 // buildInput converts the request into an `opencode run` invocation. With a
@@ -244,7 +249,7 @@ type opencodeInput struct {
 // server (--standalone) and auto-approves what the permission policy does not
 // deny (--auto); its failures arrive as events, so no logs are read.
 func buildInput(req *openai.ChatCompletionRequest, model, session, uploadDir, systemFile string) opencodeInput {
-	out := opencodeInput{SessionID: req.SessionID, Uploads: uploadDir}
+	out := opencodeInput{SessionID: req.SessionID, Uploads: uploadDir, MaxContextTokens: maxContextTokensOf(req)}
 	modern := v2()
 	if modern {
 		out.Args = []string{"run", "--standalone", "--format", "json", "--auto"}
@@ -519,11 +524,31 @@ type launched struct {
 	stderrTail func() string
 }
 
+// launchOption carries the request context and the stream callbacks
+// compaction uses to announce itself and keep the stream alive while waiting.
+type launchOption func(*launchConfig)
+
+type launchConfig struct {
+	ctx       context.Context
+	notice    func()
+	keepalive func()
+}
+
+func withCompaction(ctx context.Context, notice, keepalive func()) launchOption {
+	return func(c *launchConfig) {
+		c.ctx, c.notice, c.keepalive = ctx, notice, keepalive
+	}
+}
+
 // launchOpencode starts `opencode run`. lines carries stdout JSON events and
 // closes after the process is reaped; apiErrors carries model call failures
 // read from opencode's log on stderr. On 2.x the turn of a session runs on a
 // server of its own that also takes messages for it, see serve.go.
-func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]string) (run *launched, err error) {
+func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]string, opts ...launchOption) (run *launched, err error) {
+	cfg := launchConfig{ctx: context.Background()}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	env := cleanEnv(envExtra)
 	for key, value := range input.Env {
 		env = append(env, key+"="+value)
@@ -540,6 +565,9 @@ func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]
 				srv.close()
 			}
 		}()
+		if err = maybeCompactSession(cfg.ctx, srv, input, cfg.notice, cfg.keepalive); err != nil {
+			return nil, err
+		}
 		env = append(env, "OPENCODE_PASSWORD="+srv.password)
 		args = append([]string(nil), args...)
 		for i, arg := range args {

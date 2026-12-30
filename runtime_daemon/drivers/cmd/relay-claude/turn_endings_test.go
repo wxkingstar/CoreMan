@@ -196,7 +196,7 @@ func TestStuckClaudeIsKilledAfterAStop(t *testing.T) {
 	}
 }
 
-type streamTurnHandler func(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string)
+type streamTurnHandler func(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string, maxContextTokens int)
 
 var streamTurnHandlers = map[string]streamTurnHandler{"stream": handleStreamResponse, "stream with tools": handleBufferedStreamResponse}
 
@@ -205,7 +205,7 @@ func openFakeTurn(t *testing.T, handler streamTurnHandler, env map[string]string
 	t.Helper()
 	sessionStore = sessions.New(t.TempDir())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handler(w, r, []string{"--model", "m"}, "hi", "chat-end", 1, "m", true, "", env, "")
+		handler(w, r, []string{"--model", "m"}, "hi", "chat-end", 1, "m", true, "", env, "", 0)
 	}))
 	t.Cleanup(srv.Close)
 	return (&liveEnv{t: t, srv: srv}).stream(context.Background(), "/", nil)

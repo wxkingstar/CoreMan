@@ -72,6 +72,7 @@ func (t *turn) observe(ev opencodeEvent) {
 		}
 	case "step_finish":
 		t.tokens.add(ev.Part)
+		noteStepContextTokens(t.opencode, ev.Part)
 		if ev.Part != nil && ev.Part.Reason != "tool-calls" {
 			t.finished = true
 		}
@@ -234,6 +235,31 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input opencode
 	}
 	heartbeat := time.NewTicker(30 * time.Second)
 	defer heartbeat.Stop()
+	noticeCompaction := func() {
+		if !canFlush {
+			return
+		}
+		if !sseOpen {
+			openSSE()
+		}
+		chunk := openai.ChatCompletionResponse{
+			ID: chatID, Object: "chat.completion.chunk", Created: created, Model: model,
+			Choices: []openai.ChatCompletionChoice{{Index: 0, Delta: openai.NewChatMessage("assistant", compactingNotice)}},
+		}
+		data, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\n", data)
+		flusher.Flush()
+	}
+	keepaliveCompaction := func() {
+		if !canFlush {
+			return
+		}
+		if !sseOpen {
+			openSSE()
+		}
+		fmt.Fprintf(w, ": keepalive\n\n")
+		flusher.Flush()
+	}
 
 	// A fork waits for its source to finish the turn it is running (fork.go);
 	// the user is told why the answer is slow.
@@ -269,8 +295,11 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input opencode
 		rebuilt = true
 		input = rebuildFresh()
 	}
-	run, err := launchOpencode(input, workingDir, envVars)
+	run, err := launchOpencode(input, workingDir, envVars, withCompaction(r.Context(), noticeCompaction, keepaliveCompaction))
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		if sseOpen {
 			emitFailure(w, flusher, chatID, created, model, sessionID, err.Error())
 		} else {
@@ -319,7 +348,10 @@ probe:
 					for range run.lines {
 					}
 					input = input.withoutVariant()
-					if run, err = launchOpencode(input, workingDir, envVars); err != nil {
+					if run, err = launchOpencode(input, workingDir, envVars, withCompaction(r.Context(), noticeCompaction, keepaliveCompaction)); err != nil {
+						if r.Context().Err() != nil {
+							return
+						}
 						emitFailure(w, flusher, chatID, created, model, sessionID, err.Error())
 						return
 					}
@@ -342,7 +374,10 @@ probe:
 				rebuilt = true
 				input = rebuildFresh()
 				t.opencode = ""
-				if run, err = launchOpencode(input, workingDir, envVars); err != nil {
+				if run, err = launchOpencode(input, workingDir, envVars, withCompaction(r.Context(), noticeCompaction, keepaliveCompaction)); err != nil {
+					if r.Context().Err() != nil {
+						return
+					}
 					emitFailure(w, flusher, chatID, created, model, sessionID, "opencode could not start a new session: "+err.Error())
 					return
 				}
@@ -530,8 +565,11 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 		rebuilt = true
 		input = rebuildFresh()
 	}
-	run, err := launchOpencode(input, workingDir, envVars)
+	run, err := launchOpencode(input, workingDir, envVars, withCompaction(r.Context(), nil, nil))
 	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
 		failRequest(w, sessionID, nil, err.Error())
 		return
 	}
@@ -581,7 +619,10 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 		}
 		if retry {
 			input = input.withoutVariant()
-			if run, err = launchOpencode(input, workingDir, envVars); err != nil {
+			if run, err = launchOpencode(input, workingDir, envVars, withCompaction(r.Context(), nil, nil)); err != nil {
+				if r.Context().Err() != nil {
+					return
+				}
 				failRequest(w, sessionID, nil, err.Error())
 				return
 			}
@@ -607,7 +648,10 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 			rebuilt = true
 			input = rebuildFresh()
 			t.opencode = ""
-			if run, err = launchOpencode(input, workingDir, envVars); err != nil {
+			if run, err = launchOpencode(input, workingDir, envVars, withCompaction(r.Context(), nil, nil)); err != nil {
+				if r.Context().Err() != nil {
+					return
+				}
 				failRequest(w, sessionID, nil, "opencode could not start a new session: "+err.Error())
 				return
 			}

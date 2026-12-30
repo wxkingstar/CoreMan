@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"clawrelay-api/pkg/openai"
 )
 
 // Long threads are compacted here, through `codex app-server`'s
@@ -57,11 +59,43 @@ var (
 	runCompaction = compactViaAppServer
 )
 
+// maxContextTokensOf is the caller's requested context limit, 0 when unset or
+// not positive.
+func maxContextTokensOf(req *openai.ChatCompletionRequest) int {
+	if req != nil && req.MaxContextTokens != nil && *req.MaxContextTokens > 0 {
+		return *req.MaxContextTokens
+	}
+	return 0
+}
+
+// compactionNeeded reports whether a thread that last used `used` tokens of a
+// `window`-token context has reached its compaction threshold. maxContextTokens
+// is the caller's requested limit; 0 keeps the default compactRatio of the
+// window. A smaller limit compacts earlier; a larger one never delays past the
+// default threshold.
+func compactionNeeded(used, window, maxContextTokens int) bool {
+	if maxContextTokens > 0 {
+		base := 0
+		if window > 0 {
+			base = int(compactRatio * float64(window))
+		}
+		if window <= 0 || maxContextTokens < base {
+			return used > 0 && used >= maxContextTokens
+		}
+		return used >= base
+	}
+	if window <= 0 {
+		return false
+	}
+	return float64(used) >= compactRatio*float64(window)
+}
+
 // ensureCompaction returns the compaction running on threadID, first starting
-// one when the thread's latest context use has reached compactRatio of its
-// window. nil means the thread is ready for a turn now. systemPrompt is the
-// current turn's: a compacted thread continues with it.
-func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compactJob {
+// one when the thread's latest context use has reached its compaction
+// threshold (compactRatio of its window, or maxContextTokens when that is
+// lower; 0 keeps the default). nil means the thread is ready for a turn now.
+// systemPrompt is the current turn's: a compacted thread continues with it.
+func ensureCompaction(threadID, workingDir, model, systemPrompt string, maxContextTokens int) *compactJob {
 	if threadID == "" {
 		return nil
 	}
@@ -75,7 +109,7 @@ func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compact
 	}
 	path := rolloutPath(threadID)
 	used, window := rolloutContextUse(path)
-	if window <= 0 || float64(used) < compactRatio*float64(window) {
+	if !compactionNeeded(used, window, maxContextTokens) {
 		return nil
 	}
 	job := &compactJob{done: make(chan struct{})}

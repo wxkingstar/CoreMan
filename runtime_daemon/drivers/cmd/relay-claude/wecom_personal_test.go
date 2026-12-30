@@ -224,13 +224,13 @@ func TestWecomPersonalDebugLogsOmitPrivateContent(t *testing.T) {
 	t.Setenv("RELAY_DEBUG", "1")
 	handlers := map[string]func(w http.ResponseWriter, r *http.Request, env map[string]string){
 		"stream": func(w http.ResponseWriter, r *http.Request, env map[string]string) {
-			handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-p", 1, "m", false, "", env, "")
+			handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-p", 1, "m", false, "", env, "", 0)
 		},
 		"buffered": func(w http.ResponseWriter, r *http.Request, env map[string]string) {
-			handleBufferedStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-p", 1, "m", false, "", env, "")
+			handleBufferedStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-p", 1, "m", false, "", env, "", 0)
 		},
 		"non-stream": func(w http.ResponseWriter, r *http.Request, env map[string]string) {
-			handleNonStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-p", 1, "m", false, "", env, "")
+			handleNonStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-p", 1, "m", false, "", env, "", 0)
 		},
 	}
 	for name, handle := range handlers {

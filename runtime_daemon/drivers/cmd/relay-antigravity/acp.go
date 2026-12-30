@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -86,11 +87,16 @@ func (t *tailBuffer) String() string {
 // agyBinary is the CLI to run; tests point it at a fake.
 var agyBinary = "agy"
 
-// startACP launches `agy acp` in workingDir.
-func startACP(args []string, workingDir string, envExtra map[string]string) (*acpClient, error) {
+// autoCompactEnv overrides the CLI's context auto-compaction limit. It is set
+// only when the request names one.
+const autoCompactEnv = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+
+// startACP launches `agy acp` in workingDir. maxContextTokens > 0 overrides
+// the CLI's auto-compaction limit for this process.
+func startACP(args []string, workingDir string, envExtra map[string]string, maxContextTokens int) (*acpClient, error) {
 	cmd := exec.Command(agyBinary, append([]string{"acp"}, args...)...)
 	proc.SetNewProcessGroup(cmd)
-	cmd.Env = cleanEnv(envExtra)
+	cmd.Env = cleanEnv(envExtra, maxContextTokens)
 	if workingDir != "" {
 		cmd.Dir = workingDir
 	}
@@ -276,11 +282,15 @@ func lastLine(text string) string {
 // cleanEnv builds the child environment: the driver's own minus task
 // credentials left over from elsewhere, plus this turn's variables. Personal
 // tools credentials reach only a turn that mounts their server. The bot cannot
-// redirect the CLI's own configuration or account.
-func cleanEnv(extra map[string]string) []string {
+// redirect the CLI's own configuration or account. maxContextTokens > 0
+// overrides any inherited auto-compaction limit; 0 leaves it untouched.
+func cleanEnv(extra map[string]string, maxContextTokens int) []string {
 	var env []string
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "COREMAN_CA_FILE=") || strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") {
+			continue
+		}
+		if maxContextTokens > 0 && strings.HasPrefix(e, autoCompactEnv+"=") {
 			continue
 		}
 		env = append(env, e)
@@ -288,6 +298,9 @@ func cleanEnv(extra map[string]string) []string {
 	// The token is always the file under the home directory, never the system
 	// keychain: seats are switched by swapping that file (see seats.py).
 	env = append(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
+	if maxContextTokens > 0 {
+		env = append(env, autoCompactEnv+"="+strconv.Itoa(maxContextTokens))
+	}
 	feishu := openai.FeishuPersonalEnabled(extra)
 	wecom := openai.WecomPersonalEnabled(extra)
 	docs := openai.FeishuDocsEnabled(extra)

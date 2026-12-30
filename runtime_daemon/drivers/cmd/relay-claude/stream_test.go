@@ -61,7 +61,7 @@ echo '{"type":"result","subtype":"success","result":"hi-there"}'
 	defer func() { heartbeatInterval = oldHB }()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-1", 1, "m", false, "", nil, "")
+		handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-1", 1, "m", false, "", nil, "", 0)
 	}))
 	defer srv.Close()
 
@@ -111,7 +111,7 @@ func TestStreamReadyErrorEmitsInStreamErrorChunk(t *testing.T) {
 	sessionStore = sessions.New(t.TempDir())
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-2", 1, "m", false, "", nil, "")
+		handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-2", 1, "m", false, "", nil, "", 0)
 	}))
 	defer srv.Close()
 
@@ -154,7 +154,7 @@ sleep 30`)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-4", 1, "m", false, "",
-			map[string]string{"PIDFILE": pidFile}, "")
+			map[string]string{"PIDFILE": pidFile}, "", 0)
 	}))
 	defer srv.Close()
 
@@ -198,7 +198,7 @@ esac
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		handleStreamResponse(w, r, []string{"--resume", "sess-x"}, "hi", "chat-5", 1, "m", false, "",
-			map[string]string{"RETRYPID": retryPid}, "")
+			map[string]string{"RETRYPID": retryPid}, "", 0)
 	}))
 	defer srv.Close()
 
@@ -228,7 +228,7 @@ echo '`+errorResultLine+`'
 	sessionStore = sessions.New(t.TempDir())
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleBufferedStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-6", 1, "m", false, "", nil, "")
+		handleBufferedStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-6", 1, "m", false, "", nil, "", 0)
 	}))
 	defer srv.Close()
 
@@ -256,7 +256,7 @@ func TestBufferedStreamReadyErrorEmitsInStreamErrorChunk(t *testing.T) {
 	sessionStore = sessions.New(t.TempDir())
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleBufferedStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-3", 1, "m", false, "", nil, "")
+		handleBufferedStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-3", 1, "m", false, "", nil, "", 0)
 	}))
 	defer srv.Close()
 
@@ -295,7 +295,7 @@ func TestNonStreamFlagsFailedResultAsRelayError(t *testing.T) {
 		writeFakeClaude(t, "/bin/cat >/dev/null\necho '"+tc.result+"'\n")
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-		handleNonStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-h", 1, "m", false, "", nil, "")
+		handleNonStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-h", 1, "m", false, "", nil, "", 0)
 		if w.Code != http.StatusOK {
 			t.Fatalf("status %d: %s", w.Code, w.Body.String())
 		}
@@ -311,7 +311,7 @@ func interruptMidTurn(t *testing.T, env map[string]string) {
 	t.Helper()
 	sessionStore = sessions.New(t.TempDir())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-6", 1, "m", false, "", env, "")
+		handleStreamResponse(w, r, []string{"--model", "m"}, "hi", "chat-6", 1, "m", false, "", env, "", 0)
 	}))
 	t.Cleanup(srv.Close)
 	ctx, cancel := context.WithCancel(context.Background())

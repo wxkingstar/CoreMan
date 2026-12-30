@@ -34,13 +34,13 @@ func lineHandlers() map[string]claudeHandler {
 	args := []string{"--model", "m"}
 	return map[string]claudeHandler{
 		"stream": func(w http.ResponseWriter, r *http.Request) {
-			handleStreamResponse(w, r, args, "hi", "c", 1, "m", false, "", nil, "")
+			handleStreamResponse(w, r, args, "hi", "c", 1, "m", false, "", nil, "", 0)
 		},
 		"stream with tools": func(w http.ResponseWriter, r *http.Request) {
-			handleBufferedStreamResponse(w, r, args, "hi", "c", 1, "m", false, "", nil, "")
+			handleBufferedStreamResponse(w, r, args, "hi", "c", 1, "m", false, "", nil, "", 0)
 		},
 		"no stream": func(w http.ResponseWriter, r *http.Request) {
-			handleNonStreamResponse(w, r, args, "hi", "c", 1, "m", false, "", nil, "")
+			handleNonStreamResponse(w, r, args, "hi", "c", 1, "m", false, "", nil, "", 0)
 		},
 	}
 }

@@ -179,7 +179,7 @@ func TestTurnsArrivingTogetherShareOneCompaction(t *testing.T) {
 
 	compactMu.Lock()
 	var got *compactJob
-	second := startAtLock(t, func() { got = ensureCompaction("t-together", "", "", "") })
+	second := startAtLock(t, func() { got = ensureCompaction("t-together", "", "", "", 0) })
 	first := &compactJob{done: make(chan struct{})}
 	compactJobs["t-together"] = first
 	compactMu.Unlock()

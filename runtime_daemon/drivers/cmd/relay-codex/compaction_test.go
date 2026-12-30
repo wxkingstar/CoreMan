@@ -64,15 +64,15 @@ func stubCompaction(t *testing.T) (release chan struct{}, calls *int) {
 func TestEnsureCompactionOnlyAboveThreshold(t *testing.T) {
 	release, calls := stubCompaction(t)
 	writeContextRollout(t, "t-low", 300000, 475000)
-	if job := ensureCompaction("t-low", "", "", ""); job != nil {
+	if job := ensureCompaction("t-low", "", "", "", 0); job != nil {
 		t.Fatal("63% of the window must not compact")
 	}
 	writeContextRollout(t, "t-high", 400000, 475000)
-	job := ensureCompaction("t-high", "", "", "")
+	job := ensureCompaction("t-high", "", "", "", 0)
 	if job == nil {
 		t.Fatal("84% of the window must compact")
 	}
-	if again := ensureCompaction("t-high", "", "", ""); again != job {
+	if again := ensureCompaction("t-high", "", "", "", 0); again != job {
 		t.Fatal("a running compaction is shared, not started twice")
 	}
 	close(release)
@@ -85,13 +85,13 @@ func TestEnsureCompactionOnlyAboveThreshold(t *testing.T) {
 func TestLeavingClientDoesNotStopCompaction(t *testing.T) {
 	release, _ := stubCompaction(t)
 	writeContextRollout(t, "t-leave", 400000, 475000)
-	job := ensureCompaction("t-leave", "", "", "")
+	job := ensureCompaction("t-leave", "", "", "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if awaitCompaction(ctx, job, nil) {
 		t.Fatal("a gone client must stop waiting")
 	}
-	if ensureCompaction("t-leave", "", "", "") != job {
+	if ensureCompaction("t-leave", "", "", "", 0) != job {
 		t.Fatal("the compaction must keep running for the next turn")
 	}
 	close(release)
@@ -143,7 +143,7 @@ func TestStreamWaitsForCompactionWithNotice(t *testing.T) {
 		t.Fatalf("a retry notice is not a failure:\n%s", body)
 	}
 	// The rollout now reports a compacted context: nothing runs after the turn.
-	if job := ensureCompaction("t-stream", dir, "", ""); job != nil {
+	if job := ensureCompaction("t-stream", dir, "", "", 0); job != nil {
 		t.Fatal("compacted thread must not compact again")
 	}
 }
@@ -228,6 +228,57 @@ done
 	}
 }
 
+func TestCompactionNeededThreshold(t *testing.T) {
+	cases := []struct {
+		name                     string
+		used, window, maxContext int
+		want                     bool
+	}{
+		{"unset below default ratio", 379999, 475000, 0, false},
+		{"unset at default ratio", 380000, 475000, 0, true},
+		{"unset unknown window", 400000, 0, 0, false},
+		{"limit below default ratio below limit", 199999, 475000, 200000, false},
+		{"limit below default ratio at limit", 200000, 475000, 200000, true},
+		{"limit above default ratio below ratio", 379999, 475000, 500000, false},
+		{"limit above default ratio at ratio", 380000, 475000, 500000, true},
+		{"limit with unknown window below limit", 199999, 0, 200000, false},
+		{"limit with unknown window at limit", 200000, 0, 200000, true},
+		{"limit with unknown window zero used", 0, 0, 200000, false},
+	}
+	for _, c := range cases {
+		if got := compactionNeeded(c.used, c.window, c.maxContext); got != c.want {
+			t.Errorf("%s: compactionNeeded(%d, %d, %d)=%v, want %v", c.name, c.used, c.window, c.maxContext, got, c.want)
+		}
+	}
+}
+
+// A requested limit below the default 80% threshold compacts earlier; a
+// higher one never delays past the default threshold.
+func TestEnsureCompactionHonorsMaxContextTokens(t *testing.T) {
+	release, calls := stubCompaction(t)
+
+	writeContextRollout(t, "t-max-high-low-use", 150000, 475000)
+	if job := ensureCompaction("t-max-high-low-use", "", "", "", 500000); job != nil {
+		t.Fatal("below 80% of the window must not compact even with a higher limit")
+	}
+
+	writeContextRollout(t, "t-max-early-low-use", 150000, 475000)
+	if job := ensureCompaction("t-max-early-low-use", "", "", "", 200000); job != nil {
+		t.Fatal("below the requested limit must not compact")
+	}
+
+	writeContextRollout(t, "t-max-early", 150000, 475000)
+	job := ensureCompaction("t-max-early", "", "", "", 150000)
+	if job == nil {
+		t.Fatal("reaching the requested limit must compact before 80% of the window")
+	}
+	close(release)
+	<-job.done
+	if *calls != 1 {
+		t.Fatal(*calls)
+	}
+}
+
 func TestIsCodexRetryNotice(t *testing.T) {
 	if !isCodexRetryNotice("Reconnecting... 5/5 (stream disconnected before completion: Broken pipe)") {
 		t.Fatal("retry notice")
@@ -244,12 +295,12 @@ func TestFailedCompactionIsNotRetriedRightAway(t *testing.T) {
 	}
 	t.Cleanup(func() { runCompaction = old })
 	writeContextRollout(t, "t-fail", 400000, 475000)
-	job := ensureCompaction("t-fail", "", "", "")
+	job := ensureCompaction("t-fail", "", "", "", 0)
 	if job == nil {
 		t.Fatal("must try once")
 	}
 	<-job.done
-	if ensureCompaction("t-fail", "", "", "") != nil {
+	if ensureCompaction("t-fail", "", "", "", 0) != nil {
 		t.Fatal("a failed thread must not make the next turn wait again")
 	}
 }
@@ -304,7 +355,7 @@ func TestCompactionLogsOmitSystemPrompt(t *testing.T) {
 	var buf bytes.Buffer
 	log.SetOutput(&buf)
 	defer log.SetOutput(os.Stderr)
-	job := ensureCompaction("t-log", dir, "", "SYSTEM-PROMPT-MARKER")
+	job := ensureCompaction("t-log", dir, "", "SYSTEM-PROMPT-MARKER", 0)
 	if job == nil {
 		t.Fatal("84% of the window must compact")
 	}

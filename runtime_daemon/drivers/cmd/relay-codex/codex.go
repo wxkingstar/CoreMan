@@ -92,6 +92,9 @@ type codexInput struct {
 	// reaches the new thread, so the answer must not claim the conversation
 	// record is gone.
 	Carried bool
+	// MaxContextTokens is the caller's context limit, 0 when unset. It lowers
+	// the compaction threshold and codex's own auto-compaction limit.
+	MaxContextTokens int
 }
 
 // buildCodexInput converts the high-level OpenAI request into a fully-resolved
@@ -157,6 +160,12 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 	// depends on the codex version; this path matches gpt-5.x configs.
 	if req.Effort != "" {
 		out.Args = append(out.Args, "-c", "model_reasoning_effort="+req.Effort)
+	}
+	// A caller-supplied context limit also bounds codex's own in-turn
+	// auto-compaction, matching the relay's compaction threshold.
+	out.MaxContextTokens = maxContextTokensOf(req)
+	if out.MaxContextTokens > 0 {
+		out.Args = append(out.Args, "-c", fmt.Sprintf("model_auto_compact_token_limit=%d", out.MaxContextTokens))
 	}
 
 	// Compose the prompt body and gather image attachments from the user
