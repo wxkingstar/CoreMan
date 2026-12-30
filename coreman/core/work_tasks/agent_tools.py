@@ -126,6 +126,11 @@ MUST = {
     "（没人答不挡事：不用等，交付时平台收掉、东西留着）",
 }
 # 验收卡上的选项和要看的东西都有固定的写法，这些参数不能一起用。
+# 验收卡逐条照着看的：几条、打开哪里和应该看到什么各多少字。
+CHECKS_MAX = 10
+CHECK_OPEN_MAX = 40
+CHECK_EXPECT_MAX = 60
+_CHECK_URL = re.compile(r"https?://[^\s()<>\[\]]+")
 NOT_WITH_ACCEPTANCE = (
     "options",
     "items",
@@ -439,8 +444,13 @@ DESCRIPTIONS = {
         + "。都不是的先按你推荐的做，放进 settled。"
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
         "开发类任务（你牵头的，或直接派给你的）请人验收用 acceptance=true："
-        "question 写验收什么，context 写要他看什么、"
-        "每条配链接（卡上整段展开），选项由平台定（「验收通过」，不通过的他写哪里不对）；"
+        f"question 写验收什么，checks 逐条写要他看的（最多 {CHECKS_MAX} 条，挑最要紧的）："
+        f"open 打开哪一页、做什么（≤{CHECK_OPEN_MAX} 字），url 那一页的链接，"
+        f"expect 应该看到什么（≤{CHECK_EXPECT_MAX} 字），"
+        "再用 changes、untested 各写一句改了什么、哪些没测到，都直接显示在卡上；"
+        "准备工作（要开 VPN、用哪个账号）写进第一条的 open。"
+        "context 写其余的细节，在卡上收起来；没写 checks 的卡整段展开。"
+        "选项由平台定（「验收通过」，不通过的他写哪里不对）；"
         "to_user_id 不填时问需求负责人，谁报的问题就填谁；prs 写这张卡请他验的是哪几个 PR"
         "（链接，先用 record_stage 记过 pr_open），只开着一个时可以不写。他点通过平台自动记"
         " accepted，只算这几个 PR，没验完的不挡别的 PR 合并；写了问题的原话交回你。"
@@ -460,6 +470,8 @@ DESCRIPTIONS = {
         f"问技术负责人；平台读 PR 的 diff，改动超过 {merge_review.LIGHT_LINES_MAX} 行、"
         f"{merge_review.LIGHT_FILES_MAX} 个文件或碰了迁移、依赖、CI 与部署、鉴权、配置就拒绝，"
         "合格的卡上直接展示 diff，他点同意同时算需求方验收；他选「改走完整流程」就按完整流程走。"
+        "问发布也用 changes、untested 各写一句（一起上线的合起来写），写法同合并卡，"
+        "背景在卡上收起来。why 只写为什么归他定，不写点同意之后会怎样，平台会写。"
         "问发布时填 release_repo（GitHub 仓库链接）、release_env（要发的环境）、可选 release_tag"
         "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」，发到登记的最后一个环境是"
         "「同意上线（正式环境）」）。"
@@ -732,8 +744,14 @@ MONEY_SCHEMA = {
 }
 # 合并卡上每个 PR 自己的两句（见 merge_review.Links）。
 SAID_SCHEMA = {
-    "changes": {"type": "string", "description": "合并卡：这个 PR 改了什么、影响谁，一句话"},
-    "untested": {"type": "string", "description": "合并卡：哪些没测到；都测到了写「没有」"},
+    "changes": {
+        "type": "string",
+        "description": "合并卡、发布卡、验收卡：改了什么、影响谁，一句话",
+    },
+    "untested": {
+        "type": "string",
+        "description": "合并卡、发布卡、验收卡：哪些没测到；都测到了写「没有」",
+    },
 }
 SCHEMAS: dict[str, dict[str, Any]] = {
     "request_feishu_access": {
@@ -841,6 +859,21 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "light": {"type": "boolean"},
             **MONEY_SCHEMA,
             **SAID_SCHEMA,
+            "checks": {
+                "type": "array",
+                "maxItems": CHECKS_MAX,
+                "description": "验收卡逐条照着看的，只和 acceptance=true 一起用",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "open": {"type": "string", "description": "打开哪一页、做什么"},
+                        "url": {"type": "string", "description": "那一页的链接"},
+                        "expect": {"type": "string", "description": "应该看到什么"},
+                    },
+                    "required": ["open", "expect"],
+                    "additionalProperties": False,
+                },
+            },
             "release_repo": _STR,
             "release_env": _STR,
             "release_tag": _STR,
@@ -1852,6 +1885,25 @@ def _check_acceptance(args: dict[str, Any], *, allowed: bool) -> None:
         )
 
 
+def _checks(raw: Any) -> list[dict[str, str]]:
+    """验收卡上逐条照着看的：打开哪里（`url` 可以没有）、应该看到什么。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(one, dict) for one in raw):
+        raise Invalid("checks 要是列表，每条写 open、expect，有链接的写 url")
+    if len(raw) > CHECKS_MAX:
+        raise Invalid(f"checks 最多 {CHECKS_MAX} 条：挑最要紧的，其余写在 context 里")
+    out = []
+    for n, one in enumerate(raw, start=1):
+        where = _text(one, "open", CHECK_OPEN_MAX, f"第 {n} 条的 open（打开哪里、做什么）")
+        expect = _text(one, "expect", CHECK_EXPECT_MAX, f"第 {n} 条的 expect（应该看到什么）")
+        url = str(one.get("url") or "").strip()
+        if url and not _CHECK_URL.fullmatch(url):
+            raise Invalid(f"第 {n} 条的 url 要是 https:// 开头的完整链接")
+        out.append({"open": where, "expect": expect, **({"url": url} if url else {})})
+    return out
+
+
 async def _to_accept(session: AsyncSession, row: WorkTask, raw: Any) -> dict[str, Any]:
     """验收卡管哪几个 PR（见 `delivery.to_accept`）；这件事还没记过 PR 的是空的。"""
     urls = raw or []
@@ -1886,6 +1938,16 @@ async def ask_human(
         _check_acceptance(args, allowed=row.id == root and row.goal_kind == "development")
     elif args.get("prs"):
         raise Invalid("prs 只和 acceptance=true 一起用；问合并写 pr_url，其余的写在 more 里")
+    elif args.get("checks"):
+        raise Invalid("checks 只和 acceptance=true 一起用")
+    looking: dict[str, Any] = {}
+    if accepting:
+        try:
+            looking = dict(merge_review.said(args))
+        except ValueError as exc:
+            raise Invalid(str(exc)) from None
+        if checks := _checks(args.get("checks")):
+            looking["checks"] = checks
     try:
         # 合并卡、发布卡：放哪些 PR、仓库；都已经合并、已经在线上的不发卡。
         card = await repo_card.read(session, top, args)
@@ -2043,7 +2105,7 @@ async def ask_human(
         if watched:
             child.ask[task_service.WATCH] = watched
     elif accepting:
-        child.ask.update({"acceptance": seen, "options": [dict(ACCEPTED)]})
+        child.ask.update({"acceptance": seen, "options": [dict(ACCEPTED)], **looking})
     elif items:
         # 一次问好几条：每条点选项、写备注，一起提交（网页和卡片上都是表单）。
         child.ask["items"] = items
@@ -2116,7 +2178,7 @@ async def ask_human(
             "context": context,
             **({"items": items} if items else {}),
             **({"must": must} if must else {}),
-            **({"acceptance": seen} if accepting else {}),
+            **({"acceptance": seen, **looking} if accepting else {}),
             **({"notice": True} if notice else {}),
             **({task_service.WATCH: watched} if watched else {}),
             **asking,

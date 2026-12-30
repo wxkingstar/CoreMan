@@ -8,7 +8,7 @@ import pytest
 
 from coreman.core.db.models import WorkTask
 from coreman.core.feishu_cards import style
-from coreman.core.work_tasks import cards, delivery, merge_review, progress
+from coreman.core.work_tasks import cards, delivery, merge_review, progress, service
 from tests.integration.test_work_task_ship import MERGE_CARD
 from tests.integration.test_work_task_ship_github import SAND
 from tests.integration.test_work_task_ship_repos import (
@@ -114,9 +114,8 @@ async def test_a_merge_card_leads_with_the_decision(db_session, monkeypatch: pyt
         _at(blocks, "**现在要你定**"),
         _at(blocks, progress.STAGES_ID),
         _at(blocks, "**1. 缩短登录页文案，只改文字**"),
-        _at(blocks, "**没测到**：真机和 Safari"),
-        _at(blocks, long),
         _at(blocks, "merge_ok"),
+        _at(blocks, long),
         _at(blocks, "修完两个站点的问题"),
     ]
     assert order == sorted(order) and order[0] == 0
@@ -142,13 +141,88 @@ async def test_the_two_lines_have_a_limit(db_session, monkeypatch: pytest.Monkey
     assert out["error"] == "invalid_arguments" and "changes 最多 60 字" in out["message"]
 
 
-def test_untested_is_written_per_pr_unless_it_is_the_same():
-    one = {"pr_url": FIRST, "untested": "真机"}
-    two = {"pr_url": SECOND, "untested": "没有"}
-    said = str(cards._untested([one, two]))
-    assert "o/r#1：真机" in said or "r#1：真机" in said
-    assert "没有" not in said
-    assert "没测到的：没有" in str(cards._untested([two]))
-    assert cards._untested([{"pr_url": FIRST}]) == []
+def test_untested_sits_with_its_own_pr():
+    one = {"pr_url": FIRST, "preview_url": "https://a", **SAID}
+    two = {"pr_url": SECOND, "preview_url": "https://b", "changes": "乙", "untested": "没有"}
+    boxes = [e for e in cards._merges_elements([one, two]) if e["tag"] == "interactive_container"]
+    first, second = (box["elements"][0]["content"] for box in boxes)
+    assert "没测到**</font>：真机和 Safari" in first and FIRST in first
+    assert "没测到的：没有" in second and SECOND in second
+    assert "没测到**：真机" in str(cards._untested({"untested": "真机"}))
+    assert cards._untested({"pr_url": FIRST}) == []
     # 员工写的话不当 markdown 画。
-    assert "<at" not in str(cards._untested([{**one, "untested": "<at id=all></at>"}]))
+    assert "<at" not in str(cards._untested({"untested": "<at id=all></at>"}))
+
+
+RELEASE = {
+    "owner": "o",
+    "repo": "api",
+    "repo_url": "https://github.com/o/api",
+    "env": "prod",
+    "last": True,
+    "tag": "abc-123",
+    "plan": {
+        "online": "old-1",
+        "target": "abc-123",
+        "count": 1,
+        "prs": [{"number": 7, "title": "fix(mq): 空闲时不再报警", "url": f"{FIRST}7"}],
+    },
+}
+
+
+def _ask(**more: Any) -> dict[str, Any]:
+    options = [{"key": "release_ok", "label": "同意上线（正式环境）"}, dict(service.FORWARD)]
+    return {"id": "a1", "kind": "question", "question": "发到正式吗", "options": options, **more}
+
+
+def test_a_release_card_keeps_versions_and_background_under_the_buttons():
+    row = WorkTask(id=1, code="T-1-Q1", brief="[问题]\n" + "服务会重启。" * 80)
+    ask = _ask(release={**RELEASE, **SAID}, context="服务会重启", other=True)
+    *shown, details = cards.ask_elements(row, ask)
+    above = str(shown)
+    assert "**改了什么**：缩短登录页文案" in above and "真机和 Safari" in above
+    assert "abc-123" not in above and "old-1" not in above and "服务会重启" not in above
+    # 标题里的 fix(mq): 看卡的人用不上。
+    assert ") 空闲时不再报警" in above and "fix(mq)" not in above
+    assert details["expanded"] is False
+    assert all(word in str(details) for word in ("abc-123", "old-1", "服务会重启"))
+    # 「该问别人」不和同意一样大。
+    form = shown[-1]["elements"]
+    aside = next(b for b in form if b["tag"] == "button" and b["type"] == "text")
+    assert aside["text"]["content"] == "该问别人"
+
+    # 没写那两句的照原样：版本和背景都看得到。
+    plain = str(cards.ask_elements(row, _ask(release=RELEASE, context="服务会重启", other=True)))
+    assert "abc-123" in plain and "'expanded': True" in plain
+
+
+def test_acceptance_steps_are_one_line_each():
+    row = WorkTask(id=1, code="T-1-Q1", brief="[问题]\n别的细节")
+    checks = [
+        {"open": "打开首页", "url": "https://a.example.com/x", "expect": "有入口"},
+        {"open": "刷新", "expect": "还在"},
+    ]
+    ask = _ask(acceptance={}, context="别的细节", checks=checks, **SAID)
+    *shown, details = cards.ask_elements(row, ask)
+    assert "1. [打开首页](https://a.example.com/x) → 有入口\\n2. 刷新 → 还在" in str(shown)
+    assert "别的细节" in str(details) and "别的细节" not in str(shown)
+
+
+def test_the_roster_says_who_does_which():
+    merge, release = {"merge": {"pr_url": FIRST}}, {"release": {"env": "prod"}}
+    asks = [("甲", merge), ("乙", {"acceptance": {}}), ("甲", release)]
+    assert progress._roster(asks) == "- 甲：第 1 件批准合并、第 3 件批准发布\n- 乙：第 2 件验收"
+
+
+async def test_acceptance_checks_are_validated_and_kept(db_session, monkeypatch):
+    case, _ = await _repos(db_session, monkeypatch, [SAND])
+    checks = [{"open": "打开首页", "url": "https://a.example.com", "expect": "有入口"}]
+    asked = {"acceptance": True, "prs": [MERGE_CARD["pr_url"]], "checks": checks, **SAID}
+    bad = [{**checks[0], "url": "javascript:x"}]
+    out = await _tool(case, {**asked, "checks": bad})
+    assert out["error"] == "invalid_arguments" and "url" in out["message"]
+    out = await _tool(case, {"checks": checks})
+    assert "acceptance=true" in out["message"]
+    question = await _question(case, await _tool(case, asked))
+    assert question.ask["checks"] == checks
+    assert {key: question.ask[key] for key in SAID} == SAID

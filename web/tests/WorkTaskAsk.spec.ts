@@ -56,6 +56,27 @@ describe('WorkTaskAsk', () => {
     expect(old.find('[data-test="ask-merge-accepted"]').exists()).toBe(false)
   })
 
+  it('验收卡逐条写打开哪里、应该看到什么，改了什么和没测到什么', () => {
+    const checks = [
+      { open: '打开首页', url: 'https://web.example.com/', expect: '有入口' },
+      { open: '刷新页面', expect: '入口还在' },
+    ]
+    const accepting = ask({ acceptance: true, checks, changes: '按国家显示入口', untested: '平板' })
+    const rows = mountIt({ ask: accepting }).findAll('[data-test="ask-checks"] li')
+    expect(rows.map(r => r.text().replace(/\s+/g, ' '))).toEqual(['打开首页 → 有入口', '刷新页面 → 入口还在'])
+    expect(rows[0].get('a').attributes('href')).toBe('https://web.example.com/')
+    expect(rows[1].find('a').exists()).toBe(false)
+    expect(mountIt({ ask: accepting }).get('[data-test="ask-warnings"]').text()).toBe('改了什么：按国家显示入口没测到：平板')
+    expect(mountIt({ ask: accepting, compact: true }).find('[data-test="ask-checks"]').exists()).toBe(false)
+  })
+
+  it('发布卡也写改了什么和没测到什么', () => {
+    const release = { repo_url: 'https://github.com/example-org/api', owner: 'example-org', repo: 'api', env: 'prod', changes: '不再误报', untested: '真实失败' }
+    const text = mountIt({ ask: ask({ release }) }).get('[data-test="ask-release-repo"]').text()
+    expect(text).toContain('改了什么：不再误报')
+    expect(text).toContain('没测到：真实失败')
+  })
+
   it('线上验收：发布卡逐项写清楚上线后盯什么', () => {
     const watch = [{ label: '上线后盯', text: '搜索接口的错误日志，看到 200 次真实访问为止' }, { label: '正常', text: '每小时不超过 5 条' }]
     const shown = mountIt({ ask: ask({ watch }) }).get('[data-test="ask-watch"]')

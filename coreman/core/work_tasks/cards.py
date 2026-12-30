@@ -50,6 +50,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.core.work_tasks.service import (
     ACCEPT,
+    FORWARD,
     ITEM_NOTE_MAX,
     ITEMS,
     NEEDS_ASSIGNEE,
@@ -332,6 +333,9 @@ def _cut(text: str, limit: int) -> str:
     return text[:limit].rstrip() + "…"
 
 
+CUT_HINT = "（只显示前一部分，全文见任务页）"
+
+
 def words_id(row: WorkTask) -> str:
     """员工写在这个问题上的那段话（背景、要看的、要做的）在卡上的编号：一个问题最多一段，整张卡
     放不下时按它找到是哪个问题的（见 `progress.fit_card`）。"""
@@ -356,17 +360,25 @@ def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> li
             }
         ]
     shown = text if len(text) <= CONTEXT_CARD_MAX else _cut(text, CONTEXT_CARD_MAX)
-    hint = (
-        f"（共 {len(text)} 字）"
-        if shown is text
-        else f"（共 {len(text)} 字，卡上只显示前一部分，全文见任务页）"
-    )
+    hint = "" if shown is text else CUT_HINT
     panel = _panel(
         f"**背景**{hint}",
         [{"tag": "markdown", "content": _keep_list_lines(short_links(shown))}],
         expanded=not folded and len(text) <= CONTEXT_EXPANDED_MAX,
     )
     return [{**panel, "element_id": words_id(row)}]
+
+
+def detail_elements(row: WorkTask, clipped: str, facts: list[str]) -> list[dict[str, Any]]:
+    """要点已经写在上面的卡：版本、提交这些核对用的（`facts`）和员工写的背景收在按钮下面。"""
+    text = _full_context(row, clipped)
+    shown = text if len(text) <= CONTEXT_CARD_MAX else _cut(text, CONTEXT_CARD_MAX)
+    parts = ["\n".join(facts), _keep_list_lines(short_links(shown))]
+    body = [{"tag": "markdown", "content": part} for part in parts if part]
+    if not body:
+        return []
+    hint = "" if shown is text else CUT_HINT
+    return [{**_panel(f"**详情**{hint}", body, expanded=False), "element_id": words_id(row)}]
 
 
 # 卡住要人处理时写明的：要他做什么、去哪做（见 agent_tools.report_stuck）。
@@ -386,7 +398,7 @@ def _panel(title: str, elements: list[dict[str, Any]], *, expanded: bool) -> dic
 
 def _whole(row: WorkTask, label: str, text: str) -> list[dict[str, Any]]:
     """要人照着看、照着做的整段话：展开着，不用先点开。"""
-    more = "（只显示前一部分，全文见任务页）" if len(text) > WHOLE_CARD_MAX else ""
+    more = CUT_HINT if len(text) > WHOLE_CARD_MAX else ""
     shown = _cut(text, WHOLE_CARD_MAX) if more else text
     panel = _panel(
         f"**{label}**{more}",
@@ -399,6 +411,29 @@ def _whole(row: WorkTask, label: str, text: str) -> list[dict[str, Any]]:
 def acceptance_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
     """验收卡上「要你看的」：改了什么、逐条看哪几处。"""
     return _whole(row, "要你看的", _full_context(row, clipped))
+
+
+def check_elements(ask: dict[str, Any]) -> list[dict[str, Any]]:
+    """验收卡上逐条照着看的：打开哪里、应该看到什么。"""
+    lines = []
+    for n, one in enumerate(ask["checks"], start=1):
+        name = _plain(one["open"])
+        where = f"[{name}]({one['url']})" if one.get("url") else name
+        lines.append(f"{n}. {where} → {_plain(one['expect'])}")
+    return [{"tag": "markdown", "content": "\n".join(["**照着看**", *lines])}]
+
+
+def said_lines(card: dict[str, Any]) -> list[str]:
+    """员工写的两句：改了什么、影响谁；哪些没测到。"""
+    lines = [f"**改了什么**：{_plain(card['changes'])}"] if card.get("changes") else []
+    if text := _plain(card.get("untested") or ""):
+        nothing = text.rstrip("。") in _NOTHING
+        lines.append(_grey("没测到的：没有") if nothing else _missing(text))
+    return lines
+
+
+def _missing(text: str) -> str:
+    return f"<font color='orange'>**没测到**</font>：{text}"
 
 
 def todo_elements(row: WorkTask) -> list[dict[str, Any]]:
@@ -439,6 +474,10 @@ def plan_lines(ask: dict[str, Any]) -> list[str]:
     return lines
 
 
+# 卡片标题里放得下这么多字；更长的在电脑上会被截断，正文里再写一遍全文。
+TITLE_FITS = 30
+
+
 def ask_elements(
     row: WorkTask,
     ask: dict[str, Any],
@@ -449,34 +488,38 @@ def ask_elements(
     on: WorkTask | None = None,
     base_url: str = "",
     stages: list[dict[str, Any]] | None = None,
+    titled: bool = False,
 ) -> list[dict[str, Any]]:
     """一个问题的那几块：点名、问题、为什么问他、选项按钮，以及带输入框的表单。
 
     有输入框时选项按钮和输入框放进同一个表单：选项并排，输入框旁边是给「其他」的「提交」，
     退回、拒绝的理由也写在这个输入框里。`mention` 是开头点名的那一行，
     `number` 是一张卡上有几个问题时这是第几个，`allowed` 是能回答的人的飞书 user_id
-    （发在群里时才有），`on` 见 `_button`，`stages` 是画在问题下面的阶段条。
+    （发在群里时才有），`on` 见 `_button`，`stages` 是画在问题下面的阶段条，
+    `titled` 是问题已经写在卡片标题上。
     """
+    # 要点都写成了单独几句的卡：长的背景、版本号这些收在按钮下面，一屏看得到要定什么。
+    brief = in_brief(ask)
+    details = detail_elements(row, ask.get("context") or "", _facts(ask)) if brief else []
     elements: list[dict[str, Any]] = []
     if mention:
         elements.append({"tag": "markdown", "content": mention})
     question = f"{number}. {question_of(ask)}" if number else question_of(ask)
-    elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
+    if not titled or len(question) > TITLE_FITS:
+        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
     if why := why_of(ask):
         if ask.get("kind") == ACCEPT:
             why = escape_markdown(why)  # 里面有上级的标题、计划，按原样显示
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{why}</font>"})
     elements += stages or []
-    # 合并卡上每个 PR 都写了改了什么、哪些没测到：先看这些，长的背景收在下面。
-    brief = bool(ask.get("merge")) and all(
-        card.get("changes") and card.get("untested") for card in merge_review.each(ask["merge"])
-    )
     if plan := plan_lines(ask):
         # 员工写的方案：只放进纯文本，不当 markdown 解析。
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(plan)}})
         elements += _where_button(ask)
     if ask.get("acceptance") is not None:
-        elements += acceptance_elements(row, ask["context"])
+        if said := said_lines(ask):
+            elements.append({"tag": "markdown", "content": "\n".join(said)})
+        elements += check_elements(ask) if brief else acceptance_elements(row, ask["context"])
     elif ask.get("context") and not brief:
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。合并卡、发布卡上写的是改了什么、
         # 有什么影响、哪些没测到，画在 PR、环境和按钮上面。
@@ -485,14 +528,10 @@ def ask_elements(
         elements += todo_elements(row)
     if ask.get("merge"):
         elements += merge_elements(ask["merge"])
-        if brief and ask.get("context"):
-            elements += context_elements(row, ask["context"], folded=True)
     elif ask.get("release"):
         elements += release_elements(ask["release"])
-    if seen := watch_lines(ask):
-        # 上线后盯什么，是员工写的字。
-        said = "\n".join(f"**{one['label']}**：{_plain(one['text'])}" for one in seen)
-        elements.append({"tag": "markdown", "content": said})
+    if not brief and (seen := _watch(ask)):
+        elements.append({"tag": "markdown", "content": "\n".join(seen)})
     if ask.get("follow"):
         from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
 
@@ -532,7 +571,7 @@ def ask_elements(
             _button(row, ask["id"], option["key"], option["label"], i == 0, allowed, on)
             for i, option in enumerate(options)
         ]
-        return elements + _option_rows(buttons)
+        return elements + _choice_rows(buttons) + details
 
     def submit(key: str, label: str, primary: bool) -> dict[str, Any]:
         # 输入框和按钮的名字在整张卡里不能重复（飞书会拒收整张卡）：一张进展卡上可能同时
@@ -562,7 +601,7 @@ def ask_elements(
         hint = f"选「{reasons}」时写给对方的话" if texted else "说明（可选）"
     # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
     entry = _entry(row, hint)
-    body = _option_rows(choices) if choices else []
+    body = _choice_rows(choices)
     if ask.get("items"):
         # 逐条作答：每条的下拉和备注在上，补充的话和提交按钮在下。
         entry["placeholder"]["content"] = "补充（可选）"
@@ -570,7 +609,7 @@ def ask_elements(
         if ask.get("other"):
             body += _option_rows([submit(OTHER, "只回一句话", False)])
         elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
-        return elements
+        return elements + details
     if words and not doing:
         label = {"其他": "提交", "有话要问": "提问"}.get(other_label(row, ask), "有问题")
         body.append(_side_by_side([entry, submit(OTHER, label, False)], weights=[3, 1]))
@@ -581,7 +620,52 @@ def ask_elements(
     elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
     if links:
         elements.append(_side_by_side(links))
-    return elements
+    return elements + details
+
+
+def in_brief(ask: dict[str, Any]) -> bool:
+    """合并、发布每一项都写了改了什么和哪些没测到，验收写了逐条看哪里的。"""
+    if ask.get("acceptance") is not None:
+        return bool(ask.get("checks"))
+    asked = ask.get("merge") or ask.get("release")
+    if not asked:
+        return False
+    return all(card.get("changes") and card.get("untested") for card in merge_review.each(asked))
+
+
+def _watch(ask: dict[str, Any]) -> list[str]:
+    """上线后盯什么，是员工写的字。"""
+    return [f"**{one['label']}**：{_plain(one['text'])}" for one in watch_lines(ask)]
+
+
+def _facts(ask: dict[str, Any]) -> list[str]:
+    """核对用的：每个 PR 的标题和提交、要发的版本和线上现在的版本、上线后盯什么。"""
+    lines = []
+    if merge := ask.get("merge"):
+        cards = merge_review.each(merge)
+        for card, name in zip(cards, merge_review.names(cards), strict=True):
+            head = str(card.get("head") or "")[:7]
+            title = _plain(str(card.get("title") or "PR"))
+            lines.append(
+                f"[{name}]({card['pr_url']}) {title}" + (f"　提交 `{head}`" if head else "")
+            )
+    elif release := ask.get("release"):
+        for card in merge_review.each(release):
+            online = (card.get("plan") or {}).get("online")
+            now = f"，线上现在是 `{online}`" if online else ""
+            lines.append(f"{_target(card)}{now}")
+    return lines + _watch(ask)
+
+
+def _choice_rows(buttons: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """要他点的选项占满一行；「该问别人」不是答复，单独放在下面、只画成文字。"""
+    aside = [b for b in buttons if b["text"]["content"] == FORWARD["label"]]
+    main = [b for b in buttons if b not in aside]
+    if not main:
+        return _option_rows(aside) if aside else []
+    for button in aside:
+        button.update({"type": "text", "size": "small"})
+    return [*_option_rows(main), *aside]
 
 
 def _entry(row: WorkTask, hint: str) -> dict[str, Any]:
@@ -725,44 +809,38 @@ def _box(
 _NOTHING = {"没有", "无", "都测到了", "没有没测到的"}
 
 
-def _untested(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _untested(card: dict[str, Any]) -> list[dict[str, Any]]:
     """哪些没测到：员工写的，单独一块提示；都测到了的只留一行灰字。"""
-    said = [
-        (name, _plain(card["untested"]))
-        for card, name in zip(cards, merge_review.names(cards), strict=True)
-        if card.get("untested")
-    ]
-    left = [(name, text) for name, text in said if text.rstrip("。") not in _NOTHING]
-    if left:
-        same = len({text for _, text in left}) == 1 and len(left) == len(cards)
-        text = left[0][1] if same else "\n".join(f"{name}：{text}" for name, text in left)
-        gap = "" if same else "\n"
-        return [
-            _box(
-                f"**没测到**：{gap}{text}",
-                background="orange-50",
-                border="orange-200",
-                icon="warning_outlined",
-            )
-        ]
-    if said and len(said) == len(cards):
+    text = _plain(card.get("untested") or "")
+    if not text:
+        return []
+    if text.rstrip("。") in _NOTHING:
         return [{"tag": "markdown", "content": _grey("没测到的：没有")}]
-    return []
+    return [
+        _box(
+            f"**没测到**：{text}",
+            background="orange-50",
+            border="orange-200",
+            icon="warning_outlined",
+        )
+    ]
 
 
 def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     """合并卡上要人先看的：PR（平台读到的标题和提交）、这个分支的测试环境和评审报告。"""
     cards = merge_review.each(merge)
     if len(cards) > 1:
-        return [*_merges_elements(cards), *_untested(cards)]
-    return [*_merge_elements(merge), *_untested(cards)]
+        return _merges_elements(cards)
+    return [*_merge_elements(merge), *_untested(merge)]
 
 
 def _merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     title = merge.get("title") or "PR"
     head = str(merge.get("head") or "")[:7]
     line = f"**合并前请先看**：[{title}]({merge['pr_url']})" + (f"　提交 `{head}`" if head else "")
-    if merge.get("changes"):
+    if merge.get("changes") and merge.get("untested"):
+        line = said_lines(merge)[0]  # 标题和提交收在详情里
+    elif merge.get("changes"):
         line += f"\n{_plain(merge['changes'])}"
     if merge.get("light"):
         return _light_elements(merge, line)
@@ -850,14 +928,13 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
             f"**{n}. {name}**　[{title}]({card['pr_url']})" + (f"　提交 `{head}`" if head else "")
         ]
         if card.get("changes"):
-            head = f"　提交 `{head}`" if head else ""
-            lines = [
-                f"**{n}. {_plain(card['changes'])}**",
-                f"[{name}]({card['pr_url']}) {title}{head}",
-            ]
+            lines = [f"**{n}. {_plain(card['changes'])}**"]
+            lines += said_lines({"untested": card.get("untested")})
         mine = [
             f"[{links[key]}]({card[key]})" for key in links if card.get(key) and key not in shared
         ]
+        if card.get("changes"):
+            mine.insert(0, f"[{name}]({card['pr_url']})")
         lines += _accepted(card)
         if mine:
             lines.append("　".join(mine))
@@ -947,14 +1024,18 @@ def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
     """发布卡上要人先看的：发哪个仓库、发到哪个环境（哪个版本），和测试报告。"""
     if release.get("more"):
         return _releases_elements(merge_review.each(release))
-    line = f"**{'上线' if release.get('last') else '发布'}**：{_target(release)}"
-    elements: list[dict[str, Any]] = [
-        {"tag": "markdown", "content": text} for text in (line, *_heads_up(release))
-    ]
+    verb = "上线" if release.get("last") else "发布"
+    brief = bool(release.get("changes") and release.get("untested"))
+    line = f"**{verb}**：{_target(release, brief=brief)}"
+    elements: list[dict[str, Any]] = []
+    if release.get("changes"):
+        elements.append({"tag": "markdown", "content": said_lines(release)[0]})
+    elements += _untested(release)
+    elements += [{"tag": "markdown", "content": text} for text in (line, *_heads_up(release))]
     if release.get("evidence"):
         elements.append({"tag": "markdown", "content": _evidence(release["evidence"])})
     if release.get("plan"):
-        elements.append({"tag": "markdown", "content": plan_text(release["plan"])})
+        elements.append({"tag": "markdown", "content": plan_text(release["plan"], brief=brief)})
     if release.get("report_url"):
         elements.append(_side_by_side([_open_button("看测试报告", release["report_url"], False)]))
     if release.get("workflow"):
@@ -967,8 +1048,9 @@ def _evidence(text: str) -> str:
     return f"平台的发布记录可能不准，查到线上还没有这次改动：{_plain(text)}"
 
 
-def _target(release: dict[str, Any]) -> str:
-    tag = f"，版本 `{release['tag']}`" if release.get("tag") else ""
+def _target(release: dict[str, Any], *, brief: bool = False) -> str:
+    """`brief`：版本号收在详情里。"""
+    tag = f"，版本 `{release['tag']}`" if release.get("tag") and not brief else ""
     name = f"{release['owner']}/{release['repo']}"
     return f"[{name}]({release['repo_url']}) → {_env(release)}{tag}"
 
@@ -980,13 +1062,15 @@ def _releases_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         {"tag": "markdown", "content": f"**发布**：{len(cards)} 个仓库，按这个顺序"}
     ]
     for n, card in enumerate(cards, start=1):
-        lines = [f"**{n}.** {_target(card)}", *_heads_up(card, len(cards))]
+        brief = bool(card.get("changes") and card.get("untested"))
+        lines = [f"**{n}.** {_target(card, brief=brief)}", *said_lines(card)]
+        lines += _heads_up(card, len(cards))
         if card.get("report_url") and not report:
             lines.append(f"[测试报告]({card['report_url']})")
         if card.get("evidence"):
             lines.append(_evidence(card["evidence"]))
         if card.get("plan"):
-            lines.append(plan_text(card["plan"], shown=PLAN_LINES // len(cards)))
+            lines.append(plan_text(card["plan"], shown=PLAN_LINES // len(cards), brief=brief))
         elements.append({"tag": "markdown", "content": "\n".join(lines)})
     if report:
         elements.append(_side_by_side([_open_button("看测试报告", report, False)]))
@@ -1007,11 +1091,15 @@ def _plain(text: str) -> str:
 PLAN_LINES = 30
 
 
+# PR 标题开头的 `fix(mq):`、`feat!:`，看卡的人用不上。
+_PREFIX = re.compile(r"^[a-z]+(?:\([^)]*\))?!?[:：]\s*(?=\S)")
+
+
 def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
     lines = []
     for pr in prs:
         # PR 标题是别人写的：去掉 markdown 记号，只当文字显示。
-        title = _plain(str(pr.get("title") or ""))
+        title = _PREFIX.sub("", _plain(str(pr.get("title") or "")))
         number = f"[#{pr['number']}]({pr['url']})" if pr.get("url") else f"#{pr['number']}"
         by = f"（{_plain(str(pr['by']))}）" if pr.get("by") else ""
         untested = "　**还没在测试环境复测通过**" if pr.get("untested") else ""
@@ -1021,15 +1109,17 @@ def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
     return lines
 
 
-def plan_text(plan: dict[str, Any], *, besides: bool = False, shown: int = PLAN_LINES) -> str:
+def plan_text(
+    plan: dict[str, Any], *, besides: bool = False, shown: int = PLAN_LINES, brief: bool = False
+) -> str:
     """「这次会一起上线哪些 PR」：平台发卡前查的，人点同意前就看得到带上了什么。`besides`：在合并
-    卡上，除了要合并的还有哪些；`shown`：最多列几个。"""
+    卡上，除了要合并的还有哪些；`shown`：最多列几个；`brief`：版本号收在详情里。"""
     if plan.get("error"):
         return f"<font color='grey'>没查到这次会一起上线哪些 PR：{_plain(plan['error'])}</font>"
     if plan.get("unknown"):
         return f"<font color='grey'>列不出这次会一起上线哪些 PR：{_plain(plan['unknown'])}</font>"
     span = ""
-    if plan.get("online") and plan.get("target"):
+    if plan.get("online") and plan.get("target") and not brief:
         span = f"（线上 `{plan['online']}` → `{plan['target']}`）"
     count, others = int(plan.get("count") or 0), int(plan.get("others_count") or 0)
     back = int(plan.get("rolled_back_count") or 0)
