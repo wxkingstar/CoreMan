@@ -62,7 +62,7 @@ from coreman.core.wecom.cards import (
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared, Verdict
 from coreman.runtime.worker.chat.records import log_entry, recorded
-from coreman.runtime.worker.chat.reply_files import ReplyFiles, file_links
+from coreman.runtime.worker.chat.reply_files import ReplyFiles, unlink
 from coreman.runtime.worker.context import TaskContext
 
 
@@ -971,13 +971,16 @@ class FinalizeStage(ChatStageBase):
     async def _attach_files(
         self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome
     ) -> Verdict:
-        """正文里链接的本地文件作为飞书文件消息发出，链接换成一行说明（见 reply_files）。"""
+        """正文里链接的本地文件作为飞书文件消息发出，只是提到的换成文件名。
+
+        见 reply_files。
+        """
         bot = pre.intake.bot
         if (
             verdict.log_status not in ("success", "error")
             or not verdict.final_text
             or not ReplyFiles.applies(bot)
-            or not file_links(verdict.final_text)
+            or unlink(verdict.final_text) == verdict.final_text
         ):
             return verdict
         inbound = pre.intake.inbound

@@ -2635,7 +2635,9 @@ async def _wait_for(
 ) -> dict[str, Any]:
     children = list(
         await session.scalars(
-            select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+            select(WorkTask)
+            .where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+            .order_by(WorkTask.id)
         )
     )
     from coreman.core.work_tasks import flow
@@ -2801,7 +2803,9 @@ async def wait_for_ci(
     from coreman.core.work_tasks.flow import settled
 
     children = await session.scalars(
-        select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+        select(WorkTask)
+        .where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+        .order_by(WorkTask.id)
     )
     pending = [c for c in children if not settled(c)]
     codes = [*await _not_handed_back(session, row, pending), *(c.code for c in pending)]
