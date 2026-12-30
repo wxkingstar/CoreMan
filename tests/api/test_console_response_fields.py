@@ -356,6 +356,7 @@ MERGE_EXTRAS = {
 RELEASE_EXTRAS = {
     *("tag", "report_url", "plan", "evidence", "workflow", "more"),
     *("last", "broken", "retest", "migrate"),
+    *("changes", "untested"),
 }
 
 

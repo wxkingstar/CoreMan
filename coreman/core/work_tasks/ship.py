@@ -425,6 +425,7 @@ def release_links(args: dict[str, Any]) -> dict[str, Any] | None:
         "env": env,
         **({"tag": tag} if tag else {}),
         **({"report_url": report[: merge_review.URL_MAX]} if report else {}),
+        **merge_review.said(args),
     }
 
 
