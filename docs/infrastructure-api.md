@@ -17,7 +17,7 @@
 
 `tasks` 让业务系统代员工给 AI 员工下任务：请求里的 `user` 是员工邮箱前缀，只能驱动调用方「可驱动的 AI 员工」里的 AI 员工，任务在独立会话里运行、结果发到员工私聊，见 [通过 API 驱动 AI 员工](features/api-tasks.md#业务系统代员工发起)。带 `silent: true` 和 `allowed_writes` 可以静默执行：不往员工私聊发任何消息，调用方静默清单里的写操作不发确认卡直接执行，见 [静默执行](features/api-tasks.md#静默执行)。
 
-`work_tasks` 让业务系统给人建任务并查进度：创建人只能是调用方「能以谁的名义建任务」里登记的成员，同一个 `request_id` 只建一件，只查得到自己建的任务。字段、状态与示例见 `/docs/business-system-work-tasks`（源文件 `coreman/docs_site/pages/business-system-work-tasks.md`）。
+`work_tasks` 让业务系统给人或 AI 员工建任务并查进度：创建人只能是调用方「能以谁的名义建任务」里登记的成员，同一个 `request_id` 只建一件，只查得到自己建的任务。交给 AI 员工（`assignee_type: "bot"`，`assignee` 填 `bot_key`）时，员工要在调用方「可驱动的 AI 员工」里，创建人也要能用它，员工以创建人的身份做；`start: true` 建好就开工，开不了任务照样建成，原因在 `start_error`；`chat_id` 让调度员在群里牵头，不用提前登记，但调度员和创建人都要在这个群里，不接受私聊。查询结果带直接子任务（最多 50 件）和开发类任务的阶段、PR、发布链接、线上版本号。字段、状态与示例见 `/docs/business-system-work-tasks`（源文件 `coreman/docs_site/pages/business-system-work-tasks.md`）。
 
 `/api/infra/tasks`（给 AI 员工下任务、查结果）不用签名，而用成员的个人 API 令牌（`Authorization: Bearer`），任务以令牌所有人的身份在飞书会话里运行，见 [通过 API 驱动 AI 员工](features/api-tasks.md)。
 

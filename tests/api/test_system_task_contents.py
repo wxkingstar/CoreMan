@@ -9,10 +9,12 @@ import httpx
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from coreman.core.crypto import Cipher
 from coreman.core.db.models import ApiClient, Bot, OutboxItem, WorkTask
 from coreman.core.db.session import make_session_factory
 from coreman.core.work_tasks import client_tasks, service
 from tests.api.test_infra_work_tasks import BODY, URL, _count, _setup
+from tests.integration.worker_helpers import MASTER
 
 BASE = "http://testserver"
 
@@ -53,7 +55,17 @@ async def test_a_retry_that_arrives_while_the_first_is_still_saving_gets_the_sam
     async with asyncio.timeout(20), factory() as first, factory() as observer:
         caller = await first.get(ApiClient, "watch")
         assert caller is not None
-        row, created = await client_tasks.create(first, caller, base_url=BASE, due_at=due, **fields)
+        row, created = await client_tasks.create(
+            first,
+            caller,
+            base_url=BASE,
+            due_at=due,
+            assignee_type="human",
+            chat_id=None,
+            start=False,
+            cipher=Cipher(MASTER),
+            **fields,
+        )
         assert created
         code = row.code
         pid = await first.scalar(text("SELECT pg_backend_pid()"))

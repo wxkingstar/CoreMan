@@ -70,6 +70,7 @@ async def test_creates_a_task_for_a_person_once_and_reports_its_status(client, d
     assert data["creator"] == "alice" and data["priority"] == "high"
     assert data["assignee"] == {"type": "human", "login": "bob", "name": "鲍勃"}
     assert data["url"].endswith(f"/work-tasks/{data['code']}")
+    assert data["subtasks"] == [] and data["delivery"] is None and data["start_error"] is None
 
     row = await db_session.scalar(select(WorkTask))
     assert row.source == "system" and row.client_key == "watch"
@@ -111,7 +112,7 @@ async def test_only_registered_creators_and_only_people(client, db_session):
     unknown = await client.post(URL, json={**BODY, "assignee": "nobody"})
     assert unknown.status_code == 403
     for bad in (
-        {"assignee_type": "bot"},
+        {"assignee_type": "team"},
         {"title": "长" * 31},
         {"title": "  "},
         {"due_at": "2099-01-05T18:00:00"},

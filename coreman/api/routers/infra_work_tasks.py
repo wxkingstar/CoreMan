@@ -1,11 +1,11 @@
-"""业务系统给人建任务：调用方签名（接口组 `work_tasks`），见 docs/infrastructure-api.md。"""
+"""业务系统给人或 AI 员工建任务：调用方签名（`work_tasks`），见 docs/infrastructure-api.md。"""
 
 from __future__ import annotations
 
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import client_ip, get_session
@@ -25,16 +25,25 @@ class SystemTaskIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # 同一个编号只建一件：重复请求返回已有的那件。
     request_id: str = Field(min_length=1, max_length=REQUEST_ID_MAX)
-    # 创建人、执行人都是邮箱前缀；创建人要在调用方登记的名单里。
+    # 邮箱前缀，要在调用方登记的名单里。
     creator: str = Field(min_length=1, max_length=128)
-    # 只能交给人；给 AI 员工下任务走 /api/infra/tasks/run。
-    assignee_type: Literal["human"] = "human"
+    # 交给人时 assignee 是邮箱前缀，交给 AI 员工时是它的 bot_key。
+    assignee_type: Literal["human", "bot"] = "human"
     assignee: str = Field(min_length=1, max_length=128)
     title: str = Field(min_length=1, max_length=service.TITLE_MAX)
     summary: str = Field(default="", max_length=service.SUMMARY_MAX)
     brief: str = Field(default="", max_length=service.BRIEF_MAX)
     priority: Literal["normal", "high", "urgent"] = "normal"
     due_at: AwareDatetime | None = None
+    # 下面两项只用于 AI 员工：任务归到哪个群（不带就走创建人的私聊），建好要不要马上开工。
+    chat_id: str | None = Field(default=None, min_length=1, max_length=128)
+    start: bool = False
+
+    @model_validator(mode="after")
+    def only_for_bots(self) -> SystemTaskIn:
+        if self.assignee_type != "bot" and (self.chat_id is not None or self.start):
+            raise ValueError("chat_id、start 只能在交给 AI 员工（assignee_type=bot）时使用")
+        return self
 
 
 @router.post("/api/infra/work-tasks", status_code=201)
@@ -48,7 +57,11 @@ async def create_system_task(
     base_url = request.app.state.settings.public_base_url
     try:
         row, created = await client_tasks.create(
-            session, client, base_url=base_url, **body.model_dump(exclude={"assignee_type"})
+            session,
+            client,
+            base_url=base_url,
+            cipher=request.app.state.cipher,
+            **body.model_dump(),
         )
     except (TokenError, service.WorkTaskError) as exc:
         await session.rollback()

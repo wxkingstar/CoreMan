@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     ApiClient,
     Bot,
@@ -42,6 +43,7 @@ from tests.integration.test_work_task_notices_sent_once import (
 from tests.integration.test_work_task_results import _drain, _ready, _runs
 from tests.integration.test_work_task_ship import _click
 from tests.integration.test_work_task_waits import _ends, _webhook_on  # noqa: F401
+from tests.integration.worker_helpers import MASTER
 
 TIMEOUT = 15
 Step = Callable[[AsyncSession], Awaitable[Any]]
@@ -115,13 +117,17 @@ async def test_two_requests_past_the_door_at_once_create_one_task(db_engine, db_
             client,
             request_id="finding-1",
             creator="alice",
+            assignee_type="human",
             assignee="bob",
             title="核对告警",
             summary="",
             brief="",
             priority="normal",
             due_at=None,
+            chat_id=None,
+            start=False,
             base_url=BASE,
+            cipher=Cipher(MASTER),
         )
         return row.code, created
 
