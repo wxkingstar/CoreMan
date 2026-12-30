@@ -359,6 +359,8 @@ export interface SettingsOut extends PromptSettings, Partial<AssistantPlatformSe
   default_model: string | null
   default_verbosity_level: number
   default_effort_level: EffortLevel | null
+  /** 全局上下文压缩阈值（token）：设置后运行时驱动在 Agent 内原生压缩；null = 用各运行时默认。 */
+  max_context_tokens?: number | null
   session_ttl_hours: number
   jwt_issuer: string
   /** 全局并发闸门：worker 同时在跑的任务上限，其中 fast 车道独占的名额。 */
