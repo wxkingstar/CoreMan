@@ -344,6 +344,81 @@ async def test_a_grant_that_is_never_completed_is_abandoned_after_three_links(
     flow = await flow_of(db_session, owner.id)
     assert flow is not None and flow.action == "deprovision" and flow.trigger == "abandoned"
     assert provisioning.FAILURES["grant_not_completed"] in [text for _, text in messenger.texts]
+    # 用不上了的卡片都去掉按钮：前两张换成「点最新的」，最后一张说明已取消。
+    assert "请在 10 分钟内完成" in str(grants[0])
+    closed = [card for _, card in messenger.updates]
+    assert closed == [provisioning.replaced_card()] * 2 + [provisioning.cancelled_card()]
+    assert "button" not in str(closed) and len({mid for mid, _ in messenger.updates}) == 3
+    # 停用收拾完，本人再发消息马上能重新开通，不受失败后的静默限制。
+    for _ in range(8):
+        later += 700
+        await tick(factory, messenger, later=later)
+    failed = await flow_of(db_session, owner.id)
+    assert failed is not None and failed.outcome == "done"
+    async with factory() as session:  # 只是打开私聊：仍然静默。
+        await provisioning.request_offer(
+            session, app_id=app.id, owner_id=owner.id, platform_user_id=OWNER_PID, spoke=False
+        )
+        await session.commit()
+    flow = await flow_of(db_session, owner.id)
+    assert flow is not None and flow.id == failed.id
+    await inbound.accept(message_event())
+    flow = await flow_of(db_session, owner.id)
+    assert flow is not None and (flow.action, flow.step) == ("provision", "offered")
+
+
+async def test_other_failures_still_stay_quiet_after_a_message(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install(monkeypatch)
+    app, owner, inbound, _ = await offered(db_engine, db_session)
+    flow = await flow_of(db_session, owner.id)
+    assert flow is not None
+    lifecycle.finish(flow, "failed", "no_model")
+    await db_session.commit()
+    await inbound.accept(message_event())
+    again = await flow_of(db_session, owner.id)
+    assert again is not None and again.id == flow.id
+
+
+async def test_a_message_while_waiting_brings_the_valid_grant_card_again(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """等授权时发消息：同一个链接再发一张、不占次数，旧卡片去掉按钮；授权后照常开通。"""
+    _, auth = install(monkeypatch)
+    owner, messenger = await _clicked(db_engine, db_session)
+    factory = make_session_factory(db_engine)
+    for _ in range(3):  # 建记录、建目录、发授权卡片
+        await tick(factory, messenger)
+    flow = await flow_of(db_session, owner.id)
+    assert flow is not None and flow.step == "await_grant" and flow.issued == 1
+    first = flow.offer_message_id
+    await provisioning.resend_grant(db_session, owner.id)
+    await db_session.commit()
+    await tick(factory, messenger)
+    flow = await flow_of(db_session, owner.id)
+    assert flow is not None and flow.step == "await_grant" and flow.issued == 1
+    assert flow.offer_message_id != first and auth.issued == 1
+    grants = [card for _, card in messenger.cards if "一键授权" in str(card)]
+    assert len(grants) == 2 and grants[0] == grants[1]
+    assert messenger.updates == [(first, provisioning.replaced_card())]
+    auth.approve()
+    await poll_now(db_session)
+    await tick(factory, messenger, later=60)
+    assert messenger.updates[-1] == (flow.offer_message_id, provisioning.granted_card())
+    flow = await flow_of(db_session, owner.id)
+    assert flow is not None and flow.outcome == "done"
+
+
+async def test_resending_does_nothing_outside_the_grant_step(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install(monkeypatch)
+    owner, _ = await _clicked(db_engine, db_session)
+    await provisioning.resend_grant(db_session, owner.id)
+    await db_session.commit()
+    flow = await flow_of(db_session, owner.id)
+    assert flow is not None and flow.step == "create"
 
 
 async def _clicked(db_engine: AsyncEngine, db_session: AsyncSession) -> tuple[Any, FakeMessenger]:

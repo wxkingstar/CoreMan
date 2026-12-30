@@ -79,7 +79,9 @@ FAILURES = {
     "app_permission_missing": "个人助理应用的飞书权限不足，这次开通没有完成，请联系管理员。",
     "bot_key_taken": "个人助理这次没能开通，请联系管理员处理。",
     "already_provisioned": "你已经有一个个人助理了。",
-    "grant_not_completed": "飞书授权一直没有完成，这次开通已取消；想用的时候再给我发条消息即可。",
+    "grant_not_completed": (
+        "飞书授权一直没有完成，这次开通已取消；想用的时候，过一分钟再给我发条消息就能重新开通。"
+    ),
 }
 GENERIC_FAILURE = "个人助理这次没能开通，已经收拾干净；稍后再给我发条消息可以重新开通。"
 
@@ -162,7 +164,8 @@ def accepted_card() -> dict[str, Any]:
     }
 
 
-def grant_card(url: str, message_range: str = "all") -> dict[str, Any]:
+def grant_card(url: str, message_range: str = "all", *, minutes: int = 10) -> dict[str, Any]:
+    """`minutes`：链接还有多少分钟有效。"""
     uses = (
         "日程、邮件、文档、审批等；这次不申请任何消息权限。对外的操作执行之前都要你批准"
         if message_range == "none"
@@ -178,6 +181,7 @@ def grant_card(url: str, message_range: str = "all") -> dict[str, Any]:
                     "content": (
                         f"最后一步：授权助理以你的身份使用飞书（{uses}）。"
                         "授权完成后我会在这里告诉你。\n"
+                        f"**请在 {minutes} 分钟内完成**；过期了我会再发一张，请点最新的那张。\n"
                         f"{personal.RETENTION_NOTICE}"
                     ),
                 },
@@ -192,13 +196,25 @@ def grant_card(url: str, message_range: str = "all") -> dict[str, Any]:
     }
 
 
-def granted_card() -> dict[str, Any]:
-    """授权完成后换上的卡片：没有按钮。"""
+def _closed_card(text: str, template: str) -> dict[str, Any]:
+    """授权卡片用不上了就换成这个：没有按钮，免得再点。"""
     return {
         "schema": "2.0",
-        "header": {"template": "turquoise", "title": {"tag": "plain_text", "content": "飞书授权"}},
-        "body": {"elements": [{"tag": "markdown", "content": "已完成授权。"}]},
+        "header": {"template": template, "title": {"tag": "plain_text", "content": "飞书授权"}},
+        "body": {"elements": [{"tag": "markdown", "content": text}]},
     }
+
+
+def granted_card() -> dict[str, Any]:
+    return _closed_card("已完成授权。", "turquoise")
+
+
+def replaced_card() -> dict[str, Any]:
+    return _closed_card("这张卡片已失效，请点最新的那张授权卡片。", "grey")
+
+
+def cancelled_card() -> dict[str, Any]:
+    return _closed_card("授权一直没有完成，这次开通已取消。", "grey")
 
 
 def welcome_text(message_range: str = "all") -> str:
@@ -222,9 +238,17 @@ def welcome_text(message_range: str = "all") -> str:
 
 
 async def request_offer(
-    session: AsyncSession, *, app_id: uuid.UUID, owner_id: uuid.UUID, platform_user_id: str
+    session: AsyncSession,
+    *,
+    app_id: uuid.UUID,
+    owner_id: uuid.UUID,
+    platform_user_id: str,
+    spoke: bool = True,
 ) -> None:
-    """没有助理的人发来私聊：登记一条开通流程，由看护进程判断范围并发卡片。只写库，调用方提交。"""
+    """没有助理的人发来私聊：登记一条开通流程，由看护进程判断范围并发卡片。只写库，调用方提交。
+
+    `spoke`：本人发了消息；只是打开私聊时为假，不越过失败后的静默。
+    """
     now = utcnow()
     # 网关的应答窗口只有 1.5 秒：看护进程正锁着这条流程（一步最长 150 秒）就是正在处理，不等它。
     row = await lifecycle.live(session, owner_id, skip_locked=True)
@@ -245,17 +269,20 @@ async def request_offer(
             row.platform_user_id, row.next_attempt_at = platform_user_id, now
         return
     for outcome, quiet in QUIET.items():
-        recent = await session.scalar(
-            select(AssistantLifecycle.id)
+        recent = await session.execute(
+            select(AssistantLifecycle.error_code)
             .where(
                 AssistantLifecycle.owner_id == owner_id,
                 AssistantLifecycle.action == "provision",
                 AssistantLifecycle.outcome == outcome,
                 AssistantLifecycle.finished_at > now - quiet,
             )
+            .order_by(AssistantLifecycle.finished_at.desc())
             .limit(1)
         )
-        if recent is not None:
+        found = recent.first()
+        # 只是授权没点完：说明里请本人再发条消息，发来了就要马上能重新开通。
+        if found is not None and not (spoke and found.error_code == "grant_not_completed"):
             return
     await session.execute(
         insert(AssistantLifecycle)
@@ -275,6 +302,16 @@ async def request_offer(
             index_where=AssistantLifecycle.finished_at.is_(None),
         )
     )
+
+
+async def resend_grant(session: AsyncSession, owner_id: uuid.UUID) -> None:
+    """等授权时本人又发来消息：多半是没找到卡片或点了过期的，让看护进程把授权卡片再发一次。
+
+    只写库，调用方提交。看护进程正锁着这条流程就不等，这次不重发。
+    """
+    row = await lifecycle.live(session, owner_id, skip_locked=True)
+    if row is not None and row.action == "provision" and row.step == "await_grant":
+        advance(row, "start_grant")
 
 
 def _obj(container: object, key: str) -> dict[str, Any]:
@@ -530,7 +567,7 @@ async def step_start_grant(
     session: AsyncSession, cipher: Cipher, row: AssistantLifecycle, messenger: lifecycle.Messenger
 ) -> list[str]:
     """发起飞书个人授权（全部权限、带离线访问，消息范围按本人在开通卡片上选的），把授权卡片
-    私信给本人。"""
+    私信给本人；上一张授权卡片去掉按钮。链接还有效时原样再发，不占次数。"""
     bot = await _bot(session, row)
     scope = _grant_scope(bot, row, await _app_id(session, row))
     try:
@@ -541,18 +578,24 @@ async def step_start_grant(
         if exc.code in _TRANSIENT:
             raise StepRetry(exc.code) from None
         raise StepFailed("app_permission_missing") from None
-    row.issued += 1
+    previous = row.offer_message_id if row.issued else None
+    if not begun.get("reused"):
+        row.issued += 1
+    grant = await session.get(FeishuPersonalGrant, (bot.id, row.owner_id))
+    row.deadline = grant.pending_expires_at if grant is not None else None
+    left = (row.deadline - utcnow()).total_seconds() if row.deadline else 0
     # 开通卡片点过之后这一栏空出来，改记授权卡片，授权完成时好把按钮去掉。
     row.offer_message_id, _ = await messenger.card(
         session,
         row.platform_app_id,
         row.platform_user_id,
-        grant_card(begun["authorization_url"], row.message_range),
-        key=f"assistant-grant:{row.id}:{row.issued}",
+        grant_card(begun["authorization_url"], row.message_range, minutes=max(1, round(left / 60))),
+        # 带上前一张卡片：同一个链接再发一次也是新消息，这一步重试时又不会多发。
+        key=f"assistant-grant:{row.id}:{row.issued}:{row.offer_message_id}",
     )
-    grant = await session.get(FeishuPersonalGrant, (bot.id, row.owner_id))
+    if previous:
+        await messenger.update_card(session, row.platform_app_id, previous, replaced_card())
     advance(row, "await_grant", at=utcnow() + GRANT_POLL)
-    row.deadline = grant.pending_expires_at if grant is not None else None
     return []
 
 
@@ -617,6 +660,10 @@ async def step_await_grant(
         row.next_attempt_at, row.updated_at = now + wait, now
         return []
     if row.issued >= GRANT_ROUNDS:
+        if row.offer_message_id:
+            await messenger.update_card(
+                session, row.platform_app_id, row.offer_message_id, cancelled_card()
+            )
         raise StepFailed("grant_not_completed")
     advance(row, "start_grant")
     return []

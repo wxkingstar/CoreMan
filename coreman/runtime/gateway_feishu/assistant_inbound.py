@@ -219,6 +219,7 @@ class AssistantInbound:
                     app_id=self.app,
                     owner_id=user_id,
                     platform_user_id=platform_user_id,
+                    spoke=event_type == "im.message.receive_v1",
                 )
         except Exception as exc:  # noqa: BLE001 开通登记失败不能挡住应答
             log.warning("assistant_provision_request_failed", **failure_fields(exc))
