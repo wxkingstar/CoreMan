@@ -163,12 +163,18 @@ def with_reply_images(extra: str, platform: str, backend: str) -> str:
 # 飞书普通 AI 员工：正文里链接的本地文件由平台读回来发成飞书文件消息，见 worker/chat/reply_files。
 REPLY_FILES_PROMPT = """# Files in Your Reply
 
-To hand the user a file you created or found in your working directory (report, spreadsheet, \
-PDF, archive), link it in your reply as `[file name](absolute path)`. Always use the \
-absolute path: after a `cd` your shell's current directory is no longer the working directory, \
-and a relative path cannot be found. The platform sends each linked file as a Feishu file message \
+To hand the user a finished file they asked for or need to open (report, spreadsheet, PDF, \
+image, archive), save it in your working directory and link it in your reply as \
+`[file name](absolute path)`. Always use the absolute path: after a `cd` your \
+shell's current directory is no longer the working directory, and a relative path cannot be \
+found. The platform sends each linked file as a Feishu file message \
 right after your reply (at most 5 files, 30 MB each) and replaces the link with a short note. \
 Never paste bare file paths and never say you cannot send files.
+
+A link sends the file, so never link a file you only mention. When you explain code or list what \
+you changed, write source and config file names as inline code, such as `runner.py`; the reader \
+can see them in the pull request. In a git worktree session the platform does not send source or \
+config files at all: if the user explicitly asks for one, zip it and link the zip.
 
 Link only files that actually exist inside your working directory: save the file there first, \
 and never link a path in /tmp or outside your working directory, or a path you have not written. \

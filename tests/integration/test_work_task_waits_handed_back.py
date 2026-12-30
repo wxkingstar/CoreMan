@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from coreman.core.db.models import InteractionState, Task, WorkTask, WorkTaskEvent
 from coreman.core.systems_catalog import confirm as systems_confirm
@@ -334,6 +334,14 @@ async def test_a_child_sent_back_to_work_is_not_a_result_any_more(db_session, mo
     codes = [first.code, second.code]
     s.row.waiting_on = {waits.KEPT: waits.shape({"codes": codes})}
     s.row.delivery = {**(s.row.delivery or {}), results.UNSEEN: [first.code]}
+    await s.db.commit()
+    # 先建的那件后来又改过：数据库里它排到了后面，等的顺序仍按建的先后。
+    for _ in range(2):
+        await s.db.execute(
+            update(WorkTask)
+            .where(WorkTask.id == first.id)
+            .values(created_at=WorkTask.created_at + timedelta(seconds=1))
+        )
     await s.db.commit()
     out = await _use(s.db, s.row, s.lead, s.turn, "wait_for", {"wake_on": "all"})
     assert "已经有结果" not in out["next"]

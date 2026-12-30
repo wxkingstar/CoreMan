@@ -359,3 +359,73 @@ async def test_relative_link_after_cd_uses_touched_file(monkeypatch) -> None:
     out = await files.attach(None, f"[图]({name})", task_id=1, chat_id="oc1", reply_to=None)  # type: ignore[arg-type]
     assert out == f"📎 **{name}**（已作为文件发送，见下方）"
     assert reads == [(worktree, f".mockups/{name}")]
+
+
+async def _reply(monkeypatch, text: str, *, session_id: str) -> tuple[str, list[str]]:
+    """节点上什么文件都读得到：返回改写后的回复和发出去的文件名。"""
+    sent: list[str] = []
+
+    async def call_agent(relay, cipher, op, payload=None):
+        if op == "ping":
+            return {"workspace_protocol": 1}
+        return {"data": base64.b64encode(b"x").decode(), "size": 1, "eof": True}
+
+    async def add(session, **kw):
+        sent.append(kw["payload"]["_file"]["name"])
+
+    monkeypatch.setattr(reply_files, "call_agent", call_agent)
+    monkeypatch.setattr(reply_files.outbox, "add", add)
+    bot: Any = SimpleNamespace(
+        id=uuid.uuid4(), platform="feishu", working_dir="/srv/ws/bot1", credentials_enc=""
+    )
+    files = ReplyFiles(bot, SimpleNamespace(), None, session_id=session_id)  # type: ignore[arg-type]
+    files._client = _feishu(
+        lambda request: httpx.Response(200, json={"code": 0, "data": {"file_key": "file_v3_a"}})
+    )
+    out = await files.attach(None, text, task_id=1, chat_id="oc1", reply_to=None)  # type: ignore[arg-type]
+    return out, sent
+
+
+async def test_dev_mode_mentions_code_without_sending(monkeypatch) -> None:
+    """开发模式讲改动时链接的代码文件只留文件名，也不占发文件的名额；报告照发。"""
+    root = "file:///srv/ws/bot1/.coreman-worktrees/s-1"
+    code = "、".join(f"[m{i}.py]({root}/m{i}.py)" for i in range(6))
+    text = (
+        f"新增 [080_rules.sql]({root}/db/080_rules.sql)，改了 {code}，"
+        f"[规则加载]({root}/a/rules.py#L10-L20)、[`x.yaml`](conf/x.yaml)，"
+        f"报告 [对比.xlsx]({root}/out/对比.xlsx)，[PR](https://example.com/a.py)"
+    )
+    out, sent = await _reply(monkeypatch, text, session_id="s-1")
+    names = "、".join(f"`m{i}.py`" for i in range(6))
+    assert out == (
+        f"新增 `080_rules.sql`，改了 {names}，规则加载（`rules.py`）、`x.yaml`，"
+        "报告 📎 **对比.xlsx**（已作为文件发送，见下方），[PR](https://example.com/a.py)"
+    )
+    assert sent == ["对比.xlsx"]
+
+
+async def test_only_code_mentions_send_nothing(monkeypatch) -> None:
+    out, sent = await _reply(monkeypatch, "代码在 [a.py](a.py)", session_id="s-1")
+    assert (out, sent) == ("代码在 `a.py`", [])
+
+
+async def test_other_bots_still_send_scripts(monkeypatch) -> None:
+    """不是开发模式的员工没有 PR 可看，脚本可能就是交付物，照发。"""
+    out, sent = await _reply(monkeypatch, "脚本 [run.sh](out/run.sh)", session_id="")
+    assert sent == ["run.sh"] and "已作为文件发送" in out
+
+
+async def test_leftover_local_links_become_names(monkeypatch) -> None:
+    """没发出去的本地链接（重复、带行号、超过个数）不留点不开的路径；网址和站内路径不动。"""
+    many = " ".join(f"[f{i}.txt](f{i}.txt)" for i in range(6))
+    text = f"{many} [f0.txt](f0.txt) [b.py:3](/srv/ws/bot1/b.py:3) [目录](file:///srv/x) [页](/m/a)"
+    out, sent = await _reply(monkeypatch, text, session_id="")
+    assert sent == [f"f{i}.txt" for i in range(5)]
+    assert out.endswith("`f5.txt` `f0.txt` `b.py:3` 目录（`x`） [页](/m/a)")
+
+
+def test_prompt_separates_mentions_from_deliverables() -> None:
+    from coreman.core.prompting.rich_cards import REPLY_FILES_PROMPT
+
+    assert "never link a file you only mention" in REPLY_FILES_PROMPT
+    assert "zip it and link the zip" in REPLY_FILES_PROMPT
