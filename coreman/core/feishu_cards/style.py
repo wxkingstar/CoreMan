@@ -16,9 +16,12 @@ from typing import Any, Literal
 # ---------------------------------------------------------------- 卡片级
 
 PANEL = "cus-panel"
+STAGE_NEXT = "cus-stage-next"
 # 半透明：浅色主题比底色略深、深色主题比底色略浅，与卡片底色无关（真机验证过）。
 CUSTOM_COLORS: dict[str, dict[str, str]] = {
     PANEL: {"light_mode": "rgba(31,35,41,0.04)", "dark_mode": "rgba(255,255,255,0.06)"},
+    # 阶段条里还没走到的段：浅色同 grey-100；它的深色值 #292929 和卡片底色几乎一样，这里提亮。
+    STAGE_NEXT: {"light_mode": "rgba(242,243,245,1)", "dark_mode": "rgba(255,255,255,0.14)"},
 }
 BODY_PADDING = "14px 16px 16px 16px"
 BODY_SPACING = "10px"
