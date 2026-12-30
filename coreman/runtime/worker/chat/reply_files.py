@@ -9,6 +9,9 @@
 相对路径是相对 worktree 的；节点按工作目录读时 `.coreman-` 开头的路径一律不给。所以开发模式先把
 worktree 当作工作目录去读，读不到（仓库还没有提交、没建 worktree）再按工作目录读。
 
+开发模式下讲改动时常顺手给代码文件加上链接，那是提到、不是交付（内容在 PR 里看）：代码和配置文件
+不发，链接换成文件名。没发出去的本地链接（带行号的、超过个数的、重复的）用户点不开，也换成文件名。
+
 只处理飞书的普通 AI 员工：个人助理的工作目录不经守护进程读（会照办助理放进去的链接）。
 不需要升级节点：用的是节点早已支持的读文件操作。
 """
@@ -50,6 +53,13 @@ _LINK = re.compile(r"(?<!!)\[([^\]\n]{1,200})\]\(\s*<?([^\s<>()]{1,1024})>?\s*\)
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _EXT = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 _UNSAFE_NAME = re.compile(r"[\[\]\n\r]")
+# 链接末尾的行号：`a.py#L10-L20`、`/ws/a.py:10`。
+_LINES = re.compile(r"(?:#L?\d+(?:-L?\d+)?|:\d+(?:[:-]\d+)?)$")
+# 开发模式下不当附件发的代码和配置文件。json、csv、md、html、patch 常是交付物，不在内。
+CODE_SUFFIXES = frozenset(
+    "py pyi sql yaml yml toml ini cfg conf js jsx mjs cjs ts tsx vue svelte css scss less "
+    "go rs java kt swift c h cc cpp hpp cs php rb lua sh bash zsh ps1 proto graphql tf".split()
+)
 # 开发模式会话 worktree 所在的目录（与节点 runtime_daemon/worktree.py 的 DIRECTORY 一致）。
 WORKTREES = ".coreman-worktrees"
 _SESSION = re.compile(r"[A-Za-z0-9_-]{1,200}")
@@ -79,17 +89,45 @@ class FileLink:
     path: str
 
 
+def _local_target(raw: str) -> str | None:
+    """链接目标指向本地时返回路径（去掉 file://），网址和锚点返回 None。"""
+    target = unquote(raw)
+    if target.startswith("file://"):
+        return target.removeprefix("file://")
+    if _SCHEME.match(target) or target.startswith("#"):
+        return None
+    return target
+
+
+def unlink(text: str, *, code_only: bool = False) -> str:
+    """把指向本地文件的链接换成文件名。`code_only` 时只换代码和配置文件的。"""
+
+    def name_only(match: re.Match[str]) -> str:
+        target = _local_target(match.group(2))
+        if target is None:
+            return match.group(0)
+        path = PurePosixPath(_LINES.sub("", target))
+        if code_only:
+            if path.suffix[1:].lower() not in CODE_SUFFIXES:
+                return match.group(0)
+        elif not _EXT.search(path.name) and not match.group(2).startswith("file://"):
+            return match.group(0)
+        label = match.group(1).strip()
+        name = _UNSAFE_NAME.sub(" ", path.name).strip()
+        if not name or "`" in label:
+            return label
+        return f"`{label}`" if name in label else f"{label}（`{name}`）"
+
+    return _LINK.sub(name_only, text)
+
+
 def file_links(text: str) -> list[FileLink]:
     """正文里指向本地文件的链接（去重后最多 MAX_FILES 个；同一个文件只算第一次）。"""
     out: list[FileLink] = []
     seen: set[str] = set()
     for match in _LINK.finditer(text):
-        target = unquote(match.group(2))
-        if target.startswith("file://"):
-            target = target.removeprefix("file://")
-        elif _SCHEME.match(target) or target.startswith("#"):
-            continue
-        if not _EXT.search(target) or target in seen:
+        target = _local_target(match.group(2))
+        if target is None or not _EXT.search(target) or target in seen:
             continue
         seen.add(target)
         out.append(FileLink(match.start(), match.end(), match.group(1).strip(), target))
@@ -181,9 +219,11 @@ class ReplyFiles:
         reply_to: str | None,
     ) -> str:
         """把正文里的本地文件发出去；调用方在自己的事务里提交排好的出站。"""
+        if self.worktree is not None:
+            text = unlink(text, code_only=True)
         links = file_links(text)
         if not links:
-            return text
+            return unlink(text)
         notes: list[str] = []
         try:
             for index, link in enumerate(links):
@@ -232,7 +272,7 @@ class ReplyFiles:
             out.append(note)
             last = link.end
         out.append(text[last:])
-        return "".join(out)
+        return unlink("".join(out))
 
     async def _chunk_size(self) -> int:
         if self._chunk is None:
