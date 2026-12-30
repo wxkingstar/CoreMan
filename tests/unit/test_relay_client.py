@@ -125,6 +125,24 @@ def test_to_body_sends_worktree_only_in_dev_mode() -> None:
     assert body(True)["worktree"] is True
 
 
+def test_to_body_sends_max_context_tokens_only_when_positive() -> None:
+    def body(limit: int | None) -> dict:
+        return ChatRequest(
+            model="m",
+            system_prompt="s",
+            user_content="hi",
+            working_dir="/d",
+            session_id="x",
+            backend="claude",
+            max_context_tokens=limit,
+        ).to_body()
+
+    assert "max_context_tokens" not in body(None)
+    assert "max_context_tokens" not in body(0)
+    assert "max_context_tokens" not in body(-1)
+    assert body(128_000)["max_context_tokens"] == 128_000
+
+
 async def test_steer_tells_accepted_from_refused() -> None:
     statuses = [200, 404, 409, 500]
     seen: list[dict] = []

@@ -55,6 +55,7 @@ from coreman.core.relay.client import ChatRequest
 from coreman.core.relay.labels import relay_label
 from coreman.core.relay.models import backend_of
 from coreman.core.runtime_nodes import dev_preview, state_mirror
+from coreman.core.settings_schema import normalized_context_limit
 from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.core.work_tasks import tiers
@@ -1328,6 +1329,9 @@ class OpenStage(ChatStageBase):
         from coreman.core.relay.custom_providers import resolve_provider_config
 
         provider_config = await resolve_provider_config(session, relay, intake.model, ctx.cipher)
+        max_context_tokens = normalized_context_limit(
+            await ctx.settings_store.get("max_context_tokens", default=None)
+        )
         request = ChatRequest(
             model=intake.model,
             system_prompt=system_prompt,
@@ -1337,6 +1341,7 @@ class OpenStage(ChatStageBase):
             backend=backend,
             effort=effective_effort,
             env_vars=env,
+            max_context_tokens=max_context_tokens,
             turn_context=turn_context,
             worktree=develops(intake),
             resume_fallback=resume_fallback,

@@ -89,6 +89,7 @@ from coreman.core.relay.sse import (
     paragraph_gap,
 )
 from coreman.core.runtime_nodes import dev_preview
+from coreman.core.settings_schema import normalized_context_limit
 from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.core.timeutils import parse_ts, utcnow
@@ -539,6 +540,9 @@ class CronRunHandler:
                     session_id=str(session_id),
                     env_vars=env,
                     effort=bot.effort_level,
+                    max_context_tokens=normalized_context_limit(
+                        await ctx.settings_store.get("max_context_tokens", default=None)
+                    ),
                     worktree=bot.dev_mode,
                     user_content=sanitize_user_input(prompt),
                     turn_context=build_turn_context(tag=tag, speaker=speaker, notes=ctx.turn_notes),
