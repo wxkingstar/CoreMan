@@ -111,7 +111,7 @@ def trigger_text(client_name: str, prompt: str, images: int = 0) -> str:
     return f"在「{client_name}」里发起{attached}\n{quoted}"
 
 
-def _pick(
+def pick(
     routes: list[ApiClientGroupRoute], chat_id: str | None, *, silent: bool = True
 ) -> ApiClientGroupRoute:
     """指定了群就用那个群；没指定时，静默的优先用「仅静默」承接，其余用唯一的那个群。"""
@@ -205,7 +205,7 @@ async def create(
         )
     if silent and reply_to_message_id is not None:
         raise TokenError(422, "静默执行不往群里发消息，不能带 reply_to_message_id")
-    route = _pick(routes, chat_id, silent=silent)
+    route = pick(routes, chat_id, silent=silent)
     silent_only = route.chat_id is None
     if silent_only and new_session is False:
         raise TokenError(422, "「仅静默」承接固定在独立会话中运行，不能传 new_session=false")
@@ -363,7 +363,7 @@ async def upload_owner(
     # 同时配了群和「仅静默」时，不带 chat_id 算「仅静默」的：给群任务传图要带 chat_id。
     if not routes:
         raise TokenError(422, "调用方没有为这个 AI 员工配置服务账号承接，上传图片请带 user")
-    route = _pick(routes, chat_id)
+    route = pick(routes, chat_id)
     user = await session.get(User, route.service_user_id)
     if user is None or not service_usable(user):
         raise TokenError(409, "承接配置的服务账号不存在、已停用或不是服务账号")
