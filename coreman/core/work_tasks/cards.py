@@ -246,6 +246,92 @@ def _full_context(row: WorkTask, clipped: str) -> str:
     return full or clipped
 
 
+# 员工写的话里已经是链接的、行内代码、HTML 标签都原样留着，只换裸露的地址。
+_LINKISH = re.compile(
+    r"```.*?(?:```|\Z)|`[^`\n]*`"
+    r"|\[(?P<text>[^\[\]\n]*)\]\((?P<to>[^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)"
+    r"|<(?P<auto>https?://[^<>\s]+)>|<[A-Za-z/][^<>\n]*>"
+    r"|(?P<bare>https?://(?:[A-Za-z0-9\-._~:/?#@!$&*+,;=%]|\([A-Za-z0-9\-._~:/?#@!$&*+,;=%]*\))+)",
+    re.DOTALL,
+)
+# 地址前面最近的这些符号之后、到地址为止的那几个字，就是它的标题。
+_TITLE = re.compile(
+    r"(?P<title>[^\n，。；、！？：:;,!?|()（）「」【】《》<>\[\]*`#—→]+"
+    r"(?:（[^（）\n\[\]<>*`]*）)?)[ \t]*[：:]?[ \t]*\Z"
+)
+_LIST_MARK = re.compile(r"\s*(?:[-*+]|\d+[.)])\s+")
+_LINK_TITLE_MAX = 30
+# 只是连接或动作的字当不了标题。
+_NOT_TITLES = {
+    "打开",
+    "访问",
+    "点开",
+    "进入",
+    "查看",
+    "链接",
+    "地址",
+    "或者",
+    "以及",
+    "http",
+    "https",
+}
+
+
+def short_links(text: str) -> str:
+    """把裸露的长地址换成「#标题」的链接，标题取地址前面那几个字；取不到的写「#链接」。"""
+    out: list[str] = []
+    end = 0
+    for match in _LINKISH.finditer(text):
+        url = match["auto"] or match["bare"] or ""
+        if match["to"] and re.match(r"https?://", match["text"]):
+            url = match["to"]  # 链接的文字就是地址
+        if not url:
+            continue
+        rest = ""
+        if match["bare"]:
+            url = url.rstrip(".,:;!?*_~")
+            rest = match["bare"][len(url) :]
+        before = text[end : match.start()]
+        line = before.rfind("\n") + 1
+        mark = _LIST_MARK.match(before, line) if line or not end else None
+        start = mark.end() if mark else line
+        found = _TITLE.search(before, start)
+        title = found["title"].strip() if found else ""
+        if found and 2 <= len(title) <= _LINK_TITLE_MAX and title not in _NOT_TITLES:
+            before = before[: found.start()]
+        else:
+            title = "链接"
+        out += [before, f"[#{title}]({url})", rest]
+        end = match.end()
+    return "".join(out) + text[end:]
+
+
+def _keep_list_lines(text: str) -> str:
+    """飞书会吞掉列表项里的换行，几行字粘成一行：换成 `<br>`。"""
+    if "```" in text:
+        return text
+    lines: list[str] = []
+    in_item = False
+    for line in text.split("\n"):
+        if _LIST_MARK.match(line):
+            in_item = True
+        elif not line.strip() or line.lstrip().startswith(("#", ">", "|")):
+            in_item = False
+        elif in_item:
+            lines[-1] += f"<br>{line.strip()}"
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _cut(text: str, limit: int) -> str:
+    """截到 `limit` 字以内，不把一个链接截成两半。"""
+    for match in _LINKISH.finditer(text):
+        if match.start() < limit < match.end() and (match["to"] or match["auto"] or match["bare"]):
+            limit = match.start()
+    return text[:limit].rstrip() + "…"
+
+
 def words_id(row: WorkTask) -> str:
     """员工写在这个问题上的那段话（背景、要看的、要做的）在卡上的编号：一个问题最多一段，整张卡
     放不下时按它找到是哪个问题的（见 `progress.fit_card`）。"""
@@ -260,7 +346,7 @@ def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> li
     """
     text = _full_context(row, clipped)
     if len(text) <= CONTEXT_INLINE_MAX:
-        lines = [line for line in text.splitlines() if line.strip()]
+        lines = [line for line in short_links(text).splitlines() if line.strip()]
         lines[0] = f"背景：{lines[0]}"
         return [
             {
@@ -269,7 +355,7 @@ def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> li
                 "content": "\n".join(f"<font color='grey'>{line}</font>" for line in lines),
             }
         ]
-    shown = text if len(text) <= CONTEXT_CARD_MAX else text[:CONTEXT_CARD_MAX].rstrip() + "…"
+    shown = text if len(text) <= CONTEXT_CARD_MAX else _cut(text, CONTEXT_CARD_MAX)
     hint = (
         f"（共 {len(text)} 字）"
         if shown is text
@@ -277,7 +363,7 @@ def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> li
     )
     panel = _panel(
         f"**背景**{hint}",
-        [{"tag": "markdown", "content": shown}],
+        [{"tag": "markdown", "content": _keep_list_lines(short_links(shown))}],
         expanded=not folded and len(text) <= CONTEXT_EXPANDED_MAX,
     )
     return [{**panel, "element_id": words_id(row)}]
@@ -301,8 +387,12 @@ def _panel(title: str, elements: list[dict[str, Any]], *, expanded: bool) -> dic
 def _whole(row: WorkTask, label: str, text: str) -> list[dict[str, Any]]:
     """要人照着看、照着做的整段话：展开着，不用先点开。"""
     more = "（只显示前一部分，全文见任务页）" if len(text) > WHOLE_CARD_MAX else ""
-    shown = text[:WHOLE_CARD_MAX].rstrip() + "…" if more else text
-    panel = _panel(f"**{label}**{more}", [{"tag": "markdown", "content": shown}], expanded=True)
+    shown = _cut(text, WHOLE_CARD_MAX) if more else text
+    panel = _panel(
+        f"**{label}**{more}",
+        [{"tag": "markdown", "content": _keep_list_lines(short_links(shown))}],
+        expanded=True,
+    )
     return [{**panel, "element_id": words_id(row)}]
 
 

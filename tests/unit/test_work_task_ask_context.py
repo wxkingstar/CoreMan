@@ -47,7 +47,7 @@ def test_card_shows_full_short_context_with_line_breaks() -> None:
     assert content.splitlines() == [
         "<font color='grey'>背景：这次变了什么：只合入了最新代码。</font>",
         "<font color='grey'>只需复看：1）已取消；2）拒收保留作废记录。</font>",
-        "<font color='grey'>评审报告：https://files.example.com/r</font>",
+        "<font color='grey'>[#评审报告](https://files.example.com/r)</font>",
     ]
 
 
@@ -58,7 +58,10 @@ def test_card_puts_long_context_in_expanded_panel_without_clipping() -> None:
     assert 300 < len(long) <= 1200
     (panel,) = _card_context(_row(f"[问题]\n{long}", long[:299] + "…"))
     assert panel["tag"] == "collapsible_panel" and panel["expanded"] is True
-    assert panel["elements"][0]["content"] == long
+    content = panel["elements"][0]["content"]
+    assert "…" not in content
+    assert content.count("https://www.example.com/case/") == 21
+    assert content.count("[#场景 7](https://www.example.com/case/7)") == 1
 
 
 def test_card_folds_and_points_to_task_page_when_context_is_huge() -> None:
@@ -72,6 +75,59 @@ def test_card_folds_and_points_to_task_page_when_context_is_huge() -> None:
 def test_card_falls_back_to_clipped_context_for_old_rows() -> None:
     (block,) = _card_context(_row("普通任务说明", "一句背景"))
     assert block["content"] == "<font color='grey'>背景：一句背景</font>"
+
+
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [
+        (
+            "先看：买家页 https://a.example.com/x?a=1&b=2",
+            "先看：[#买家页](https://a.example.com/x?a=1&b=2)",
+        ),
+        (
+            "新商品：https://a.example.com/1；原商品: https://a.example.com/2。",
+            "[#新商品](https://a.example.com/1)；[#原商品](https://a.example.com/2)。",
+        ),
+        ("1. https://a.example.com/1", "1. [#链接](https://a.example.com/1)"),
+        ("2. 样品 A：https://a.example.com/1", "2. [#样品 A](https://a.example.com/1)"),
+        ("打开 https://a.example.com/1 ，应看到", "打开 [#链接](https://a.example.com/1) ，应看到"),
+        (
+            "新商品（样品 E）：https://a.example.com/1",
+            "[#新商品（样品 E）](https://a.example.com/1)",
+        ),
+        ("商品页（https://a.example.com/1）", "商品页（[#链接](https://a.example.com/1)）"),
+        ("**预览**：https://a.example.com/1.", "**预览**：[#链接](https://a.example.com/1)."),
+        ("报告 <https://a.example.com/1>", "[#报告](https://a.example.com/1)"),
+        (
+            "报告 [https://a.example.com/1](https://a.example.com/1)",
+            "[#报告](https://a.example.com/1)",
+        ),
+        ("词条 https://a.example.com/x_(y)", "[#词条](https://a.example.com/x_(y))"),
+        ("[文字](https://a.example.com/1)", "[文字](https://a.example.com/1)"),
+        ("`curl https://a.example.com/1`", "`curl https://a.example.com/1`"),
+        ("<a href='https://a.example.com/1'>看</a>", "<a href='https://a.example.com/1'>看</a>"),
+    ],
+)
+def test_long_addresses_become_titled_links(said: str, shown: str) -> None:
+    assert cards.short_links(said) == shown
+
+
+def test_lines_inside_a_list_item_stay_apart() -> None:
+    said = (
+        "看两处：\n先看第一处\n1. 自动建品\n新商品：https://a.example.com/1\n   应看到：标题一致\n"
+        "2. 上架\n\n看完点通过"
+    )
+    (panel,) = cards.acceptance_elements(_row(f"[问题]\n{said}", ""), "")
+    assert panel["elements"][0]["content"] == (
+        "看两处：\n先看第一处\n1. 自动建品<br>[#新商品](https://a.example.com/1)<br>应看到：标题一致\n"
+        "2. 上架\n\n看完点通过"
+    )
+
+
+def test_a_clipped_text_never_ends_with_half_a_link() -> None:
+    said = "字" * (cards.WHOLE_CARD_MAX - 20) + "。报告：https://a.example.com/a/very/long/path"
+    (panel,) = cards.acceptance_elements(_row(f"[问题]\n{said}", ""), "")
+    assert "http" not in panel["elements"][0]["content"]
 
 
 MERGE = {
@@ -99,5 +155,7 @@ def test_merge_and_release_cards_say_what_changed_above_the_links(
     row = _row(f"[问题]\n{FULL}", "这次变了什么：只合入了最新代码。 只需复看…")
     row.id, row.ask = 7, {**row.ask, **ship}
     texts = [str(e.get("content", "")) for e in cards.ask_elements(row, row.ask, number=number)]
-    (said,) = [i for i, text in enumerate(texts) if "评审报告：https://files.example.com/r" in text]
+    (said,) = [
+        i for i, text in enumerate(texts) if "[#评审报告](https://files.example.com/r)" in text
+    ]
     assert said < next(i for i, text in enumerate(texts) if text.startswith(links))

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -139,7 +140,8 @@ async def test_the_card_shows_what_to_look_at_and_asks_the_requester(dev: Dev):
     panel, form = _panel(question), cards.ask_elements(question, question.ask)[-1]
     assert panel["expanded"] is True
     assert panel["header"]["title"]["content"] == "**要你看的**"
-    assert panel["elements"][0]["content"] == STEPS
+    shown = panel["elements"][0]["content"]
+    assert shown == re.sub(r"(https://\S+)", r"[#链接](\1)", STEPS)
     # 不通过的写哪里不对。
     entry, submit = [column["elements"][0] for column in form["elements"][-1]["columns"]]
     assert entry["placeholder"]["content"] == "哪里不对"
@@ -537,7 +539,10 @@ async def test_a_long_list_says_where_the_rest_is(dev: Dev):
     question = await dev.ask(context=STEPS + "\n" + "例" * 3000)
     panel = _panel(question)
     assert "全文见任务页" in panel["header"]["title"]["content"]
-    assert len(panel["elements"][0]["content"]) <= 3001 and panel["expanded"]
+    shown = re.sub(r"\[#链接\]\((.*?)\)", r"\1", panel["elements"][0]["content"]).replace(
+        "<br>", "\n"
+    )
+    assert len(shown) <= 3001 and panel["expanded"]
 
 
 async def test_the_progress_card_says_who_is_checking_it(db_session):
