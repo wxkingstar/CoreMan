@@ -59,7 +59,7 @@ PAGES: tuple[Page, ...] = (
     Page(
         "business-system-work-tasks",
         "业务系统建任务",
-        "业务系统用调用方签名给负责的人或 AI 员工建 CoreMan 任务、查做到哪了：字段、状态、身份限制与示例。",
+        "业务系统用调用方签名给负责的人或 AI 员工建任务、查做到哪了：字段、状态、身份限制与示例。",
     ),
     Page(
         "business-system-contract",
