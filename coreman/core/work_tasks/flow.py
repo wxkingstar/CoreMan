@@ -35,6 +35,7 @@ from coreman.core.work_tasks.service import (
     ACCEPT,
     HELD,
     PLAN_BRIEF_PREFIX,
+    UNNEEDED,
     WorkTaskError,
     add_event,
     ask_to,
@@ -178,6 +179,11 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
         lines.append(f"没人验收，到期自动通过：{review_pass.MEANING}")
     if child.status == "waiting":
         lines.append(f"卡在：{(child.waiting_on or {}).get('human_text') or ''}")
+        if (child.waiting_on or {}).get(UNNEEDED):
+            lines.append(
+                "他觉得这件不用做：认同就用 cancel_task 收掉它、调整计划；不认同先用 ask_human 问"
+                "需求负责人要不要做，不要自己再派回给他。"
+            )
     if (child.brief or "").startswith(PLAN_BRIEF_PREFIX):
         # 讨论结论确认：技术负责人确认的是这一版。
         lines.append("确认的讨论结论与做法：\n" + child.brief.removeprefix("[问题]\n"))

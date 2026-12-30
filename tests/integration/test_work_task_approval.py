@@ -165,8 +165,10 @@ async def test_giving_a_person_work_needs_a_plan_or_a_reason(db_session):
     child = await _child(db_session, made)
     assert [o["label"] for o in service.options_of(child, child.ask)] == [
         "已完成",
+        "收到",
         "交给 AI 试试",
         "不该我做",
+        "不用做",
     ]
     assert "目前只能由你执行：线下动作：要到现场盘点" in str(cards.ask_card(child, child.ask, BASE))
 

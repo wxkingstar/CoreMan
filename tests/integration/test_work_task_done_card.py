@@ -67,7 +67,7 @@ async def _made_on_the_web(db_session, **extra: Any):
 
 async def test_the_card_says_why_a_person_and_what_happens_next(db_session):
     lead, _, _, bob, parent, turn, child = await _handed(db_session)
-    assert _labels(child) == ["已完成", "交给 AI 试试", "不该我做"]
+    assert _labels(child) == ["已完成", "收到", "交给 AI 试试", "不该我做", "不用做"]
     text = str(cards.ask_card(child, child.ask, BASE))
     assert "按清单打包三件样品" in text and "目前只能由你执行：线下动作：要到仓库打包" in text
     assert f"做完点「已完成」，{lead.name}会接着推进「出上周经营周报」" in text
@@ -178,7 +178,14 @@ async def test_without_an_employee_he_can_use_there_is_no_such_button(db_session
     lead.group_role = "dispatcher"
     await db_session.flush()
     row.ask = await service.hand_card(db_session, row, bob.id, "alice")
-    assert _labels(row) == ["已完成", "交给 AI 试试", "转给别人", "不该我做"]
+    assert _labels(row) == [
+        "已完成",
+        "收到",
+        "交给 AI 试试",
+        "转给别人",
+        "不该我做",
+        "不用做",
+    ]
     db_session.add(BotAllowedUser(bot_id=lead.id, user_id=alice.id))
     await db_session.flush()
     row.ask = await service.hand_card(db_session, row, bob.id, "alice")
@@ -228,7 +235,7 @@ async def test_every_other_way_of_doing_it_himself_leaves_one_too(db_session):
     own = await service.create(
         db_session, alice, title="自己的事", assignee=service.Assignee("human", alice.id)
     )
-    assert own.status == "in_progress" and _labels(own) == ["已完成"]
+    assert own.status == "in_progress" and _labels(own) == ["已完成", "不用做"]
 
     await _answer(db_session, row, bob, service.DONE, "好了")
     await _answer(db_session, row, alice, "reject", "少了两家")
@@ -266,7 +273,13 @@ async def test_cards_sent_before_still_work(db_session):
     # 网页、重画的卡片按现在的说法显示；早先自由写的原因照样看得到。
     shown = view.ask_out(row, {}, bob)
     assert shown["question"] == "alice把「整理名单」交给你"
-    assert [o["label"] for o in shown["options"]] == ["已完成", "转给别人", "不该我做"]
+    assert [o["label"] for o in shown["options"]] == [
+        "已完成",
+        "收到",
+        "转给别人",
+        "不该我做",
+        "不用做",
+    ]
     text = str(cards.ask_card(row, row.ask, BASE))
     assert "目前只能由你执行：账号只有他有" in text and "接不接" not in text
 
@@ -305,7 +318,7 @@ async def test_old_stuck_cards_read_done(db_session, label: str):
         "why": f"处理好后点「{label}」，或写一句补充，AI 员工会接着做",
     }
     shown = view.ask_out(row, {}, alice)
-    assert [o["label"] for o in shown["options"]] == ["已完成"]
+    assert [o["label"] for o in shown["options"]] == ["已完成", "不该我做", "不用做"]
     assert label not in shown["why"] and label not in str(cards.ask_card(row, row.ask, BASE))
     await _answer(db_session, row, alice, "handled")
     assert row.ask is None
@@ -353,7 +366,8 @@ async def test_a_stuck_card_says_what_to_do_and_where(db_session):
     text = str(card)
     assert "要你做：给执行账号开写权限" in text and "去哪做：权限管理页" in text
     assert "https://example.com/admin/perm'" in text  # 有链接的能直接点开
-    assert "做完点「已完成」" in text and _labels(row) == ["已完成"]
+    assert "做完点「已完成」" in text
+    assert _labels(row) == ["已完成", "不该我做", "不用做"]
 
 
 # ---- 合并、发布绕不过去 ------------------------------------------------------------------------

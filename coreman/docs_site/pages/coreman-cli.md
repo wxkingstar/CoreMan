@@ -62,7 +62,9 @@ coreman tasks show T-12                            # 任务详情、待回答的
 coreman tasks create "整理周报" --assignee demo-bot --due 2026-12-01 --start   # --start：建好就开工
 coreman tasks start T-12                           # 叫任务上的 AI 员工开工或接着做
 coreman tasks answer T-12 done "已放进共享表"        # 派给你的事做完了，结果说明可以不写
-coreman tasks answer T-12 decline "不归我管"        # 不该我做；这个和验收退回要写理由
+coreman tasks answer T-12 received                 # 收到，只是告诉派活的人一声
+coreman tasks answer T-12 decline "不归我管"        # 不该我做；这个、不用做和验收退回要写理由
+coreman tasks answer T-12 unneeded "上周已经修好"   # 不用做，由提出人定关不关
 ```
 
 ### 切换运行时或模型

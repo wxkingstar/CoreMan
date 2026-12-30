@@ -132,5 +132,5 @@ async def test_other_keeps_the_question_with_a_new_card(
         for c in row_.get("columns", [])
         if c["elements"][0].get("tag") == "button"
     ]
-    # 「已完成」「交给 AI 试试」「不该我做」并排，输入框旁边的按钮叫「提交」。
-    assert labels == ["已完成", "交给 AI 试试", "不该我做", "提交"]
+    # 做的一行、不做的一行，输入框旁边的按钮叫「提交」。
+    assert labels == ["已完成", "交给 AI 试试", "不该我做", "不用做", "提交"]

@@ -282,9 +282,11 @@ async def test_stopping_the_rest_leaves_only_him(db_session, monkeypatch):
     assert "会一并取消" not in row.ask["why"]
     assert [o["label"] for o in service.options_of(row, row.ask)] == [
         "已完成",
+        "收到",
         "交给 AI 接着做",
         "转给别人",
         "不该我做",
+        "不用做",
     ]
     for child in (step, question):
         await db_session.refresh(child)

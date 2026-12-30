@@ -484,6 +484,7 @@ class SchedulerService(Service):
             pr_watch,
             reach,
             review_pass,
+            unanswered,
             waiting_digest,
             watch,
         )
@@ -515,6 +516,8 @@ class SchedulerService(Service):
             ("due_asks", lambda session, now: due.remind_asks(session, now, self._cipher)),
             # 验收快到期的提醒、到期自动通过（要读 GitHub）。
             ("auto_pass", lambda session, now: review_pass.tick(session, now, base_url)),
+            # 派给人的一个工作日没响应告诉提出人；说「不用做」没人回应的自动关闭。
+            ("unanswered", lambda session, now: unanswered.tick(session, now, base_url)),
             # 任务卡对方收不到（发卡的员工对他不可见）：换调度员补发，再不行就说出来。
             ("reach", lambda session, now: reach.tick(session, now, base_url)),
             ("patrol", patrolled),

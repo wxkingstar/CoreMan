@@ -33,6 +33,7 @@ from coreman.core.work_tasks.service import (
     ACCEPT,
     DONE,
     HANDLED,
+    UNNEEDED,
     ask_to,
     asks_him,
     can_manage,
@@ -274,7 +275,9 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
             lines.append(f"<font color='grey'>{escape_markdown(asked['noted'])}</font>")
         elements.append({"tag": "markdown", "content": "\n".join(lines)})
         url = cards.task_url(base_url, item.row.code)
-        buttons = [cards._open_button("去处理", url, not done)]
+        # 不做的要写理由，去任务页上点。
+        refusable = asked and any(o["key"] == UNNEEDED for o in options_of(item.row, asked))
+        buttons = [cards._open_button("去处理 / 不做" if refusable else "去处理", url, not done)]
         if done:
             buttons.insert(0, _button("已完成", f"done:{item.row.id}", True))
         if parkable(item, user):
