@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from coreman.core.db.models import (
     Bot,
@@ -1885,3 +1885,44 @@ async def test_two_subtasks_moving_at_once_both_show_on_the_card(db_engine, db_s
     last = (await _progress_items(db_session, root))[-1]
     shown = "\n".join(_blocks(last))
     assert "接口写完一半" in shown and "页面画好了" in shown
+
+
+async def test_refreshing_a_long_running_card_reads_only_the_latest_rows(db_session, db_engine):
+    """大的事更新过几千次、每条都带着整张卡片：刷新时不能全读进内存。"""
+    lead, helper, _, root = await _setup(db_session)
+    first = await _tool(db_session, root, lead, "create_task", _subtask(helper, "对齐接口文档"))
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+    db_session.add_all(
+        OutboxItem(
+            bot_id=lead.id,
+            platform="feishu",
+            kind="card_update",
+            dedupe_key=f"work-task:{root.id}:progress:u:old{n}",
+            target={"chat_id": "", "message_id": "om_card"},
+            payload=card.payload,
+            status="sent",
+        )
+        for n in range(50)
+    )
+    await db_session.commit()
+    *older, last = [item.id for item in await _progress_items(db_session, root)][1:]
+
+    read: list[int] = []
+
+    def loaded(item: OutboxItem, *_: object) -> None:
+        read.append(item.id)
+
+    async with make_session_factory(db_engine)() as session:
+        child = await session.scalar(select(WorkTask).where(WorkTask.code == first["code"]))
+        event.listen(OutboxItem, "load", loaded)
+        try:
+            await _finish(session, child, "接口文档已合并")
+        finally:
+            event.remove(OutboxItem, "load", loaded)
+
+    # 以前的更新一条都不读；新的更新照常接在最后一条后面。
+    assert set(read).isdisjoint(older)
+    update = (await _progress_items(db_session, root))[-1]
+    assert update.dedupe_key == f"work-task:{root.id}:progress:u:{last}"
+    assert "**已完成（1）**" in _blocks(update)[-1]

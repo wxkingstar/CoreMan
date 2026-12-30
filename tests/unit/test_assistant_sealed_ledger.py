@@ -186,6 +186,8 @@ COLUMN_REFERENCES = {
     "coreman/core/work_tasks/nobody.py": 2,
     # 本人点击的文件确认卡，只用明文记账键 _feishu_message_id 匹配送达记录。
     "coreman/runtime/worker/browser_file_cards.py": 1,
+    # 群里的进展卡：按明文载荷键 _progress_stub 跳过换成链接的旧卡；个人助理不接任务
+    "coreman/core/work_tasks/progress.py": 1,
     # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录
     "coreman/core/work_tasks/nudges.py": 1,
     # 平台自己排的切换作业各去了哪：只按明文载荷键 origin / target_relay_server_id

@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import SYNTHETIC_PREFIX, WORK_SYNTHETIC_PREFIX, reply_to
@@ -944,7 +944,7 @@ async def current_card(session: AsyncSession, root: WorkTask) -> OutboxItem | No
     items = await session.scalars(
         select(OutboxItem)
         .where(
-            or_(OutboxItem.dedupe_key == _key(root), OutboxItem.dedupe_key.like(f"{_key(root)}:%")),
+            _of_card(root),
             OutboxItem.kind == "send",
             OutboxItem.status == "sent",
         )
@@ -977,21 +977,32 @@ def _just_sent(card: OutboxItem, gap: timedelta = REPOST_MIN_GAP) -> bool:
     return (card.sent_at or card.created_at) > datetime.now(UTC) - gap
 
 
-async def _items(session: AsyncSession, root: WorkTask) -> list[OutboxItem]:
-    """这件事的进展卡发过、更新过的每一条，先后排好；会话里有的也重读。"""
-    return list(
-        await session.scalars(
-            select(OutboxItem)
-            .where(
-                or_(
-                    OutboxItem.dedupe_key == _key(root),
-                    OutboxItem.dedupe_key.like(f"{_key(root)}:%"),
-                )
-            )
-            .order_by(OutboxItem.id)
-            .execution_options(populate_existing=True)
-        )
+def _of_card(root: WorkTask) -> ColumnElement[bool]:
+    """这件事的进展卡发过、更新过的每一条。"""
+    key = _key(root)
+    return or_(OutboxItem.dedupe_key == key, OutboxItem.dedupe_key.like(f"{key}:%"))
+
+
+async def _newest(
+    session: AsyncSession, root: WorkTask, *where: ColumnElement[bool]
+) -> OutboxItem | None:
+    """其中符合条件的最新一条；会话里有的也重读。
+
+    只读这一条：每条都带着整张卡片，大的事更新过几千次，全读出来要几百 MB 内存。
+    """
+    found: OutboxItem | None = await session.scalar(
+        select(OutboxItem)
+        .where(_of_card(root), *where)
+        .order_by(OutboxItem.id.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
     )
+    return found
+
+
+async def _last_id(session: AsyncSession, root: WorkTask) -> int:
+    """最新一条的编号，接在下一条的去重键里。"""
+    return int(await session.scalar(select(func.max(OutboxItem.id)).where(_of_card(root))) or 0)
 
 
 async def refresh(
@@ -1013,9 +1024,7 @@ async def refresh(
     # 出来。
     locked: int | None = None
     while True:
-        items = await _items(session, root)
-        sends = [item for item in items if item.kind == "send"]
-        current = sends[-1] if sends else None
+        current = await _newest(session, root, OutboxItem.kind == "send")
         if current is None or current.id == locked:
             break
         # 等锁时别人可能又发了一张新的：重读，以最新的那张为准。
@@ -1096,15 +1105,15 @@ async def refresh(
         previous = await current_card(session, root)
         if previous is not None and not previous.payload.get("_feishu_message_id"):
             previous = None
-        await post(f"{_key(root)}:post:{items[-1].id}", previous)
+        await post(f"{_key(root)}:post:{await _last_id(session, root)}", previous)
         return
     message_id = (current.payload or {}).get("_feishu_message_id")
     if current.status != "sent" or not message_id:
         return
     if forward:
-        await post(f"{_key(root)}:post:{items[-1].id}", current)
+        await post(f"{_key(root)}:post:{await _last_id(session, root)}", current)
         return
-    shown = [item for item in items if not (item.payload or {}).get("_progress_stub")][-1]
+    shown = await _newest(session, root, ~OutboxItem.payload.has_key("_progress_stub")) or current
     before = (shown.payload or {}).get("_progress") or {}
     if (shown.payload or {}).get("card") == rendered.card:
         return
@@ -1116,14 +1125,14 @@ async def refresh(
     asking = any(key.startswith("ask:") for key in before.get("attn") or [])
     just_asked = _just_sent(current) and asking
     if (fresh and not just_asked) or (changed and await _buried(session, root, current)):
-        await post(f"{_key(root)}:post:{items[-1].id}", current)
+        await post(f"{_key(root)}:post:{await _last_id(session, root)}", current)
         return
     await outbox.add(
         session,
         bot_id=current.bot_id,
         platform="feishu",
         kind="card_update",
-        dedupe_key=f"{_key(root)}:u:{items[-1].id}",
+        dedupe_key=f"{_key(root)}:u:{await _last_id(session, root)}",
         target={"chat_id": "", "message_id": message_id},
         payload={"card": rendered.card, **meta},
     )
