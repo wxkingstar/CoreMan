@@ -8,9 +8,10 @@ from typing import Any
 import pytest
 from sqlalchemy import func, select
 
+from coreman.core.bots.secrets import CREDENTIALS_AAD
+from coreman.core.chat import human_collaboration
 from coreman.core.db.models import (
     ApiClient,
-    ApiClientGroupRoute,
     BotAllowedUser,
     InboundEvent,
     OutboxItem,
@@ -21,6 +22,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
 )
+from coreman.core.platforms.feishu import FeishuError
 from coreman.core.work_tasks import client_tasks, service
 from tests.api.test_escalations import Signed
 from tests.integration.worker_helpers import seed_bot
@@ -37,25 +39,51 @@ BODY = {
 }
 
 
+class FakeFeishu:
+    """飞书的群信息和群成员接口，按应用自己在不在群里答。"""
+
+    def __init__(self) -> None:
+        self.mode = "group"
+        self.bot_inside = True
+        self.people = ["ou_alice"]
+        self.down: set[str] = set()
+
+    def __call__(self, app_id: str, secret: str) -> FakeFeishu:
+        assert app_id == "cli_lead"
+        return self
+
+    async def call(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        what = "members" if path.endswith("/members") else "chat"
+        if what in self.down:
+            raise FeishuError(-1, "timeout")
+        if what == "chat":
+            # 不在群里的只拿得到公开信息，没有会话类型。
+            return {"data": {"name": "群", **({"chat_mode": self.mode} if self.bot_inside else {})}}
+        if not self.bot_inside:
+            raise FeishuError(232011, "Operator can NOT be out of the chat.")
+        return {"data": {"items": [{"member_id": one} for one in self.people]}}
+
+    async def aclose(self) -> None:
+        return None
+
+
 @pytest.fixture
-def members(monkeypatch: pytest.MonkeyPatch) -> set[tuple[str, str]]:
-    """（群, 飞书 user_id）：谁在群里。"""
-    inside = {(GROUP, "ou_alice")}
-
-    async def in_group(bot, chat_id, pid, cipher):  # type: ignore[no-untyped-def]
-        return (chat_id, pid) in inside
-
-    monkeypatch.setattr("coreman.core.chat.human_collaboration.in_group", in_group)
-    return inside
+def feishu(monkeypatch: pytest.MonkeyPatch) -> FakeFeishu:
+    fake = FakeFeishu()
+    monkeypatch.setattr(client_tasks, "FeishuClient", fake)
+    monkeypatch.setattr(human_collaboration, "FeishuClient", fake)
+    return fake
 
 
 async def _setup(client, session, *, dispatcher=True):  # type: ignore[no-untyped-def]
     bot, _, cipher = await seed_bot(session)
     bot.platform, bot.api_access = "feishu", True
+    bot.credentials_enc = cipher.encrypt(
+        json.dumps({"app_id": "cli_lead", "app_secret": "x"}), CREDENTIALS_AAD
+    )
     bot.group_role = "dispatcher" if dispatcher else "member"
     alice = User(login_name="u-alice", display_name="爱丽丝", email="alice@example.test")
-    svc = User(login_name="svc-ops", display_name="服务账号", source="service")
-    session.add_all([alice, svc])
+    session.add(alice)
     await session.flush()
     session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
     session.add(UserReached(bot_id=bot.id, user_id=alice.id, platform_chat_id="p2p-alice"))
@@ -70,12 +98,6 @@ async def _setup(client, session, *, dispatcher=True):  # type: ignore[no-untype
                 secret_enc=cipher.encrypt("client-secret", "api_clients.secret_enc"),
             )
         )
-    await session.flush()
-    session.add(
-        ApiClientGroupRoute(
-            client_key="watch", bot_id=bot.id, chat_id=GROUP, service_user_id=svc.id
-        )
-    )
     await session.commit()
     client.auth = Signed("watch", "client-secret")
     return bot, alice
@@ -116,7 +138,7 @@ async def test_starts_at_once_as_the_creator_and_only_once(client, db_session):
     assert await _count(db_session, Task) == 1 and await _count(db_session, WorkTask) == 1
 
 
-async def test_with_a_group_the_dispatcher_leads_there(client, db_session, members):
+async def test_with_a_group_the_dispatcher_leads_there(client, db_session, feishu):
     bot, _ = await _setup(client, db_session)
     created = await client.post(URL, json={**BODY, "chat_id": GROUP, "start": True})
     assert created.status_code == 201, created.text
@@ -130,7 +152,7 @@ async def test_with_a_group_the_dispatcher_leads_there(client, db_session, membe
     assert await _count(db_session, OutboxItem) == 0
 
 
-async def test_a_group_task_started_later_still_goes_to_the_group(client, db_session, members):
+async def test_a_group_task_started_later_still_goes_to_the_group(client, db_session, feishu):
     _, alice = await _setup(client, db_session)
     await client.post(URL, json={**BODY, "chat_id": GROUP})
     row = await db_session.scalar(select(WorkTask))
@@ -142,25 +164,32 @@ async def test_a_group_task_started_later_still_goes_to_the_group(client, db_ses
     assert event.chat_id == GROUP
 
 
-async def test_groups_outside_the_clients_reach_are_refused(client, db_session, members):
+async def test_only_groups_both_the_creator_and_the_dispatcher_are_in(client, db_session, feishu):
     bot, _ = await _setup(client, db_session)
-    # 没给这个调用方配过的群，创建人在里面也不行。
-    members.add(("oc_secret", "ou_alice"))
-    unknown = await client.post(URL, json={**BODY, "chat_id": "oc_secret"})
-    assert unknown.status_code == 404, unknown.text
-    # 别的调用方配过的群不能借用。
-    client.auth = Signed("other", "client-secret")
-    assert (await client.post(URL, json={**BODY, "chat_id": GROUP})).status_code == 404
-    client.auth = Signed("watch", "client-secret")
-    members.clear()
-    outside = await client.post(URL, json={**BODY, "chat_id": GROUP})
-    assert outside.status_code == 403 and "创建人" in outside.json()["message"]
-    members.add((GROUP, "ou_alice"))
-    bot.group_role = "member"
+
+    async def refused(status: int, said: str) -> None:
+        answer = await client.post(URL, json={**BODY, "chat_id": GROUP, "start": True})
+        assert answer.status_code == status and said in answer.json()["message"], answer.text
+
+    feishu.people = ["ou_bob"]
+    await refused(403, "创建人不在这个群里")
+    feishu.people, feishu.down = ["ou_alice"], {"members"}
+    await refused(403, "创建人不在这个群里，或查不到群成员")
+    feishu.down = {"chat"}
+    await refused(403, "「销售」不在这个群里，或查不到这个群")
+    feishu.down, feishu.bot_inside = set(), False
+    await refused(403, "「销售」不在这个群里")
+    # 私聊会话的编号不能当群用，哪怕成员查得到。
+    feishu.bot_inside, feishu.mode = True, "p2p"
+    await refused(422, "不能是私聊")
+    feishu.mode, bot.group_role = "topic", "member"
     await db_session.commit()
-    worker = await client.post(URL, json={**BODY, "chat_id": GROUP})
-    assert worker.status_code == 422 and "调度员" in worker.json()["message"]
-    assert await _count(db_session, WorkTask) == 0 and await _count(db_session, OutboxItem) == 0
+    await refused(422, "调度员")
+    assert await _count(db_session, WorkTask) == 0 and await _count(db_session, Task) == 0
+    bot.group_role = "dispatcher"
+    await db_session.commit()
+    created = await client.post(URL, json={**BODY, "chat_id": GROUP})
+    assert created.status_code == 201, created.text
 
 
 async def test_only_ai_employees_the_client_and_the_creator_may_use(client, db_session):

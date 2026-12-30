@@ -4,27 +4,35 @@
 做完都找他。同一个调用方的 `request_id` 只建一件，重复请求返回已有的那件，不管内容变没变。
 
 交给 AI 员工的，创建人就是代表人，员工用他的权限做：调用方要能驱动这位员工（`bot_ids`），创建人
-自己也要能用它。指定群时由调度员在群里牵头，群要是给调用方配过的承接群、创建人也在里面。
+自己也要能用它。指定群时由调度员在群里牵头，它和创建人都要在这个群里。
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.api_tasks import groups
 from coreman.core.api_tasks.service import bot_by_key, check_bot, feishu_user_id, resolve_member
 from coreman.core.api_tasks.tokens import TokenError
+from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import ApiClient, Bot, User, WorkTask, WorkTaskEvent
+from coreman.core.logging import get_logger
+from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.work_tasks import cards, execute, flow, merge_review, service
 from coreman.core.work_tasks.group_create import is_dispatcher
 
+log = get_logger(__name__)
+
 CLIENT_SCOPE = "work_tasks"
+# 飞书会话里算群的类型：普通群、话题群。
+GROUP_MODES = ("group", "topic")
 # 查询时最多列这么多件子任务（最近建的）。
 SUBTASKS_MAX = 50
 
@@ -38,19 +46,46 @@ async def _existing(session: AsyncSession, client: ApiClient, request_id: str) -
     return row
 
 
+async def _chat_mode(bot: Bot, chat_id: str, cipher: Cipher) -> str | None:
+    """用 AI 员工自己的飞书应用问这个会话的类型（group、topic、p2p）。不在会话里时飞书只返回群名
+    这类公开信息、没有类型：和查不到一样是 None。"""
+    try:
+        config = credentials(bot, cipher)
+    except ValueError:
+        return None
+    client = FeishuClient(config["app_id"], config["app_secret"])
+    try:
+        async with asyncio.timeout(10):
+            body = await client.call("GET", f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}")
+        mode = (body.get("data") or {}).get("chat_mode")
+    except (FeishuError, TimeoutError, TypeError, AttributeError) as exc:
+        log.warning("client_task_chat_check_failed", error=type(exc).__name__)
+        return None
+    finally:
+        await client.aclose()
+    return mode if isinstance(mode, str) and mode else None
+
+
 async def _check_group(
-    session: AsyncSession, client: ApiClient, bot: Bot, owner: User, chat_id: str, cipher: Cipher
+    session: AsyncSession, bot: Bot, owner: User, chat_id: str, cipher: Cipher
 ) -> None:
-    """任务能不能归到这个群：是给调用方和这位员工配过的承接群，创建人也在群里（员工用他的权限
-    做，过程和结果群里都看得到）。"""
+    """任务能不能归到这个群：调度员和创建人都在群里，等同于创建人本人在群里叫它做事。查不到的
+    一律当不在。
+
+    成员列表也用 AI 员工自己的凭证查，它不在群里时飞书直接报错（232011），`in_group` 返回 False；
+    但那样分不清是谁不在，而且飞书没有写明私聊会话能不能查成员，所以先看会话类型。"""
     from coreman.core.chat.human_collaboration import in_group
 
     if not is_dispatcher(bot):
         raise TokenError(422, f"「{bot.name}」不是调度员，不能在群里牵头，请不要带 chat_id")
-    groups.pick(await groups.routes_for(session, client.app_key, bot.id, groups_only=True), chat_id)
+    mode = await _chat_mode(bot, chat_id, cipher)
+    if mode is None:
+        raise TokenError(403, f"「{bot.name}」不在这个群里，或查不到这个群")
+    if mode not in GROUP_MODES:
+        raise TokenError(422, "chat_id 只能是群，不能是私聊")
     pid = await feishu_user_id(session, owner.id)
     if not pid or not await in_group(bot, chat_id, pid, cipher):
-        raise TokenError(403, "无法确认创建人在这个群里")
+        raise TokenError(403, "创建人不在这个群里，或查不到群成员")
 
 
 async def create(
@@ -85,7 +120,7 @@ async def create(
         bot = await bot_by_key(session, assignee.strip())
         await check_bot(session, client.bot_ids, bot, owner, "调用方没有授权驱动该 AI 员工")
         if chat_id is not None:
-            await _check_group(session, client, bot, owner, chat_id, cipher)
+            await _check_group(session, bot, owner, chat_id, cipher)
         target = service.Assignee("bot", bot.id)
     else:
         target = service.Assignee("human", (await resolve_member(session, assignee)).id)
