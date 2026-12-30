@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 点同意之前要看到的提醒，和飞书卡片上写的一样：上次同意之后变了什么、表结构改动、涉及钱和价格、主干构建没过、
+ * 点同意之前要看到的提醒，和飞书卡片上写的一样：员工写的改了什么、哪些没测到（`said`），上次同意之后变了什么、表结构改动、涉及钱和价格、主干构建没过、
  * 复测没通过、
  * 这次先只合并的仓库。
  */
@@ -8,15 +8,16 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { WorkTaskAskMerge, WorkTaskAskRelease } from '@/api/workTasks'
 
-const props = defineProps<{ merge?: WorkTaskAskMerge; release?: WorkTaskAskRelease | WorkTaskAskMerge['release'] }>()
+const props = defineProps<{ said?: { changes?: string; untested?: string }
+  merge?: WorkTaskAskMerge; release?: WorkTaskAskRelease | WorkTaskAskMerge['release'] }>()
 const { t } = useI18n()
 const schema = computed(() => props.release?.schema?.prs ?? [])
 const lines = computed(() => {
-  const { merge, release } = props
+  const { said, merge, release } = props
   const held = merge?.held
   return [
-    merge?.changes && t('workTasks.askChanges', { text: merge.changes }),
-    merge?.untested && t('workTasks.askUntested', { text: merge.untested }),
+    said?.changes && t('workTasks.askChanges', { text: said.changes }),
+    said?.untested && t('workTasks.askUntested', { text: said.untested }),
     merge?.changed && t('workTasks.askChanged', { text: merge.changed }),
     merge?.migrations?.length && t('workTasks.askMigrations', { files: merge.migrations.join('、') }),
     merge?.money && t(held ? 'workTasks.askMoneyOnly' : 'workTasks.askMoney', { note: merge.money }),

@@ -551,7 +551,7 @@ MONEY_HOW = (
     "（一句话：改了哪个金额、会影响谁），显示在卡上，这次只合并，上线另外问一次。"
 )
 MONEY_NOTE_MAX = 100
-# 合并卡上每个 PR 直接写出来的两句，长的背景收起来也看得到。
+# 合并卡、发布卡、验收卡上直接写出来的两句，长的背景收起来也看得到。
 CHANGES_MAX = 60
 UNTESTED_MAX = 120
 
@@ -629,6 +629,15 @@ def links(args: dict[str, Any]) -> Links | None:
         changes=_said(args, "changes", CHANGES_MAX),
         untested=_said(args, "untested", UNTESTED_MAX),
     )
+
+
+def said(args: dict[str, Any]) -> dict[str, str]:
+    """发布卡、验收卡上的那两句（合并卡见 `Links.said`）；没写的不带。"""
+    both = {
+        "changes": _said(args, "changes", CHANGES_MAX),
+        "untested": _said(args, "untested", UNTESTED_MAX),
+    }
+    return {key: text for key, text in both.items() if text}
 
 
 def _said(args: dict[str, Any], key: str, limit: int) -> str:

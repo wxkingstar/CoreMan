@@ -241,7 +241,7 @@ async def test_one_card_shows_the_whole_picture_and_is_updated_in_place(db_sessi
         "**目标**：两个系统对齐接口并联调",
         "**正在做**\n⏳ 对齐接口文档 — 数据助手 · 时:分 开始",
     ]
-    assert _subtitle(card) == "进行中 □□□□□□□□ 0/1"
+    assert _subtitle(card) == "进行中 □□□□□□□□ 还剩 1 步"
 
     # 卡片还没发出去时又拆了一件、写了后面的步骤和一句进展：直接换成最新内容，不多发一张。
     await _tool(db_session, root, lead, "create_task", _subtask(helper, "仓储侧开发"))
@@ -273,7 +273,7 @@ async def test_one_card_shows_the_whole_picture_and_is_updated_in_place(db_sessi
         "**接下来**\n☐ 两边在测试环境联调",  # 已经拆成子任务的那一步不再列
         "<font color='grey'>最新：接口文档在对，仓储侧同时开工（时:分）</font>",
     ]
-    assert _subtitle(card) == "进行中 □□□□□□□□ 0/3"
+    assert _subtitle(card) == "进行中 □□□□□□□□ 还剩 3 步"
 
     # 发出去之后做完一步：卡片后面没隔几条消息，原地更新。
     await _mark_sent(db_session, card, "om_card")
@@ -285,7 +285,7 @@ async def test_one_card_shows_the_whole_picture_and_is_updated_in_place(db_sessi
         "**接下来**\n☐ 两边在测试环境联调",
         "**已完成（1）**\n✅ 对齐接口文档 — 数据助手（用时 6 分钟）",
     ]
-    assert _subtitle(update) == "进行中 ■■■□□□□□ 1/3"
+    assert _subtitle(update) == "进行中 ■■■□□□□□ 还剩 2 步"
 
     # 状态没变不重复更新。
     await progress.refresh(db_session, child, base_url=BASE)
@@ -476,7 +476,9 @@ async def test_failed_repost_does_not_block_the_next_question(db_session):
     assert await _click(db_session, lead, root, old, "alice", "o1") == "stale"
     items = await _progress_items(db_session, root)
     assert [item.kind for item in items] == ["send", "send", "send"]
-    assert "第二题" in _blocks(items[-1]) and "第一题" not in _blocks(items[-1])
+    # 只有一件要定的：问题写在标题上。
+    assert items[-1].payload["card"]["header"]["title"]["content"] == "第二题"
+    assert "第一题" not in _blocks(items[-1])
     assert (await progress.current_card(db_session, root)).id == first.id
 
 
@@ -654,11 +656,12 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
     # 有新的事要人定：卡片挪到最新的位置（新发才 @ 得到人）。
     _, moved = await _progress_items(db_session, root)
     assert moved.kind == "send"
-    assert _subtitle(moved) == "等人处理 □□□□□□□□ 0/1"
+    # 只有一件要定的：标题写要定什么，是哪件任务写在下面。
+    assert moved.payload["card"]["header"]["title"]["content"] == "退货单作废还是放宽校验？"
+    assert _subtitle(moved) == f"等人处理 □□□□□□□□ 还剩 1 步 · {root.code} {root.title}"
     # 点名并在「现在要你定」那一行，不另起一行。
-    assert _blocks(moved)[:8] == [
+    assert _blocks(moved)[:7] == [
         "**现在要你定** <at id=ou_open_alice></at>",
-        "退货单作废还是放宽校验？",
         # 问的员工写的背景也在卡上：人看得到依据再回答。
         "<font color='grey'>背景：背景</font>",
         "[作废]",
@@ -669,9 +672,9 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
     ]
     # 选项并排成一行，输入框和给「其他」的提交按钮在下一行，都在同一个表单里。
     (form,) = [e for e in moved.payload["card"]["body"]["elements"] if e.get("tag") == "form"]
-    options, other = form["elements"]
-    # 两个选项加一个「该问别人」。
-    assert [len(options["columns"]), other["tag"]] == [3, "column_set"]
+    options, aside, other = form["elements"]
+    # 两个选项并排；「该问别人」不是答复，单独在下面、只画成文字。
+    assert [len(options["columns"]), aside["type"], other["tag"]] == [2, "text", "column_set"]
     # 输入框撑满自己那一格，不在和「提交」之间留一截空白。
     entry = other["columns"][0]["elements"][0]
     assert entry["tag"] == "input" and entry["width"] == "fill"
@@ -690,7 +693,7 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
     assert await _click(db_session, lead, root, child, "alice", "o1") == "answered"
     latest = (await _progress_items(db_session, root))[-1]
     assert latest.kind == "card_update" and "**现在要你定**" not in _blocks(latest)
-    assert _blocks(latest)[-1] == "**已完成（1）**\n✅ alice 定了：退货单作废还是放宽校验？ → 作废"
+    assert _blocks(latest)[-1] == "**已结束**\n✅ alice 定了：退货单作废还是放宽校验？ → 作废"
 
     # 答过之后再点旧按钮：只把卡重画一遍，不会整张换成一句结果。
     assert await _click(db_session, lead, root, child, "alice", "o2") == "stale"
@@ -1456,7 +1459,7 @@ async def test_several_open_questions_are_answered_item_by_item(db_session):
 async def test_large_progress_form_keeps_all_choices_and_submits(db_session):
     lead, helper, _, root = await _setup(db_session)
     args = {
-        "question": "请逐项确认",
+        "question": "请逐项确认下面这些模拟问题的处理办法，标题里放不下所以正文里会再写一遍全文",
         "why": "逐项核对",
         "context": "例" * 662,
         "items": [
@@ -1466,7 +1469,7 @@ async def test_large_progress_form_keeps_all_choices_and_submits(db_session):
                 "recommended": "0" + "拟" * 11,
                 "must": "his_call",
             }
-            for i, k in enumerate([2, 2] + [3] * 9 + [4])
+            for i, k in enumerate([2, 3] + [3] * 9 + [4])
         ],
         "settled": [
             {"question": f"已选问题{i + 1}", "decision": "沿用做法", "basis": "规则未变"}
@@ -1491,10 +1494,13 @@ async def test_large_progress_form_keeps_all_choices_and_submits(db_session):
     assert args["context"] in card_json(wire)
     nodes = _walk(wire["body"]["elements"])
     picks = [n for n in nodes if n["tag"] == "select_static"]
-    assert len(picks) == 15 and sum(len(n["options"]) for n in picks) == 41
+    assert len(picks) == 15 and sum(len(n["options"]) for n in picks) == 42
     assert all(n["initial_option"] == "a" for n in picks)
     assert sum(n["tag"] == "input" for n in nodes) == 16
-    assert sum(n["tag"] == "button" for n in nodes) == 4
+    # 「暂停」收在「其他进展」里，不和答复的按钮挨着。
+    assert sum(n["tag"] == "button" for n in nodes) == 3
+    (more,) = [n for n in nodes if n["tag"] == "collapsible_panel" and "进展" in str(n["header"])]
+    assert more["elements"][-1]["text"]["content"] == "暂停"
 
     # 不改变控件、原文、选项值和权限。
     def fields(card):

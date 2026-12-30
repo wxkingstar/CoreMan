@@ -277,6 +277,31 @@ async function submit(option: string): Promise<void> {
     >
       {{ t('workTasks.humanOnly', { reason: ask.human_only }) }}
     </div>
+    <WorkTaskAskWarnings
+      v-if="ask.acceptance"
+      :said="ask"
+    />
+    <ol
+      v-if="ask.checks?.length && !compact"
+      class="task-ask-checks"
+      data-test="ask-checks"
+    >
+      <li
+        v-for="(check, n) in ask.checks"
+        :key="n"
+      >
+        <a
+          v-if="check.url"
+          :href="check.url"
+          target="_blank"
+          rel="noopener noreferrer"
+        >{{ check.open }}</a>
+        <template v-else>
+          {{ check.open }}
+        </template>
+        → {{ check.expect }}
+      </li>
+    </ol>
     <div
       v-if="contextLines.length"
       class="task-ask-context"
@@ -371,6 +396,7 @@ async function submit(option: string): Promise<void> {
           data-test="ask-merge-then"
         >{{ mergeThen(merge) }}</span>
         <WorkTaskAskWarnings
+          :said="merge"
           :merge="merge"
           :release="merge.release"
         />
@@ -412,7 +438,10 @@ async function submit(option: string): Promise<void> {
           target="_blank"
           rel="noopener noreferrer"
         >{{ t('workTasks.releaseReport') }}</a>
-        <WorkTaskAskWarnings :release="release" />
+        <WorkTaskAskWarnings
+          :said="release"
+          :release="release"
+        />
         <span
           v-if="release.evidence"
           data-test="ask-release-evidence"
@@ -570,6 +599,7 @@ async function submit(option: string): Promise<void> {
 .task-ask-repo { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .task-ask-ship { flex-basis: 100%; }
 .task-ask-diff { flex-basis: 100%; margin: 4px 0 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; background: var(--el-fill-color-light, #f5f7fa); border-radius: 4px; white-space: pre; }
+.task-ask-checks { margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.8; overflow-wrap: anywhere; }
 .task-ask-context { display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.6; }
 .task-ask-context p { margin: 0; overflow-wrap: anywhere; }
 .task-ask-context strong { font-weight: 600; }

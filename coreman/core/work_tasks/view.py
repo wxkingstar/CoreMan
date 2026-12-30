@@ -134,6 +134,10 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "release": ask.get("release"),
         "watch": service.watch_lines(ask),
         "acceptance": ask.get("acceptance") is not None,
+        # 验收卡：逐条看哪里、应该看到什么，改了什么、哪些没测到。
+        "checks": ask.get("checks") or [],
+        "changes": ask.get("changes") or "",
+        "untested": ask.get("untested") or "",
         "notice": service.is_notice(row),
         "options": service.options_of(row, ask),
         "closes": service.closing(row, ask),

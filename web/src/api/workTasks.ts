@@ -107,6 +107,9 @@ export interface WorkTaskAskRelease extends WorkTaskReleaseWarnings {
   plan?: WorkTaskReleasePlan
   /** 平台看着线上已经包含、调度员查到其实没有：依据。 */
   evidence?: string
+  /** 员工写给放行人看的两句：改了什么、影响谁；哪些没测到。 */
+  changes?: string
+  untested?: string
   /** 仓库登记的发布流程：有的话平台触发、跟到跑完。 */
   workflow?: string
   /** 一张卡问几个仓库时的其余仓库，按要做的顺序。 */
@@ -141,6 +144,9 @@ export interface WorkTaskAsk {
   watch?: { label: string; text: string }[]
   /** 验收卡：选项是「验收通过」，不通过的写哪里有问题。 */
   acceptance?: boolean
+  /** 验收卡逐条照着看的：打开哪里（可能没有链接）、应该看到什么；改了什么、哪些没测到，没写的是空的。 */
+  checks?: { open: string; url?: string; expect: string }[]
+  changes?: string; untested?: string
   /** 调度员先定下、不等人答的：每条默认是它定的那样，还能改。 */
   notice?: boolean
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
