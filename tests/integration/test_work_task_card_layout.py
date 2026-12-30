@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from coreman.core.db.models import WorkTask
+from coreman.core.feishu_cards import style
 from coreman.core.work_tasks import cards, delivery, merge_review, progress
 from tests.integration.test_work_task_ship import MERGE_CARD
 from tests.integration.test_work_task_ship_github import SAND
@@ -71,7 +72,7 @@ def test_the_stage_follows_the_batch_in_hand(history, ask, at):
 def test_the_stage_bar_marks_past_current_and_next():
     bar = progress.stage_bar(_dev(("released", "")), {"merge": {"pr_url": SECOND}}, held=True)
     colors = [column["background_style"] for column in bar["columns"]]
-    assert colors == ["green-100"] * 3 + ["orange-100", "grey-100"]
+    assert colors == ["green-100"] * 3 + ["orange-100", style.STAGE_NEXT]
     assert progress.stage_bar(WorkTask(goal_kind="general"), None, held=False) is None
 
 
@@ -104,6 +105,8 @@ async def test_a_merge_card_leads_with_the_decision(db_session, monkeypatch: pyt
 
     shown = await progress.render(db_session, case.row, "https://coreman.example.com")
     assert shown is not None
+    # 阶段条的自定义底色要在卡上声明，否则飞书不认。
+    assert style.STAGE_NEXT in shown.card["config"]["style"]["color"]
     header, blocks = shown.card["header"], _rendered(shown.card)
     assert header["subtitle"]["content"].startswith("等批准合并")
     assert header["text_tag_list"][0]["text"]["content"].startswith("等")

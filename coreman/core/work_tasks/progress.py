@@ -44,6 +44,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
 )
+from coreman.core.feishu_cards import style
 from coreman.core.feishu_cards.compile import count_elements
 from coreman.core.feishu_cards.sanitize import MAX_BYTES, MAX_ELEMENTS
 from coreman.core.work_tasks import delivery
@@ -444,7 +445,7 @@ def stage_bar(root: WorkTask, ask: dict[str, Any] | None, *, held: bool) -> dict
             "tag": "column",
             "width": "weighted",
             "weight": 1,
-            "background_style": f"{color}-100",
+            "background_style": style.STAGE_NEXT if color == "grey" else f"{color}-100",
             "padding": "2px 0px 2px 0px",
             "elements": [
                 {
@@ -740,6 +741,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         "schema": "2.0",
         # 卡上的按钮按这个任务 id 核对「这张卡是我们发的」，见 worker 的 card_actions。
         "task_id": f"personal:{root.id}",
+        # 阶段条用了自定义底色，要在卡上声明。
+        **({"config": {"update_multi": True, "style": style.card_style()}} if bar else {}),
         "header": {
             "template": template,
             "title": {"tag": "plain_text", "content": clip(f"{root.code} {root.title}", 60)},
