@@ -1,5 +1,99 @@
 [
   {
+    "date": "2026-12-30",
+    "title": "支持外部自定义模型供应商与本机代理（一期仅开放 OpenCode） 等 11 项更新",
+    "items": [
+      {
+        "type": "fixed",
+        "area": "feishu",
+        "text": "支持包含用户组的通讯录可见范围同步Pr/feishu group directory scope",
+        "prs": [
+          893
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "支持外部自定义模型供应商与本机代理（一期仅开放 OpenCode）",
+        "prs": [
+          895
+        ]
+      },
+      {
+        "type": "new",
+        "area": "runtime",
+        "text": "给我的建议支持 OpenCode 2.x 运行时与会话清理",
+        "prs": [
+          903
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "部署脚本转发 model-providers 命令，补齐外部供应商的登记",
+        "prs": [
+          906
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "进展卡先放要人定的事，加阶段条，合并卡写清改了什么和没测到什么",
+        "prs": [
+          907
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "刷新进展卡不再把历史卡片全读进内存",
+        "prs": [
+          908
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "assistant",
+        "text": "开通个人助理时不再卡在过期的授权卡片上",
+        "prs": [
+          909
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "开发模式只是提到代码文件时不再当附件发出",
+        "prs": [
+          910
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "业务系统可以把任务直接交给 AI 员工，并一直查到上线",
+        "prs": [
+          911
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "进展卡阶段条的灰底在深色模式下看得见",
+        "prs": [
+          912
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "任务卡上的长地址改成「#标题」链接",
+        "prs": [
+          913
+        ]
+      }
+    ]
+  },
+  {
     "date": "2026-12-29",
     "title": "模型安全策略拒答只算这一轮失败，不再把整台运行时标成异常",
     "items": [
