@@ -33,8 +33,12 @@ var firstLineTimeout = 90 * time.Second
 // the relay's own environment, and the Feishu and WeCom personal ones each
 // reach only a turn that mounts that server.
 func cleanEnv(extra map[string]string) []string {
+	_, overrideAutoCompactWindow := extra[autoCompactWindowEnv]
 	var env []string
 	for _, e := range os.Environ() {
+		if overrideAutoCompactWindow && strings.HasPrefix(e, autoCompactWindowEnv+"=") {
+			continue
+		}
 		if !strings.HasPrefix(e, "CLAUDECODE=") && !strings.HasPrefix(e, "COREMAN_CA_FILE=") && !strings.HasPrefix(e, "COREMAN_COLLABORATION_") && !strings.HasPrefix(e, "COREMAN_BOT_HELP_") && !strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") && !strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") && !strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") && !strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") && !strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") {
 			env = append(env, e)
 		}
@@ -717,6 +721,7 @@ func runClaudeAttempt(args []string, prompt, workingDir string, envVars map[stri
 			log.Printf("Failed to parse claude event: %v", jsonErr)
 			continue
 		}
+		noteAssistantContextUsage(sessionArg(args), &event)
 		rateLimits.observe(event.RateLimitInfo)
 		noteTurnEvent(sessionArg(args), &event)
 		events = append(events, event)

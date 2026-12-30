@@ -193,6 +193,8 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	workingDir := req.WorkingDir
 	envVars := req.EnvVars
+	maxContextTokens := maxContextTokensOf(&req)
+	envVars = withAutoCompactWindow(envVars, maxContextTokens)
 	sessionID := req.SessionID
 	sessionStore.LogRequest(sessionID, &req)
 
@@ -215,12 +217,12 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	if req.Stream {
 		if hasTools {
-			handleBufferedStreamResponse(w, r, args, stdinData, chatID, created, model, includeUsage, workingDir, envVars, sessionID)
+			handleBufferedStreamResponse(w, r, args, stdinData, chatID, created, model, includeUsage, workingDir, envVars, sessionID, maxContextTokens)
 		} else {
-			handleStreamResponseLive(w, r, args, stdinData, chatID, created, model, includeUsage, workingDir, envVars, sessionID, live)
+			handleStreamResponseLive(w, r, args, stdinData, chatID, created, model, includeUsage, workingDir, envVars, sessionID, live, maxContextTokens)
 		}
 	} else {
-		handleNonStreamResponse(w, r, args, stdinData, chatID, created, model, hasTools, workingDir, envVars, sessionID)
+		handleNonStreamResponse(w, r, args, stdinData, chatID, created, model, hasTools, workingDir, envVars, sessionID, maxContextTokens)
 	}
 }
 

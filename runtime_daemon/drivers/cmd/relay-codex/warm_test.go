@@ -396,7 +396,7 @@ func TestCompactionFreesTheThread(t *testing.T) {
 		}
 		return nil
 	}
-	job := ensureCompaction("fresh-thread", b.dir, "m", "")
+	job := ensureCompaction("fresh-thread", b.dir, "m", "", 0)
 	if job == nil {
 		t.Fatal("no compaction")
 	}

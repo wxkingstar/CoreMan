@@ -336,7 +336,7 @@ func TestStreamTranslatesTurn(t *testing.T) {
 		t.Fatalf("PROBE_VAR=%q", first.Probe)
 	}
 	// Only names are reported: the process environment may hold real secrets.
-	for _, e := range cleanEnv(map[string]string{"AGY_ADC_AUTH": "from-bot", "GOOGLE_GEMINI_BASE_URL": "from-bot", "HOME": "/from-bot", "OK": "1"}) {
+	for _, e := range cleanEnv(map[string]string{"AGY_ADC_AUTH": "from-bot", "GOOGLE_GEMINI_BASE_URL": "from-bot", "HOME": "/from-bot", "OK": "1"}, 0) {
 		if name, value, _ := strings.Cut(e, "="); strings.Contains(value, "from-bot") {
 			t.Fatalf("the bot must not set %s", name)
 		}
@@ -629,6 +629,64 @@ func TestStreamedImageLinkIsReassembledAcrossChunks(t *testing.T) {
 	}
 }
 
+// A requested max_context_tokens reaches the agy acp process as
+// AGY_CLI_AUTO_COMPACT_OVERRIDE, overriding any inherited value. Omitted or
+// non-positive limits leave the variable untouched.
+func TestMaxContextTokensSetsAutoCompactOverride(t *testing.T) {
+	cases := []struct {
+		name       string
+		inherited  string
+		hasInherit bool
+		max        any
+		want       string
+		wantSet    bool
+	}{
+		{"overrides inherited", "999", true, 131072, "131072", true},
+		{"set without inherited", "", false, 131072, "131072", true},
+		{"omitted leaves inherited", "999", true, nil, "999", true},
+		{"zero leaves inherited", "999", true, 0, "999", true},
+		{"negative leaves inherited", "999", true, -5, "999", true},
+		{"omitted stays unset", "", false, nil, "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.hasInherit {
+				t.Setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", c.inherited)
+			} else {
+				old, ok := os.LookupEnv("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+				os.Unsetenv("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+				t.Cleanup(func() {
+					if ok {
+						os.Setenv("AGY_CLI_AUTO_COMPACT_OVERRIDE", old)
+					} else {
+						os.Unsetenv("AGY_CLI_AUTO_COMPACT_OVERRIDE")
+					}
+				})
+			}
+			f := hookedAgy(t, `    if method == "initialize":
+        with open(os.environ["FAKE_LOG"] + ".env", "w") as dump:
+            json.dump({k: v for k, v in os.environ.items() if k.startswith(("COREMAN_", "AGY_CLI_"))}, dump)`)
+			body := map[string]any{"stream": true, "session_id": "s1", "working_dir": t.TempDir(), "messages": user("hi")}
+			if c.max != nil {
+				body["max_context_tokens"] = c.max
+			}
+			post(t, body)
+			data, err := os.ReadFile(f.log + ".env")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var env map[string]string
+			if err := json.Unmarshal(data, &env); err != nil {
+				t.Fatal(err)
+			}
+			got, present := env["AGY_CLI_AUTO_COMPACT_OVERRIDE"]
+			if present != c.wantSet || got != c.want {
+				t.Fatalf("AGY_CLI_AUTO_COMPACT_OVERRIDE=%q (present=%v), want %q (present=%v)", got, present, c.want, c.wantSet)
+			}
+		})
+	}
+}
+
 // Antigravity never supports external providers; its CLI env must be the
 // pre-provider baseline and must never inherit COREMAN_CA_FILE.
 func TestAntigravityUnconfiguredProviderLeavesCliEnvironmentUnchanged(t *testing.T) {
@@ -643,7 +701,7 @@ func TestAntigravityUnconfiguredProviderLeavesCliEnvironmentUnchanged(t *testing
 		want = append(want, e)
 	}
 	want = append(want, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
-	got := cleanEnv(map[string]string{})
+	got := cleanEnv(map[string]string{}, 0)
 	joined := strings.Join(got, "\n")
 	if strings.Contains(joined, "COREMAN_CA_FILE") || strings.Contains(joined, "trust.pem") {
 		t.Fatalf("COREMAN_CA_FILE reached agy: %s", joined)
@@ -651,7 +709,7 @@ func TestAntigravityUnconfiguredProviderLeavesCliEnvironmentUnchanged(t *testing
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("unconfigured cleanEnv changed:\ngot:  %v\nwant: %v", got, want)
 	}
-	withExtra := strings.Join(cleanEnv(map[string]string{"COREMAN_CA_FILE": "/evil", "OK": "1"}), "\n")
+	withExtra := strings.Join(cleanEnv(map[string]string{"COREMAN_CA_FILE": "/evil", "OK": "1"}, 0), "\n")
 	if strings.Contains(withExtra, "COREMAN_CA_FILE") || !strings.Contains(withExtra, "OK=1") {
 		t.Fatalf("extra CA file not stripped: %s", withExtra)
 	}
