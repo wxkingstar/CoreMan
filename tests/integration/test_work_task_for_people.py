@@ -21,6 +21,8 @@ from tests.integration.test_work_task_stuck import _person
 from tests.integration.test_work_task_subtasks import BASE, _setup
 
 TODO = "1. 打开 https://example.com/admin 的「社媒账号」\n2. 填好链接后保存，回一句「已填」"
+# 卡上不露长地址。
+SHOWN = TODO.replace("https://example.com/admin", "[#链接](https://example.com/admin)")
 
 
 def _task(person: Any, **extra: Any) -> dict[str, Any]:
@@ -59,7 +61,7 @@ async def test_the_card_says_what_to_do_until_it_is_done(db_session):
     child = await _child(db_session, made)
     ask_id = child.ask["id"]
     sent = await _card(db_session, child, ask_id)
-    assert _todo(sent.payload["card"]) == [TODO]
+    assert _todo(sent.payload["card"]) == [SHOWN]
     assert "目前只能由你执行：要本人账号或权限：后台账号只有他有" in str(sent.payload["card"])
 
     await _answer(db_session, child, alice, "accept")
@@ -67,7 +69,7 @@ async def test_the_card_says_what_to_do_until_it_is_done(db_session):
     closed = await _closed(db_session, child, ask_id)
     assert "alice：我自己做" in str(closed) and _todo(closed) == []
     again = await _card(db_session, child, child.ask["id"])
-    assert _todo(again.payload["card"]) == [TODO] and "已完成" in str(again.payload["card"])
+    assert _todo(again.payload["card"]) == [SHOWN] and "已完成" in str(again.payload["card"])
 
 
 async def test_a_long_one_says_where_the_rest_is(db_session):
@@ -100,7 +102,7 @@ async def test_answering_in_his_own_words_moves_it_to_the_new_card(db_session):
     await _answer(db_session, child, alice, service.OTHER, "明天上午填")
     assert _todo(await _closed(db_session, child, ask_id)) == []
     again = await _card(db_session, child, child.ask["id"])
-    assert _todo(again.payload["card"]) == [TODO]
+    assert _todo(again.payload["card"]) == [SHOWN]
 
 
 @pytest.mark.parametrize("taker", ["alice", "carol"])
@@ -146,7 +148,7 @@ async def test_doing_it_himself_after_it_came_back(db_session):
     await _answer(db_session, row, alice, service.SELF)
     assert _todo(await _closed(db_session, row, ask_id)) == []
     again = await _card(db_session, row, row.ask["id"])
-    assert _todo(again.payload["card"]) == [TODO] and "已完成" in str(again.payload["card"])
+    assert _todo(again.payload["card"]) == [SHOWN] and "已完成" in str(again.payload["card"])
 
 
 async def test_in_a_group_the_step_links_to_what_to_do_when_taken_long_ago(db_session):
@@ -154,7 +156,7 @@ async def test_in_a_group_the_step_links_to_what_to_do_when_taken_long_ago(db_se
     made = await group._tool(db_session, root, lead, "create_task", _task(alice))
     child = await _child(db_session, made)
     rendered = await progress.render(db_session, root, BASE)
-    assert rendered is not None and _todo(rendered.card) == [TODO]
+    assert rendered is not None and _todo(rendered.card) == [SHOWN]
     link = f"[要做什么]({BASE}/work-tasks/{child.code})"
     assert link not in str(rendered.card)
 
@@ -198,7 +200,7 @@ async def test_a_plan_to_agree_to_shows_the_plan_only(db_session):
     # 选了「我自己做」：要照着做的写在卡上。
     await _answer(db_session, child, alice, "accept")
     again = await _card(db_session, child, child.ask["id"])
-    assert _todo(again.payload["card"]) == [TODO] and PLAN["action"] in str(again.payload["card"])
+    assert _todo(again.payload["card"]) == [SHOWN] and PLAN["action"] in str(again.payload["card"])
 
 
 async def test_agreeing_leaves_the_work_to_the_employee(db_session):
@@ -229,7 +231,7 @@ async def test_what_a_colleague_wrote_stays_on_the_task_page(db_session):
     assert _todo(cards.ask_elements(row, row.ask)) == []
     # 在私聊里请 AI 员工建的，简报是它写的：照样画。
     row.source, row.brief = "chat", TODO
-    assert _todo(cards.ask_elements(row, row.ask)) == [TODO]
+    assert _todo(cards.ask_elements(row, row.ask)) == [SHOWN]
     row.brief = ""
     assert _todo(cards.ask_elements(row, row.ask)) == []
 
