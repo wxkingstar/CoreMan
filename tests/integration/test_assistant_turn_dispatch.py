@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.assistants import keys, sealed
 from coreman.core.db.models import (
+    AssistantLifecycle,
     AssistantTranscript,
     Bot,
     RelayServer,
@@ -84,6 +85,27 @@ async def test_unfinished_handover_starts_a_new_session_that_reaches_the_node(
     )
     assert row is not None and str(row.session_id) == body["session_id"]
     assert body["transcript"]["transfer"] == row.pending_transfer.hex
+
+
+async def test_a_message_before_the_grant_is_done_asks_for_the_card_again(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """还在等飞书授权：不派这一轮，回一句说明，并让看护进程重发授权卡片。"""
+    bot, task = await assistant_chat(db_session)
+    bot.assistant_state = "provisioning"
+    flow = AssistantLifecycle(
+        owner_id=bot.owner_id,
+        platform_app_id=bot.platform_app_id,
+        bot_id=bot.id,
+        action="provision",
+        step="await_grant",
+    )
+    db_session.add(flow)
+    await db_session.commit()
+    done, relay = await run(db_engine, db_session, task)
+    assert done.error_code == "assistant_paused" and not relay.requests
+    await db_session.refresh(flow)
+    assert flow.step == "start_grant" and flow.next_attempt_at is not None
 
 
 @pytest.mark.parametrize("breakage", ["offline", "no_sandbox", "not_in_pool", "shared"])

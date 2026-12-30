@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from coreman.core.assistants import runtime
+from coreman.core.assistants import provisioning, runtime
 from coreman.core.bus import tasks
 from coreman.core.db.models import Bot
 from coreman.runtime.worker.chat.models import Intake
@@ -39,6 +39,8 @@ async def paused(ctx: TaskContext, intake: Intake) -> bool:
                     reply_context=intake.inbound.reply_context,
                     text=runtime.pause_message(reason),
                 )
+                if reason == "provisioning" and bot is not None and bot.owner_id is not None:
+                    await provisioning.resend_grant(session, bot.owner_id)
             await tasks.finish(
                 session,
                 ctx.task.id,
