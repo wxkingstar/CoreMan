@@ -367,6 +367,9 @@ def test_file_storage_rules_only_where_the_node_offers_them() -> None:
         assert "Before you finish a task, store what will be needed again" in section
         # 回复里的附件由平台从工作目录读回来，放在 $TMPDIR 里发不出去
         assert "`outputs/`" in section
+        # 只放最终那一份：制作用的数据和素材留在临时区，员工自己的规则文档写着 outputs/ 也一样
+        assert "Nothing else goes there" in section
+        assert "even when a rule document" in section
         # 哪些会被清掉，两种说法里都要有
         assert "<name>.archived.md" in section
 

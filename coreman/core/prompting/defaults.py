@@ -470,8 +470,11 @@ configuration you maintain. Decide where a file goes before you create it:
 - Before you finish a task, store what will be needed again: screenshots that prove a result,
   and scripts you will reuse that do not belong in the project. In notes, refer to them by the
   stored name, not by a path under `tmp/` or `$TMPDIR`, which will be gone.
-- A file or image you attach to your reply has to be inside the working directory: put it in
-  `outputs/`. Do the same when `coreman-files` says that storage is not enabled.
+- A file or image you attach to your reply has to be inside the working directory: copy the
+  finished file to `outputs/`. Nothing else goes there. Build it under `$TMPDIR`, and leave its
+  data, source images, thumbnails, drafts and scripts there too, even when a rule document, a
+  memory note or an earlier turn keeps whole projects in `outputs/`. Only when `coreman-files`
+  says that storage is not enabled, keep files needed later in `outputs/` as well.
 - Files the project itself reads or tracks in Git stay in the project.
 
 The runtime also cleans your working directory on a schedule:

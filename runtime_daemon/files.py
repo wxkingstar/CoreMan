@@ -54,7 +54,7 @@ What goes where:
 | Source code, rule documents, small scripts and configuration you maintain | working directory |
 | Downloads, intermediate files, throwaway scripts | `$TMPDIR`, nothing else to do |
 | Images, video, reports, datasets, logs needed later | `$TMPDIR`, then `coreman-files put` |
-| A file or image attached to your reply | `outputs/` in the working directory |
+| Only the finished file attached to your reply | `outputs/` in the working directory |
 | Files the project itself reads or tracks in Git | the project |
 | Secrets, `.env` files, keys | never; they are refused |
 
