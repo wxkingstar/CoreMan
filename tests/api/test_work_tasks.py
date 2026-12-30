@@ -379,7 +379,13 @@ async def test_person_to_person_accept_and_deliver(
     assert [i["code"] for i in mine["items"]] == [code] and mine["needs_me"] == 1
     ask = mine["items"][0]["ask"]
     assert ask["mine"] is True
-    assert [o["label"] for o in ask["options"]] == ["已完成", "转给别人", "不该我做"]
+    assert [o["label"] for o in ask["options"]] == [
+        "已完成",
+        "收到",
+        "转给别人",
+        "不该我做",
+        "不用做",
+    ]
     # 不该我做要写理由。
     bad = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "decline"}

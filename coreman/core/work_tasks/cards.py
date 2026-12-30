@@ -39,6 +39,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
+from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     approval,
     delivery,
@@ -50,6 +51,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.core.work_tasks.service import (
     ACCEPT,
+    CLOSE_AT,
     FORWARD,
     ITEM_NOTE_MAX,
     ITEMS,
@@ -57,6 +59,8 @@ from coreman.core.work_tasks.service import (
     NEEDS_TEXT,
     OTHER,
     OWNER_KINDS,
+    UNNEEDED,
+    ask_to,
     bot_subtask,
     clip,
     name_of,
@@ -536,7 +540,7 @@ def ask_elements(
         from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
 
         elements += aftercare.follow_elements(ask)
-    if auto := review_pass.note(ask):
+    if auto := review_pass.note(ask) or _receipt(ask):
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{auto}</font>"})
     if ask.get("said"):
         # 对方写的话：只放进纯文本，不当 markdown 解析。
@@ -591,17 +595,27 @@ def ask_elements(
     reasons = "、".join(o["label"] for o in texted)
     hint = f"{reasons}理由，或其他意见" if texted else "其他意见"
     if ask.get("kind") == ACCEPT and not ask.get("proposal"):
-        hint = "结果说明（可以不写）" + (f"，或{reasons}的理由" if texted else "")
+        hint = "结果说明，或不做的理由"
         if doing and words:
-            hint = f"结果说明、要问的，或{reasons}的理由"
+            hint = "结果说明、要问的，或不做的理由"
             choices.append(submit(OTHER, "提问", False))
+    if ask.get("kind") == "handle" and texted:
+        hint = "补充，或不做的理由"
     if ask.get("acceptance") is not None:
         hint = "哪里不对"
     if ask.get("kind") in OWNER_KINDS:
         hint = f"选「{reasons}」时写给对方的话" if texted else "说明（可选）"
     # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
     entry = _entry(row, hint)
-    body = _choice_rows(choices)
+    aside = {f"{key}_{row.id}" for key in ("decline", UNNEEDED, OTHER)}
+    if any(o["key"] == UNNEEDED for o in options):
+        # 做的和不做的分两行：不做的几个字都短，手机上两个一行。
+        body = [
+            *_option_rows([b for b in choices if b["name"] not in aside]),
+            _side_by_side([b for b in choices if b["name"] in aside], narrow="bisect"),
+        ]
+    else:
+        body = _choice_rows(choices)
     if ask.get("items"):
         # 逐条作答：每条的下拉和备注在上，补充的话和提交按钮在下。
         entry["placeholder"]["content"] = "补充（可选）"
@@ -621,6 +635,17 @@ def ask_elements(
     if links:
         elements.append(_side_by_side(links))
     return elements + details
+
+
+def _receipt(ask: dict[str, Any]) -> str:
+    """他什么时候点的「收到」；说不用做的，到什么时候没回应就自动关闭。"""
+    now = utcnow()
+    if raw := ask.get("received_at"):
+        return f"已收到 {clock(datetime.fromisoformat(raw), now)}"
+    if raw := ask.get(CLOSE_AT):
+        at = datetime.fromisoformat(raw)
+        return f"到 {clock(at, at - timedelta(days=1))} 还没回应就自动关闭"
+    return ""
 
 
 def in_brief(ask: dict[str, Any]) -> bool:
@@ -1496,6 +1521,33 @@ async def close_ask(
     )
 
 
+async def redraw_ask(session: AsyncSession, row: WorkTask, base_url: str, step: str) -> None:
+    """问题没换、卡上写的变了：原来那张原地更新（画在群里进展卡上的更新进展卡）。"""
+    ask = row.ask or {}
+    to = ask_to(row)
+    if to is not None and await progress.shows_ask(session, row, to):
+        await progress.refresh(session, row, base_url=base_url)
+        return
+    key = _ask_key(row, ask["id"])
+    sent = await session.scalar(
+        select(OutboxItem).where(
+            OutboxItem.dedupe_key.in_((key, key + reach.RESENT)), OutboxItem.status == "sent"
+        )
+    )
+    message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
+    if sent is None or not message_id:
+        return
+    await outbox.add(
+        session,
+        bot_id=sent.bot_id,
+        platform="feishu",
+        kind="card_update",
+        dedupe_key=f"{key}:{step}",
+        target={"chat_id": "", "message_id": message_id},
+        payload={"card": ask_card(row, ask, base_url)},
+    )
+
+
 async def _notify(
     session: AsyncSession, row: WorkTask, line: str, actor_id: uuid.UUID | None, base_url: str
 ) -> None:
@@ -1534,10 +1586,17 @@ async def _notify(
         )
 
 
-async def _tell_owner(
-    session: AsyncSession, row: WorkTask, actor_id: uuid.UUID | None, base_url: str
+async def tell_owner(
+    session: AsyncSession,
+    row: WorkTask,
+    actor_id: uuid.UUID | None,
+    base_url: str,
+    *,
+    step: str,
+    line: str,
 ) -> None:
-    """被派的人转给了别人：告诉提出人换了谁。AI 员工派的子任务由上级员工管，不通知。"""
+    """被派的人转给了别人、收到了、一直没响应：私聊告诉提出人一声。AI 员工派的子任务由上级员工管，
+    不通知。同一张卡的每个 `step` 只说一次。"""
     owner = None if bot_subtask(row) else await owner_of(session, row)
     ask = row.ask or {}
     if owner is None or str(owner.id) in (str(actor_id), ask["to_user_id"]):
@@ -1551,10 +1610,10 @@ async def _tell_owner(
         bot_id=bot.id,
         platform="feishu",
         kind="send",
-        dedupe_key=f"{_ask_key(row, ask['id'])}:passed",
+        dedupe_key=f"{_ask_key(row, ask['id'])}:{step}",
         target={"user_id": pid},
         payload={
-            "card": result_card(row, await outcome_line(session, row), base_url),
+            "card": result_card(row, line, base_url),
             **reach.mark([row], owner.id, tell=False),
         },
     )
@@ -1603,7 +1662,18 @@ async def sync(
     if after_id and (before_ask or {}).get("id") != after_id:
         await _send_ask(session, row, base_url)
         if (row.ask or {}).get("passed_by"):
-            await _tell_owner(session, row, actor_id, base_url)
+            line = await outcome_line(session, row)
+            await tell_owner(session, row, actor_id, base_url, step="passed", line=line)
+    elif after_id and (row.ask or {}).get("received_at") != (before_ask or {}).get("received_at"):
+        # 点了「收到」：卡原地更新；群里的进展卡上看得到的，不再另外私聊提出人。
+        await redraw_ask(session, row, base_url, "receipt")
+        to = ask_to(row)
+        if to is not None and not await progress.shows_ask(session, row, to):
+            line = await outcome_line(session, row)
+            await tell_owner(session, row, actor_id, base_url, step="received", line=line)
+    if row.status == "cancelled" and (asked_from := (before_ask or {}).get("person_ask_id")):
+        line = await outcome_line(session, row)
+        await close_ask(session, row, asked_from, line, base_url, step="ended")
     if row.status != before_status and row.status in ("done", "cancelled"):
         await _notify(session, row, await outcome_line(session, row), actor_id, base_url)
     stopped = row.status == "waiting" and (row.waiting_on or {}).get("kind") == "human"

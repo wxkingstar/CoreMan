@@ -100,6 +100,7 @@ HISTORY_KINDS = (
     "answer",
     "accept_accept",
     "accept_decline",
+    "accept_unneeded",
     "accept_other",
     "accept_try_ai",
     "returned_again",

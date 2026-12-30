@@ -139,7 +139,16 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "changes": ask.get("changes") or "",
         "untested": ask.get("untested") or "",
         "notice": service.is_notice(row),
-        "options": service.options_of(row, ask),
+        # 「收到」只有他本人能点。
+        "options": [
+            o
+            for o in service.options_of(row, ask)
+            if o["key"] != service.RECEIVED
+            or (viewer is not None and viewer.id == service.ask_to(row))
+        ],
+        "received_at": ask.get("received_at"),
+        # 说「不用做」的，提出人到什么时候没回应就自动关闭。
+        "auto_close_at": ask.get(service.CLOSE_AT),
         "closes": service.closing(row, ask),
         # 选了要再选交给谁的选项。
         "needs_assignee": sorted(service.NEEDS_ASSIGNEE),

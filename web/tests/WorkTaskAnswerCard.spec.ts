@@ -169,3 +169,31 @@ describe('what a card shows before deciding', () => {
     expect(open(release(false)).get('[data-test="ask-release-plan"]').text()).not.toContain(t('workTasks.releasePlanUnrecorded'))
   })
 })
+
+describe('work handed to a person', () => {
+  const work: Partial<Ask> = {
+    kind: 'accept', other: false, needs_text: ['decline', 'unneeded'],
+    options: [
+      { key: 'done', label: '已完成' }, { key: 'received', label: '收到' },
+      { key: 'decline', label: '不该我做' }, { key: 'unneeded', label: '不用做' },
+    ],
+  }
+
+  it('acknowledges in one click and asks for a reason before refusing', async () => {
+    vi.mocked(workTasks.answer).mockResolvedValue({ code: 'T-1-Q1' } as never)
+    const card = open(work)
+    await click(card, 'ask-option-received')
+    expect(workTasks.answer).toHaveBeenLastCalledWith('T-1-Q1', { ask_id: 'a1', option: 'received', text: '' })
+    await click(card, 'ask-option-unneeded')
+    expect(workTasks.answer).toHaveBeenCalledTimes(1)
+    await card.get('[data-test="ask-text"]').setValue('上周已经修好')
+    await click(card, 'ask-submit')
+    expect(workTasks.answer).toHaveBeenLastCalledWith('T-1-Q1', { ask_id: 'a1', option: 'unneeded', text: '上周已经修好' })
+  })
+
+  it('shows when it was acknowledged and when it closes by itself', () => {
+    const card = open({ ...work, received_at: '2026-12-31T06:05:00+00:00', auto_close_at: '2027-01-05T06:05:00+00:00' })
+    expect(card.get('[data-test="ask-received"]').text()).toContain('已收到')
+    expect(card.get('[data-test="ask-auto-close"]').text()).toContain('自动关闭')
+  })
+})

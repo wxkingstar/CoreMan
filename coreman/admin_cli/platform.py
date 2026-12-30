@@ -1590,18 +1590,23 @@ def register_tasks(sub: Any) -> None:
     p = leaf(
         ops,
         "answer",
-        "回答任务上待回答的问题（已完成/交给 AI 试试/转给别人/不该我做、验收通过/退回、其他）",
+        "回答任务上待回答的问题（已完成/收到/交给 AI 试试/转给别人/不该我做/不用做、"
+        "验收通过/退回、其他）",
         tasks_answer,
     )
     p.add_argument("code", help="任务编号")
     p.add_argument(
         "option",
-        help="选项 key：done（已完成）、try_ai（交给 AI 试试）、decline（不该我做 / 不同意）、"
+        help="选项 key：done（已完成）、received（收到，只是回执）、try_ai（交给 AI 试试）、"
+        "decline（不该我做 / 不同意）、unneeded（不用做，由提出人定关不关）、"
         "accept（写了方案的：我自己做）、pass、reject、other 或问题给出的其他选项",
     )
     p.add_argument("--to", metavar="执行人", help="转给别人（transfer）、改派（reassign）时交给谁")
     p.add_argument(
-        "text", nargs="?", default="", help="补充说明（decline、reject、other、again 必填）"
+        "text",
+        nargs="?",
+        default="",
+        help="补充说明（decline、unneeded、reject、other、again 必填）",
     )
     p.add_argument("--ask-id", help="问题 id（默认取任务当前的问题）")
     p.add_argument(

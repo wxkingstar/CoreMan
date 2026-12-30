@@ -216,7 +216,7 @@ async def test_the_requester_can_do_a_returned_task_themselves_or_cancel_it(db_s
     assert row.assignee_user_id == alice.id and row.status == "in_progress"
     # 他自己做：卡上有「已完成」，点了就交付；自己提的事没有人可以退回。
     assert row.waiting_on is None and "你自己做「开通权限」" in row.ask["question"]
-    assert [o["label"] for o in service.options_of(row, row.ask)] == ["已完成"]
+    assert [o["label"] for o in service.options_of(row, row.ask)] == ["已完成", "不用做"]
 
     other = await service.create(
         db_session, alice, title="另一件", assignee=service.Assignee("human", alice.id)

@@ -237,6 +237,20 @@ async function submit(option: string): Promise<void> {
     >
       {{ autoPass }}
     </div>
+    <div
+      v-if="ask.received_at"
+      class="muted"
+      data-test="ask-received"
+    >
+      {{ t('workTasks.askReceived', { at: formatClock(ask.received_at) }) }}
+    </div>
+    <div
+      v-if="ask.auto_close_at"
+      class="muted"
+      data-test="ask-auto-close"
+    >
+      {{ t('workTasks.askAutoClose', { at: formatClock(ask.auto_close_at) }) }}
+    </div>
     <dl
       v-if="proposal.length"
       class="task-ask-proposal"

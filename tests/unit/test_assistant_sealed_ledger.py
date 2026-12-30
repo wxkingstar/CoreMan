@@ -39,7 +39,7 @@ ENTITY_SELECTS = {
     "coreman/api/routers/system_batches.py": 1,
     "coreman/core/api_tasks/service.py": 1,  # session.scalar，自动还原
     # 任务卡片的发送记录：只读 _feishu_message_id 与机器人；个人助理不接任务
-    "coreman/core/work_tasks/cards.py": 1,
+    "coreman/core/work_tasks/cards.py": 2,
     # 群里的进展卡：两处都是 session.scalar 取出站项整行（自动还原），任务卡片不属于个人助理
     "coreman/core/work_tasks/progress.py": 2,
     # 群里没人答的提问卡：session.scalar 取那张卡的出站项整行（自动还原），只读消息编号与所在群
@@ -114,8 +114,6 @@ ENTITY_SELECTS = {
     "coreman/core/systems_catalog/work_writes.py": 2,
     # 没送到的任务卡：只取失败的出站项里平台写的明文记号；个人助理不接任务
     "coreman/core/work_tasks/reach.py": 1,
-    # 验收卡原地更新：取发出去的那张卡的消息编号（下划线开头的明文键）；个人助理不接任务
-    "coreman/core/work_tasks/review_pass.py": 1,
     # 首次授权与上传确认去重，session.scalar 只读状态。
     "coreman/core/feishu_personal/browser_files.py": 1,
     # 成员本机写操作走 Tower：决定是 session.scalar；改发飞书、执行中断后收口取整行（公共机器人

@@ -25,7 +25,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import clock, escape_markdown
-from coreman.core.db.models import OutboxItem, WorkTask, WorkTaskEvent
+from coreman.core.db.models import WorkTask, WorkTaskEvent
 from coreman.core.work_tasks import delivery, merge_review, service
 from coreman.core.work_tasks.service import add_event, ask_to, clip, finish
 
@@ -142,32 +142,11 @@ async def blocked(session: AsyncSession, row: WorkTask) -> str:
 
 async def redraw(session: AsyncSession, row: WorkTask, base_url: str) -> None:
     """日期、原因变了：原来那张验收卡原地更新（画在群里进展卡上的更新进展卡）。"""
-    from coreman.core.work_tasks import cards, progress, reach
+    from coreman.core.work_tasks import cards
 
     ask = row.ask or {}
-    to = ask_to(row)
-    if to is not None and await progress.shows_ask(session, row, to):
-        await progress.refresh(session, row, base_url=base_url)
-        return
-    key = f"work-task:{row.id}:ask:{ask['id']}"
-    sent = await session.scalar(
-        select(OutboxItem).where(
-            OutboxItem.dedupe_key.in_((key, key + reach.RESENT)), OutboxItem.status == "sent"
-        )
-    )
-    message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
-    if sent is None or not message_id:
-        return
-    await outbox.add(
-        session,
-        bot_id=sent.bot_id,
-        platform="feishu",
-        kind="card_update",
-        dedupe_key=f"{key}:auto:{ask.get(service.PASS_AT)}:{bool(ask.get('held'))}"
-        + (":parked" if ask.get("parked") else ""),
-        target={"chat_id": "", "message_id": message_id},
-        payload={"card": cards.ask_card(row, ask, base_url)},
-    )
+    step = f"auto:{ask.get(service.PASS_AT)}:{bool(ask.get('held'))}"
+    await cards.redraw_ask(session, row, base_url, step + (":parked" if ask.get("parked") else ""))
 
 
 async def _remind(session: AsyncSession, row: WorkTask, base_url: str) -> None:
