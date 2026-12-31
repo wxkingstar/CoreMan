@@ -11,14 +11,14 @@ from coreman.api.deps import client_ip, get_session
 from coreman.api.errors import ApiError
 from coreman.api.routers.infra_relay import ReportTarget, target
 from coreman.core.db.models import Bot, Memory
-from coreman.core.knowledge.memory import MemoryInput, collect, working_dir
+from coreman.core.knowledge.memory import MAX_FILES, MemoryInput, collect, working_dir
 from coreman.core.timeutils import utcnow
 
 router = APIRouter(tags=["infra-memories"])
 
 
 class CollectIn(ReportTarget):
-    memories: list[MemoryInput] = Field(max_length=500)
+    memories: list[MemoryInput] = Field(max_length=MAX_FILES)
 
 
 @router.post("/api/infra/memories/collect")
@@ -145,7 +145,7 @@ async def deploy_memories(
         ],
     }
     if (
-        len(rows) > 500
+        len(rows) > MAX_FILES
         or len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_BATCH_BYTES - 1024
     ):
         raise ApiError(413, 413, "部署请求超过 Agent 大小限制")

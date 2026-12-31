@@ -180,7 +180,7 @@ async def test_one_approval_merges_builds_and_ships(db_session, monkeypatch: pyt
     ]
     shown = str(cards.ask_elements(question, question.ask))
     assert (
-        "点同意后平台以你的身份合并，构建好就上线到 `sand`（正式环境）" in shown
+        "**你点了之后**：平台以你的身份合并，构建好就上线到 sand（正式环境）" in shown
         and "令牌" not in shown
     )
     await _click(db_session, question, case.bob, "ship_ok")
@@ -1415,7 +1415,7 @@ async def test_pr_into_another_branch_is_only_merged(db_session, monkeypatch: py
     monkeypatch.setattr(merge_review, "read", read)
     question = await case.ask(MERGE_CARD)
     assert "ship_ok" not in [o["key"] for o in question.ask["options"]]
-    assert "合进 `feature-x`，不是主干" in str(cards.ask_elements(question, question.ask))
+    assert "合进 feature-x，不是主干" in str(cards.ask_elements(question, question.ask))
 
 
 async def test_dispatcher_closing_what_the_platform_is_doing(

@@ -62,6 +62,7 @@ from coreman.core.work_tasks import (
     retest,
     ship,
     tiers,
+    todo,
     trial_env,
     waits,
     watch,
@@ -125,6 +126,11 @@ MUST = {
     trial_env.CLEANUP: "要不要清理测试数据、临时分支、测试环境，而且查不到是谁建的"
     "（没人答不挡事：不用等，交付时平台收掉、东西留着）",
 }
+# 卡片开头那句「要你做」没写时，提醒问的员工（用的是平台按选项写的那句，不如它自己写的清楚）。
+SAY_IT = (
+    "这张卡没写 {missing}，卡片开头只能写笼统的一句："
+    "下次写上，让第一次看到的人只看开头就知道要做什么"
+)
 # 验收卡上的选项和要看的东西都有固定的写法，这些参数不能一起用。
 # 验收卡逐条照着看的：几条、打开哪里和应该看到什么各多少字。
 CHECKS_MAX = 10
@@ -324,7 +330,8 @@ PHASE_MAX = 12
 WRITES_HELP = (
     "要写业务系统的（会发确认卡的那种），把已经定好参数的写操作逐条写进 writes，卡上会列给他看："
     f"他点同意后 24 小时内照原样提交就直接执行，不用再点确认卡（最多 {approval.WRITES_MAX} 条，"
-    "每条用一次；参数有任何不同照旧发确认卡）。测试系统在任务里本来就直接执行，不用写。"
+    "每条用一次；参数有任何不同照旧发确认卡）。先把这件事里要写的都查齐、定好参数，一次请批准，"
+    "不要做几条问一次。测试系统在任务里本来就直接执行，不用写。"
 )
 
 DESCRIPTIONS = {
@@ -370,7 +377,9 @@ DESCRIPTIONS = {
         "发布卡上写过的不用重写（写 {}）。"
         "它看够了结论交回你，由你收尾，不用请需求负责人确认；"
         "什么时候再看由平台按访问量定，中间不占名额。"
-        "派给同事的 brief 整段显示在他的卡上：开头就写要他做什么，链接写全。"
+        "派给同事的 summary 必填，显示在他卡片的最前面和每天的汇总里：一句话写要他做什么，"
+        "动词开头、写明在哪做，第一次看到的人也看得懂；"
+        "brief 整段显示在下面，先写步骤和链接，背景放最后。"
         f"步骤多、要分几段做时填 phase（≤{PHASE_MAX} 字，如「退货联调」），"
         "同一阶段的步骤在任务页上排在一起。"
         f"限制：任务链最多 {MAX_DEPTH} 层，"
@@ -428,7 +437,12 @@ DESCRIPTIONS = {
     ),
     "ask_human": (
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
-        "why ≤40 字，context 写全背景。to_user_id 不填时问代表人。对方在飞书卡片或网页上回答，"
+        "why ≤40 字（为什么找他），context 写全背景。"
+        f"普通问题还要写 todo（要他做什么，动词开头，≤{todo.DO_MAX} 字）和 then"
+        f"（他答了之后会怎样，≤{todo.THEN_MAX} 字）：这两句和 why 显示在卡片最前面，"
+        "也用在每天的汇总和提醒里，写给没看过这件事的人，不写编号、字段名和英文缩写；"
+        "合并、发布、验收和 items 由平台写，不用填。"
+        "to_user_id 不填时问代表人。对方在飞书卡片或网页上回答，"
         "答复交回你。之后调用 wait_for。"
         f"一次要定好几件事时用 items（2～{ITEMS_MAX} 条，每条 question ≤{ITEM_QUESTION_MAX} 字、"
         f"options 1～{ITEM_OPTIONS_MAX} 个（每个 ≤{ITEM_OPTION_MAX} 字）、recommended 写推荐的那个"
@@ -457,6 +471,9 @@ DESCRIPTIONS = {
         "to_user_id 不填时问需求负责人，谁报的问题就填谁；prs 写这张卡请他验的是哪几个 PR"
         "（链接，先用 record_stage 记过 pr_open），只开着一个时可以不写。他点通过平台自动记"
         " accepted，只算这几个 PR，没验完的不挡别的 PR 合并；写了问题的原话交回你。"
+        "他看过一次、改完请他再看的，攒齐再发一张："
+        "changes 只写比上次变了什么，checks 只留变了的几条；"
+        "同样的 PR 他还有没答的验收卡时，先收掉旧的、合成一张。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
@@ -741,7 +758,8 @@ _STR = {"type": "string"}
 MONEY_SCHEMA = {
     "touches_money": {
         "type": "boolean",
-        "description": "合并卡必填：这个 PR 涉不涉及钱、价格、预约报价",
+        "description": "合并卡必填：这个 PR 涉不涉及钱、价格、预约报价。发布卡上，"
+        "改动没用合并卡问过的（有人自己在 GitHub 上合并的）也写",
     },
     "money_note": {"type": "string", "description": "touches_money=true 时：一句话说明"},
 }
@@ -845,6 +863,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "properties": {
             "question": _STR,
             "options": {"type": "array", "items": _STR, "maxItems": OPTIONS_MAX},
+            "todo": {"type": "string", "description": "要他做什么，动词开头，一看就会做"},
+            "then": {"type": "string", "description": "他答了之后会怎样"},
             "why": _STR,
             "context": _STR,
             "to_user_id": _STR,
@@ -1713,7 +1733,10 @@ async def create_task(
             "assignee": who,
             "next": f"{who}去复测了，通过后平台自动接着上线；没有别的要做就 wait_for",
         }
-    return {"code": child.code, "assignee": who, "next": "派完要等的，调用 wait_for 后结束这一轮"}
+    out = {"code": child.code, "assignee": who, "next": "派完要等的，调用 wait_for 后结束这一轮"}
+    if kind == "human" and not summary:
+        out["note"] = SAY_IT.format(missing="summary（要他做什么）")
+    return out
 
 
 def _to_watch(row: WorkTask, kind: Any, tested: WorkTask | None) -> None:
@@ -2007,6 +2030,10 @@ async def ask_human(
             f"「{other}」问的不是要不要清理，不能写 must=cleanup：cleanup 只用于问测试数据、临时"
             "分支、测试环境要不要清理（写清要删什么）；别的问题按它真正的理由写，照常等他答"
         )
+    says = {
+        "todo": _text(args, "todo", todo.DO_MAX, "要他做什么（todo）", required=False),
+        "then": _text(args, "then", todo.THEN_MAX, "他答了之后会怎样（then）", required=False),
+    }
     if gated is not None:
         person = gated[0]
     else:
@@ -2074,6 +2101,15 @@ async def ask_human(
         await _check_room(session, row, person=True, counted=not uncounted)
     # 他看的就是这几个 PR 现在这一版：点了通过，验收算在这些提交上。
     seen = await _to_accept(session, row, args.get("prs")) if accepting else {}
+    if accepting:
+        heads = seen.get("heads")
+        if unread := await delivery.waiting_on(session, row, person.id, heads):
+            raise Invalid(
+                f"{name_of(person)}手上的 {unread} 问的就是这次的 PR，还没答：先用 cancel_task "
+                "收掉它，把两张要他看的合成一张再发，不要让他同一样东西看两遍"
+            )
+        if again := await delivery.seen_before(session, row, person.id, heads):
+            looking["again"] = again
     changes = (
         await repo_card.list_changes(session, top, card, person, me.id, issuance) if card else ""
     )
@@ -2124,6 +2160,8 @@ async def ask_human(
     elif not options:
         # 没有选项：只有「其他」（输入框）。
         child.ask["options"] = []
+    if not (card or accepting or items):
+        child.ask.update({key: text for key, text in says.items() if text})
     if gated is not None:
         child.ask["gate"] = gated[1]
     elif card is None and (decide := gate.deciders(top)):
@@ -2151,7 +2189,9 @@ async def ask_human(
             actor_type="system",
             actor_id=None,
             human_text=(
-                f"沿用{name_of(given.user)}在 {given.code} 的同意（{child.code}）：{question}"
+                f"合并后直接发布，算{name_of(given.user)}同意的（{child.code}）：{question}"
+                if given.straight
+                else f"沿用{name_of(given.user)}在 {given.code} 的同意（{child.code}）：{question}"
             ),
             detail={"child": child.code, "context": context},
         )
@@ -2220,6 +2260,13 @@ async def ask_human(
     elif leading and settled_raw:
         then += "；settled 的几条不用等，先按你定的做，他改了会随答复交回你"
     out = {"code": child.code, "next": then, **left_out}
+    if looking.get("again") and not looking.get("changes"):
+        out["note"] = (
+            f"他在 {looking['again']} 看过这次的 PR：下次用 changes 写明比上次变了什么，"
+            "checks 只留变了的几条"
+        )
+    if not (card or accepting or items) and (missing := [k for k, v in says.items() if not v]):
+        out["note"] = SAY_IT.format(missing="、".join(missing))
     if gated is not None:
         where = (
             "没登记的仓库按默认放行人"

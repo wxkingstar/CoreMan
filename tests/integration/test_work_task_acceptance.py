@@ -396,10 +396,10 @@ async def test_a_late_click_does_not_move_a_released_task_back(dev: Dev):
     dev.row.delivery = {**dev.row.delivery, "stage": "released", "history": history}
     dev.pull["merged"] = True
     await dev.db.commit()
-    after = await dev.ask(question="已经上线了，请看一眼")
+    after = await dev.ask(question="已经上线了，请看一眼", to_user_id=str(dev.bob.id))
     assert after.ask["acceptance"] == {"heads": {KEY: ""}}
-    for question in (late, after):
-        await dev.click(question, dev.alice)
+    await dev.click(late, dev.alice)
+    await dev.click(after, dev.bob)
     assert len(dev.accepted()) == 2 and delivery.released(dev.row)
     assert "接着问合并" not in await dev.note()
     # 上线后看的这一眼不算验过之后才开的 PR。
@@ -562,3 +562,32 @@ async def test_nothing_is_sent_twice(dev: Dev):
     question = await dev.ask()
     keys = set(await dev.db.scalars(select(OutboxItem.dedupe_key)))
     assert not [k for k in keys if k.startswith(f"work-task:{question.id}:")]
+
+
+async def test_one_card_at_a_time_for_the_same_pr(dev: Dev):
+    """同样的 PR 他手上还有没答的验收卡：不再发第二张；请别人看、看别的 PR 的照发。"""
+    first = await dev.ask()
+    out = await dev.use("ask_human", CARD)
+    assert out["error"] == "invalid_arguments" and first.code in out["message"], out
+    assert (await dev.use("ask_human", {**CARD, "to_user_id": str(dev.bob.id)})).get("code")
+    await dev.opened(WEB)
+    assert (await dev.use("ask_human", {**CARD, "prs": [WEB]})).get("code")
+    out = await dev.use("ask_human", {**CARD, "prs": [WEB, PR]})
+    assert out["error"] == "invalid_arguments"
+
+
+async def test_looking_again_only_at_what_changed(dev: Dev):
+    """看过一次的再请他看：卡片开头写明只看变了的；没写变了什么的提醒员工。"""
+    first = await dev.ask()
+    await dev.click(first, dev.alice)
+    changed = {"changes": "只改了第 3 步的按钮文案", "untested": "没有"}
+    again = await dev.ask(**changed)
+    assert again.ask["again"] == first.code
+    shown = str(cards.ask_elements(again, again.ask))
+    assert f"你在 {first.code} 看过，这次只看变了的" in shown
+    await dev.click(again, dev.alice)
+    out = await dev.use("ask_human", CARD)
+    assert again.code in out["note"] and "changes" in out["note"]
+    # 没看过的人，照常从头看。
+    out = await dev.use("ask_human", {**CARD, "to_user_id": str(dev.bob.id)})
+    assert "note" not in out

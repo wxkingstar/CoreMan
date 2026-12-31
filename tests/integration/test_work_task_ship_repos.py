@@ -29,6 +29,7 @@ from coreman.core.work_tasks import (
     service,
     ship,
     ship_steps,
+    todo,
 )
 from coreman.core.work_tasks.service import WorkTaskError
 from tests.fakes.github import HEAD, MERGED, TAG, GitHub
@@ -404,7 +405,7 @@ async def test_repos_with_different_environments(db_session, monkeypatch: pytest
     assert question.ask["options"][0]["label"] == "同意，合并并发布到 canary"
     shown = str(cards.ask_elements(question, question.ask))
     assert "r 先只合并，等 web 发正式时一起发" in shown
-    assert "都合并、构建好后一起发布：web 到 `canary`；r 只合并" in shown
+    assert "都合并、构建好后一起发布：web 到 canary；r 只合并" in shown
     await _click(db_session, question, case.bob, "merge_ok")
     await case.tick()
     note = await case.note()
@@ -492,7 +493,7 @@ async def test_repo_without_release_steps_is_only_merged(
     case, _ = await _repos(db_session, monkeypatch, [SAND], [])
     question = await case.ask(BOTH)
     assert question.ask["options"][0]["label"] == "同意，合并并上线（正式环境）"
-    assert "一起上线：r 到 `sand`（正式环境）；web 只合并" in str(
+    assert "一起上线：r 到 sand（正式环境）；web 只合并" in str(
         cards.ask_elements(question, question.ask)
     )
     await service.answer(
@@ -1073,7 +1074,8 @@ async def test_card_shows_each_repo_with_its_own_links(db_session, monkeypatch: 
     assert texts[1].startswith(f"**1. r**　[t]({PR})　提交 `aaaaaaa`")
     # 标题是别人写的：不当链接、标签。
     assert "**2. web**　[改‹b›【页面】(https://evil.example.com)]" in texts[2]
-    assert "等每个都能合并了才开始），都合并、构建好后依次上线到 `sand`（正式环境）" in texts[-1]
+    then = todo.then_of(question.ask)
+    assert "等每个都能合并了才开始），都合并、构建好后依次上线到 sand（正式环境）" in then
     # 预览、报告是同一个：只放一个按钮。
     assert str(parts).count(PREVIEW) == 1 and str(parts).count(REPORT) == 1
 

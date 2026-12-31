@@ -27,7 +27,7 @@ from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, OutboxItem, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, progress, reach, ship_wait
+from coreman.core.work_tasks import cards, progress, reach, ship_wait, todo
 from coreman.core.work_tasks.due import _span
 from coreman.core.work_tasks.service import (
     ACCEPT,
@@ -242,6 +242,11 @@ def _effect(item: Item, now: datetime) -> str:
     return text + (f"，已超期 {_span(now - due)}" if due is not None and due <= now else "")
 
 
+def _do(item: Item) -> str:
+    """要他做什么（和卡片开头那句一样）；停在平台发布上的，说明在下面那行。"""
+    return "" if item.run_url or not item.row.ask else todo.do_of(item.row, item.row.ask)
+
+
 def _button(label: str, level: str, primary: bool) -> dict[str, Any]:
     value = {"task_id": CARD_TASK_ID, "event_key": EVENT_KEY, "level": level}
     return {
@@ -262,6 +267,7 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
         lines = [
             f"**{number}. {title}**（{item.root.code}）",
             f"**{item.verb}**：{escape_markdown(clip(item.text, QUESTION_MAX))}",
+            *([f"**要你做**：{escape_markdown(do)}"] if (do := _do(item)) else []),
             f"<font color='grey'>在你手上 {_span(now - item.since)} · {_effect(item, now)}</font>",
         ]
         if item.run_url:

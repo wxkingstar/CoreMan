@@ -22,7 +22,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import aftercare, approval, progress, review_pass, service
+from coreman.core.work_tasks import aftercare, approval, progress, review_pass, service, todo
 
 
 async def names_of(
@@ -118,8 +118,12 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "to": actor_out(None, service.ask_to(row), names),
         "question": service.question_of(ask),
         "why": service.why_of(ask),
+        # 和卡片开头一样的几句：要他做什么、点了之后会怎样、为什么找他（见 todo）。
+        "guide": dict(todo.lines(row, ask)),
         "context": ask.get("context") or "",
         "context_full": _ask_context_full(row) if ask.get("context") else "",
+        # 派给他做的事：步骤、链接这些正文，是 Markdown。
+        "body": row.brief if todo.his_own(ask) else "",
         # 点同意之前要看清的方案（见 approval），或为什么只能由人做。
         "proposal": approval.shown(ask.get("proposal")),
         "human_only": ask.get("human_only") or "",
