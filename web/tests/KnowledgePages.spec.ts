@@ -16,7 +16,7 @@ const row: KnowledgePageRow = {
   updated_at: '2026-12-31T00:00:00Z', counts: { current: 3, unconfirmed: 1, superseded: 2 }, snippets: ['退款由订单助手处理。'],
 }
 const detail = (over: Partial<KnowledgePageDetail> = {}): KnowledgePageDetail => ({
-  ...row, content: '## 归属\n\n- 见[退款](../playbooks/refund.md#时限)和[同级](stock.md)，[总目录](../index-系统.md)（T-1，K-7）\n- [外站](https://example.com/a.md)\n', ...over,
+  ...row, version: 4, editable: false, statements: [], content: '## 归属\n\n- 见[退款](../playbooks/refund.md#时限)和[同级](stock.md)，[总目录](../index-系统.md)（T-1，K-7）\n- [外站](https://example.com/a.md)\n', ...over,
 })
 const drawer = () => document.body.querySelector<HTMLElement>('[data-test="knowledge-page"]')!
 
@@ -26,7 +26,7 @@ describe('knowledge base pages', () => {
     vi.mocked(knowledge.overview).mockResolvedValue({
       enabled: true, bot_key: 'lead', bot_problem: null, schedule: { hour: 2, timezone: 'UTC' }, quota: { seven_day: 70, five_hour: 80 },
       review: 'daily', sensitive_keywords: [], cold_start: false, purge_pending: false, items: {}, last_run: null, candidates: [],
-      readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }],
+      readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, platform: { source: 'workspace', switched_at: null, shadow: false, waiting: 0 }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }],
     })
     vi.mocked(knowledge.pages).mockResolvedValue({ items: [row], total: 1, page: 1, per_page: 20 })
     vi.mocked(knowledge.page).mockImplementation(async (path) => detail({ path }))
@@ -53,12 +53,12 @@ describe('knowledge base pages', () => {
   it('opens linked pages in place and leaves outside links alone', async () => {
     const wrapper = await render()
     await wrapper.get('[data-test="page-open-5"]').trigger('click'); await flushPromises()
-    expect(knowledge.page).toHaveBeenLastCalledWith('systems/orders')
+    expect(knowledge.page).toHaveBeenLastCalledWith('systems/orders', 'live')
     const links = [...drawer().querySelectorAll<HTMLAnchorElement>('a')]
     expect(links.map((a) => a.dataset.wikilink ?? a.getAttribute('href'))).toEqual(['playbooks/refund', 'systems/stock', 'https://example.com/a.md'])
     expect(drawer().textContent).toContain('，总目录（')
     links[0].click(); await flushPromises()
-    expect(knowledge.page).toHaveBeenLastCalledWith('playbooks/refund')
+    expect(knowledge.page).toHaveBeenLastCalledWith('playbooks/refund', 'live')
     wrapper.unmount()
   })
 

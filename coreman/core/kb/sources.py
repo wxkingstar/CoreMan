@@ -78,6 +78,8 @@ class Batch:
     # 给了就只把它当来源标识给模型看，真正的来源（唯一的那个 `refs`）由平台填。群对话用：
     # 群的标识不进模型的输入。
     alias: str = ""
+    # 材料里【段 n】各是哪一段（`<文件>#<哈希>`，n 从 1 起）：条目记下出自哪几段，段没了就失效。
+    parts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,8 @@ class Collected:
     more: bool = False
     # 有架构现状文档的员工：标识 →（名字，全文）。不论这次有没有变化都给，复核按内容哈希判断。
     arch_docs: dict[str, tuple[str, str]] = field(default_factory=dict)
+    # 规则文档读全了的员工：标识 → 现在全部的段的哈希。没读到、没读全的不在里面。
+    present: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def note(self, name: str, count: int = 1) -> None:
         if count:
@@ -135,6 +139,28 @@ def pack(parts: list[str], limit: int = BATCH_CHARS) -> list[str]:
         current = f"{current}\n\n{part}" if current else part
     if current:
         out.append(current)
+    return out
+
+
+def pack_keyed(parts: list[tuple[str, str]]) -> list[tuple[str, tuple[str, ...]]]:
+    """把（段的键，段的原文）拼成几批，每段前面标上【段 n】；返回每批的文字和各段的键。"""
+    out: list[tuple[str, tuple[str, ...]]] = []
+    texts: list[str] = []
+    keys: list[str] = []
+    size = 0
+    # 留出标记和空行的位置。
+    room = BATCH_CHARS - 40
+    for key, text in parts:
+        for start in range(0, len(text), room):
+            piece = text[start : start + room]
+            if texts and size + len(piece) + 40 > BATCH_CHARS:
+                out.append(("\n\n".join(texts), tuple(keys)))
+                texts, keys, size = [], [], 0
+            keys.append(key)
+            texts.append(f"【段 {len(keys)}】\n{piece}")
+            size += len(piece) + 40
+    if texts:
+        out.append(("\n\n".join(texts), tuple(keys)))
     return out
 
 
@@ -221,20 +247,31 @@ async def rules(
         )
         total = 0
         marks: dict[str, Any] = {}
-        parts: list[str] = []
+        parts: list[tuple[str, str]] = []
+        # 图片一类本来就不读的文件不算没读全。
+        whole = len(ordered) <= RULES_FILES_PER_BOT and not any(
+            path.endswith((".md", "/")) for path in found.skipped
+        )
+        present: set[str] = set()
         for path in ordered[:RULES_FILES_PER_BOT]:
             total += len(files[path])
             if total > RULES_CHARS_PER_BOT:
                 out.note("rules_truncated")
+                whole = False
                 break
+            present.update(digest(part) for part in sections(files[path]))
             key = f"{bot.bot_key}/{path}"
             found_sections = fresh_sections(files[path], cursor.get(key))
             if found_sections is None:
                 continue
             fresh, marks[key] = found_sections
-            if fresh:
-                parts.append(f"【文件 {path}】\n\n{fresh[0]}")
-                parts.extend(fresh[1:])
+            for number, part in enumerate(fresh):
+                head = "" if number else f"【文件 {path}】\n\n"
+                # 只有标题的段支持不了任何事实：不给键，它还在不算依据还在。
+                mark = f"{path}#{digest(part)}" if "\n" in part else ""
+                parts.append((mark, head + part))
+        if whole:
+            out.present[bot.bot_key] = frozenset(present)
         if marks:
             ref = f"rules:{bot.bot_key}"
             out.units.append(
@@ -248,8 +285,9 @@ async def rules(
                             label=f"AI 员工「{bot.name}」的规则文档",
                             text=chunk,
                             dates={ref: today},
+                            parts=keys,
                         )
-                        for chunk in pack(parts)
+                        for chunk, keys in pack_keyed(parts)
                     ),
                 )
             )

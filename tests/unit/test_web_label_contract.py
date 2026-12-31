@@ -36,6 +36,7 @@ from coreman.api.routers import (
     feishu_apps,
     infra_relay,
     knowledge,
+    knowledge_edit,
     self_reminders,
     system_batches,
 )
@@ -477,6 +478,9 @@ SOURCES: dict[str, Values] = {
     "kb.item_status": lambda: _check(m.KnowledgeItem, "status"),
     "kb.page_topic": lambda: _check(m.KnowledgePage, "topic"),
     "kb.page_visibility": lambda: _check(m.KnowledgePage, "visibility"),
+    "kb.sentence_status": lambda: _check(m.KnowledgeStatement, "status"),
+    "kb.sentence_action": lambda: _literal(knowledge_edit.ChangeIn, "action"),
+    "kb.source": lambda: _literal(knowledge_edit.SourceIn, "to"),
     "kb.run_mode": lambda: _check(m.KnowledgeRun, "mode"),
     "kb.run_status": lambda: _check(m.KnowledgeRun, "status"),
     "kb.lint": lambda: _passed("Problem", 0, wiki, runner),

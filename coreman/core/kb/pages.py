@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import ColumnElement, delete, insert, select
+from sqlalchemy import ColumnElement, delete, func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.db.models import (
@@ -24,6 +24,7 @@ from coreman.core.db.models import (
     KnowledgeItem,
     KnowledgePage,
     KnowledgeStatement,
+    Setting,
 )
 from coreman.core.kb import wiki
 
@@ -39,6 +40,24 @@ _LIST = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
 _LINK = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
 # 句末的来源标记，只在取说明时去掉。
 _MARKER = re.compile(r"（[^（）]*(?:（[^（）]*）[^（）]*)*K-\d+[^（）]*）")
+
+
+# 正本在哪：workspace 是承接员工的工作目录，platform 是这几张表自己（见 editions.py）。
+SOURCE_KEY = "knowledge.source"
+WORKSPACE, PLATFORM = "workspace", "platform"
+
+
+async def source_of(session: AsyncSession) -> str:
+    """直接读库，不走进程内缓存：切换之后马上生效。"""
+    value = await session.scalar(select(Setting.value).where(Setting.key == SOURCE_KEY))
+    return PLATFORM if value == PLATFORM else WORKSPACE
+
+
+async def lock(session: AsyncSession) -> None:
+    """改知识库的事务互相排队：同步、编译、清除、网页编辑、切换不同时写。"""
+    await session.execute(
+        select(func.pg_advisory_xact_lock(func.hashtextextended("knowledge-edit", 0)))
+    )
 
 
 class EmptyWiki(Exception):
@@ -158,6 +177,19 @@ def markers(text: str) -> list[str]:
     return _MARKER.findall(text)
 
 
+def moved(section: str, status: str) -> bool:
+    """平台里被取代的句留在原来的小节，显示时归到页末的「已变更」。"""
+    return status == "superseded" and CHANGED not in section
+
+
+def shown_in(section: str, status: str) -> str:
+    return f"## {CHANGED}" if moved(section, status) else section
+
+
+def strip_markers(text: str) -> str:
+    return _MARKER.sub("", text)
+
+
 def parse_tree(tree: Mapping[str, str]) -> list[Page]:
     """整套 Wiki 拆成页；目录页里的一句话说明成为页面的说明。"""
     pages: list[Page] = []
@@ -201,6 +233,33 @@ def render(statements: Sequence[tuple[str, str]]) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"
 
 
+def show(rows: Sequence[KnowledgeStatement]) -> str:
+    """一页的 Markdown：被取代的归到页末，待确认的标出来，撤下的不列。"""
+    shown = sorted(
+        (row for row in rows if row.status != "withdrawn"),
+        key=lambda row: moved(row.section, row.status),
+    )
+    return render(
+        [
+            (
+                shown_in(row.section, row.status),
+                _waiting(row.text)
+                if row.status == "unconfirmed" and not UNCONFIRMED.match(row.text)
+                else row.text,
+            )
+            for row in shown
+        ]
+    )
+
+
+def _waiting(text: str) -> str:
+    if text.lstrip().startswith("|"):
+        return f"（待确认）\n\n{text}"
+    head = _LIST.match(text)
+    start = head.end() if head else 0
+    return f"{text[:start]}（待确认）{text[start:]}"
+
+
 def readable() -> ColumnElement[bool]:
     """可以给人看的句：依据里没有已清除的条目。
 
@@ -242,7 +301,7 @@ def words_in(text: str, keywords: Sequence[str]) -> list[str]:
     ]
 
 
-def _visibility(row: KnowledgePage | None, words: list[str]) -> tuple[str, list[str]]:
+def visibility(row: KnowledgePage | None, words: list[str]) -> tuple[str, list[str]]:
     """这一页的可见状态和扣下它的词。管理员隐藏的不动；放开过的，出现新的敏感词才重新扣下。"""
     if row is not None and row.visibility == "hidden":
         return "hidden", words
@@ -263,17 +322,34 @@ async def sync(
     now = datetime.now(UTC)
     counts: Counter[str] = Counter()
     async with factory() as session:
-        rows = {row.path: row for row in (await session.execute(select(KnowledgePage))).scalars()}
+        await lock(session)
+        if await source_of(session) == PLATFORM:
+            # 运行途中切到了平台：正本已经不在工作目录里，不能再盖回来。
+            return {}
+        rows = {
+            row.path: row
+            for row in (
+                await session.execute(select(KnowledgePage).where(KnowledgePage.edition == "live"))
+            ).scalars()
+        }
         if rows and not pages:
             raise EmptyWiki("Wiki 里没有任何页面，没有同步")
         cites: defaultdict[int, set[int]] = defaultdict(set)
         for statement_id, item_id in (
-            await session.execute(select(KnowledgeCitation.statement_id, KnowledgeCitation.item_id))
+            await session.execute(
+                select(KnowledgeCitation.statement_id, KnowledgeCitation.item_id)
+                .join(KnowledgeStatement, KnowledgeStatement.id == KnowledgeCitation.statement_id)
+                .where(KnowledgeStatement.page_id.in_([row.id for row in rows.values()]))
+            )
         ).all():
             cites[statement_id].add(item_id)
         kept: defaultdict[int, list[KnowledgeStatement]] = defaultdict(list)
         for old in (
-            await session.execute(select(KnowledgeStatement).order_by(KnowledgeStatement.position))
+            await session.execute(
+                select(KnowledgeStatement)
+                .where(KnowledgeStatement.page_id.in_([row.id for row in rows.values()]))
+                .order_by(KnowledgeStatement.position)
+            )
         ).scalars():
             kept[old.page_id].append(old)
         wanted = {value for page in pages for s in page.statements for value in s.cites}
@@ -287,7 +363,7 @@ async def sync(
             row = rows.pop(page.path, None)
             names = f"{page.path}\n{page.title}\n" + "\n".join(s.section for s in page.statements)
             words = words_in(names, keywords)
-            state, held_for = _visibility(row, words)
+            state, held_for = visibility(row, words)
             if row is None:
                 row = KnowledgePage(path=page.path, title=page.title, topic=page.topic)
                 session.add(row)

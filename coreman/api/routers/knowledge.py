@@ -38,7 +38,7 @@ from coreman.core.db.models import (
     KnowledgeStatement,
     User,
 )
-from coreman.core.kb import chats, notify, pages, runner
+from coreman.core.kb import access, chats, editions, notify, pages, runner
 from coreman.core.kb import tools as kb_tools
 from coreman.core.settings_store import SettingsStore
 
@@ -57,6 +57,7 @@ SETTING_FIELDS = (
     "review_recipient_id",
     "sensitive_keywords",
     "readers",
+    "shadow",
 )
 PURGE_MAX = 200
 # 搜索结果里每页最多带几句命中的原文，每句最多多长。
@@ -79,6 +80,7 @@ class SettingsIn(BaseModel):
     reader_bots: list[str] | None = Field(None, max_length=500)
     reader_topics: list[str] | None = Field(None, max_length=20)
     members_can_browse: bool | None = None
+    shadow: bool | None = None
 
 
 class ChatIn(BaseModel):
@@ -161,6 +163,7 @@ async def update_settings(
     if body.review_only_me is not None and user.role != "platform_admin":
         raise ApiError(403, 403, "只有平台管理员可以修改知识库通知收件人")
     before = await runner.status(factory, store)
+    before["shadow"] = before["platform"]["shadow"]
     before["review_recipient_id"] = await store.get(notify.RECIPIENT_KEY)
     try:
         await runner.configure(
@@ -178,6 +181,7 @@ async def update_settings(
             reader_bots=body.reader_bots,
             reader_topics=body.reader_topics,
             members_can_browse=body.members_can_browse,
+            shadow=body.shadow,
         )
     except runner.KnowledgeError as exc:
         raise ApiError(422, 422, str(exc)) from exc
@@ -193,7 +197,7 @@ async def update_settings(
         "knowledge.settings.update",
         "settings",
         {key: before[key] for key in SETTING_FIELDS},
-        {key: data[key] for key in SETTING_FIELDS},
+        {key: {**data, **data["platform"]}[key] for key in SETTING_FIELDS},
     )
     return {"code": 0, "data": data}
 
@@ -404,13 +408,16 @@ async def _settled(session: AsyncSession, page_ids: list[int]) -> set[int]:
 async def _statement_counts(
     session: AsyncSession, page_ids: list[int]
 ) -> dict[int, dict[str, int]]:
-    counts: dict[int, dict[str, int]] = {
-        page_id: {"current": 0, "unconfirmed": 0, "superseded": 0} for page_id in page_ids
-    }
+    shown = ("current", "unconfirmed", "superseded")
+    counts = {page_id: dict.fromkeys(shown, 0) for page_id in page_ids}
     for page_id, status, count in (
         await session.execute(
             select(KnowledgeStatement.page_id, KnowledgeStatement.status, func.count())
-            .where(KnowledgeStatement.page_id.in_(page_ids), pages.readable())
+            .where(
+                KnowledgeStatement.page_id.in_(page_ids),
+                KnowledgeStatement.status.in_(shown),
+                pages.readable(),
+            )
             .group_by(KnowledgeStatement.page_id, KnowledgeStatement.status)
         )
     ).all():
@@ -422,6 +429,7 @@ async def _statement_counts(
 async def list_pages(
     topic: str | None = None,
     visibility: str | None = None,
+    edition: Literal["live", "shadow"] = "live",
     q: str | None = None,
     params: PageParams = Depends(),
     session: AsyncSession = Depends(get_session),
@@ -430,7 +438,11 @@ async def list_pages(
     for value, allowed in ((topic, KNOWLEDGE_TOPICS), (visibility, KNOWLEDGE_VISIBILITIES)):
         if value is not None and value not in allowed:
             raise ApiError(422, 422, "筛选条件无效")
-    stmt = select(KnowledgePage).order_by(KnowledgePage.topic, KnowledgePage.path)
+    stmt = (
+        select(KnowledgePage)
+        .where(KnowledgePage.edition == edition, KnowledgePage.merged_into.is_(None))
+        .order_by(KnowledgePage.topic, KnowledgePage.path)
+    )
     if topic:
         stmt = stmt.where(KnowledgePage.topic == topic)
     if visibility:
@@ -482,24 +494,53 @@ async def list_pages(
 async def _page_detail(session: AsyncSession, row: KnowledgePage) -> dict[str, Any]:
     statements = (
         await session.execute(
-            select(KnowledgeStatement.section, KnowledgeStatement.text)
+            select(KnowledgeStatement)
             .where(KnowledgeStatement.page_id == row.id, pages.readable())
             .order_by(KnowledgeStatement.position)
         )
-    ).all()
+    ).scalars()
+    rows = [item for item in statements if item.text]
     return {
         **_page_out(row, row.id in await _settled(session, [row.id])),
         "counts": (await _statement_counts(session, [row.id]))[row.id],
-        "content": pages.render([(section, text) for section, text in statements]),
+        "content": pages.show(rows),
+        "version": row.version,
+        "editable": row.edition == "live"
+        and await editions.source_of(session) == editions.PLATFORM,
+        # 撤下的也给：管理员可以放回来。
+        "statements": [
+            {
+                "id": item.id,
+                "section": " / ".join(editions.headings(item.section)),
+                "text": pages.plain(item.text),
+                "status": item.status,
+                "origin": item.origin,
+                "disputes": item.disputes,
+                "table": item.text.lstrip().startswith("|"),
+            }
+            for item in rows
+        ],
     }
 
 
 # 页面之间用路径互相链接，所以按路径取，不用编号。
 @router.get("/page")
-async def get_page(path: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-    row = (
-        await session.execute(select(KnowledgePage).where(KnowledgePage.path == path))
-    ).scalar_one_or_none()
+async def get_page(
+    path: str,
+    edition: Literal["live", "shadow"] = "live",
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    async def find(wanted: str) -> KnowledgePage | None:
+        rows = await session.execute(
+            select(KnowledgePage).where(
+                KnowledgePage.path == wanted, KnowledgePage.edition == edition
+            )
+        )
+        return rows.scalar_one_or_none()
+
+    row = await find(path)
+    if row is not None and row.merged_into:
+        row = await find(row.merged_into)
     if row is None:
         raise ApiError(404, 404, "知识库里没有这一页")
     return {"code": 0, "data": await _page_detail(session, row)}
@@ -514,9 +555,13 @@ async def set_page_visibility(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """隐藏一页，或看过之后放开。只记在库里，不改 Wiki，之后的同步也不会改回去。"""
+    # 和正在进行的整理互斥：等模型时隐藏的页，内容不能再被搬走。
+    await editions.lock(session)
     row = (
         await session.execute(
-            select(KnowledgePage).where(KnowledgePage.id == page_id).with_for_update()
+            select(KnowledgePage)
+            .where(KnowledgePage.id == page_id, KnowledgePage.edition == "live")
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if row is None:
@@ -526,6 +571,8 @@ async def set_page_visibility(
     if not body.hidden:
         # 放开就是整页都看过了：正文里已有的敏感词也不再挡，之后新出现的照样挡。
         row.held_for = list(dict.fromkeys([*row.held_for, *row.mentions]))
+    row.version += 1
+    await editions.share_visibility(session, row, (await access.policy(session)).keywords)
     data = await _page_detail(session, row)
     await _audit(
         request,

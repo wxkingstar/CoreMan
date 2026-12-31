@@ -20,7 +20,7 @@ import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -41,7 +41,10 @@ from coreman.core.db.models import (
 from coreman.core.kb import (
     access,
     activity,
+    changes,
     chats,
+    compiler,
+    editions,
     extract,
     filters,
     notify,
@@ -65,6 +68,9 @@ STATE_KEY = "knowledge.last_run"
 REVIEW_KEY = "knowledge.review"
 KEYWORDS_KEY = "knowledge.sensitive_keywords"
 CURSOR_PREFIX = "knowledge.cursor."
+# 规则文档里没抽成的段各试过几次；试够了就不再等。
+UNPARSED_KEY = "knowledge.unparsed"
+EXTRACT_TRIES = 3
 DEFAULT_SCHEDULE = {"hour": 2, "timezone": "Asia/Shanghai"}
 DAILY_BATCHES = 200
 COLD_BATCHES = 500
@@ -104,6 +110,8 @@ class Config:
     timezone: str
     cold_start: bool
     review: str = "daily"
+    # 平台自己也编一份，和工作目录里的并行对照。
+    shadow: bool = False
     keywords: tuple[str, ...] = chats.DEFAULT_KEYWORDS
 
     @property
@@ -134,6 +142,7 @@ async def load_config(store: SettingsStore) -> Config:
         hour=min(max(int(hour), 0), 23),  # type: ignore[call-overload]
         timezone=str(schedule["timezone"]),
         cold_start=await store.get(COLD_KEY) is True,
+        shadow=await store.get(editions.SHADOW_KEY) is True,
     )
 
 
@@ -198,6 +207,7 @@ async def configure(
     reader_bots: list[str] | None = None,
     reader_topics: list[str] | None = None,
     members_can_browse: bool | None = None,
+    shadow: bool | None = None,
 ) -> None:
     """改知识库的设置；只改给了值的项。
 
@@ -211,6 +221,8 @@ async def configure(
         await store.set(access.TOPICS_KEY, list(dict.fromkeys(reader_topics)))
     if members_can_browse is not None:
         await store.set(access.WEB_KEY, members_can_browse)
+    if shadow is not None:
+        await store.set(editions.SHADOW_KEY, shadow)
     if review is not None:
         if review not in notify.REVIEW_MODES:
             raise KnowledgeError("审阅频率只能是 daily、weekly 或 off")
@@ -310,6 +322,7 @@ async def collect(
         out.units.extend(part.units)
         out.more = out.more or part.more
         out.arch_docs.update(part.arch_docs)
+        out.present.update(part.present)
         for name, count in part.notes.items():
             out.note(name, count)
     return out
@@ -398,6 +411,11 @@ class _Run:
         self.timings: dict[str, float] = {}
         # 这次按架构现状文档复核过 Wiki 的员工标识。
         self.rechecked: list[str] = []
+        # 平台自己编译的结果，一次运行里可能有两段。
+        self.platform: list[dict[str, Any]] = []
+        # 平台也在编（影子版或正本）：规则文档没抽成的下次重抽，那之前不判断它的依据没了。
+        self.retry_rules = False
+        self.unread: set[str] = set()
 
     @contextlib.asynccontextmanager
     async def timed(self, phase: str) -> AsyncIterator[None]:
@@ -435,6 +453,7 @@ async def _extract(
             break
         drafts: list[extract.Draft] = []
         blocked = False
+        unparsed: list[str] = []
         for batch in unit.batches:
             # 材料是运行开始时收进来的，群可能在这之后被拉黑：不再交给模型。
             if unit.source == chats.SOURCE:
@@ -456,9 +475,17 @@ async def _extract(
                 )
             except extract.ParseError:
                 state.failed_batches += 1
+                unparsed += batch.parts
                 log.warning("kb_extract_unparsed", source=batch.source, refs=list(batch.refs)[:5])
         if blocked:
             continue
+        marks = unit.marks
+        if state.retry_rules and (held := await _hold(store, unparsed)):
+            # 旧写法会因为原文没了而失效，新写法不能就这么漏掉：没抽成的段下次再抽。
+            state.unread.update(ref.removeprefix("rules:") for b in unit.batches for ref in b.refs)
+            marks = {
+                key: [part for part in seen if part not in held] for key, seen in marks.items()
+            }
         async with factory() as session:
             # 抽取要几分钟，入库前在同一个事务里再看一次。
             if unit.source == chats.SOURCE and not await chats.still_readable(session, unit):
@@ -476,6 +503,7 @@ async def _extract(
                         confidence=draft.confidence,
                         source_kind=unit.source,
                         source_ref=draft.source_ref,
+                        source_parts=list(draft.parts),
                         status="dropped" if rule else "pending",
                         dropped_reason=rule,
                         run_id=run_id,
@@ -486,9 +514,25 @@ async def _extract(
                     state.dropped += 1
                     state.reasons[rule] += 1
             await session.commit()
-        cursor[unit.source].update(unit.marks)
+        cursor[unit.source].update(marks)
         await store.set(CURSOR_PREFIX + unit.source, cursor[unit.source])
     return backend
+
+
+async def _hold(store: SettingsStore, keys: Sequence[str]) -> set[str]:
+    """没抽成的段里还要再试的（哈希）。同一段连着几晚都抽不出来就放弃，照常往后走。"""
+    failed = {key.rpartition("#")[2] for key in keys if key}
+    if not failed:
+        return set()
+    raw = await store.get(UNPARSED_KEY)
+    tries: dict[str, int] = dict(raw) if isinstance(raw, dict) else {}
+    counts = {part: tries.pop(part, 0) + 1 for part in failed}
+    held = {part for part, count in counts.items() if count < EXTRACT_TRIES}
+    tries.update({part: counts[part] for part in held})
+    await store.set(UNPARSED_KEY, dict(list(tries.items())[-1_000:]))
+    if gave_up := failed - held:
+        log.warning("kb_extract_gave_up", parts=len(gave_up))
+    return held
 
 
 async def _compile(
@@ -681,6 +725,89 @@ async def _cleanup(
     if late & wiki.still_cited(tree):
         await store.set(PURGE_KEY, True)
     return backend
+
+
+async def _platform(
+    factory: async_sessionmaker[AsyncSession],
+    store: SettingsStore,
+    bot: Bot,
+    backend: rounds.Backend,
+    config: Config,
+    edition: str,
+    run_id: int,
+    day: date,
+    state: _Run,
+    found: sources.Collected | None,
+) -> rounds.Backend:
+    """平台自己编译。`found` 为空时只处理排着队的条目（抽取之前先做一遍）。"""
+    using = backend
+
+    async def ask(system: str, content: str) -> str:
+        nonlocal using
+        if state.out_of_time():
+            state.more = True
+            raise compiler.Stopped
+        picked, reason = await _repick(factory, bot, config.quota, state.now())
+        if picked is None:
+            state.more, state.stopped = True, reason
+            raise compiler.Stopped
+        using = picked
+        return await _round(
+            using,
+            system_prompt=system,
+            content=content,
+            working_dir=extract.SCRATCH_DIR,
+            max_turns=changes.MAX_TURNS,
+            limit_seconds=changes.TIMEOUT_SECONDS,
+            factory=factory,
+            purge=state.purge_sessions,
+        )
+
+    job = compiler.Job(factory, store, bot, edition, day, config.keywords, run_id, ask)
+    try:
+        await compiler.place(job)
+        if found is not None:
+            # 没抽完的来源里可能有同一件事的新写法：抽完了再判断哪些依据没了。
+            present = {k: v for k, v in found.present.items() if k not in state.unread}
+            await compiler.lapse(job, {} if state.more else present)
+            await compiler.recheck(job, found.arch_docs, recheck_order, recheck_state)
+            await compiler.tidy(job)
+    except compiler.Stopped:
+        pass
+    finally:
+        state.platform.append(job.report())
+    if job.settle:
+        state.compiled += job.placed
+        state.dropped += job.skipped + job.failed
+        if text := job.summary():
+            state.summaries.append(text)
+    return using
+
+
+async def _shadow(
+    factory: async_sessionmaker[AsyncSession],
+    store: SettingsStore,
+    bot: Bot,
+    backend: rounds.Backend,
+    config: Config,
+    run_id: int,
+    day: date,
+    state: _Run,
+    found: sources.Collected,
+    report: dict[str, Any],
+) -> rounds.Backend:
+    """给影子版编一遍。它只是对照：出错不算这次运行失败。"""
+    try:
+        async with state.timed("shadow"):
+            if (started := await compiler.prepare(factory)) is not None:
+                report["shadow_started"] = started
+            return await _platform(
+                factory, store, bot, backend, config, editions.SHADOW, run_id, day, state, found
+            )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("kb_shadow_failed", bot_key=bot.bot_key, exc_info=True)
+        report["shadow_error"] = _failure(exc)
+        return backend
 
 
 async def _publish(
@@ -879,6 +1006,29 @@ async def _alive(factory: async_sessionmaker[AsyncSession], run_id: int) -> Asyn
             await task
 
 
+async def _quiet(session: AsyncSession) -> None:
+    """锁上运行登记，确认现在没有运行；心跳早就停了的顺带记成中断。
+
+    Raises:
+        KnowledgeError: 已有一次运行在进行
+    """
+    alive = func.coalesce(KnowledgeRun.heartbeat_at, KnowledgeRun.started_at)
+    await session.execute(
+        select(func.pg_advisory_xact_lock(func.hashtextextended("knowledge-run", 0)))
+    )
+    await session.execute(
+        update(KnowledgeRun)
+        .where(KnowledgeRun.status == "running", alive < datetime.now(UTC) - STALE_RUNNING)
+        .values(status="failed", error=INTERRUPTED, finished_at=func.now())
+    )
+    busy = (
+        await session.execute(select(KnowledgeRun.id).where(KnowledgeRun.status == "running"))
+    ).first()
+    if busy is not None:
+        await session.commit()
+        raise KnowledgeError("已有一次知识库运行在进行，等它结束再试")
+
+
 async def _start(
     factory: async_sessionmaker[AsyncSession],
     bot: Bot,
@@ -893,22 +1043,8 @@ async def _start(
     Raises:
         KnowledgeError: 已有一次运行在进行
     """
-    alive = func.coalesce(KnowledgeRun.heartbeat_at, KnowledgeRun.started_at)
     async with factory() as session:
-        await session.execute(
-            select(func.pg_advisory_xact_lock(func.hashtextextended("knowledge-run", 0)))
-        )
-        await session.execute(
-            update(KnowledgeRun)
-            .where(KnowledgeRun.status == "running", alive < datetime.now(UTC) - STALE_RUNNING)
-            .values(status="failed", error=INTERRUPTED, finished_at=func.now())
-        )
-        busy = (
-            await session.execute(select(KnowledgeRun.id).where(KnowledgeRun.status == "running"))
-        ).first()
-        if busy is not None:
-            await session.commit()
-            raise KnowledgeError("已有一次知识库运行在进行，等它结束再试")
+        await _quiet(session)
         row = KnowledgeRun(
             bot_id=bot.id,
             mode=mode,
@@ -969,12 +1105,16 @@ async def _finish(
         summary="\n\n".join(state.summaries)[: wiki.SUMMARY_CHARS],
         timings=dict(state.timings),
         rechecked=state.rechecked,
+        platform=state.platform,
         incomplete=state.incomplete,
     )
     kept = (
         "published",
         "timings",
         "rechecked",
+        "platform",
+        "shadow_started",
+        "shadow_error",
         "sources",
         "notes",
         "dropped_reasons",
@@ -1110,6 +1250,9 @@ async def run(
         return report
     state = _Run(now)
     found = sources.Collected()
+    async with factory() as session:
+        platform = await pages.source_of(session) == pages.PLATFORM
+    state.retry_rules = platform or config.shadow
     status: str = "ok"
     error: str | None = None
     crash: Exception | None = None
@@ -1124,9 +1267,26 @@ async def run(
                 await store.set(COLD_KEY, True)
             async with state.timed("cleanup"):
                 backend = await _cleanup(factory, store, bot, backend, config.quota, day, state)
+
+            async def compile_pending(backend: rounds.Backend) -> rounds.Backend:
+                if platform:
+                    return await _platform(
+                        factory,
+                        store,
+                        bot,
+                        backend,
+                        config,
+                        editions.LIVE,
+                        run_id,
+                        today,
+                        state,
+                        None,
+                    )
+                return await _compile(factory, bot, backend, config.quota, day, state)
+
             if state.stopped is None:
                 async with state.timed("compile"):
-                    backend = await _compile(factory, bot, backend, config.quota, day, state)
+                    backend = await compile_pending(backend)
             if state.stopped is None and not state.more:
                 async with state.timed("extract"):
                     backend = await _extract(
@@ -1141,18 +1301,42 @@ async def run(
                         cap,
                         state,
                     )
-                if state.stopped is None:
+                if state.stopped is None and not platform:
                     async with state.timed("compile"):
-                        backend = await _compile(factory, bot, backend, config.quota, day, state)
-            if found.arch_docs and state.stopped is None and not state.out_of_time():
+                        backend = await compile_pending(backend)
+            if platform:
+                if state.stopped is None and not state.out_of_time():
+                    async with state.timed("compile"):
+                        backend = await _platform(
+                            factory,
+                            store,
+                            bot,
+                            backend,
+                            config,
+                            editions.LIVE,
+                            run_id,
+                            today,
+                            state,
+                            found,
+                        )
+                async with factory() as session:
+                    if gone := await editions.drop_archive(session, now):
+                        report["archive_dropped"] = gone
+                    await session.commit()
+            elif found.arch_docs and state.stopped is None and not state.out_of_time():
                 async with state.timed("recheck"):
                     backend = await _recheck(
                         factory, store, bot, backend, config.quota, found.arch_docs, day, state
                     )
-            if state.stopped is None and not state.out_of_time():
-                async with state.timed("tidy"):
-                    backend = await _tidy(factory, store, bot, backend, config.quota, state)
-            await _publish(factory, bot, backend, config.keywords, report, state)
+            if not platform:
+                if state.stopped is None and not state.out_of_time():
+                    async with state.timed("tidy"):
+                        backend = await _tidy(factory, store, bot, backend, config.quota, state)
+                await _publish(factory, bot, backend, config.keywords, report, state)
+                if config.shadow and state.stopped is None and not state.out_of_time():
+                    backend = await _shadow(
+                        factory, store, bot, backend, config, run_id, today, state, found, report
+                    )
     except (rounds.RoundError, AgentError, rules_backup.BackupError) as exc:
         status, error = "failed", _failure(exc)
         state.incomplete = isinstance(exc, wiki.WikiIncomplete)
@@ -1226,11 +1410,14 @@ async def purge_items(
     if not ids:
         return 0
     async with factory() as session:
+        await pages.lock(session)
         result = await session.execute(
             update(KnowledgeItem)
             .where(KnowledgeItem.id.in_(ids), KnowledgeItem.status != "purged")
-            .values(status="purged", text="")
+            .values(status="purged", text="", lapsed=False)
         )
+        # 平台保管的几份当场去掉；工作目录里的由清除回合去掉。
+        await editions.purge(session, ids, live=await pages.source_of(session) == pages.PLATFORM)
         await session.commit()
     count = int(result.rowcount or 0)  # type: ignore[attr-defined]
     if count:
@@ -1269,6 +1456,29 @@ async def exclude_chat(
         )
         await session.commit()
     return await purge_items(factory, store, ids)
+
+
+async def switch_source(
+    factory: async_sessionmaker[AsyncSession], store: SettingsStore, to: str, now: datetime
+) -> None:
+    """换正本：`platform` 是平台自己编的那一份，`workspace` 是退回工作目录。
+
+    Raises:
+        KnowledgeError: 有运行在进行，或没有可以换上去的那一份
+    """
+    async with factory() as session:
+        await _quiet(session)
+        raw = await store.get(BOT_KEY)
+        bot = await session.get(Bot, uuid.UUID(raw)) if isinstance(raw, str) and raw else None
+        if to == pages.PLATFORM and (bot is None or not (await access.policy(session)).allows(bot)):
+            # 切换后它的 docs/ 不再更新，只能用工具查。
+            raise KnowledgeError("先把知识库开放给承接员工：切换之后它也要用工具查")
+        try:
+            await editions.switch(session, to, now)
+        except editions.EditError as exc:
+            raise KnowledgeError(str(exc)) from exc
+        await session.commit()
+    store.invalidate(pages.SOURCE_KEY)
 
 
 async def include_chat(
@@ -1382,6 +1592,15 @@ async def status(factory: async_sessionmaker[AsyncSession], store: SettingsStore
             "topics": list(policy.topics),
             "members_can_browse": policy.web,
         }
+        platform = {
+            "source": await pages.source_of(session),
+            "switched_at": when.isoformat()
+            if (when := await editions.switched_at(session))
+            else None,
+            "shadow": config.shadow,
+            "editions": await editions.compare(session),
+            "waiting": await editions.waiting(session),
+        }
         counts: dict[str, int] = {}
         for name, count in (
             await session.execute(
@@ -1418,6 +1637,7 @@ async def status(factory: async_sessionmaker[AsyncSession], store: SettingsStore
         "review": config.review,
         "sensitive_keywords": list(config.keywords),
         "readers": readers,
+        "platform": platform,
         "cold_start": config.cold_start,
         "purge_pending": await store.get(PURGE_KEY) in (True, PURGE_RETRY),
         "items": counts,

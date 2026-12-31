@@ -433,7 +433,7 @@ async def test_command_line_opens_the_knowledge_base_and_handles_feedback(
             self, method: str, path: str, *, params: Any = None, body: Any = None
         ) -> Any:
             if method == "GET":
-                assert params == {"path": "systems/orders"}
+                assert params == {"path": "systems/orders", "edition": "live"}
                 return {"id": 5, "path": "systems/orders", "content": "# 订单系统"}
             calls.append((method, path, body))
             return {"path": "systems/orders", "visibility": "released"}

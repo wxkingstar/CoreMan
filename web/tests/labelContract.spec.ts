@@ -41,7 +41,8 @@ const PAGE_ONLY = [
   'assistant.jobs.{}', 'assistant.jobs.{}Empty', 'assistant.notes.importReasons.{}', 'assistant.page.resetClearItems.{}',
   'assistant.page.resetKeepItems.{}', 'assistant.settings.errors.{}', 'assistant.settings.zones.{}', 'bots.cred.{}', 'bots.scope.{}',
   'cronSchedule.days.{}', 'cronSchedule.presets.{}', 'cronSchedule.summary.{}', 'feishuApp.menuKindHints.{}', 'films.{}',
-  'knowledge.{}.{}', 'layout.zones.{}', 'login.errors.{}', 'menu.{}', 'relays.{}', 'releaseNotes.areas.{}', 'releaseNotes.types.{}',
+  'knowledge.{}.{}', 'knowledge.edit.modes.{}', 'knowledge.edit.page.{}', 'knowledge.history.actions.{}', 'knowledge.platform.{}', 'knowledge.platform.sizes.{}',
+  'layout.zones.{}', 'login.errors.{}', 'menu.{}', 'relays.{}', 'releaseNotes.areas.{}', 'releaseNotes.types.{}',
   'runtime.{}', 'skillEditor.envError.{}', 'statistics.{}', 'statistics.{}Short', 'workspace.{}',
   'workTasks.attachments.kinds.{}', 'workTasks.terms.{}.body', 'workTasks.terms.{}.name', 'workTasks.views.{}',
 ]

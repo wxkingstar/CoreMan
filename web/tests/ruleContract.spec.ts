@@ -176,7 +176,7 @@ const FORMS: Record<string, () => Promise<Record<string, Limit>>> = {
     return { 'credential.value': bounds(at('[data-test="field-DEMO_PIN"]')) }
   },
   async 'knowledge base'() {
-    serve({ '/api/admin/knowledge': OVERVIEW })
+    serve({ '/api/admin/knowledge': OVERVIEW, '/api/admin/knowledge/compare': COMPARE })
     await open(await load('views/KnowledgeView'))
     return { 'knowledge.hour': bounds(field('knowledge.settings.hour')), 'knowledge.quota_7d': bounds(field('knowledge.settings.quota7d')), 'knowledge.quota_5h': bounds(field('knowledge.settings.quota5h')) }
   },
@@ -236,7 +236,10 @@ const FORMS: Record<string, () => Promise<Record<string, Limit>>> = {
 const OVERVIEW = {
   enabled: true, bot_key: 'lead', bot_problem: null, schedule: { hour: 2, timezone: 'UTC' }, quota: { seven_day: 95, five_hour: 80 }, review: 'daily', sensitive_keywords: [],
   cold_start: false, purge_pending: false, items: {}, last_run: null, candidates: [{ bot_key: 'lead', name: 'demo-bot' }],
+  platform: { source: 'workspace', switched_at: null, shadow: false, waiting: 0 }, readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, reader_candidates: [],
 }
+const SIZE = { pages: 0, current: 0, unconfirmed: 0, chars: 0 }
+const COMPARE = { live: SIZE, shadow: SIZE, only_live: [], only_shadow: [], waiting: 0, runs: [] }
 const BOT = {
   id: DEMO, bot_key: 'demo', platform: 'wecom', name: 'demo-bot', description: '', avatar_url: null, enabled: true, team_id: null, team_name: null, created_by: 'me', created_by_name: 'U',
   relay_server_id: 'r1', relay_name: 'n', relay_url: null, model: 'demo-model', backend: 'claude', working_dir: '/home/demo/demo', workspace_state: 'ready', workspace_error: null,
@@ -266,7 +269,7 @@ const byAddress = (component: string, extra: Record<string, string> = {}) => asy
 }
 const plain = (component: string, props: Record<string, unknown> = {}) => async () => { await open(await load(component), '/a', props) }
 const REPLIES: Record<string, unknown | Reply> = {
-  '/api/admin/knowledge': OVERVIEW,
+  '/api/admin/knowledge': OVERVIEW, '/api/admin/knowledge/compare': COMPARE,
   // 满一页才有「加载更多」。
   '/api/admin/work-tasks': { items: Array.from({ length: 50 }, (_, i) => ({ id: 56 - i, code: `T-${i}`, title: 'x', status: 'review', children: [], assignee: null, creator: null })), counts: {}, needs_me: 0 },
   [rules.requests.observe.path]: { items: Array.from({ length: 50 }, (_, i) => ({ id: 56 - i, outcome: 'spoke', messages: [], chat_id: 'oc_demo', probability: null })), chats: [] },

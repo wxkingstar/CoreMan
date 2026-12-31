@@ -917,8 +917,18 @@ coreman knowledge set [--bot 调度员] [--enable | --disable] [--hour 2] [--tim
   [--quota-7d 60] [--quota-5h 70] [--review daily|weekly|off] [--review-only-me | --no-review-only-me] [--keywords 董事会,并购]
 coreman knowledge set --readers off|selected|all [--reader-bots 标识,标识] [--reader-topics systems,playbooks]   # 哪些 AI 员工能查
 coreman knowledge set --members-can-browse | --no-members-can-browse   # 全体成员能不能在网页上浏览
-coreman knowledge pages [--topic …] [--visibility visible|held|hidden|released] [--search 词或 K-123] [--limit 50]
-coreman knowledge page <页面路径> [--hidden | --released]   # 看一页；隐藏或放开它
+coreman knowledge pages [--topic …] [--visibility visible|held|hidden|released] [--edition live|shadow] [--search 词或 K-123] [--limit 50]
+coreman knowledge page <页面路径> [--edition live|shadow] [--hidden | --released]   # 看一页；隐藏或放开它
+coreman knowledge set --shadow | --no-shadow           # 每晚另外编一份影子版
+coreman knowledge compare                              # 影子版和现在这一份的对照
+coreman knowledge switch platform|workspace --yes      # 换成平台保管，或 30 天内退回
+coreman knowledge todo [--limit 50]                    # 待确认的说法
+coreman knowledge sentences <页面路径> [--edition live|shadow]   # 逐句列出，带编号
+coreman knowledge sentence <页面路径> S-12 edit|confirm|withdraw|restore [--text …] [--reason …]
+coreman knowledge add-sentence <页面路径> <这句话> [--section 小节]
+coreman knowledge edit-page <页面路径> [--title …] [--summary …] [--merge-into 页面路径]
+coreman knowledge history [页面路径] [--edition live|shadow] [--limit 50]
+coreman knowledge undo <改动编号>
 coreman knowledge usage                                # 近 30 天 AI 员工的查询，最常查不到什么
 coreman knowledge feedback [--status open|resolved|dismissed] [--limit 50]
 coreman knowledge handle <反馈编号> [--status resolved|dismissed|open]
@@ -931,7 +941,7 @@ coreman knowledge purge K-123 K-124 --yes
 ./deploy/coreman knowledge run [--cold-start] [--limit 500] [--apply]   # 只能在平台容器里执行
 ```
 
-`--keywords` 整体替换，空字符串清空。`exclude` 会清除从这个群抽出的条目，`purge` 清除指定条目，两者都要 `--yes`；Wiki 里对应的内容由 scheduler 在几分钟内去掉。`run` 直连数据库、不经管理接口，不需要 `--as`，不加 `--apply` 只列出会读多少材料。
+改句子、改页面、撤销只在换成平台保管之后能用。`--keywords` 整体替换，空字符串清空。`exclude` 会清除从这个群抽出的条目，`purge` 清除指定条目，两者都要 `--yes`；Wiki 里对应的内容由 scheduler 在几分钟内去掉。`run` 直连数据库、不经管理接口，不需要 `--as`，不加 `--apply` 只列出会读多少材料。
 
 ## 首次登录信息
 

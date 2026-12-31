@@ -66,7 +66,8 @@ SYSTEM_PROMPT = """你在为一家公司的团队知识库做资料整理。知�
  "text": "事实本身", "confidence": "stated 或 inferred", "source": "材料里给出的来源标识"}
 
 confidence：材料明确写了或有人明确说了用 stated，从上下文推出来的用 inferred。
-source：材料开头会列出可用的来源标识，照抄其中一个；这条事实出自哪份材料就写哪个。"""
+source：材料开头会列出可用的来源标识，照抄其中一个；这条事实出自哪份材料就写哪个。
+材料里有【段 n】标记时，每个元素多写一项 "parts"：这条事实出自哪几段，写段的编号，如 [2, 5]。"""
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class Draft:
     confidence: str
     source_ref: str
     occurred_on: date | None
+    parts: tuple[str, ...] = ()
 
 
 class ParseError(Exception):
@@ -96,10 +98,27 @@ def content(batch: Batch) -> str:
     )
 
 
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
 _FENCE = re.compile(r"```(?:json)?\s*(\[.*?\])\s*```", re.DOTALL)
 
 
-def _array(output: str) -> list[Any]:
+def _printable(value: Any) -> Any:
+    """去掉数据库存不了的控制字符。"""
+    if isinstance(value, str):
+        return _CONTROL.sub("", value)
+    if isinstance(value, list):
+        return [_printable(item) for item in value]
+    if isinstance(value, dict):
+        return {_printable(key): _printable(item) for key, item in value.items()}
+    return value
+
+
+def array(output: str) -> list[Any]:
+    """输出里的那个 JSON 数组。
+
+    Raises:
+        ParseError: 没有
+    """
     candidates = [match.group(1) for match in _FENCE.finditer(output)]
     start, end = output.find("["), output.rfind("]")
     if 0 <= start < end:
@@ -110,8 +129,16 @@ def _array(output: str) -> list[Any]:
         except ValueError:
             continue
         if isinstance(value, list):
-            return value
+            cleaned: list[Any] = _printable(value)
+            return cleaned
     raise ParseError("输出里没有 JSON 数组")
+
+
+def _parts(raw: object, batch: Batch) -> tuple[str, ...]:
+    """条目出自哪几段。没写或写错时算作整批：这批的段全没了，条目才失效。"""
+    named = [n for n in raw if type(n) is int] if isinstance(raw, list) else []
+    picked = [batch.parts[n - 1] for n in named if 0 < n <= len(batch.parts)]
+    return tuple(dict.fromkeys(part for part in picked or batch.parts if part))
 
 
 def parse(output: str, batch: Batch) -> list[Draft]:
@@ -121,7 +148,7 @@ def parse(output: str, batch: Batch) -> list[Draft]:
         ParseError: 整个输出不是 JSON 数组
     """
     drafts: list[Draft] = []
-    for raw in _array(output)[:MAX_ITEMS]:
+    for raw in array(output)[:MAX_ITEMS]:
         if not isinstance(raw, dict):
             continue
         kind, topic, text = raw.get("kind"), raw.get("topic"), raw.get("text")
@@ -144,6 +171,7 @@ def parse(output: str, batch: Batch) -> list[Draft]:
                 confidence="inferred" if raw.get("confidence") == "inferred" else "stated",
                 source_ref=ref,
                 occurred_on=batch.dates.get(ref),
+                parts=_parts(raw.get("parts"), batch),
             )
         )
     return drafts

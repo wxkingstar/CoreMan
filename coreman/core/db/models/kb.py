@@ -34,7 +34,7 @@ from coreman.core.db.base import Base, enum_check
 KNOWLEDGE_KINDS = ("system", "role", "bot", "decision", "process", "term")
 KNOWLEDGE_CONFIDENCES = ("stated", "inferred")
 KNOWLEDGE_SOURCES = ("task", "rules", "catalog", "roster", "group", "cron", "usage")
-KNOWLEDGE_ITEM_STATUSES = ("pending", "compiled", "dropped", "purged")
+KNOWLEDGE_ITEM_STATUSES = ("pending", "compiled", "dropped", "purged", "retracted")
 KNOWLEDGE_RUN_MODES = ("daily", "cold_start", "purge")
 KNOWLEDGE_RUN_STATUSES = ("running", "ok", "skipped", "needs_review", "failed")
 # 一个群没被扫描的自动原因：外部群、群名敏感、查不到群信息（按外部群处理）、其实只有一个人。
@@ -42,7 +42,11 @@ KNOWLEDGE_CHAT_SKIPS = ("external", "sensitive_name", "unknown", "solo")
 
 KNOWLEDGE_TOPICS = ("company", "systems", "roles", "bots", "decisions", "playbooks", "other")
 KNOWLEDGE_VISIBILITIES = ("visible", "held", "hidden", "released")
-KNOWLEDGE_STATEMENT_STATUSES = ("current", "unconfirmed", "superseded")
+KNOWLEDGE_STATEMENT_STATUSES = ("current", "unconfirmed", "superseded", "withdrawn")
+KNOWLEDGE_ORIGINS = ("compiled", "human")
+KNOWLEDGE_PLACED = ("done", "skipped", "failed")
+# live 是大家看到、查到的；shadow 是平台自己编的那一份，和 live 并行对照；archive 是切换前的 live。
+KNOWLEDGE_EDITIONS = ("live", "shadow", "archive")
 KNOWLEDGE_FEEDBACK_STATUSES = ("open", "resolved", "dismissed")
 
 
@@ -53,11 +57,17 @@ class KnowledgeItem(Base):
         CheckConstraint(enum_check("confidence", KNOWLEDGE_CONFIDENCES), name="confidence"),
         CheckConstraint(enum_check("source_kind", KNOWLEDGE_SOURCES), name="source_kind"),
         CheckConstraint(enum_check("status", KNOWLEDGE_ITEM_STATUSES), name="status"),
+        CheckConstraint(
+            f"placed IS NULL OR {enum_check('placed', KNOWLEDGE_PLACED)}", name="placed"
+        ),
         Index("knowledge_items_bot_status_idx", "bot_id", "status", "id"),
         Index("knowledge_items_source_idx", "source_kind", "source_ref"),
     )
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
-    bot_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("bots.id", ondelete="CASCADE"))
+    # 承接员工删掉之后条目留着：它们是全公司的，不属于这个员工。
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("bots.id", ondelete="SET NULL")
+    )
     kind: Mapped[str] = mapped_column(Text)
     topic: Mapped[str] = mapped_column(Text)
     text: Mapped[str] = mapped_column(Text)
@@ -71,6 +81,13 @@ class KnowledgeItem(Base):
     dropped_reason: Mapped[str | None] = mapped_column(Text)
     # 交给编译回合的次数：超过上限仍没落页的不再重试。
     attempts: Mapped[int] = mapped_column(Integer, server_default=sql("0"))
+    # 出自规则文档的哪几段，写成 `<文件>#<段的哈希>`；段都没了，这条就失效（retracted）。
+    source_parts: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=sql("'{}'"))
+    # 平台自己编译（见 core/kb/changes.py）时的去处，和写进工作目录的那一套分开记；空是还没处理。
+    placed: Mapped[str | None] = mapped_column(Text)
+    place_attempts: Mapped[int] = mapped_column(Integer, server_default=sql("0"))
+    # 正本还在工作目录时，影子版一侧发现原文没了：只影响影子版，换正本时才并进 `status`。
+    lapsed: Mapped[bool] = mapped_column(Boolean, server_default=sql("false"))
     run_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("knowledge_runs.id", ondelete="SET NULL")
     )
@@ -88,7 +105,9 @@ class KnowledgeRun(Base):
         Index("knowledge_runs_started_idx", "started_at"),
     )
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
-    bot_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("bots.id", ondelete="CASCADE"))
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("bots.id", ondelete="SET NULL")
+    )
     mode: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text, server_default=sql("'running'"))
     # 实际用的后端与模型；没选出后端（跳过）时为空。
@@ -146,19 +165,22 @@ class KnowledgeChat(Base):
 
 
 class KnowledgePage(Base):
-    """知识库的一页。
+    """知识库的一页，同一路径在每个版本（`edition`）里各有一份。
 
-    正本还在承接员工的工作目录里，每次运行后同步过来（见 core/kb/pages.py）；`visibility` 只存在
-    这里，不被同步覆盖：held 是标题或小节名带敏感词、等管理员看，hidden 和 released 是管理员定的。
+    正本在承接员工的工作目录里时，live 由每次运行后同步过来（见 core/kb/pages.py）；切到平台以后
+    live 就是正本（见 core/kb/editions.py）。`visibility` 只存在这里，不被同步覆盖：held 是标题或
+    小节名带敏感词、等管理员看，hidden 和 released 是管理员定的。
     """
 
     __tablename__ = "knowledge_pages"
     __table_args__ = (
-        UniqueConstraint("path"),
+        UniqueConstraint("edition", "path"),
+        CheckConstraint(enum_check("edition", KNOWLEDGE_EDITIONS), name="edition"),
         CheckConstraint(enum_check("topic", KNOWLEDGE_TOPICS), name="topic"),
         CheckConstraint(enum_check("visibility", KNOWLEDGE_VISIBILITIES), name="visibility"),
     )
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    edition: Mapped[str] = mapped_column(Text, server_default=sql("'live'"))
     # `docs/` 下的路径，不带扩展名，如 `systems/orders`。
     path: Mapped[str] = mapped_column(Text)
     title: Mapped[str] = mapped_column(Text)
@@ -169,6 +191,10 @@ class KnowledgePage(Base):
     held_for: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=sql("'{}'"))
     # 只在正文里提到的敏感词：不隐藏，给管理员筛选用。
     mentions: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=sql("'{}'"))
+    # 平台每改一次加一；写入时核对，免得盖掉别人刚改的。
+    version: Mapped[int] = mapped_column(Integer, server_default=sql("1"))
+    # 并进了哪一页（路径）；这样的页没有句子，只用来让旧路径还能找到新页。
+    merged_into: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=sql("now()")
     )
@@ -184,6 +210,17 @@ class KnowledgeStatement(Base):
     __tablename__ = "knowledge_statements"
     __table_args__ = (
         CheckConstraint(enum_check("status", KNOWLEDGE_STATEMENT_STATUSES), name="status"),
+        CheckConstraint(enum_check("origin", KNOWLEDGE_ORIGINS), name="origin"),
+        Index(
+            "knowledge_statements_superseded_by_idx",
+            "superseded_by",
+            postgresql_where=sql("superseded_by IS NOT NULL"),
+        ),
+        Index(
+            "knowledge_statements_disputes_idx",
+            "disputes",
+            postgresql_where=sql("disputes IS NOT NULL"),
+        ),
         Index("knowledge_statements_page_idx", "page_id", "position"),
     )
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
@@ -195,6 +232,18 @@ class KnowledgeStatement(Base):
     position: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text)
+    # human 是人写的或确认过的，编译不能改它，只能另记一条不同的说法。
+    origin: Mapped[str] = mapped_column(Text, server_default=sql("'compiled'"))
+    superseded_by: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("knowledge_statements.id", ondelete="SET NULL")
+    )
+    # 和哪一句说法不同；依据不如它，所以待确认。
+    disputes: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("knowledge_statements.id", ondelete="SET NULL")
+    )
+    # 被取代或撤下的日子；依据全部失效的日子。
+    changed_on: Mapped[date | None] = mapped_column(Date)
+    lost_on: Mapped[date | None] = mapped_column(Date)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=sql("now()")
     )
@@ -216,6 +265,38 @@ class KnowledgeCitation(Base):
     )
     item_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("knowledge_items.id", ondelete="CASCADE")
+    )
+
+
+class KnowledgeRevision(Base):
+    """平台对知识库的一次改动：哪一句、改前改后、为什么、哪次运行或哪位管理员改的。
+
+    撤销也是一次新改动，不抹历史；清除条目时，历史里的正文一并清空。
+    """
+
+    __tablename__ = "knowledge_revisions"
+    __table_args__ = (
+        CheckConstraint(enum_check("edition", KNOWLEDGE_EDITIONS), name="edition"),
+        Index("knowledge_revisions_page_idx", "edition", "page", "id"),
+        Index("knowledge_revisions_statement_idx", "statement_id"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    edition: Mapped[str] = mapped_column(Text)
+    # 页面路径和句的编号都不设外键：页和句没了，历史还在。
+    page: Mapped[str] = mapped_column(Text)
+    statement_id: Mapped[int | None] = mapped_column(BigInteger)
+    action: Mapped[str] = mapped_column(Text)
+    before: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    after: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    reason: Mapped[str] = mapped_column(Text, server_default=sql("''"))
+    run_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("knowledge_runs.id", ondelete="SET NULL")
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=sql("now()")
     )
 
 

@@ -315,6 +315,16 @@
 "GET /api/admin/knowledge/feedback" = "managers"
 "POST /api/admin/knowledge/feedback/{feedback_id}" = "managers"
 
+[knowledge_edit]
+"POST /api/admin/knowledge/source" = "managers"
+"GET /api/admin/knowledge/compare" = "managers"
+"GET /api/admin/knowledge/todo" = "managers"
+"GET /api/admin/knowledge/revisions" = "managers"
+"POST /api/admin/knowledge/revisions/{revision_id}/undo" = "managers"
+"POST /api/admin/knowledge/pages/{page_id}/statements" = "managers"
+"PATCH /api/admin/knowledge/pages/{page_id}" = "managers"
+"PATCH /api/admin/knowledge/statements/{statement_id}" = "managers"
+
 [knowledge_browse]  # 管理员打开「全体成员可浏览」之前，后三条对谁都是 403
 "GET /api/knowledge" = "login"
 "GET /api/knowledge/pages" = "login"

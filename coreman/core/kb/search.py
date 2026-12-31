@@ -44,7 +44,7 @@ FORMAL = frozenset({"rules", "catalog", "roster", "cron", "usage"})
 READABLE = ("visible", "released")
 BACKED, REFERENCE = "有依据", "仅供参考"
 # 没有正式来源时，像在定规矩的说法要人确认了才给。
-_RULE = re.compile(r"必须|禁止|不得|不准|不允许|严禁|一律|审批|批准|放行|额度|限额")
+RULE = re.compile(r"必须|禁止|不得|不准|不允许|严禁|一律|审批|批准|放行|额度|限额")
 # 查询里不带信息的说法；去掉后两边的字不会连成一个词。
 _FILLER = re.compile(
     r"请问|怎么样|怎么|如何|什么|哪个|哪些|哪里|哪位|谁|多少|是不是|是否|可以|能不能|一下"
@@ -127,6 +127,9 @@ class RawStatement:
     section: str
     text: str
     status: str
+    # 人写的或人确认过的：算有依据，日期是写下或确认的那天。
+    human: bool = False
+    on: date | None = None
 
 
 @dataclass(frozen=True)
@@ -154,7 +157,7 @@ def _cells(row: str) -> list[str]:
     return [cell.strip() for cell in re.split(r"(?<!\\)\|", row.strip().strip("|"))]
 
 
-def _split(text: str) -> Iterable[str]:
+def split_table(text: str) -> Iterable[str]:
     """表格拆成行，每行带上表头，单独拿出来也看得懂；其余原样。"""
     rows = text.split("\n")
     if len(rows) < 3 or not rows[0].lstrip().startswith("|"):
@@ -167,7 +170,7 @@ def _split(text: str) -> Iterable[str]:
         yield "；".join(f"{n}：{c}" if n else c for n, c in named if c) or " ".join(cells)
 
 
-def _linked(path: str, text: str, known: frozenset[str]) -> str:
+def _linked(path: str, text: str, known: Mapping[str, str]) -> str:
     """链接换成能拿去 `knowledge_read` 的页面路径；打不开的页和站外地址只留文字。"""
 
     def swap(found: re.Match[str]) -> str:
@@ -175,7 +178,7 @@ def _linked(path: str, text: str, known: frozenset[str]) -> str:
         if "://" not in target and target.endswith(".md"):
             page = posixpath.normpath(posixpath.join(posixpath.dirname(path), target[:-3]))
             if page in known:
-                return f"{label}〔页面 {page}〕"
+                return f"{label}〔页面 {known[page]}〕"
         return label
 
     return re.sub(r"!?\[([^\]]*)\]\(([^)\s]*)[^)]*\)", swap, text)
@@ -189,14 +192,18 @@ class Index:
         keywords: Sequence[str],
         *,
         stamp: str = "",
+        merged: Mapping[str, str] | None = None,
     ) -> None:
         self.stamp = stamp
+        # 并进别的页的旧路径 → 现在的路径。
+        self.merged = dict(merged or {})
         self.pages: dict[str, PageDoc] = {}
         self.lines: dict[int, tuple[str, str]] = {}
         self.sections: list[Section] = []
         self._postings: defaultdict[str, list[tuple[int, int]]] = defaultdict(list)
         self._lengths: list[int] = []
-        known = frozenset(page.path for page in raw)
+        known = {page.path: page.path for page in raw}
+        known.update((old, new) for old, new in self.merged.items() if new in known)
         for page in raw:
             self._add(page, sources, keywords, known)
         self._average = sum(self._lengths) / len(self._lengths) if self._lengths else 0.0
@@ -206,18 +213,19 @@ class Index:
         raw: RawPage,
         sources: Mapping[int, Source],
         keywords: Sequence[str],
-        known: frozenset[str],
+        known: Mapping[str, str],
     ) -> None:
         words = [word for word in keywords if word not in raw.allowed_words]
         summary = "" if pages.words_in(raw.summary, words) else raw.summary
         doc = PageDoc(raw.path, raw.title, raw.topic, summary, raw.updated_at)
         doc.words = frozenset(tokens(raw.title))
         sections: dict[tuple[str, bool], Section] = {}
-        for item in raw.statements:
+        for item in sorted(raw.statements, key=lambda row: pages.moved(row.section, row.status)):
+            where = pages.shown_in(item.section, item.status)
             if pages.words_in(item.text, words):
                 doc.withheld += 1
                 continue
-            backed, _ = backing(item.text, sources)
+            backed = item.human or backing(item.text, sources)[0]
             if item.status == "unconfirmed" or (
                 item.status == "current" and not backed and self._pending(item.text, sources)
             ):
@@ -225,15 +233,14 @@ class Index:
                 continue
             history = item.status == "superseded"
             text = _linked(raw.path, item.text, known)
-            doc.blocks.append(Block(item.section, text, backed, history))
+            doc.blocks.append(Block(where, text, backed, history))
             self.lines[item.id] = (raw.path, item.text)
-            trail = tuple(
-                pages.plain(head.lstrip("#")) for head in item.section.split("\n") if head
-            )
-            section = sections.setdefault((item.section, history), Section(doc, trail, history))
-            for part in _split(text):
-                section.lines.append(Line(item.id, part, *backing(part, sources)))
-        if doc.unconfirmed and _RULE.search(summary):
+            trail = tuple(pages.plain(head.lstrip("#")) for head in where.split("\n") if head)
+            section = sections.setdefault((where, history), Section(doc, trail, history))
+            for part in split_table(text):
+                basis = (True, item.on) if item.human else backing(part, sources)
+                section.lines.append(Line(item.id, part, *basis))
+        if doc.unconfirmed and RULE.search(summary):
             # 说明没有来源标记，说不清里面的规矩是不是扣下的那一句。
             doc.summary = ""
         if not doc.blocks:
@@ -254,8 +261,8 @@ class Index:
     def _pending(text: str, sources: Mapping[int, Source]) -> bool:
         """没有正式来源、又像在定规矩：表格按行看，有一行这样就整张待确认。"""
         return any(
-            _RULE.search(pages.plain(part)) is not None and not backing(part, sources)[0]
-            for part in _split(text)
+            RULE.search(pages.plain(part)) is not None and not backing(part, sources)[0]
+            for part in split_table(text)
         )
 
     def _idf(self, token: str) -> float:
@@ -279,6 +286,7 @@ class Index:
         topics: Sequence[str] = (),
         history: bool = False,
         limit: int = 8,
+        coverage: float = MIN_COVERAGE,
     ) -> list[Hit]:
         """按小节打分。命中程度相近的，有依据的在前，再看日期。"""
         parts = [self._words(part) for part in units(_FILLER.sub(" ", query))]
@@ -300,7 +308,7 @@ class Index:
         for number, score in scores.items():
             section, share = self.sections[number], covered[number]
             if (
-                share >= MIN_COVERAGE
+                share >= coverage
                 and (history or not section.history)
                 and (not topics or section.page.topic in topics)
             ):
@@ -362,16 +370,27 @@ async def _stamp(session: AsyncSession, keywords: Sequence[str]) -> str:
         KnowledgePage.visibility,
         func.array_to_string(KnowledgePage.held_for, ","),
         KnowledgePage.updated_at,
+        KnowledgePage.merged_into,
     )
     marks = func.string_agg(func.md5(mark), aggregate_order_by(literal(""), KnowledgePage.id))
-    content = select(func.md5(func.coalesce(marks, ""))).scalar_subquery()
-    purged = select(func.count()).where(KnowledgeItem.status == "purged").scalar_subquery()
+    content = (
+        select(func.md5(func.coalesce(marks, "")))
+        .where(KnowledgePage.edition == "live")
+        .scalar_subquery()
+    )
+    purged = (
+        select(func.count())
+        .where(KnowledgeItem.status.in_(("purged", "retracted")))
+        .scalar_subquery()
+    )
     cites = select(func.count()).select_from(KnowledgeCitation).scalar_subquery()
     row = (await session.execute(select(content, purged, cites))).one()
     return "|".join(str(part) for part in (*row, ",".join(keywords)))
 
 
-async def _read(session: AsyncSession) -> tuple[list[RawPage], dict[int, Source]]:
+async def _read(
+    session: AsyncSession,
+) -> tuple[list[RawPage], dict[int, Source], dict[str, str]]:
     settled = set(
         (await session.execute(select(KnowledgePage.id).where(pages.settled()))).scalars()
     )
@@ -383,9 +402,16 @@ async def _read(session: AsyncSession) -> tuple[list[RawPage], dict[int, Source]
             KnowledgeStatement.section,
             KnowledgeStatement.text,
             KnowledgeStatement.status,
+            KnowledgeStatement.origin == "human",
+            KnowledgeStatement.changed_on,
         )
         .join(KnowledgePage, KnowledgePage.id == KnowledgeStatement.page_id)
-        .where(KnowledgePage.visibility.in_(READABLE), pages.readable())
+        .where(
+            KnowledgePage.edition == "live",
+            KnowledgePage.visibility.in_(READABLE),
+            KnowledgeStatement.status != "withdrawn",
+            pages.readable(),
+        )
         .order_by(KnowledgeStatement.page_id, KnowledgeStatement.position)
     )
     for page_id, *rest in rows.all():
@@ -403,26 +429,45 @@ async def _read(session: AsyncSession) -> tuple[list[RawPage], dict[int, Source]
         for row in (
             await session.execute(
                 select(KnowledgePage)
-                .where(KnowledgePage.visibility.in_(READABLE))
+                .where(
+                    KnowledgePage.edition == "live",
+                    KnowledgePage.visibility.in_(READABLE),
+                    KnowledgePage.merged_into.is_(None),
+                )
                 .order_by(KnowledgePage.topic, KnowledgePage.path)
             )
         ).scalars()
     ]
     cited = select(KnowledgeCitation.item_id).distinct()
     sources = {
-        item_id: Source(kind in FORMAL and confidence == "stated", on)
-        for item_id, kind, confidence, on in (
+        item_id: Source(
+            # 原文已经删掉或改掉的条目，不再是正式来源。
+            kind in FORMAL and confidence == "stated" and status != "retracted",
+            on,
+        )
+        for item_id, kind, confidence, status, on in (
             await session.execute(
                 select(
                     KnowledgeItem.id,
                     KnowledgeItem.source_kind,
                     KnowledgeItem.confidence,
+                    KnowledgeItem.status,
                     KnowledgeItem.occurred_on,
                 ).where(KnowledgeItem.id.in_(cited))
             )
         ).all()
     }
-    return raw, sources
+    merged = {
+        path: into
+        for path, into in (
+            await session.execute(
+                select(KnowledgePage.path, KnowledgePage.merged_into).where(
+                    KnowledgePage.edition == "live", KnowledgePage.merged_into.is_not(None)
+                )
+            )
+        ).all()
+    }
+    return raw, sources, merged
 
 
 _current: Index | None = None
@@ -438,6 +483,8 @@ async def index(session: AsyncSession, keywords: Sequence[str]) -> Index:
     async with _building.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
         if _current is not None and _current.stamp == stamp:
             return _current
-        raw, sources = await _read(session)
-        _current = await asyncio.to_thread(Index, raw, sources, list(keywords), stamp=stamp)
+        raw, sources, merged = await _read(session)
+        _current = await asyncio.to_thread(
+            Index, raw, sources, list(keywords), stamp=stamp, merged=merged
+        )
         return _current

@@ -72,6 +72,14 @@ POST /api/admin/knowledge/feedback/{feedback_id}
 GET /api/admin/knowledge/items
 POST /api/admin/knowledge/items/purge
 GET /api/admin/knowledge/runs
+POST /api/admin/knowledge/source
+GET /api/admin/knowledge/compare
+GET /api/admin/knowledge/todo
+GET /api/admin/knowledge/revisions
+POST /api/admin/knowledge/revisions/{revision_id}/undo
+POST /api/admin/knowledge/pages/{page_id}/statements
+PATCH /api/admin/knowledge/pages/{page_id}
+PATCH /api/admin/knowledge/statements/{statement_id}
 GET /api/admin/knowledge/usage
 GET /api/admin/knowledge/page
 GET /api/admin/knowledge/pages

@@ -121,7 +121,8 @@ async def get_page(
             if page.path == path:
                 row = {**_registered(page, []), "content": page.render(), "omitted": 0}
                 return {"code": 0, "data": row}
-    doc = (await search.index(session, policy.keywords)).pages.get(path)
+    index = await search.index(session, policy.keywords)
+    doc = index.pages.get(index.merged.get(path, path))
     if doc is None:
         raise ApiError(404, 404, "知识库里没有这一页，或还没有开放")
     return {

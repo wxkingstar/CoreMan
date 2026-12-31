@@ -41,6 +41,7 @@ BUSINESS_TABLES = [
     "repo_gates",
     "release_holds",
     "github_webhook_events",
+    "knowledge_revisions",
     "knowledge_feedback",
     "knowledge_queries",
     "knowledge_citations",

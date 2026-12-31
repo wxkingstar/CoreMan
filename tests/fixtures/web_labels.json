@@ -387,7 +387,7 @@
   },
   "kb.item_status": {
    "labels": ["knowledge.items.statuses.{}"],
-   "values": ["compiled", "dropped", "pending", "purged"]
+   "values": ["compiled", "dropped", "pending", "purged", "retracted"]
   },
   "kb.page_topic": {
    "labels": ["knowledge.pages.topics.{}"],
@@ -396,6 +396,18 @@
   "kb.page_visibility": {
    "labels": ["knowledge.pages.visibilities.{}"],
    "values": ["held", "hidden", "released", "visible"]
+  },
+  "kb.sentence_status": {
+   "labels": ["knowledge.edit.statuses.{}"],
+   "values": ["current", "superseded", "unconfirmed", "withdrawn"]
+  },
+  "kb.sentence_action": {
+   "labels": ["knowledge.edit.actions.{}"],
+   "values": ["confirm", "edit", "restore", "withdraw"]
+  },
+  "kb.source": {
+   "labels": ["knowledge.platform.sources.{}", "knowledge.platform.switch.{}", "knowledge.platform.confirm.{}"],
+   "values": ["platform", "workspace"]
   },
   "kb.run_mode": {
    "labels": ["knowledge.runs.modes.{}"],

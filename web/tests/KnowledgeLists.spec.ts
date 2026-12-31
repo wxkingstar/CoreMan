@@ -16,7 +16,7 @@ const t = i18n.global.t
 const overview: KnowledgeOverview = {
   enabled: true, bot_key: 'lead', bot_problem: null, schedule: { hour: 2, timezone: 'Asia/Shanghai' }, quota: { seven_day: 95, five_hour: 80 },
   review: 'daily', sensitive_keywords: [], cold_start: false, purge_pending: false, items: { compiled: 1 }, last_run: null, candidates: [{ bot_key: 'lead', name: 'demo-bot' }],
-  readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }],
+  readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, platform: { source: 'workspace', switched_at: null, shadow: false, waiting: 0 }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }],
 }
 const run = (id: number, over: Partial<KnowledgeRun> = {}): KnowledgeRun => ({
   id, mode: 'daily', status: 'ok', provider: 'claude', model: `run-${id}`, batches: 1, failed_batches: 0, extracted: 0, dropped: 0, compiled: 0,
