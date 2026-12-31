@@ -49,6 +49,7 @@ def runnable(node, monkeypatch, tmp_path, api, execute=None):
         return None
 
     monkeypatch.setattr(node, "prepare", lambda: None)
+    node.socket_dir = tmp_path
     monkeypatch.setattr(node, "socket_path", lambda *args: tmp_path / "none.sock")
     monkeypatch.setattr(node, "discover", nothing)
     monkeypatch.setattr(node, "api", api)
