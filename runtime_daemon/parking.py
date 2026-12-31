@@ -82,12 +82,14 @@ def occupied(tree: Path, directories: set[str]) -> bool:
     return any(d.casefold() == root or d.casefold().startswith(root + "/") for d in directories)
 
 
-def keep_reason(tree: Path, directories: set[str] | None, now: float) -> str | None:
-    """不能收起的原因；能收返回 None。"""
+def keep_reason(
+    tree: Path, directories: set[str] | None, now: float, idle: float = IDLE_SECONDS
+) -> str | None:
+    """不能收起的原因；能收返回 None。idle 是要闲置多久，移交（worktree.take_over）时不等，传 0。"""
     admin = admin_dir(tree)
     if admin is None or not admin.is_dir():
         return "no_metadata"
-    if now - last_used(tree) <= IDLE_SECONDS:
+    if idle and now - last_used(tree) <= idle:
         return "in_use"
     if directories is None or occupied(tree, directories):
         return "process"
