@@ -83,6 +83,8 @@ async def read(
 
 def _release_ask(args: dict[str, Any]) -> dict[str, Any] | None:
     ask = ship.release_links(args)
+    if ask is not None and args.get("touches_money") is False:
+        ask["no_money"] = True
     evidence = " ".join(str(args.get("release_evidence") or "").split())
     if ask is None or not evidence:
         return ask

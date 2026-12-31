@@ -66,8 +66,13 @@ def storage(app: Any, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def small_trial(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Trial a batch of more than 10 items, so pause tests stay small."""
+    """Trial a batch of more than 10 items, so pause tests stay small, and always pause after it."""
+
+    async def no(*_: Any) -> bool:
+        return False
+
     monkeypatch.setattr(batch, "TRIAL_OVER", 10)
+    monkeypatch.setattr(batch, "_all_ok", no)
 
 
 def lines(*rows: dict[str, Any] | str) -> bytes:
@@ -988,18 +993,54 @@ async def test_a_batch_of_at_most_trial_over_items_runs_without_a_trial(
     assert (await updates(db_session))[-1]["header"]["title"]["content"] == "已完成"
 
 
+async def test_a_large_batch_carries_on_when_the_first_items_all_succeed(
+    client, app, db_session, db_engine, fake
+) -> None:
+    """试跑的几项都成功：不用再点，接着做完；后面有一项没成功也不再停下来问。"""
+    skus = [f"S{i}" for i in range(batch.TRIAL_OVER)] + ["DOWN"]
+    await confirmed(client, app, db_session, db_engine, *skus)
+    await run_all(db_session, db_engine)
+    assert [s["sku"] for s in fake.sent] == skus  # type: ignore[attr-defined]
+    assert await statuses(db_session) == ["ok"] * batch.TRIAL_OVER + ["http_error"]
+    assert not any("试跑" in text for text in await notices(db_session))
+
+
+@pytest.mark.parametrize("risk", ["write", "destructive"])
+async def test_items_that_cannot_be_undone_are_checked_by_the_asker(
+    client, app, db_session, db_engine, fake, monkeypatch, risk
+) -> None:
+    """删除后无法恢复的，试跑都成功也停下来等人核对。"""
+    skus = [f"S{i}" for i in range(batch.TRIAL_OVER + 1)]
+    _, _, state = await confirmed(client, app, db_session, db_engine, *skus)
+    real = batch.checked
+
+    async def checked(pctx: Any, state: InteractionState) -> Any:
+        found = await real(pctx, state)
+        state.state = {**state.state, "risk": risk}
+        return found
+
+    monkeypatch.setattr(batch, "checked", checked)
+    await run_all(db_session, db_engine)
+    locked = await db_session.get(InteractionState, state.id, populate_existing=True)
+    paused = batch.phase(locked) == "paused"
+    assert paused is (risk == "destructive")
+    assert ("并暂停" in batch.trial_line(risk == "destructive")) is paused
+
+
 async def test_a_large_batch_runs_a_few_items_then_waits_for_the_asker(
     client, app, db_session, db_engine, fake
 ) -> None:
-    skus = [f"S{i}" for i in range(batch.TRIAL_OVER + 1)]
+    """试跑的几项里有一项没成功：停下来等提问人决定。"""
+    skus = ["S0", "S1", "DOWN2", *(f"S{i}" for i in range(3, batch.TRIAL_OVER + 1))]
+    ran = ["ok", "ok", "http_error", "ok", "ok"]
     rest = len(skus) - batch.TRIAL_ITEMS
     bot, task, state = await confirmed(client, app, db_session, db_engine, *skus)
     card = (await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))).first()
-    assert "先执行前 5 项并暂停" in text_of(card.payload["card"])
+    assert "先执行前 5 项：都成功就接着做完" in text_of(card.payload["card"])
 
     assert await run_all(db_session, db_engine) == 1
     assert [s["sku"] for s in fake.sent] == skus[:5]  # type: ignore[attr-defined]
-    assert await statuses(db_session) == ["ok"] * 5 + ["pending"] * rest
+    assert await statuses(db_session) == ran + ["pending"] * rest
     paused = (await updates(db_session))[-1]
     assert paused["header"]["title"]["content"] == "已试跑 5 项，等你确认"
     assert "第 5 项" in text_of(paused) and "核对" in text_of(paused)
@@ -1018,8 +1059,8 @@ async def test_a_large_batch_runs_a_few_items_then_waits_for_the_asker(
     )
     await run_all(db_session, db_engine)
     assert [s["sku"] for s in fake.sent] == skus  # type: ignore[attr-defined]
-    assert await statuses(db_session) == ["ok"] * len(skus)
-    assert (await updates(db_session))[-1]["header"]["title"]["content"] == "已完成"
+    assert await statuses(db_session) == ran + ["ok"] * rest
+    assert (await updates(db_session))[-1]["header"]["title"]["content"] != "已试跑 5 项，等你确认"
     # No second trial, and a second "carry on" does nothing.
     assert await click(db_session, db_engine, bot, task, state.id, batch.GO) == "ignored"
 

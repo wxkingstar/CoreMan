@@ -1799,6 +1799,8 @@ async def _on_workflow_run(
         return f"deploy {env}: no task"
     reasons = [] if ok or cancelled else await _failure(client, cfg.token, ev.repo, p.get("id"))
     for root, merged in roots:
+        # 由下往上锁，见 handover.lock_below。
+        asked = await _release_questions(session, root, repo, env) if ok and deployed else []
         if (
             not await _lock_open(session, root)
             or not _news(root, repo, env, merged, **how)
@@ -1846,11 +1848,84 @@ async def _on_workflow_run(
             else "看失败原因，派人修好或重跑，不用再派人去查发没发上去。"
             "这次合并之后再没发成不另外通知，发成了会通知你。"
         )
-        # 没人在等的发布成功只记下来，跟着下一轮一起交。
+        # 没人在等的发布成功只记下来，跟着下一轮一起交；收掉了发布卡的，结果随那张卡交回。
         quiet = ok and not await _expected(session, root, env)
+        for question in asked:
+            quiet = await _close_released(session, root, question, cfg.base_url) or quiet
         marks: dict[str, Any] = {"quiet": True} if quiet else {}
         _queue(root, ev.received_at, note, **marks)
     return f"deploy {env}: {told} task(s)" if told else f"deploy {env}: no task"
+
+
+async def _release_questions(
+    session: AsyncSession, root: WorkTask, repo: str, env: str
+) -> list[WorkTask]:
+    """这件事里问把这个仓库发到这个环境、还没点的发布卡；有人正在点的不等，由他点的那次处理。"""
+    rows = await session.scalars(
+        select(WorkTask)
+        .where(
+            WorkTask.root_id == root.id,
+            WorkTask.status.in_(WORK_TASK_OPEN),
+            WorkTask.ask.has_key("release"),
+        )
+        .order_by(WorkTask.id.desc())
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    return [
+        row
+        for row in rows
+        if any(
+            ship.repo_of(card) == repo and card.get("env") == env
+            for card in merge_review.each((row.ask or {})["release"])
+        )
+    ]
+
+
+async def _close_released(
+    session: AsyncSession, root: WorkTask, row: WorkTask, base_url: str
+) -> bool:
+    """别的发布已经把这张卡问的都带上去了：收掉，不用人再点，接下来做什么照常交回牵头的员工。还差
+    一个仓库没到的、要换成写明的版本的、写了依据说线上其实没有的，留着等他点。"""
+    from coreman.core.work_tasks import flow, live_check  # 它们引用本模块
+
+    before = row.ask or {}
+    seen = []
+    for card in merge_review.each(before["release"]):
+        repo = ship.repo_of(card)
+        sha = str(card.get("merge_sha") or "") or delivery.merge_sha(root, repo)
+        there = delivery.deployed(root, repo, str(card["env"]), sha)
+        if there is None or card.get("evidence") or "replaces" in card:
+            return False
+        hit = live_check.Online(
+            str(there.get("url") or ""),
+            str(there.get("sha") or "")[:12],
+            delivery.last_merged(root, repo),
+            sha,
+            tag=str(there.get("tag") or ""),
+        )
+        seen.append((card, hit))
+    lines, _ = await live_check.note_online(
+        session, root, seen, await live_check.still_open(session, root)
+    )
+    envs = "、".join(dict.fromkeys(str(card["env"]) for card, _ in seen))
+    line = f"别的发布已经把这次的改动带到 {envs} 了，不用再点"
+    status = row.status
+    row.status, row.ask, row.waiting_on, row.closed_at = "done", None, None, utcnow()
+    row.summary = line
+    add_event(
+        session,
+        row,
+        kind="ship",
+        actor_type="system",
+        actor_id=None,
+        human_text=line,
+        detail={"action": "release", "ok": True, "result": line, "next": "\n".join(lines)},
+    )
+    await flow.settle(
+        session, row, before_ask=before, before_status=status, actor_id=None, base_url=base_url
+    )
+    return True
 
 
 async def _process(

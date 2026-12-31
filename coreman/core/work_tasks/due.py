@@ -8,8 +8,8 @@
 镜像的账本记录不提醒（在原处处理）。
 
 另有一种提醒：AI 员工问人的问题、请人批准的事发在群里（见 `cards`）之后一直没人答，过了
-`ASK_REMIND_AFTER` 在那张卡下面 @ 被问的人说一次「还在等你定」。只提醒一次；事情停在等人
-回答上，群里的人不该靠别人去催。
+`ASK_REMIND_AFTER`（紧急的 `ASK_REMIND_URGENT`）在那张卡下面 @ 被问的人说一次「还在等你」。
+只提醒一次；事情停在等人回答上，群里的人不该靠别人去催。
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import aftercare, cards, reach, view
+from coreman.core.work_tasks import aftercare, cards, reach, todo, view
 from coreman.core.work_tasks.service import (
     ACCEPT,
     add_event,
@@ -49,7 +49,9 @@ log = get_logger(__name__)
 
 SOON = timedelta(hours=24)
 # 群里的提问卡发出后多久没人答就提醒一次；太久以前的不再补提醒。
-ASK_REMIND_AFTER = timedelta(minutes=10)
+ASK_REMIND_AFTER = timedelta(hours=1)
+# 紧急的事不等那么久。
+ASK_REMIND_URGENT = timedelta(minutes=10)
 ASK_REMIND_WINDOW = timedelta(hours=24)
 BATCH = 100
 EVENT_KEY = "work_task_due"
@@ -331,6 +333,13 @@ async def _ensure_in_group(
         log.warning("work_task_ask_remind_add_missed", task=root.code, missed=missed)
 
 
+def _still(row: WorkTask, ask: dict[str, Any]) -> str:
+    """提醒的那条消息：是什么事、要他做什么，不用翻回去看卡。"""
+    line = f"这件事还在等你：{clip(str(ask.get('question') or ''), 80)}"
+    do = todo.do_of(row, ask)
+    return f"{line}\n要你做：{escape_markdown(do)}" if do else line
+
+
 async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | None = None) -> int:
     """群里的提问卡、批准卡没人答：在卡片下面 @ 被问的人提醒一次（不在群里的先拉进群）。
     返回这一轮提醒了几个。"""
@@ -357,7 +366,11 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
                 or_(question, approving),
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 parent_open(),
-                asked_at <= now - ASK_REMIND_AFTER,
+                asked_at
+                <= case(
+                    (WorkTask.priority == "urgent", now - ASK_REMIND_URGENT),
+                    else_=now - ASK_REMIND_AFTER,
+                ),
                 asked_at >= now - ASK_REMIND_WINDOW,
             )
             .order_by(WorkTask.id)
@@ -409,7 +422,7 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
             dedupe_key=f"{key}:remind",
             target={"chat_id": chat_id, "message_id": message_id},
             payload={
-                "markdown": f"这件事还在等你定：{clip(str(ask.get('question') or ''), 80)}",
+                "markdown": _still(row, ask),
                 "_mention_user_id": pid,
             },
         )
@@ -420,7 +433,7 @@ async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | Non
                 kind="ask_reminded",
                 actor_type="system",
                 actor_id=None,
-                human_text="过了 10 分钟没人回答，在群里提醒了一次",
+                human_text="一直没人回答，在群里提醒了一次",
             )
             sent += 1
     return sent
