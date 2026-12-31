@@ -1290,6 +1290,7 @@
      "wecom_login_enabled": true,
      "default_verbosity_level": 3,
      "default_effort_level": "high",
+     "max_context_tokens": 400000,
      "session_ttl_hours": 24,
      "jwt_issuer": "demo",
      "max_concurrent_tasks": 20,
@@ -1327,6 +1328,7 @@
    "group_observe_threshold",
    "jwt_issuer",
    "max_concurrent_tasks",
+   "max_context_tokens",
    "prompt_codex_contract",
    "prompt_cron_mode",
    "prompt_org_context",
@@ -1343,7 +1345,8 @@
    "work_task_tier_mode"
   ],
   "nullable": [
-   "default_effort_level"
+   "default_effort_level",
+   "max_context_tokens"
   ],
   "values": {
    "assistant_eligibility.mode": [

@@ -197,9 +197,9 @@ const showRuntime = async () => {
   await show(RuntimeView)
 }
 const editSettings = async () => {
-  reads = { 'GET /api/admin/settings': { max_concurrent_tasks: 30, prompt_group_rules: '' }, 'GET /api/admin/departments': [] }
+  reads = { 'GET /api/admin/settings': { max_concurrent_tasks: 30, prompt_org_context: '' }, 'GET /api/admin/departments': [] }
   await show(SettingsView)
-  Object.assign((wrapper.vm as unknown as { form: object }).form, { max_concurrent_tasks: 40, prompt_group_rules: '群里先说结论' })
+  Object.assign((wrapper.vm as unknown as { form: object }).form, { max_concurrent_tasks: 40, prompt_org_context: '群里先说结论' })
   await flushPromises()
 }
 const providers = { claude: { installed: true, login: 'ready' } }
@@ -336,7 +336,7 @@ const SUBMISSIONS: Submission[] = [
   { name: 'draining of a connection', open: showRuntime, press: at('drain-bot-demo-bot'), confirms: true, request: 'POST /api/admin/runtime/drain', body: { bot_key: 'demo-bot' }, locked: [] },
 
   ...['save', 'save-runtime', 'save-prompts'].map((name) => (
-    { name: `platform settings through ${name}`, open: editSettings, press: at(name), request: 'PUT /api/admin/settings', result: { max_concurrent_tasks: 40, prompt_group_rules: '群里先说结论' }, locked: ['save', 'save-runtime', 'save-prompts'].map(at) }
+    { name: `platform settings through ${name}`, open: editSettings, press: at(name), request: 'PUT /api/admin/settings', result: { max_concurrent_tasks: 40, prompt_org_context: '群里先说结论' }, locked: ['save', 'save-runtime', 'save-prompts'].map(at) }
   )),
 
   { name: 'the check before a scan', open: setup, press: at('scan-create'), request: 'POST /api/admin/bots' },
