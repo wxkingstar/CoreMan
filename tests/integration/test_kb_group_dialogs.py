@@ -342,3 +342,43 @@ async def test_a_group_where_only_one_person_ever_spoke_counts_as_solo(
     later = await runner.run(factory, store, NOW + 2 * DAY, cipher=CIPHER)
     assert later["sources"]["group"]["units"] == 2
     assert await progress(store) == {"feishu:oc_quiet": "2026-11-29"}
+
+
+async def test_what_the_dispatcher_says_is_not_evidence(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+) -> None:
+    store = await caught_up(db_engine, model)
+    factory = make_session_factory(db_engine)
+    await say(db_engine, "oc_group", YESTERDAY, who=("u1", "u2"))
+    async with factory() as session:
+        for row in (await session.execute(select(Bot))).scalars().all():
+            if row.bot_key not in ("lead", "alpha"):
+                continue
+            for at in (YESTERDAY - 100 * DAY, YESTERDAY + timedelta(minutes=5)):
+                session.add(
+                    ChatLog(
+                        bot_id=row.id,
+                        bot_key=row.bot_key,
+                        platform="feishu",
+                        user_name="王小明",
+                        chat_type="group",
+                        chat_id="oc_group",
+                        message_type="text",
+                        message_content=f"问 {row.bot_key}：{TALK}",
+                        response_content=f"{row.bot_key} 的回答",
+                        status="success",
+                        request_at=at,
+                        response_at=at + timedelta(minutes=1),
+                    )
+                )
+        await session.commit()
+
+    await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    old, recent = group_calls(model)
+    for text in (old, recent):
+        assert "alpha 的回答" in text and "lead 的回答" not in text
+    # 人问调度员的话照样读：那是人说的。
+    assert "王小明：问 lead" in old

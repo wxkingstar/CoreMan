@@ -368,6 +368,7 @@ async def _render(session: AsyncSession, item: _Day, zone: ZoneInfo) -> list[str
                 ChatLog.message_content,
                 ChatLog.response_content,
                 Bot.name,
+                Bot.group_role,
             )
             .join(Bot, Bot.id == ChatLog.bot_id)
             .where(
@@ -419,11 +420,12 @@ async def _render(session: AsyncSession, item: _Day, zone: ZoneInfo) -> list[str
     for at, who, text in said:
         label = names.get(who) or aliases.setdefault(who, f"同事 {len(aliases) + 1}")
         lines.append((at, f"{label}：{text}"))
-    for request_at, response_at, user_name, question, answer, bot_name in logs:
+    for request_at, response_at, user_name, question, answer, bot_name, role in logs:
         # 入站事件已经过了保留期的日子，人的话只剩对话记录里的这一问。
         if not events and question:
             lines.append((request_at, f"{user_name or '同事'}：{clip(question, LINE_CHARS)}"))
-        if answer:
+        # 调度员按 Wiki 说话：再抽它的回复，Wiki 就成了自己的依据。
+        if answer and role != "dispatcher":
             reply = clip(answer, REPLY_CHARS)
             lines.append((response_at or request_at, f"AI 员工「{bot_name}」：{reply}"))
     lines.sort(key=lambda row: row[0])

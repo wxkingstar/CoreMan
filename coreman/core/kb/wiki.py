@@ -165,10 +165,8 @@ class Problem:
     detail: str
 
 
-class Tree(dict[str, str]):
-    """读出来的 Wiki 文件。`partial` 为真表示有文件没读到（超过上限），这时不能断定链接是断的。"""
-
-    partial: bool = False
+class WikiIncomplete(rules_backup.BackupError):
+    """Wiki 有文件没读到。这时编译会把没读到的页当成不存在，只能停下。"""
 
 
 def source_label(item: KnowledgeItem, names: Mapping[str, str]) -> str:
@@ -228,17 +226,25 @@ def summary(output: str) -> str:
     return text.strip()[:SUMMARY_CHARS]
 
 
-async def read_tree(relay: RelayServer, bot: Bot) -> Tree:
+async def read_tree(relay: RelayServer, bot: Bot) -> dict[str, str]:
     """承接员工工作目录里的 `AGENTS.md` 与 `docs/`，原样读出。
 
     不替换疑似密钥：编译后检查要按原文定位。
+
+    Raises:
+        WikiIncomplete: 有页面或目录没读到。少读一页，条目会被误判为没落页，清除会被误报为干净
     """
     found = await rules_backup.collect(relay, bot, own_repo=True, redact_secrets=False)
-    # 架构现状草稿不是 Wiki 的一页。
-    tree = Tree({p: t for p, t in found.files.items() if p != rules_backup.ARCH_DOC})
     # 图片一类的非文本文件本来就不读，不算没读全。
-    tree.partial = any(p.endswith((".md", "/")) for p in found.skipped)
-    return tree
+    missing = [
+        p for p in found.skipped if p == AGENTS or (p.startswith(DOCS) and p.endswith((".md", "/")))
+    ]
+    if missing:
+        raise WikiIncomplete(
+            f"Wiki 没有读全（{len(missing)} 处没读到，例如 {missing[0]}），已停止编译"
+        )
+    # 架构现状草稿不是 Wiki 的一页。
+    return {p: t for p, t in found.files.items() if p != rules_backup.ARCH_DOC}
 
 
 def routes(text: str) -> tuple[int, str]:
@@ -327,10 +333,7 @@ def _targets(path: str, text: str) -> list[tuple[str, str]]:
 
 
 def lint(tree: Mapping[str, str]) -> list[Problem]:
-    """Wiki 的体检：路由摘要和页面有没有超长、有没有断链、有没有哪一页没被任何地方链接到。
-
-    有文件没读全（`Tree.partial`）时不查断链和孤立页：没读到的页会被误判。
-    """
+    """Wiki 的体检：路由摘要和页面有没有超长、有没有断链、有没有哪一页没被任何地方链接到。"""
     problems: list[Problem] = []
     summary = routes(tree.get(AGENTS, ""))[1]
     if len(summary) > ROUTES_CHARS:
@@ -346,8 +349,6 @@ def lint(tree: Mapping[str, str]) -> list[Problem]:
             problems.append(
                 Problem("page_too_long", path, f"{len(pages[path])} 字，超过 {PAGE_CHARS} 字")
             )
-    if getattr(tree, "partial", False):
-        return problems
     linked: set[str] = set()
     for path, text in sorted({**pages, AGENTS: summary}.items()):
         for raw, target in _targets(path, text):
