@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import current_user, get_session, on_page
 from coreman.api.errors import ApiError, not_found
+from coreman.api.permissions import require_roles
 from coreman.api.routers.objects import serve
 from coreman.api.security import verify_csrf
 from coreman.core.db.models import (
@@ -38,6 +39,7 @@ from coreman.core.systems_catalog import work_writes
 from coreman.core.wecom.media import mime_for
 from coreman.core.work_tasks import (
     aftercare,
+    ask_report,
     attachments,
     execute,
     flow,
@@ -69,6 +71,7 @@ def _fail(exc: WorkTaskError) -> ApiError:
     return ApiError(exc.status, exc.status, exc.message)
 
 
+_PLATFORM_ADMIN = require_roles("platform_admin")
 _EMPTY_INSIDE = {"steps": 0, "steps_done": 0, "decisions": 0, "decisions_open": 0}
 
 
@@ -270,6 +273,16 @@ async def work_task_tiers(
         "code": 0,
         "data": {**found, "mode": await tiers.mode(request.app.state.settings_store)},
     }
+
+
+@router.get("/asks")
+async def work_task_asks(
+    days: int = Query(default=30, ge=1, le=365),
+    _: User = Depends(_PLATFORM_ADMIN),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """AI 员工问人的问题：推荐采纳率、先定了又被改的比例、多久答复（见 ask_report）。只读。"""
+    return {"code": 0, "data": await ask_report.report(session, datetime.now(UTC), days)}
 
 
 @router.get("/stats")
