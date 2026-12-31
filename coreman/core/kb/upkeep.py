@@ -256,7 +256,7 @@ async def merge(editor: Editor, keep: int, drop: int) -> KnowledgeStatement | No
     """合两句，返回留下的那句；不该合时返回 None。
 
     人写的、现行的、依据强的留下：模型选反了就换过来。两句都是人写的不动；留下的那句还待确认时，
-    也不能让现行的那句从此查不到。
+    也不能让现行的那句从此查不到；表格不会并进一句话里。
     """
     book = editor.book
     one, two = book.statements[keep], book.statements[drop]
@@ -269,7 +269,7 @@ async def merge(editor: Editor, keep: int, drop: int) -> KnowledgeStatement | No
 
     if rank(two) > rank(one):
         one, two = two, one
-    if one.status != "current" and two.status == "current":
+    if (one.status != "current" and two.status == "current") or changes.block(two):
         return None
     await editor.merge(one, [two], "和另一句说的是同一件事")
     return one

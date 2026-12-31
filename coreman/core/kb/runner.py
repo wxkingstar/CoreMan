@@ -68,6 +68,9 @@ STATE_KEY = "knowledge.last_run"
 REVIEW_KEY = "knowledge.review"
 KEYWORDS_KEY = "knowledge.sensitive_keywords"
 CURSOR_PREFIX = "knowledge.cursor."
+# 规则文档里没抽成的段各试过几次；试够了就不再等。
+UNPARSED_KEY = "knowledge.unparsed"
+EXTRACT_TRIES = 3
 DEFAULT_SCHEDULE = {"hour": 2, "timezone": "Asia/Shanghai"}
 DAILY_BATCHES = 200
 COLD_BATCHES = 500
@@ -449,7 +452,8 @@ async def _extract(
             state.more = True
             break
         drafts: list[extract.Draft] = []
-        blocked = unparsed = False
+        blocked = False
+        unparsed: list[str] = []
         for batch in unit.batches:
             # 材料是运行开始时收进来的，群可能在这之后被拉黑：不再交给模型。
             if unit.source == chats.SOURCE:
@@ -471,14 +475,17 @@ async def _extract(
                 )
             except extract.ParseError:
                 state.failed_batches += 1
-                unparsed = True
+                unparsed += batch.parts
                 log.warning("kb_extract_unparsed", source=batch.source, refs=list(batch.refs)[:5])
         if blocked:
             continue
-        if unparsed and unit.source == "rules" and state.retry_rules:
-            # 旧写法会因为原文没了而失效，新写法不能就这么漏掉。
+        marks = unit.marks
+        if state.retry_rules and (held := await _hold(store, unparsed)):
+            # 旧写法会因为原文没了而失效，新写法不能就这么漏掉：没抽成的段下次再抽。
             state.unread.update(ref.removeprefix("rules:") for b in unit.batches for ref in b.refs)
-            continue
+            marks = {
+                key: [part for part in seen if part not in held] for key, seen in marks.items()
+            }
         async with factory() as session:
             # 抽取要几分钟，入库前在同一个事务里再看一次。
             if unit.source == chats.SOURCE and not await chats.still_readable(session, unit):
@@ -507,9 +514,25 @@ async def _extract(
                     state.dropped += 1
                     state.reasons[rule] += 1
             await session.commit()
-        cursor[unit.source].update(unit.marks)
+        cursor[unit.source].update(marks)
         await store.set(CURSOR_PREFIX + unit.source, cursor[unit.source])
     return backend
+
+
+async def _hold(store: SettingsStore, keys: Sequence[str]) -> set[str]:
+    """没抽成的段里还要再试的（哈希）。同一段连着几晚都抽不出来就放弃，照常往后走。"""
+    failed = {key.rpartition("#")[2] for key in keys if key}
+    if not failed:
+        return set()
+    raw = await store.get(UNPARSED_KEY)
+    tries: dict[str, int] = dict(raw) if isinstance(raw, dict) else {}
+    counts = {part: tries.pop(part, 0) + 1 for part in failed}
+    held = {part for part, count in counts.items() if count < EXTRACT_TRIES}
+    tries.update({part: counts[part] for part in held})
+    await store.set(UNPARSED_KEY, dict(list(tries.items())[-1_000:]))
+    if gave_up := failed - held:
+        log.warning("kb_extract_gave_up", parts=len(gave_up))
+    return held
 
 
 async def _compile(
@@ -1391,7 +1414,7 @@ async def purge_items(
         result = await session.execute(
             update(KnowledgeItem)
             .where(KnowledgeItem.id.in_(ids), KnowledgeItem.status != "purged")
-            .values(status="purged", text="")
+            .values(status="purged", text="", lapsed=False)
         )
         # 平台保管的几份当场去掉；工作目录里的由清除回合去掉。
         await editions.purge(session, ids, live=await pages.source_of(session) == pages.PLATFORM)

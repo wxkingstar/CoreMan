@@ -38,7 +38,7 @@ from coreman.core.db.models import (
     KnowledgeStatement,
     User,
 )
-from coreman.core.kb import chats, editions, notify, pages, runner
+from coreman.core.kb import access, chats, editions, notify, pages, runner
 from coreman.core.kb import tools as kb_tools
 from coreman.core.settings_store import SettingsStore
 
@@ -572,7 +572,7 @@ async def set_page_visibility(
         # 放开就是整页都看过了：正文里已有的敏感词也不再挡，之后新出现的照样挡。
         row.held_for = list(dict.fromkeys([*row.held_for, *row.mentions]))
     row.version += 1
-    await editions.share_visibility(session, row)
+    await editions.share_visibility(session, row, (await access.policy(session)).keywords)
     data = await _page_detail(session, row)
     await _audit(
         request,

@@ -422,3 +422,51 @@ async def test_retiring_can_be_undone_after_the_page_is_gone(site: Site) -> None
     response = await site.client.post(f"{BASE}/revisions/{retired['id']}/undo")
     assert response.status_code == 200, response.text
     assert (await site.line("systems/refund", "只是当时的过程"))["status"] == "current"
+
+
+async def test_hiding_brings_back_what_the_trial_copy_moved_elsewhere(site: Site) -> None:
+    from coreman.core.kb import changes, upkeep
+
+    async with site.factory() as session:
+        editor = await upkeep.fresh(session, "shadow", [], today=date(2026, 12, 31), keywords=[])
+        rows = {pages.plain(row.text): row for row in editor.book.statements.values()}
+        await upkeep.regroup(
+            editor,
+            upkeep.Job("playbooks/refund", "", True),
+            [changes.Op("move", s=(rows["先查订单"].id,), page="systems/refund", section="规则")],
+        )
+        await session.commit()
+    path = f"{BASE}/pages/{(await site.page('playbooks/refund'))['id']}/visibility"
+
+    async def shadow() -> dict[str, dict[str, Any]]:
+        listed = await site.client.get(f"{BASE}/pages", params={"edition": "shadow"})
+        return {row["path"]: row for row in listed.json()["data"]["items"]}
+
+    assert set(await shadow()) == {"systems/refund"}
+    await site.client.post(path, json={"hidden": True})
+    found = await shadow()
+    assert found["playbooks/refund"]["visibility"] == "hidden"
+    assert found["systems/refund"]["visibility"] == "visible"
+    await site.client.post(path, json={"hidden": False})
+    assert (await shadow())["playbooks/refund"]["visibility"] == "released"
+    await site.client.post(path, json={"hidden": True})
+    await switched(site)
+    assert "先查订单" not in str([s.lines for s in (await site.index()).sections])
+
+
+async def test_releasing_does_not_cover_words_only_the_trial_copy_has(site: Site) -> None:
+    from coreman.core.kb import upkeep
+
+    async with site.factory() as session:
+        editor = await upkeep.fresh(
+            session, "shadow", [], today=date(2026, 12, 31), keywords=chats.DEFAULT_KEYWORDS
+        )
+        page = editor.book.pages["systems/refund"]
+        await editor.add(page, "财务", "这一段只有影子版有", [])
+        await editor.finish()
+        assert page.visibility == "held"
+        await session.commit()
+    live = await site.page("systems/refund")
+    await site.client.post(f"{BASE}/pages/{live['id']}/visibility", json={"hidden": False})
+    await switched(site)
+    assert (await site.page("systems/refund"))["visibility"] == "held"

@@ -163,6 +163,17 @@ async def place(job: Job) -> None:
                     break
 
 
+def better(
+    old: list[changes.Op], new: list[changes.Op], errors: Sequence[str], field_: str
+) -> list[changes.Op]:
+    """重问之后用哪一次的：新的没有问题就用它，不然用安排得更全的那次。"""
+
+    def covered(ops: list[changes.Op]) -> int:
+        return len({value for op in ops for value in getattr(op, field_)})
+
+    return new if not errors or covered(new) >= covered(old) else old
+
+
 async def _place(
     job: Job, book: editions.Book, items: Sequence[KnowledgeItem], named: dict[str, str]
 ) -> None:
@@ -180,8 +191,7 @@ async def _place(
             found, errors = changes.parse(output, book, given, ids)
         except extract.ParseError as exc:
             found, errors = [], [str(exc)]
-        # 重问反而更差时，留上一次的。
-        ops = max(ops, found, key=len)
+        ops = better(ops, found, errors, "items")
         if not errors:
             break
     if errors:
@@ -316,7 +326,7 @@ async def _regroup(job: Job, book: editions.Book, task: upkeep.Job) -> None:
             found, errors = upkeep.parse_page(output, book, task, mine, near)
         except extract.ParseError as exc:
             found, errors = [], [str(exc)]
-        ops = max(ops, found, key=len)
+        ops = better(ops, found, errors, "s")
         if not errors:
             break
     if errors:

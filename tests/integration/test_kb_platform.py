@@ -901,6 +901,10 @@ async def test_a_table_is_not_replaced_by_a_sentence(desk: Desk, db_engine) -> N
 
     await compiler.place(desk.job())
 
+    async with desk.factory() as session:
+        editor = await upkeep.fresh(session, editions.SHADOW, [], today=TODAY, keywords=WORDS)
+        said = next(r for r in editor.book.statements.values() if "归甲负责" in r.text)
+        assert await upkeep.merge(editor, said.id, row.id) is None
     rows = await desk.rows()
     assert any(r.text.startswith("| 系统") and r.status == "current" for r in rows.values())
     assert rows["订单归甲负责"].status == "current"
@@ -965,6 +969,8 @@ async def test_undone_text_is_purged_from_the_history_too(desk: Desk, db_engine)
             await editor.undo(
                 row, "undo", {"text": f"- 甲（来源，K-{secret}）", "status": "current"}
             )
+        # 从来没有过的编号不算清除。
+        await editor.undo(row, "undo", {"text": "- 三天（来源，K-999999）", "status": "current"})
 
 
 async def test_lapsed_evidence_counts_only_after_the_switch(desk: Desk, db_engine) -> None:
@@ -988,6 +994,12 @@ async def test_lapsed_evidence_counts_only_after_the_switch(desk: Desk, db_engin
     item = await desk.item(rule)
     assert item.status == "compiled" and item.lapsed
     assert text in str([s.lines for s in (await desk.search()).sections])
+    # 清除过的不会因为来回切换又变回来。
+    await runner.purge_items(desk.factory, desk.store, [rule])
+    for to, days in (("platform", 2), ("workspace", 3)):
+        await runner.switch_source(desk.factory, desk.store, to, NOW + timedelta(days=days))
+    assert (await desk.item(rule)).status == "purged"
+    assert text not in str([s.lines for s in (await desk.search()).sections])
 
 
 async def test_rules_that_could_not_be_read_are_tried_again(
@@ -1018,3 +1030,36 @@ async def test_rules_that_could_not_be_read_are_tried_again(
     monkeypatch.setattr(runner, "extract_batch", original)
     report = await runner.run(factory, store, NOW + timedelta(days=2))
     assert report["extracted"] >= 1 and await lapsed() >= 1
+
+    # 一直抽不出来的，试够了就不再等。
+    text = "# 订单助手\n\n## 上线\n上线走上线流程。\n"
+    model.node.files[ALPHA_DIR] = {"AGENTS.md": text}
+    monkeypatch.setattr(runner, "extract_batch", unreadable)
+    tried = []
+    for day in range(3, 8):
+        report = await runner.run(factory, store, NOW + timedelta(days=day))
+        tried.append(report["failed_batches"])
+    assert tried == [1, 1, 1, 0, 0]
+
+
+async def test_a_corrected_answer_replaces_the_first_one(desk: Desk, db_engine) -> None:
+    await start(desk, {"systems/退款": "# 退款\n- 一\n"})
+    a, b, c = await add_items(db_engine, *[{"status": "pending"} for _ in range(3)])
+    whole = {
+        "op": "add",
+        "items": [f"K-{a}", f"K-{b}", f"K-{c}"],
+        "page": "systems/退款",
+        "text": "三条合成一句",
+    }
+    desk.replies = [
+        [op("add", a, page="systems/退款", text="第一条的话"), op("skip", b)],
+        [whole],
+    ]
+    await compiler.place(desk.job())
+    assert set(await desk.rows()) == {"一", "三条合成一句"}
+
+    d, e = await add_items(db_engine, {"status": "pending"}, {"status": "pending"})
+    # 重问反而更差：留第一次合格的部分。
+    desk.replies = [[op("add", d, page="systems/退款", text="第四条的话")], "不是 JSON"]
+    await compiler.place(desk.job())
+    assert (await desk.item(d)).placed == "done" and (await desk.item(e)).placed is None

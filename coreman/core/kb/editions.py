@@ -51,6 +51,8 @@ LOST_DAYS = 30
 # 切换之后旧的一份留这么久，之内可以退回。
 ARCHIVE_DAYS = 30
 STATEMENT_CHARS = 400
+# 按编号在历史里找原文时，一次找这么多条。
+PURGE_CHUNK = 500
 # 依据的强弱：先比它，再比日期。
 HUMAN, REGISTERED, DOCUMENT, TASK, CHAT, INFERRED = 5, 4, 3, 2, 1, 0
 _PAGE_PATH = re.compile(r"^(?:company|systems|bots|playbooks)/[^/\\\s]{1,60}$")
@@ -298,7 +300,7 @@ class Editor:
             )
         )
 
-    def _touch(self, page: KnowledgePage) -> None:
+    def touch(self, page: KnowledgePage) -> None:
         self._touched[page.id] = page
 
     def change(self, row: KnowledgeStatement, action: str, reason: str = "", **to: Any) -> None:
@@ -310,7 +312,7 @@ class Editor:
             setattr(row, name, value)
         row.updated_at = datetime.now(UTC)
         page = self.book.page_of(row)
-        self._touch(page)
+        self.touch(page)
         self._record(action, page.path, row, before, snapshot(row), reason)
 
     async def _link(self, row: KnowledgeStatement, items: Iterable[KnowledgeItem]) -> None:
@@ -388,7 +390,7 @@ class Editor:
         self.book.statements[row.id] = row
         self._insert(rows, row, after)
         await self._link(row, items)
-        self._touch(page)
+        self.touch(page)
         self._record("add", page.path, row, None, snapshot(row), reason)
         return row
 
@@ -443,8 +445,8 @@ class Editor:
         items = (
             await self.session.execute(select(KnowledgeItem).where(KnowledgeItem.id.in_(wanted)))
         ).scalars()
-        found = [item for item in items if item.status != "purged"]
-        if len(found) < len(wanted):
+        found = list(items)
+        if any(item.status == "purged" for item in found):
             raise EditError("那时的依据已经清除，不能恢复")
         if action in ("supersede", "merge") and row.superseded_by is not None:
             successor = self.book.statements.get(row.superseded_by)
@@ -489,14 +491,14 @@ class Editor:
         page.summary = page.summary if summary is None else summary
         after = {"title": page.title, "summary": page.summary}
         if after != before:
-            self._touch(page)
+            self.touch(page)
             self._record("describe", page.path, None, before, after)
 
     async def create(self, page: KnowledgePage, reason: str = "") -> KnowledgePage:
         self.session.add(page)
         await self.session.flush()
         self.book.put(page)
-        self._touch(page)
+        self.touch(page)
         self._record("new_page", page.path, None, None, {"title": page.title}, reason)
         return page
 
@@ -511,8 +513,8 @@ class Editor:
         row.page_id, row.section = page.id, self._section(rows, section)
         row.updated_at = datetime.now(UTC)
         self._insert(rows, row, None)
-        self._touch(old)
-        self._touch(page)
+        self.touch(old)
+        self.touch(page)
         self._record("move", page.path, row, before, {**snapshot(row), "page": page.path}, reason)
 
     async def merge(
@@ -541,7 +543,7 @@ class Editor:
                 other.merged_into = into.path
         self.book.pages.pop(page.path, None)
         self.book.merged[page.path] = into.path
-        self._touch(page)
+        self.touch(page)
         self._record(
             "merge_page", page.path, None, {"page": page.path}, {"page": into.path}, reason
         )
@@ -657,30 +659,52 @@ async def _rename(session: AsyncSession, old: str, new: str) -> None:
         await session.execute(update(model).where(model.edition == old).values(edition=new))
 
 
-async def share_visibility(session: AsyncSession, page: KnowledgePage) -> None:
-    """管理员隐藏、放开 live 的一页：别的版本跟着变，换正本之后不会又露出来。"""
-    others = await session.scalars(
-        select(KnowledgePage).where(
+async def share_visibility(
+    session: AsyncSession, page: KnowledgePage, keywords: Sequence[str]
+) -> None:
+    """管理员隐藏、放开 live 的一页：别的版本跟着变，换正本之后不会又露出来。
+
+    隐藏时，影子版里已经从这一页挪走的句先挪回来：它们散在别的页上就藏不住。
+    """
+    found = await session.scalars(
+        select(KnowledgePage.edition).where(
             KnowledgePage.edition.in_((SHADOW, ARCHIVE)), KnowledgePage.path == page.path
         )
     )
-    for other in others.all():
-        twin: KnowledgePage | None = other
-        if other.merged_into is not None:
-            if page.visibility != "hidden":
-                continue
-            # 已经并掉了：接走它内容的那一页跟着隐藏。
-            twin = await session.scalar(
-                select(KnowledgePage).where(
-                    KnowledgePage.edition == other.edition, KnowledgePage.path == other.merged_into
-                )
-            )
-        if twin is None:
+    for edition in found.all():
+        book = await load(session, edition)
+        editor = Editor(session, book, {}, datetime.now(UTC).date(), keywords)
+        twin = next(row for row in book._ids.values() if row.path == page.path)
+        if page.visibility == "hidden":
+            await _gather(editor, twin)
+        elif twin.merged_into is not None:
             continue
+        else:
+            # 只算管理员看过的词；这一份里多出来的敏感词仍然扣下。
+            twin.held_for = list(page.held_for)
         twin.visibility = page.visibility
-        if page.visibility == "released":
-            twin.held_for = list(dict.fromkeys([*twin.held_for, *twin.mentions]))
-        twin.version += 1
+        editor.touch(twin)
+        await editor.finish()
+
+
+async def _gather(editor: Editor, page: KnowledgePage) -> None:
+    """把从这一页挪走的句挪回来；整页并掉了的重新立起来。"""
+    book = editor.book
+    if page.merged_into is not None:
+        page.merged_into = None
+        book.merged.pop(page.path, None)
+        book.put(page)
+    left = await editor.session.scalars(
+        select(KnowledgeRevision.statement_id).where(
+            KnowledgeRevision.edition == book.edition,
+            KnowledgeRevision.action == "move",
+            KnowledgeRevision.before["page"].astext == page.path,
+        )
+    )
+    for value in sorted({value for value in left if value is not None}):
+        row = book.statements.get(value)
+        if row is not None and row.page_id != page.id:
+            editor.move(row, page, " / ".join(headings(row.section)), "原来的页隐藏了")
 
 
 async def switch(session: AsyncSession, to: str, now: datetime) -> None:
@@ -723,7 +747,9 @@ async def switch(session: AsyncSession, to: str, now: datetime) -> None:
             .values(status="compiled", compiled_at=now)
         )
         await session.execute(
-            update(KnowledgeItem).where(KnowledgeItem.lapsed).values(status="retracted")
+            update(KnowledgeItem)
+            .where(KnowledgeItem.lapsed, KnowledgeItem.status.in_(("pending", "compiled")))
+            .values(status="retracted")
         )
         await session.execute(
             update(KnowledgeItem).where(KnowledgeItem.lapsed).values(lapsed=False)
@@ -785,16 +811,18 @@ async def purge(session: AsyncSession, gone: Collection[int], *, live: bool) -> 
     touched = list(rows)
     ids = [row.id for row in touched]
     # 改过又撤销的，句子上已经没有这条依据，历史里还有当时的原文。
-    marks = rf"K-({'|'.join(str(value) for value in sorted(gone))})\M"
-    await session.execute(
-        update(KnowledgeRevision)
-        .where(
-            KnowledgeRevision.statement_id.in_(ids)
-            | func.coalesce(cast(KnowledgeRevision.before, Text), "").op("~")(marks)
-            | func.coalesce(cast(KnowledgeRevision.after, Text), "").op("~")(marks)
+    values = sorted(gone)
+    where = [KnowledgeRevision.statement_id.in_(ids)]
+    for start in range(0, len(values), PURGE_CHUNK):
+        listed = "|".join(str(value) for value in values[start : start + PURGE_CHUNK])
+        where += [
+            func.coalesce(cast(side, Text), "").op("~")(rf"K-({listed})\M")
+            for side in (KnowledgeRevision.before, KnowledgeRevision.after)
+        ]
+    for one in where:
+        await session.execute(
+            update(KnowledgeRevision).where(one).values(before=None, after=None, reason="已清除")
         )
-        .values(before=None, after=None, reason="已清除")
-    )
     if not ids:
         return 0
     for row in touched:
