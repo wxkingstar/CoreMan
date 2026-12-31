@@ -161,6 +161,20 @@ async def test_merge_release_money_and_approvals_are_listed_apart(client, db_ses
     assert [r["kind"] for r in data["ordinary"] if not r["bot"]] == ["acceptance"]
 
 
+async def test_cards_confirming_a_discussion_are_not_questions_without_a_reason(
+    client, db_session, asks
+):
+    asked = {"summary": "两边都要改", "plan": "先改接口再上线", "version": 1}
+    await asks(asked, {"chosen": agent_tools.PLAN_APPROVE["key"]})
+    await asks(asked, {"chosen": "other", "text": "先别动接口"})
+    await asks(asked)
+    data = await _read(client, db_session)
+    line = _line(data["ordinary"], "plan")
+    assert (line["asked"], line["answered"], line["agreed_rate"]) == (3, 2, 0.5)
+    assert [r["kind"] for r in data["ordinary"] if not r["bot"]] == ["plan"]
+    assert data["sensitive"] == []
+
+
 async def test_answers_given_outside_the_card_are_counted_apart(client, db_session, asks):
     question = {"question": "退货率怎么算？", "options": OPTIONS}
     for closed_by in ("bot", "system"):
