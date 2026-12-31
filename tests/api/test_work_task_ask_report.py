@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import WorkTask, WorkTaskEvent
@@ -158,6 +159,19 @@ async def test_merge_release_money_and_approvals_are_listed_apart(client, db_ses
     assert rates == {"merge": 0.5, "release": 1.0, "approval": 1.0, "choice": None}
     assert _line(data["sensitive"], "choice")["adoption_rate"] == 1.0
     assert [r["kind"] for r in data["ordinary"] if not r["bot"]] == ["acceptance"]
+
+
+async def test_answers_given_outside_the_card_are_counted_apart(client, db_session, asks):
+    question = {"question": "退货率怎么算？", "options": OPTIONS}
+    for closed_by in ("bot", "system"):
+        await asks(question)
+        row = await db_session.scalar(select(WorkTask).order_by(WorkTask.id.desc()).limit(1))
+        # 群里回了话，AI 员工记为完成；没人答、平台先收掉的不算。
+        db_session.add(
+            WorkTaskEvent(work_task_id=row.id, kind="done", actor_type=closed_by, agent_detail={})
+        )
+    line = _line((await _read(client, db_session))["ordinary"], "choice")
+    assert (line["asked"], line["answered"], line["elsewhere"]) == (2, 0, 1)
 
 
 async def test_only_platform_admins_can_read_it(client, db_session):

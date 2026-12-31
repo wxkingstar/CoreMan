@@ -2222,6 +2222,7 @@ async def tasks_asks(c: AdminClient, args: argparse.Namespace) -> int:
         ("类型", lambda r: ASK_KINDS.get(r["kind"], r["kind"])),
         ("条数", "asked"),
         ("已答", "answered"),
+        ("别处答了", "elsewhere"),
         ("有推荐且已答", "recommended"),
         ("推荐采纳率", lambda r: _percent(r["adoption_rate"])),
         ("采纳但写了备注", "adopted_with_note"),

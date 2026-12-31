@@ -35,6 +35,7 @@ NOTES = (
     "先定了没人改，也可能是没人看：「回应过」是点开提交过的条数，没回应的不能当成同意。"
     "在群里打字改的、之后另提的，这里看不到，被改的比例偏低。",
     "答复耗时从发出问题算到提交，含夜里和周末；还没答的不算在内，另列条数。",
+    "「别处答了」是在群里回话、发文件，AI 员工按那个记为完成的：不算在「已答」里，也没有采纳率。",
     "单独列出的那张表（合并、发布、动钱、动正式环境）不因为采纳率、同意率高就改成不问。",
     "请人批准的（approval）只统计答了的；没写推荐项的问题不算采纳率。",
     "条数少的行不要下结论。这份报告只用来挑哪些问题值得逐条看，不自动改变任何提问规则。",
@@ -50,6 +51,8 @@ class _Line:
 
     asked: int = 0
     answered: int = 0
+    # 没在卡上答、在群里回话或发了文件，AI 员工按那个记为完成的。
+    elsewhere: int = 0
     # 写了推荐项而且有人答了的；照推荐选了的；照推荐选了、另写了备注的。
     recommended: int = 0
     adopted: int = 0
@@ -170,6 +173,7 @@ def _out(bot: str, kind: str, line: _Line) -> dict[str, Any]:
         "kind": kind,
         "asked": line.asked,
         "answered": line.answered,
+        "elsewhere": None if settled else line.elsewhere,
         "recommended": line.recommended,
         "adopted": line.adopted,
         "adopted_with_note": line.noted,
@@ -191,11 +195,12 @@ async def report(session: AsyncSession, now: datetime, days: int) -> dict[str, A
     columns = (
         WorkTaskEvent.work_task_id,
         WorkTaskEvent.kind,
+        WorkTaskEvent.actor_type,
         WorkTaskEvent.actor_id,
         WorkTaskEvent.agent_detail,
         WorkTaskEvent.created_at,
     )
-    kinds = ("asked", "need_confirm", "answer", *APPROVALS)
+    kinds = ("asked", "need_confirm", "answer", "done", *APPROVALS)
     events = (
         await session.execute(
             select(*columns)
@@ -207,7 +212,7 @@ async def report(session: AsyncSession, now: datetime, days: int) -> dict[str, A
     # 同一件任务上还没答的那个问题；又问了新的，前一个就算没答。
     waiting: tuple[int, Any] | None = None
 
-    def close(reply: Any) -> None:
+    def close(reply: Any, elsewhere: bool = False) -> None:
         nonlocal waiting
         if waiting is None:
             return
@@ -222,7 +227,9 @@ async def report(session: AsyncSession, now: datetime, days: int) -> dict[str, A
         else:
             found = _asked(detail, (reply.agent_detail or {}) if reply else None, took)
         for one in found:
-            _add(lines[(one.sensitive, str(asked.actor_id or ""), one.kind)], one)
+            line = lines[(one.sensitive, str(asked.actor_id or ""), one.kind)]
+            _add(line, one)
+            line.elsewhere += elsewhere and one.kind != SETTLED
 
     for event in events:
         if waiting is not None and waiting[0] != event.work_task_id:
@@ -230,6 +237,10 @@ async def report(session: AsyncSession, now: datetime, days: int) -> dict[str, A
         if event.kind in ("asked", "need_confirm"):
             close(None)
             waiting = (event.work_task_id, event)
+        elif event.kind == "done":
+            # 只有 AI 员工按别处的答复记完成的算；没人答、平台先收掉的不算。
+            if waiting is not None and waiting[1].kind == "asked" and event.actor_type == "bot":
+                close(None, elsewhere=True)
         elif waiting is not None:
             wanted = "answer" if waiting[1].kind == "asked" else APPROVALS
             if event.kind in wanted:
