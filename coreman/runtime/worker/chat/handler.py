@@ -31,6 +31,7 @@ from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
 from coreman.core.db.models import RelayServer, Task
 from coreman.core.i18n.messages import msg
+from coreman.core.kb import clues
 from coreman.core.logging import failure_fields
 from coreman.core.work_tasks import recover
 from coreman.runtime.worker.background import DEFAULT_TIMING, Timing
@@ -317,6 +318,9 @@ class ChatTaskHandler(
             await self._cancelled_before_open(ctx)
             return None
         await self._read_group_cards(ctx, intake)
+        ctx.knowledge_clue = await clues.find(
+            ctx.session_factory, ctx.cipher, ctx.task, intake.bot, intake.text
+        )
         if not await self._recheck_trigger(ctx, intake):
             await self._cancelled_before_open(ctx)
             return None

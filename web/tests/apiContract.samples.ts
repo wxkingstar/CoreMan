@@ -270,11 +270,16 @@ export const SAMPLES = {
   } satisfies Calls<typeof infrastructure.credentials>,
   'knowledge.knowledge': {
     overview: [[]],
-    save: [[{ bot_key: 'demo-bot', enabled: true, hour: 3, timezone: 'Asia/Shanghai', quota_7d: 80, quota_5h: 60, review: 'daily', sensitive_keywords: ['薪资'], readers: 'selected', reader_bots: ['demo-bot'], reader_topics: ['systems'], members_can_browse: true }]],
+    save: [[{ bot_key: 'demo-bot', enabled: true, hour: 3, timezone: 'Asia/Shanghai', quota_7d: 80, quota_5h: 60, review: 'daily', sensitive_keywords: ['薪资'], readers: 'selected', reader_bots: ['demo-bot'], reader_topics: ['systems'], members_can_browse: true, shadow: true }]],
     runs: [[{ page: 1, per_page: 20 }]], chats: [[{ page: 1, per_page: 20, state: 'manual' }]],
     exclude: [['feishu', 'oc_demo']], include: [['feishu', 'oc_demo']],
     items: [[{ page: 1, per_page: 20, source_kind: 'chat', kind: 'fact', status: 'pending', q: '发票' }]], purge: [[[71]]],
-    pages: [[{ page: 1, per_page: 20, topic: 'systems', visibility: 'held', q: '发票' }]], page: [['systems/orders']], setHidden: [[71, true]],
+    pages: [[{ page: 1, per_page: 20, topic: 'systems', visibility: 'held', edition: 'shadow', q: '发票' }]], page: [['systems/orders'], ['systems/orders', 'shadow']], setHidden: [[71, true]],
+    addSentence: [[71, { version: 3, section: '规则', text: '退货由订单助手处理' }]],
+    changeSentence: [[71, { version: 3, action: 'edit', text: '退货由订单助手处理', reason: '写错了' }], [71, { version: 3, action: 'confirm' }]],
+    changePage: [[71, { version: 3, title: '订单', summary: '查订单时读', merge_into: 'systems/orders' }]],
+    revisions: [[{ page: 1, per_page: 20, path: 'systems/orders', edition: 'live' }]], undo: [[71]],
+    todo: [[{ page: 1, per_page: 20 }]], compare: [[]], switchSource: [['platform'], ['workspace']],
     feedback: [[{ page: 1, per_page: 20, status: 'open' }]], handleFeedback: [[71, 'resolved']], usage: [[]],
   } satisfies Calls<typeof knowledge.knowledge>,
   'knowledge.knowledgeBrowse': {

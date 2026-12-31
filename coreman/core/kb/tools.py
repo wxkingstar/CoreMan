@@ -264,7 +264,7 @@ async def _read(
     else:
         index = await search.index(session, policy.keywords)
         open_pages = _pages_of(index, policy)
-        doc = open_pages.get(wanted) or next(
+        doc = open_pages.get(index.merged.get(wanted, wanted)) or next(
             (item for item in open_pages.values() if item.title == args.page), None
         )
         if doc is None:

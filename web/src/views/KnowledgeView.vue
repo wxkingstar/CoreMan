@@ -7,13 +7,16 @@ import { knowledge, type KnowledgeChat, type KnowledgeItem, type KnowledgeOvervi
 import { errorMessage } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
 import { usePagedList } from '@/utils/pagedList'
+import KnowledgeHistory from '@/views/KnowledgeHistory.vue'
 import KnowledgeFeedbackTab from '@/views/KnowledgeFeedbackTab.vue'
 import KnowledgePageDrawer from '@/views/KnowledgePageDrawer.vue'
+import KnowledgePlatform from '@/views/KnowledgePlatform.vue'
+import KnowledgeTodoTab from '@/views/KnowledgeTodoTab.vue'
 
 const { t, te } = useI18n()
 const SOURCES = ['rules', 'catalog', 'roster', 'task', 'cron', 'usage', 'group']
 const KINDS = ['system', 'role', 'bot', 'decision', 'process', 'term']
-const STATUSES = ['pending', 'compiled', 'dropped', 'purged']
+const STATUSES = ['pending', 'compiled', 'dropped', 'purged', 'retracted']
 const TOPICS = ['company', 'systems', 'roles', 'bots', 'decisions', 'playbooks', 'other']
 const VISIBILITIES = ['visible', 'held', 'hidden', 'released']
 const REVIEWS: ReviewMode[] = ['daily', 'weekly', 'off']
@@ -26,7 +29,7 @@ const overview = ref<KnowledgeOverview | null>(null)
 const loading = ref(true), error = ref(''), saving = ref(false)
 const form = reactive({ bot_key: '', enabled: false, hour: 2, timezone: '', quota_7d: 70, quota_5h: 80, review: 'daily' as ReviewMode, sensitive_keywords: [] as string[], readers: 'off' as ReaderMode, reader_bots: [] as string[], reader_topics: [] as string[], members_can_browse: false })
 
-const pageFilters = reactive({ topic: '', visibility: '', q: '' })
+const pageFilters = reactive({ topic: '', visibility: '', q: '', edition: '' as '' | 'shadow' })
 const openPath = ref('')
 const chatFilters = reactive({ state: '' })
 const itemFilters = reactive({ source_kind: '', kind: '', status: '', q: '' })
@@ -138,6 +141,13 @@ async function removeItem(row: KnowledgeItem) {
   } catch (e) { ElMessage.error(errorMessage(e)) }
 }
 
+/** 从「待处理」跳到扣下的页。 */
+function showHeld() {
+  Object.assign(pageFilters, { topic: '', visibility: 'held', q: '', edition: '' })
+  tab.value = 'pages'
+  void pages.first()
+}
+
 function resetItems() {
   Object.assign(itemFilters, { source_kind: '', kind: '', status: '', q: '' })
   void items.first()
@@ -217,7 +227,7 @@ onMounted(() => { void load(); void pages.load() })
           name="pages"
         >
           <p class="hint">
-            {{ t('knowledge.pages.hint') }}
+            {{ t(overview.platform.source === 'platform' ? 'knowledge.pages.hintPlatform' : 'knowledge.pages.hint') }}
           </p>
           <el-form
             :inline="true"
@@ -252,6 +262,18 @@ onMounted(() => { void load(); void pages.load() })
                   :value="value"
                 />
               </el-select>
+            </el-form-item>
+            <el-form-item
+              v-if="overview.platform.source === 'workspace' && overview.platform.shadow"
+              :label="t('knowledge.platform.shadowCopy')"
+            >
+              <el-switch
+                v-model="pageFilters.edition"
+                active-value="shadow"
+                inactive-value=""
+                data-test="page-edition"
+                @change="pages.first"
+              />
             </el-form-item>
             <el-form-item :label="t('knowledge.items.search')">
               <el-input
@@ -538,6 +560,32 @@ onMounted(() => { void load(); void pages.load() })
               {{ t('knowledge.settings.save') }}
             </el-button>
           </el-form>
+          <h4>{{ t('knowledge.platform.title') }}</h4>
+          <KnowledgePlatform
+            :platform="overview.platform"
+            @changed="refresh"
+          />
+        </el-tab-pane>
+
+        <el-tab-pane
+          :label="t('knowledge.tabs.todo')"
+          name="todo"
+          lazy
+        >
+          <KnowledgeTodoTab
+            @open="openPath = $event"
+            @feedback="tab = 'feedback'"
+            @held="showHeld"
+          />
+        </el-tab-pane>
+
+        <el-tab-pane
+          v-if="overview.platform.source === 'platform'"
+          :label="t('knowledge.tabs.history')"
+          name="history"
+          lazy
+        >
+          <KnowledgeHistory @changed="refresh" />
         </el-tab-pane>
 
         <el-tab-pane
@@ -972,6 +1020,7 @@ onMounted(() => { void load(); void pages.load() })
       </el-tabs>
       <KnowledgePageDrawer
         v-model="openPath"
+        :edition="pageFilters.edition || 'live'"
         @changed="pages.load"
       />
     </template>

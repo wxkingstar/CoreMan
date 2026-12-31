@@ -222,7 +222,9 @@ const CHOICES: Record<string, () => Promise<void>> = {
     // 群的平台由后端列出来，页面原样带回去。
     const chat = { platform: 'feishu', chat_id: 'oc_demo', name: '示例群', checked_at: null, scan_from: null, excluded_at: null }
     replies['/api/admin/knowledge/chats'] = { items: [{ ...chat, state: 'scanning' }, { ...chat, platform: 'wecom', state: 'manual' }], total: 2 }
-    replies['/api/admin/knowledge'] = { enabled: true, bot_key: 'demo', bot_problem: null, schedule: { hour: 2, timezone: 'Asia/Shanghai' }, quota: { seven_day: 95, five_hour: 80 }, review: 'daily', sensitive_keywords: [], cold_start: false, purge_pending: false, items: { compiled: 0, pending: 0, dropped: 0 }, last_run: null, candidates: [], readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }] }
+    const size = { pages: 0, current: 0, unconfirmed: 0, chars: 0 }
+    replies['/api/admin/knowledge/compare'] = { live: size, shadow: size, only_live: [], only_shadow: [], waiting: 0, runs: [] }
+    replies['/api/admin/knowledge'] = { enabled: true, bot_key: 'demo', bot_problem: null, schedule: { hour: 2, timezone: 'Asia/Shanghai' }, quota: { seven_day: 95, five_hour: 80 }, review: 'daily', sensitive_keywords: [], cold_start: false, purge_pending: false, items: { compiled: 0, pending: 0, dropped: 0 }, last_run: null, candidates: [], readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, platform: { source: 'workspace', switched_at: null, shadow: false, waiting: 0 }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }] }
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
     await open(KnowledgeView)
     const tabs = wrapper!.findComponent({ name: 'ElTabs' })

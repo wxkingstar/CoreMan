@@ -209,6 +209,44 @@ async def _schedules(session: AsyncSession, names: dict[uuid.UUID, str]) -> Regi
     return page
 
 
+ROUTES_CHARS = 3_000
+ROUTES_HEAD = (
+    "# 归属速查\n\n"
+    "由平台登记生成。你的 `AGENTS.md` 里旧的路由摘要和 `docs/` 下的知识页已经停止更新，不要再读，"
+    "也不要改；以这里和 knowledge_search 查到的为准。\n\n"
+)
+
+
+async def routes(session: AsyncSession) -> str:
+    """给调度员的短表：每个 AI 员工管什么、每个业务系统谁能用。放不下的用工具查。"""
+    bots = (
+        await session.execute(
+            select(Bot.name, Bot.description)
+            .where(
+                Bot.kind == "standard", Bot.enabled, Bot.group_role.is_distinct_from("dispatcher")
+            )
+            .order_by(Bot.name)
+        )
+    ).all()
+    lines = [
+        f"- {name}：{clip(_say(description), 40)}"
+        for name, description in bots
+        if _say(description)
+    ]
+    # 所有员工都能用的系统分不出归属，不列。
+    lines += [
+        f"- {'；'.join(part for part in entry.text.split('；') if not part.startswith('说明：'))}"
+        for entry in (await _systems(session)).entries
+        if "能用的 AI 员工" in entry.text
+    ]
+    out = ROUTES_HEAD
+    for line in lines:
+        if len(out) + len(line) > ROUTES_CHARS:
+            return out + "- 其余的用 knowledge_search 查。"
+        out += line + "\n"
+    return out.rstrip()
+
+
 def match(pages: Sequence[Registry], query: str, limit: int) -> list[tuple[Registry, Entry]]:
     """查询里点了名的登记。名字整个出现在查询里，或查询整个是名字的一部分，才算点名。"""
     wanted = "".join(query.split()).casefold()

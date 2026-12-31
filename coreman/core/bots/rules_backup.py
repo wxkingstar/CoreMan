@@ -319,6 +319,19 @@ def plan(
     return entries
 
 
+def _knowledge(existing: dict[str, str], files: dict[str, str]) -> list[dict[str, Any]]:
+    """知识库目录和库里对齐：没了的页也从备份里删掉。"""
+    entries = [
+        upsert(path, text) for path, text in files.items() if existing.get(path) != blob_sha(text)
+    ]
+    entries += [
+        {"path": path, "mode": "100644", "type": "blob", "sha": None}
+        for path in sorted(existing)
+        if path.startswith("knowledge/") and path not in files
+    ]
+    return entries
+
+
 def index(keys: set[str], names: dict[str, str]) -> str:
     rows = [
         f"| `{key}` | {names.get(key, '（已删除）').replace('|', '/')} |" for key in sorted(keys)
@@ -415,6 +428,10 @@ async def run(
             )
         ).all()
         session.expunge_all()
+        from coreman.core.kb import export
+
+        # 正本在平台时，知识库也每天备一份；还在工作目录里的，跟着承接员工的 docs/ 备份。
+        knowledge = await export.files(session)
     names = {bot.bot_key: bot.name for bot, _ in rows}
     bots: dict[str, dict[str, Any]] = {}
     desired: dict[str, dict[str, str]] = {}
@@ -470,6 +487,8 @@ async def run(
             path = f"{ROOT}/{key}/{ARCH_DOC}"
             if existing.get(path) != blob_sha(text):
                 entries.append(upsert(path, text))
+        if knowledge is not None:
+            entries += _knowledge(existing, knowledge)
         final = set(existing)
         for entry in entries:
             if "content" in entry:

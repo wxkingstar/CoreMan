@@ -36,6 +36,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.kb import access as kb_access
+from coreman.core.kb import pages, registry
 from coreman.core.kb import tools as kb_tools
 from coreman.core.prompting.system_prompt import Speaker
 from coreman.core.relay.models import backend_of
@@ -508,7 +509,10 @@ async def build_system_access(
     # 知识库的工具在同一个端点上：对这位员工开放了就挂，和有没有业务系统无关。
     knowledge = catalog is not None and await kb_access.open_to(session, bot)
     if knowledge:
-        prompt = "\n\n".join(part for part in (prompt, kb_tools.PROMPT) if part)
+        parts = [prompt, kb_tools.PROMPT]
+        if bot.group_role == "dispatcher" and await pages.source_of(session) == pages.PLATFORM:
+            parts.append(await registry.routes(session))
+        prompt = "\n\n".join(part for part in parts if part)
     if withhold:
         disabled = [
             {"key": system.key, "url": ""}

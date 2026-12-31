@@ -128,7 +128,7 @@ beforeEach(() => {
   vi.mocked(knowledge.overview).mockResolvedValue({
     enabled: true, bot_key: 'demo_bot', bot_problem: null, schedule: { hour: 2, timezone: 'UTC' }, quota: { seven_day: 95, five_hour: 80 },
     review: 'daily', sensitive_keywords: [], cold_start: false, purge_pending: false, items: {}, last_run: null, candidates: [{ bot_key: 'demo_bot', name: '示例助手' }],
-    readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }],
+    readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, platform: { source: 'workspace', switched_at: null, shadow: false, waiting: 0 }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }],
   })
   for (const kind of ['success', 'error', 'warning', 'info'] as const) vi.spyOn(ElMessage, kind).mockReturnValue({ close: () => {} })
 })

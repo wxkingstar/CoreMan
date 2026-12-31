@@ -20,7 +20,17 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.bus import outbox
-from coreman.core.db.models import Bot, KnowledgeRun, PlatformApp, User, UserIdentity
+from coreman.core.db.models import (
+    Bot,
+    KnowledgeFeedback,
+    KnowledgePage,
+    KnowledgeRun,
+    KnowledgeStatement,
+    PlatformApp,
+    User,
+    UserIdentity,
+)
+from coreman.core.kb import pages
 from coreman.core.logging import get_logger
 from coreman.core.settings_store import SettingsStore
 
@@ -35,6 +45,7 @@ STALLED_AFTER = timedelta(days=3)
 STALLED_EVERY = timedelta(days=1)
 SUMMARY_CHARS = 800
 LISTED = 5
+TODO_LISTED = 10
 STATUS = {
     "ok": "正常完成",
     "needs_review": "完成，但有内容需要你看",
@@ -188,6 +199,50 @@ async def send(
     return len(recipients)
 
 
+async def todo_text(session: AsyncSession) -> str | None:
+    """等管理员定的事，每周汇总一次；正本还在工作目录里、或没有要定的，返回 None。"""
+    if await pages.source_of(session) != pages.PLATFORM:
+        return None
+    waiting = (
+        select(KnowledgeStatement)
+        .join(KnowledgePage, KnowledgePage.id == KnowledgeStatement.page_id)
+        .where(
+            KnowledgePage.edition == "live",
+            KnowledgeStatement.status == "unconfirmed",
+            KnowledgeStatement.lost_on.is_(None),
+            pages.readable(),
+        )
+    )
+
+    async def count(stmt: Any) -> int:
+        return int(await session.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+
+    counts = {
+        "句待确认": await count(waiting),
+        "条反馈没处理": await count(
+            select(KnowledgeFeedback.id).where(KnowledgeFeedback.status == "open")
+        ),
+        "页带敏感词、等你看": await count(
+            select(KnowledgePage.id).where(
+                KnowledgePage.edition == "live",
+                KnowledgePage.visibility == "held",
+                KnowledgePage.merged_into.is_(None),
+            )
+        ),
+    }
+    if not any(counts.values()):
+        return None
+    lines = ["【知识库】等你处理的：" + "、".join(f"{n} {what}" for what, n in counts.items() if n)]
+    rows = await session.execute(
+        waiting.where(KnowledgeStatement.disputes.is_not(None))
+        .order_by(KnowledgeStatement.id.desc())
+        .limit(TODO_LISTED)
+    )
+    lines += [f"- 和现有说法不同：{pages.plain(row.text)[:60]}" for row in rows.scalars()]
+    lines.append("在管理台「知识库」的「待处理」里点确认或撤下，不处理也不影响使用。")
+    return "\n".join(lines)
+
+
 async def _stalled(session: AsyncSession, bot: Bot, now: datetime) -> bool:
     """有过运行，但已经好几天没有一次成功。"""
     first, last_good = (
@@ -260,6 +315,16 @@ async def review(
                     state["weekly"] = now.isoformat()
                     key = f"week:{day}"
         sent = 0
+        last = since("todo")
+        if (
+            mode != "off"
+            and status in ("ok", "needs_review")
+            and (last is None or now - last >= WEEK)
+            and (waiting := await todo_text(session)) is not None
+        ):
+            state["todo"] = now.isoformat()
+            await send(session, bot, f"todo:{day}", waiting, await store.get(RECIPIENT_KEY))
+            await session.commit()
         if key is not None and text is not None:
             sent = await send(session, bot, key, text, await store.get(RECIPIENT_KEY))
             await session.commit()

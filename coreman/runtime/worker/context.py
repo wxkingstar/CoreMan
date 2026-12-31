@@ -87,6 +87,8 @@ class TaskContext:
     # 各能力写给本轮块的状态（授权状态、已保存的凭证、续接阶段等），一条一段。会变的内容只能
     # 放这里，不能拼进 system prompt：稳定段一变，Codex 要换 thread、Claude 要重写缓存。
     turn_notes: list[str] = field(default_factory=list)
+    # 开轮前从知识库找到的线索（见 core/kb/clues.py）：开轮时持有锁，不能再去查群信息。
+    knowledge_clue: str | None = None
     # 开轮前回头查到触发消息被改过或撤回时的说明。单独存：turn_notes 每次开流都从头攒。
     trigger_note: str | None = None
     # 调度回合开流时给调度员看的员工名录与任务编号；收尾校验决定用同一份，不重新查。

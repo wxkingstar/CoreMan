@@ -17,7 +17,7 @@ const overview = (over: Partial<KnowledgeOverview> = {}): KnowledgeOverview => (
   enabled: true, bot_key: 'lead', bot_problem: null, schedule: { hour: 2, timezone: 'Asia/Shanghai' },
   quota: { seven_day: 95, five_hour: 80 }, review: 'daily', sensitive_keywords: ['薪酬'], cold_start: false, purge_pending: false,
   items: { compiled: 12, pending: 3, dropped: 2 }, last_run: { at: '2026-11-28T18:00:00Z', status: 'ok', error: null },
-  candidates: [{ bot_key: 'lead', name: '调度员' }], readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }], ...over,
+  candidates: [{ bot_key: 'lead', name: '调度员' }], readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, platform: { source: 'workspace', switched_at: null, shadow: false, waiting: 0 }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }], ...over,
 })
 const run = (over: Partial<KnowledgeRun> = {}): KnowledgeRun => ({
   id: 7, mode: 'daily', status: 'needs_review', provider: 'claude', model: 'm', batches: 4, failed_batches: 0, extracted: 9, dropped: 1, compiled: 8,

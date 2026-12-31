@@ -875,6 +875,8 @@ class OpenStage(ChatStageBase):
                     *await group_observe.speakers(session, said),
                 ]
                 ctx.turn_notes.append(await self._dispatch_note(session, ctx, intake, texts))
+                if ctx.knowledge_clue:
+                    ctx.turn_notes.append(ctx.knowledge_clue)
         # 牵头的任务会话（`leading`）里几种轮次交替着来：平台叫它接着排、群里有人说话、讨论汇总。
         # system prompt 变一次，整段对话历史就要重新算一遍缓存：各种轮次用同一份。任务会话里只在
         # 某些轮次才有的规则写进本轮块。
@@ -892,6 +894,8 @@ class OpenStage(ChatStageBase):
             work_note = await work.note(session, ctx, intake)
             if work_note:
                 ctx.turn_notes.append(work_note)
+                if ctx.knowledge_clue and info.is_new:
+                    ctx.turn_notes.append(ctx.knowledge_clue)
                 await work.mark_started(session, ctx, intake)
         inbound_context = intake.inbound.reply_context or {}
         if (

@@ -9,7 +9,7 @@ import argparse
 from datetime import datetime
 from typing import Any
 
-from coreman.admin_cli import output
+from coreman.admin_cli import knowledge_edit, output
 from coreman.admin_cli.base import add_yes, group, leaf, require_yes
 from coreman.admin_cli.client import AdminClient, CliError
 from coreman.core.db.models import (
@@ -66,13 +66,20 @@ def register(sub: Any) -> Any:
         action=argparse.BooleanOptionalAction,
         help="全体成员可以在网页上浏览知识库、报错",
     )
+    p.add_argument(
+        "--shadow",
+        action=argparse.BooleanOptionalAction,
+        help="每晚另外编一份影子版对照，不影响大家看到的内容",
+    )
     p = leaf(ops, "pages", "列出知识库的页面，或搜索正文", list_pages)
     p.add_argument("--topic", choices=KNOWLEDGE_TOPICS, help="按主题筛选")
     p.add_argument("--visibility", choices=KNOWLEDGE_VISIBILITIES, help="按可见状态筛选")
     p.add_argument("--search", metavar="关键词", help="标题或正文包含；写 K-123 按条目编号查")
+    knowledge_edit.add_edition(p)
     p.add_argument("--limit", type=int, default=50, help="最多列出多少页（默认 50）")
     p = leaf(ops, "page", "看一页的内容；也可以隐藏或放开它", show_page)
     p.add_argument("path", help="页面路径（见 pages 的输出）")
+    knowledge_edit.add_edition(p)
     toggle = p.add_mutually_exclusive_group()
     toggle.add_argument("--hidden", action="store_true", help="隐藏：AI 员工查不到，成员也看不到")
     toggle.add_argument(
@@ -106,6 +113,7 @@ def register(sub: Any) -> Any:
     p = leaf(ops, "purge", "清除指定条目；Wiki 里的内容由后台几分钟内去掉", purge)
     p.add_argument("items", nargs="+", metavar="K-编号", help="条目编号，如 K-123")
     add_yes(p)
+    knowledge_edit.register(ops)
     return ops
 
 
@@ -132,6 +140,9 @@ async def status(c: AdminClient, args: argparse.Namespace) -> int:
             ("能查的 AI 员工", lambda d: readers_text(d["readers"])),
             ("能查的主题", lambda d: d["readers"]["topics"] or "全部"),
             ("全体成员可浏览", lambda d: d["readers"]["members_can_browse"]),
+            ("正本在", lambda d: knowledge_edit.PLACES[d["platform"]["source"]]),
+            ("每晚编影子版", lambda d: d["platform"]["shadow"]),
+            ("平台还没处理的条目", lambda d: d["platform"]["waiting"]),
             ("等待冷启动", "cold_start"),
             ("等待清除", "purge_pending"),
             ("条目计数", "items"),
@@ -156,6 +167,7 @@ async def set_settings(c: AdminClient, args: argparse.Namespace) -> int:
             ("review_only_me", args.review_only_me),
             ("readers", args.readers),
             ("members_can_browse", args.members_can_browse),
+            ("shadow", args.shadow),
         )
         if value is not None
     }
@@ -190,6 +202,7 @@ async def list_pages(c: AdminClient, args: argparse.Namespace) -> int:
             f"{KB}/pages",
             topic=args.topic,
             visibility=args.visibility,
+            edition=args.edition,
             q=args.search,
             page=1,
             per_page=args.limit,
@@ -213,7 +226,9 @@ async def list_pages(c: AdminClient, args: argparse.Namespace) -> int:
 
 
 async def show_page(c: AdminClient, args: argparse.Namespace) -> int:
-    page = await c.request("GET", f"{KB}/page", params={"path": args.path})
+    if (args.hidden or args.released) and args.edition != "live":
+        raise CliError("影子版不给别人看，不用隐藏或放开")
+    page = await knowledge_edit.get_page(c, args.path, args.edition)
     if args.hidden or args.released:
         path = f"{KB}/pages/{page['id']}/visibility"
         page = await c.request("POST", path, body={"hidden": args.hidden})

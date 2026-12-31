@@ -3135,6 +3135,76 @@
    ]
   }
  },
+ "knowledge.knowledge.addSentence": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/pages/{}/statements",
+    "path": "/api/admin/knowledge/pages/71/statements",
+    "body": {
+     "version": 3,
+     "section": "规则",
+     "text": "退货由订单助手处理"
+    }
+   }
+  ]
+ },
+ "knowledge.knowledge.changePage": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/knowledge/pages/{}",
+    "path": "/api/admin/knowledge/pages/71",
+    "body": {
+     "version": 3,
+     "title": "订单",
+     "summary": "查订单时读",
+     "merge_into": "systems/orders"
+    }
+   }
+  ],
+  "optional": [
+   "merge_into",
+   "summary",
+   "title"
+  ]
+ },
+ "knowledge.knowledge.changeSentence": {
+  "requests": [
+   {
+    "method": "PATCH",
+    "route": "/api/admin/knowledge/statements/{}",
+    "path": "/api/admin/knowledge/statements/71",
+    "body": {
+     "version": 3,
+     "action": "edit",
+     "text": "退货由订单助手处理",
+     "reason": "写错了"
+    }
+   },
+   {
+    "method": "PATCH",
+    "route": "/api/admin/knowledge/statements/{}",
+    "path": "/api/admin/knowledge/statements/71",
+    "body": {
+     "version": 3,
+     "action": "confirm"
+    }
+   }
+  ],
+  "optional": [
+   "reason",
+   "text"
+  ],
+  "values": {
+   "action": [
+    "confirm",
+    "edit",
+    "restore",
+    "withdraw"
+   ]
+  }
+ },
  "knowledge.knowledge.chats": {
   "requests": [
    {
@@ -3142,6 +3212,15 @@
     "route": "/api/admin/knowledge/chats",
     "path": "/api/admin/knowledge/chats",
     "query": "page=1&per_page=20&state=manual"
+   }
+  ]
+ },
+ "knowledge.knowledge.compare": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/compare",
+    "path": "/api/admin/knowledge/compare"
    }
   ]
  },
@@ -3225,9 +3304,24 @@
     "method": "GET",
     "route": "/api/admin/knowledge/page",
     "path": "/api/admin/knowledge/page",
-    "query": "path=systems%2Forders"
+    "query": "path=systems%2Forders&edition=live"
+   },
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/page",
+    "path": "/api/admin/knowledge/page",
+    "query": "path=systems%2Forders&edition=shadow"
    }
-  ]
+  ],
+  "optional": [
+   "edition"
+  ],
+  "values": {
+   "edition": [
+    "live",
+    "shadow"
+   ]
+  }
  },
  "knowledge.knowledge.pages": {
   "requests": [
@@ -3235,7 +3329,7 @@
     "method": "GET",
     "route": "/api/admin/knowledge/pages",
     "path": "/api/admin/knowledge/pages",
-    "query": "page=1&per_page=20&topic=systems&visibility=held&q=%E5%8F%91%E7%A5%A8"
+    "query": "page=1&per_page=20&topic=systems&visibility=held&edition=shadow&q=%E5%8F%91%E7%A5%A8"
    }
   ]
  },
@@ -3250,6 +3344,16 @@
       71
      ]
     }
+   }
+  ]
+ },
+ "knowledge.knowledge.revisions": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/revisions",
+    "path": "/api/admin/knowledge/revisions",
+    "query": "page=1&per_page=20&path=systems%2Forders&edition=live"
    }
   ]
  },
@@ -3287,7 +3391,8 @@
      "reader_topics": [
       "systems"
      ],
-     "members_can_browse": true
+     "members_can_browse": true,
+     "shadow": true
     }
    }
   ],
@@ -3303,6 +3408,7 @@
    "readers",
    "review",
    "sensitive_keywords",
+   "shadow",
    "timezone"
   ],
   "values": {
@@ -3327,6 +3433,51 @@
     "body": {
      "hidden": true
     }
+   }
+  ]
+ },
+ "knowledge.knowledge.switchSource": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/source",
+    "path": "/api/admin/knowledge/source",
+    "body": {
+     "to": "platform"
+    }
+   },
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/source",
+    "path": "/api/admin/knowledge/source",
+    "body": {
+     "to": "workspace"
+    }
+   }
+  ],
+  "values": {
+   "to": [
+    "platform",
+    "workspace"
+   ]
+  }
+ },
+ "knowledge.knowledge.todo": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/todo",
+    "path": "/api/admin/knowledge/todo",
+    "query": "page=1&per_page=20"
+   }
+  ]
+ },
+ "knowledge.knowledge.undo": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/revisions/{}/undo",
+    "path": "/api/admin/knowledge/revisions/71/undo"
    }
   ]
  },
