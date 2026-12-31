@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from coreman.core.db.models import Bot, Task, User, WorkTask, WorkTaskEvent
 from coreman.core.work_tasks import agent_tools, flow, service, view
 from tests.integration.test_work_task_subtasks import BASE, _fresh, _setup
+from tests.integration.whose_helpers import needs
 
 
 async def _child(
@@ -41,7 +42,7 @@ async def _child(
 
 
 async def _needs(db_session, user: User) -> set[str]:
-    return set(await db_session.scalars(select(WorkTask.code).where(service.needs_me(user.id))))
+    return {t.code for t in await needs(db_session, user)}
 
 
 async def test_cancelling_a_task_cancels_its_open_subtasks_and_stops_running_ones(

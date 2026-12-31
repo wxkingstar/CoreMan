@@ -11,7 +11,7 @@ import WorkTaskActor from '@/components/workTasks/WorkTaskActor.vue'
 import WorkTaskAsk from '@/components/workTasks/WorkTaskAsk.vue'
 import WorkTaskCreateDialog from '@/components/workTasks/WorkTaskCreateDialog.vue'
 import WorkTaskStatusIcon from '@/components/workTasks/WorkTaskStatusIcon.vue'
-import { workTasks, type WorkTask, type WorkTaskDetail, type WorkTaskStats, type WorkTaskView } from '@/api/workTasks'
+import { workTasks, type WorkTask, type WorkTaskDetail, type WorkTaskSameCause, type WorkTaskStats, type WorkTaskView } from '@/api/workTasks'
 import { usePageMemory } from '@/composables/usePageMemory'
 import { errorMessage } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
@@ -37,6 +37,9 @@ const mine = ref<(WorkTask & { id: number })[]>([])
 const MINE_LIMIT = 20
 // 还在进行的事里，后续步骤点到我名字的：现在不用处理，提前看到。
 const upcoming = ref<{ code: string; title: string; step: string }[]>([])
+// 同一份 GitHub 令牌挡住的几件：角标里只算一件，说清填一次就都接着走。
+const sameCause = ref<WorkTaskSameCause[]>([])
+const reposOf = (group: WorkTaskSameCause) => [...new Set(group.tasks.flatMap(task => task.repos))].join('、')
 const loading = ref(false)
 const loadError = ref('')
 const more = ref(false)
@@ -96,6 +99,7 @@ async function load(append = false, quiet = false): Promise<void> {
     rows.value = append ? [...rows.value, ...items] : items
     counts.value = data.counts
     needsMe.value = data.needs_me
+    sameCause.value = data.same_cause ?? []
     if (!quiet) more.value = data.items.length === PAGE
     if (!append) {
       // 已经列在「待我处理」里的不再重复。
@@ -249,6 +253,32 @@ function show(row: WorkTask, _column?: unknown, event?: Event): void {
       :error="loadError"
       @retry="load()"
     />
+    <template v-if="view === 'needs_me'">
+      <el-alert
+        v-for="group in sameCause"
+        :key="group.repo"
+        type="warning"
+        :closable="false"
+        :title="group.repo ? t('workTasks.sameToken.refused', { repo: group.repo, n: group.tasks.length }) : t('workTasks.sameToken.missing', { n: group.tasks.length })"
+        class="same-cause"
+        data-test="same-cause"
+      >
+        <p>
+          <template
+            v-for="task in group.tasks"
+            :key="task.code"
+          >
+            <router-link :to="{ name: 'work-task', params: { code: task.code } }">
+              {{ task.code }} {{ task.title }}
+            </router-link><br>
+          </template>
+        </p>
+        <p>{{ t('workTasks.sameToken.hint', { repos: reposOf(group) }) }}</p>
+        <router-link :to="{ name: 'my-credentials' }">
+          {{ t('workTasks.sameToken.fill') }}
+        </router-link>
+      </el-alert>
+    </template>
     <div
       v-if="view === 'stats'"
       v-loading="loading"
@@ -511,6 +541,7 @@ function show(row: WorkTask, _column?: unknown, event?: Event): void {
 .view-badge { margin-left: 4px; vertical-align: middle; }
 .view-badge :deep(.el-badge__content) { position: static; transform: none; }
 .tasks-table :deep(.el-table__row) { cursor: pointer; }
+.same-cause { margin-bottom: 12px; }
 .tasks-more { display: flex; justify-content: center; margin-top: 12px; }
 /* 三段的先后：要我处理的、接下来会找我的、我发起且还在进行的。 */
 .tasks-sections { display: flex; flex-direction: column; gap: 24px; }

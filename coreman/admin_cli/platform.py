@@ -1783,6 +1783,10 @@ async def tasks_list(c: AdminClient, args: argparse.Namespace) -> int:
         print(f"\n按状态：{counts}")
     if data.get("needs_me"):
         print(f"待我处理：{data['needs_me']}（--view needs_me 查看）")
+    for held in data.get("same_cause") or []:
+        codes = "、".join(task["code"] for task in held["tasks"])
+        todo = f"补上 {held['repo']} 的权限" if held["repo"] else "填一次"
+        print(f"GitHub 令牌{todo}，这 {len(held['tasks'])} 件接着走（算一件）：{codes}")
     return 0
 
 

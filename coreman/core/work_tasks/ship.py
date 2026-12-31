@@ -1581,6 +1581,7 @@ async def _save(
         if job.gh.wrote or isinstance(result, Done) or memo.get("run") or memo.get("submitted"):
             # 原来的令牌又能用了：不用等他填。
             waiting["state"], waiting["human_text"] = "queued", _doing(job.who, waiting["steps"])
+            waiting.pop("token_from", None)
         elif isinstance(result, Later):
             result = replace(result, text="")
     if isinstance(result, Done):
@@ -2214,6 +2215,8 @@ async def _ask_token(
 
     waiting, word = job.waiting, WORDS[job.action]
     asked, lost = int(waiting.get("asked") or 0), ""
+    # 每次用原来的令牌再试，`token_since` 都会往后挪；等了他多久从这里算。
+    waiting.setdefault("token_from", job.at.isoformat())
     if waiting.get("request_id"):
         open_one = await session.get(
             CredentialRequest, uuid.UUID(str(waiting["request_id"])), populate_existing=True
@@ -2223,7 +2226,12 @@ async def _ask_token(
             open_one.status, asked = "expired", asked - 1
         elif open_one is not None and open_one.status == "open":
             # 又试了一次还是不行：接着等那份表单，不再发一份。
-            waiting.update(state="token", memo={}, token_since=job.at.isoformat())
+            waiting.update(
+                state="token",
+                memo={},
+                token_since=job.at.isoformat(),
+                token_expired=job.gh.expired,
+            )
             return Later(TOKEN_POLL, _token_line(job))
     if asked >= TOKEN_ASKS_MAX:
         return Failed(
@@ -2260,6 +2268,7 @@ async def _ask_token(
         asked=asked + 1,
         request_id=str(request.id),
         token_since=job.at.isoformat(),
+        token_expired=job.gh.expired,
     )
     return Later(TOKEN_POLL, _token_line(job))
 
@@ -2290,6 +2299,7 @@ async def _filled(
     if status == "submitted" or any(token.at > since for token in found):
         waiting["state"] = "queued"
         waiting["human_text"] = _doing(job.who, waiting["steps"])
+        waiting.pop("token_from", None)
         return None
     if request is not None and await _form_lost(session, request):
         return NeedToken()

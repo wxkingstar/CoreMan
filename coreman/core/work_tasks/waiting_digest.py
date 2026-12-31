@@ -3,6 +3,7 @@
 每天北京时间 10 点，凡是停在谁手上的事（等他做、回答、确认、验收、补充，平台替人发布时在等他确认、
 填令牌的，见 `ship_wait`），合成一张私聊发给他，
 列出每件事要他做什么、在他手上多久了、耽误了什么，等得最久的排最前；没有在等他的事就不发。
+在等谁由 `whose` 判断，和网页上的「待我处理」是同一个；同一份 GitHub 令牌挡住的几件合成一条。
 都是同一位调度员牵头的由它发，没有人牵头的、分属几位调度员的由默认调度员发：一个人一天只收一张。
 刚开始等时的即时提醒见 `nudges`。暂停的事不算；AI 员工自己卡住的由 `patrol` 叫醒调度员处理，
 不发给人。
@@ -15,7 +16,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -26,15 +27,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import escape_markdown
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, OutboxItem, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, progress, reach, ship_wait, todo
+from coreman.core.db.models import Bot, OutboxItem, User, WorkTask, WorkTaskEvent
+from coreman.core.work_tasks import cards, reach, ship_wait, todo, whose
 from coreman.core.work_tasks.due import _span
 from coreman.core.work_tasks.service import (
     ACCEPT,
     DONE,
     HANDLED,
     UNNEEDED,
-    ask_to,
     asks_him,
     can_manage,
     clip,
@@ -42,8 +42,6 @@ from coreman.core.work_tasks.service import (
     held_since,
     left_why,
     options_of,
-    parent_open,
-    question_of,
 )
 
 EVENT_KEY = "work_task_waiting"
@@ -54,17 +52,11 @@ WINDOW = timedelta(minutes=30)
 # 刚问的已经有即时提醒，等满这么久才进汇总。
 MIN_WAIT = timedelta(hours=2)
 ITEMS_MAX = 10
+# 合成一条的，最多列出这么多件。
+GROUP_MAX = 8
 QUESTION_MAX = 100
 # 一张卡上有好几件事，卡片编号不能用某一件的：点的是哪件写在按钮的 level 里。
 CARD_TASK_ID = "personal:work_task_waiting"
-VERBS = {
-    "question": "等你回答",
-    "acceptance": "等你验收",
-    "approve": "等你批准",
-    "accept": "等你做完",
-    "review": "等你验收",
-    "asked": "等你回复",
-}
 # 早先接下的事没有卡（见 service.ask_own），从最近一次交到他手上的这几种记录算起。
 HANDED = (
     "handoff",
@@ -90,6 +82,9 @@ class Item:
     below: bool = False
     # 平台的发布停在这里：那次运行的链接。
     run_url: str = ""
+    # 卡在哪个原因上，牵涉哪些仓库（见 `whose.Held`）。
+    cause: str = ""
+    repos: tuple[str, ...] = ()
 
 
 def _slot(now: datetime) -> datetime | None:
@@ -114,41 +109,6 @@ async def _handed_at(session: AsyncSession, row: WorkTask) -> datetime:
     return at or row.created_at
 
 
-def _verb(ask: dict[str, Any]) -> str:
-    kind = "acceptance" if ask.get("acceptance") is not None else str(ask.get("kind"))
-    if ask.get("proposal") and kind in ("approve", ACCEPT):
-        return "等你批准"
-    if kind in ("approve", ACCEPT):
-        return VERBS[kind]
-    return "等你做完" if ask.get("holds") else VERBS.get(kind, "等你处理")
-
-
-async def _item(
-    session: AsyncSession, row: WorkTask, root: WorkTask
-) -> tuple[uuid.UUID, Item] | None:
-    """这一件在等谁、等他做什么；没有在等人的返回 None。`moving` 由调用方补。"""
-    led = root.dispatcher_bot_id is not None
-    waiting = row.waiting_on or {}
-    to = ask_to(row)
-    if to is not None:
-        ask = row.ask or {}
-        text = row.title if ask.get("own") else (question_of(ask) or row.title)
-        return to, Item(row, root, _verb(ask), text, await _handed_at(session, row), False)
-    if row.assignee_user_id is not None and row.status in ("todo", "in_progress"):
-        # 早先接下的事没有卡：不在这里列，就再没有人提醒他。
-        verb = "等你处理" if asks_him(row) else "等你做完"
-        since = await _handed_at(session, row)
-        return row.assignee_user_id, Item(row, root, verb, row.title, since, False)
-    # 不跟进的闲聊里问了一句的不算：那是在对话里等他，不是停着的事。
-    stopped = row is root and row.status == "waiting" and waiting.get("kind") == "human"
-    if stopped and (led or row.tracked):
-        raw = waiting.get("user_id") or row.principal_user_id
-        if raw:
-            text = str(waiting.get("human_text") or row.title)
-            return uuid.UUID(str(raw)), Item(row, root, "等你处理", text, row.updated_at, False)
-    return None
-
-
 async def _sender(session: AsyncSession, items: list[Item], default: Bot | None) -> Bot | None:
     """一个人只收一张：都是同一位调度员牵头的由它发，不然由默认调度员发；没有默认的，由等得最久的
     那件的牵头调度员发。"""
@@ -167,14 +127,7 @@ async def collect(
     session: AsyncSession, now: datetime
 ) -> dict[tuple[uuid.UUID, uuid.UUID], list[Item]]:
     """现在停在人手上的事，按（发给他的调度员，被等的人）分组，每人一组，等得最久的在前。"""
-    rows = list(
-        await session.scalars(
-            select(WorkTask).where(
-                WorkTask.status.in_(WORK_TASK_OPEN), WorkTask.origin_ref.is_(None), parent_open()
-            )
-        )
-    )
-    by_id = {row.id: row for row in rows}
+    found, rows = await whose.held(session)
     busy = {
         row.root_id
         for row in rows
@@ -182,20 +135,34 @@ async def collect(
     }
     above = {row.parent_id for row in rows}
     mine: dict[uuid.UUID, list[Item]] = {}
-    for row in rows:
-        root = by_id.get(row.root_id) if row.root_id is not None else row
-        if root is None or progress.is_paused(root) or (row.ask or {}).get("parked"):
+    for one in found:
+        if not one.push:
             continue
-        found = await _item(session, row, root)
-        held = [
-            (one.user_id, Item(row, root, one.verb, one.text, one.since, False, run_url=one.url))
-            for one in await ship_wait.waits(session, row)
+        item = Item(
+            one.row,
+            one.root,
+            one.verb,
+            one.text,
+            one.since or await _handed_at(session, one.row),
+            moving=one.root.id in busy,
+            below=one.row.id in above,
+            run_url=one.run_url,
+            cause=one.cause,
+            repos=one.repos,
+        )
+        mine.setdefault(one.user_id, []).append(item)
+    for user_id, items in list(mine.items()):
+        # 同一个原因的一起列：等得最久的那件到时间了，处理一次全都接着走。
+        ready = [
+            item
+            for group in whose.matters(items, lambda item: item.cause)
+            if now - min(item.since for item in group) >= MIN_WAIT
+            for item in group
         ]
-        for to, item in [*([found] if found else []), *held]:
-            if now - item.since < MIN_WAIT:
-                continue
-            item = replace(item, moving=root.id in busy, below=row.id in above)
-            mine.setdefault(to, []).append(item)
+        if ready:
+            mine[user_id] = ready
+        else:
+            del mine[user_id]
     default = next(iter(await dispatchers(session)), None)
     out: dict[tuple[uuid.UUID, uuid.UUID], list[Item]] = {}
     for user_id, items in mine.items():
@@ -257,12 +224,49 @@ def _button(label: str, level: str, primary: bool) -> dict[str, Any]:
     }
 
 
+def _token_title(item: Item, count: int) -> str:
+    if item.cause == ship_wait.TOKEN:
+        return f"填一次 GitHub 令牌，下面 {count} 件接着走"
+    return f"给 GitHub 令牌补上 {item.repos[0]} 的权限，下面 {count} 件接着走"
+
+
+def _together(number: int, group: list[Item], base_url: str, now: datetime) -> list[dict[str, Any]]:
+    """同一份 GitHub 令牌挡住的几件：填一次就都接着走，列出是哪几件。"""
+    first = group[0]
+    lines = [f"**{number}. {_token_title(first, len(group))}**"]
+    for item in group[:GROUP_MAX]:
+        url = cards.task_url(base_url, item.row.code)
+        title = escape_markdown(clip(item.root.title, 40))
+        repos = f" · {'、'.join(item.repos)}" if item.repos else ""
+        lines.append(f"- [{item.root.code}]({url}) {title}{escape_markdown(repos)}")
+    if len(group) > GROUP_MAX:
+        lines.append(f"- 还有 {len(group) - GROUP_MAX} 件")
+    since = min(item.since for item in group)
+    lines.append(f"<font color='grey'>最早的在你手上 {_span(now - since)}</font>")
+    note = (
+        "令牌要能用在上面这些仓库；填好后哪个仓库还没有权限，会单独再告诉你"
+        if first.cause == ship_wait.TOKEN
+        else "你存的令牌在别的仓库能用，对这个仓库没有权限；补好或换一份，平台自动再试"
+    )
+    lines.append(f"<font color='grey'>{note}</font>")
+    url = f"{base_url.rstrip('/')}/my-credentials"
+    return [
+        {"tag": "markdown", "content": "\n".join(lines)},
+        *cards._option_rows([cards._open_button("去填令牌", url, True)]),
+    ]
+
+
 def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[str, Any]:
     elements: list[dict[str, Any]] = []
     parks = reviews = False
-    for number, item in enumerate(items[:ITEMS_MAX], 1):
+    groups = whose.matters(items, lambda item: item.cause)
+    for number, group in enumerate(groups[:ITEMS_MAX], 1):
         if elements:
             elements.append({"tag": "hr"})
+        if len(group) > 1:
+            elements += _together(number, group, base_url, now)
+            continue
+        item = group[0]
         title = escape_markdown(clip(item.root.title, 50))
         lines = [
             f"**{number}. {title}**（{item.root.code}）",
@@ -292,9 +296,9 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
             buttons.append(_button("先放着", f"park:{item.row.id}", False))
         elements += cards._option_rows(buttons)
     notes = []
-    if len(items) > ITEMS_MAX:
+    if len(groups) > ITEMS_MAX:
         url = f"{base_url.rstrip('/')}/work-tasks"
-        notes.append(f"还有 {len(items) - ITEMS_MAX} 件，[在任务页查看全部]({url})")
+        notes.append(f"还有 {len(groups) - ITEMS_MAX} 件，[在任务页查看全部]({url})")
     if parks:
         notes.append("「先放着」会暂停整件事、不再提醒；要接着做，在进展卡或任务页上点「继续推进」")
     if reviews:
@@ -306,7 +310,7 @@ def card(items: list[Item], user: User, base_url: str, now: datetime) -> dict[st
     elements += [
         {"tag": "markdown", "content": f"<font color='grey'>{note}</font>"} for note in notes
     ]
-    title = f"有 {len(items)} 件事在等你处理" if items else "等你处理的事"
+    title = f"有 {len(groups)} 件事在等你处理" if items else "等你处理的事"
     return {
         "schema": "2.0",
         "task_id": CARD_TASK_ID,
@@ -344,6 +348,8 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
             continue
         # 牵头的调度员发不到他：换发得到的（见 reach）。
         bot = await reach.pick(session, items[0].row, [bot], pid)
+        groups = whose.matters(items, lambda item: item.cause)
+        listed = [item.row for group in groups[:ITEMS_MAX] for item in group]
         made = await outbox.add(
             session,
             bot_id=bot.id,
@@ -353,7 +359,7 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
             target={"user_id": pid},
             payload={
                 "card": card(items, user, base_url, now),
-                **reach.mark([item.row for item in items[:ITEMS_MAX]], user_id, remind=True),
+                **reach.mark(listed, user_id, remind=True),
             },
         )
         sent += 1 if made is not None else 0
