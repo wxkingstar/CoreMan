@@ -428,6 +428,8 @@ class RepoGate(Base):
     一个就是正式环境。`migrate_inputs` 是带表结构改动时才加上的输入，没登记的平台不执行表结构改动。
     只有一个环境的，合并后默认先派 AI 在测试环境复测、通过了才上线；`verify` 写 false 的不复测。
     `watch_live`：上线后要不要盯正式环境的日志和数据再收尾（见 work_tasks.watch）。
+    `by_hand`：没有发布流程，合并后由有权限的人手工生效（例如集群配置）：不发发布卡，核对生效后直接记
+    已上线；和 `releases` 不能同时登记。
     """
 
     __tablename__ = "repo_gates"
@@ -442,6 +444,7 @@ class RepoGate(Base):
         JSONB, server_default=text("'[]'::jsonb")
     )
     watch_live: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    by_hand: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     note: Mapped[str] = mapped_column(Text, server_default=text("''"))
     updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid())
     updated_at: Mapped[datetime] = mapped_column(

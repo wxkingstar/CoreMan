@@ -42,8 +42,8 @@ const editingRepo = ref<string | null>(null)
 const formRef = ref<FormInstance>()
 /** 表单里一个环境的发布步骤；输入写成一行 `名称=值,名称=值`，`migrate` 是带表结构改动时才加上的。 */
 interface ReleaseRow { env: string; workflow: string; inputs: string; migrate?: string }
-interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[]; verify: boolean; watchLive: boolean }
-const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [], verify: true, watchLive: false })
+interface GateForm { repo: string; kind: RepoGateKind; approvers: string[]; note: string; releases: ReleaseRow[]; verify: boolean; watchLive: boolean; byHand: boolean }
+const blank = (): GateForm => ({ repo: '', kind: 'external', approvers: [], note: '', releases: [], verify: true, watchLive: false, byHand: false })
 const form = reactive<GateForm>(blank())
 /** 已登记的放行人交给选择器，已选项才显示得出名字。 */
 const initialApprovers = ref<{ id: string; display_name: string; login_name: string | null }[]>([])
@@ -96,7 +96,7 @@ function openEdit(row: RepoGateOut): void {
   editingRepo.value = row.repo
   Object.assign(form, {
     repo: row.repo, kind: row.kind, approvers: row.approvers.map((u) => u.id), note: row.note,
-    releases: (row.releases ?? []).map(toRow), verify: !skipsVerify(row), watchLive: !!row.watch_live,
+    releases: (row.releases ?? []).map(toRow), verify: !skipsVerify(row), watchLive: !!row.watch_live, byHand: !!row.by_hand,
   })
   initialApprovers.value = row.approvers.map((u) => ({ id: u.id, display_name: u.name || u.id, login_name: null }))
   dialogVisible.value = true
@@ -109,15 +109,17 @@ async function submit(): Promise<void> {
   const valid = await formRef.value?.validate().catch(() => false)
   if (!valid) return
   saving.value = true
-  // 默认那一条（*）不能登记发布步骤，也不盯线上；这两栏这时不显示，之前填过的不提交。
+  // 默认那一条（*）不能登记发布步骤、手工生效，也不盯线上；这几栏这时不显示，之前填过的不提交。
   const isDefault = form.repo.trim() === '*'
+  const byHand = !isDefault && form.byHand
   try {
     // 贴的是链接时去掉站点前缀再放进路径；大小写、.git、PR 链接由后端归一。
     await api.save(form.repo.trim().replace(/^https:\/\/github\.com\//, ''), {
       kind: form.kind, approvers: form.approvers, note: form.note,
-      releases: isDefault ? [] : form.releases.map(toRelease).filter((item) => item !== null)
+      releases: isDefault || byHand ? [] : form.releases.map(toRelease).filter((item) => item !== null)
         .map((item) => (form.verify || form.releases.length > 1 ? item : { ...item, verify: false })),
       watch_live: !isDefault && form.watchLive,
+      by_hand: byHand,
     })
     ElMessage.success(t('common.saved'))
     dialogVisible.value = false
@@ -222,7 +224,7 @@ defineExpose({ form, load })
         min-width="150"
       >
         <template #default="{ row }: { row: RepoGateOut }">
-          {{ (row.releases ?? []).map((item) => item.env).join(' → ') || '—' }}
+          {{ row.by_hand ? t('repoGates.byHand') : (row.releases ?? []).map((item) => item.env).join(' → ') || '—' }}
           <div
             v-for="item in (row.releases ?? []).filter((one) => one.migrate_inputs)"
             :key="item.env"
@@ -345,6 +347,17 @@ defineExpose({ form, load })
         </el-form-item>
         <el-form-item
           v-if="form.repo.trim() !== '*'"
+          :label="t('repoGates.byHand')"
+          prop="byHand"
+          data-test="form-by-hand"
+        >
+          <el-switch v-model="form.byHand" />
+          <div class="hint">
+            {{ t('repoGates.byHandHint') }}
+          </div>
+        </el-form-item>
+        <el-form-item
+          v-if="form.repo.trim() !== '*' && !form.byHand"
           :label="t('repoGates.releases')"
           prop="releases"
           data-test="form-releases"

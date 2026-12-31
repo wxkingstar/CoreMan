@@ -166,7 +166,7 @@ const showApps = async () => {
 }
 const REPO = 'example-org/web-app'
 const showGates = async () => {
-  reads = { 'GET /api/admin/repo-gates': [{ repo: REPO, kind: 'internal', note: '', approvers: [{ id: 'u1', name: '李雷', active: true }], releases: [], watch_live: false, updated_by: 'demo', updated_at: AT }] }
+  reads = { 'GET /api/admin/repo-gates': [{ repo: REPO, kind: 'internal', note: '', approvers: [{ id: 'u1', name: '李雷', active: true }], releases: [], watch_live: false, by_hand: false, updated_by: 'demo', updated_at: AT }] }
   await show(RepoGatesView)
 }
 const showNodes = async (over: object = {}) => {

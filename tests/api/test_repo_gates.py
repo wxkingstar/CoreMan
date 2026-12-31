@@ -127,6 +127,28 @@ async def test_watch_live_is_kept_when_left_out_and_never_on_the_default(
     assert refused.status_code == 422 and "线上验收" in refused.json()["message"]
 
 
+async def test_applied_by_hand_excludes_release_steps(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await add_user(db_session, "alice")
+    await login_as(client, db_session, role="platform_admin")
+    body = {"kind": "external", "approvers": [str(alice.id)], "note": ""}
+    path = f"{GATES}/example-org/cluster-config"
+    steps = [{"env": "prod", "workflow": "release.yml"}]
+
+    assert (await client.put(path, json=body)).json()["data"]["by_hand"] is False
+    assert (await client.put(path, json={**body, "by_hand": True})).json()["data"]["by_hand"]
+    # 不带它的保持原来的；这时登记发布步骤要先关掉它。
+    assert (await client.put(path, json=body)).json()["data"]["by_hand"] is True
+    refused = await client.put(path, json={**body, "releases": steps})
+    assert refused.status_code == 422 and "手工生效" in refused.json()["message"]
+    off = await client.put(path, json={**body, "releases": steps, "by_hand": False})
+    assert off.status_code == 200 and off.json()["data"]["by_hand"] is False
+    # 反过来也一样：原来登记着发布步骤的不能直接打开。
+    assert (await client.put(path, json={**body, "by_hand": True})).status_code == 422
+    assert (await client.put(f"{GATES}/*", json={**body, "by_hand": True})).status_code == 422
+
+
 async def test_delete(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
     alice = await add_user(db_session, "alice")
     await login_as(client, db_session, role="ai_committee")

@@ -175,7 +175,7 @@ async def _merges(
             "skipped": "merged",
             "next": f"{which}{_commits(merged)}，没有发合并卡，平台已记「已合并」。"
             "要上线就用带 release_repo、release_env 的发布卡问（发卡前平台会核对线上是否已包含）；"
-            "不用上线的直接交付。",
+            "不用上线的直接交付。" + _hand_note(asks, gates),
         }
     got = await asyncio.gather(
         *(_merge(top, *one) for one in zip(asks, gates, merged, strict=True)),
@@ -233,6 +233,15 @@ def _commits(prs: list[PullRequest | None]) -> str:
     return f"（提交 {commits}）" if commits else ""
 
 
+def _hand_note(asks: list[Links], gates: list[RepoGate | None]) -> str:
+    repos = dict.fromkeys(
+        gate.normalize(ask.pr_url)
+        for ask, found in zip(asks, gates, strict=True)
+        if found is not None and found.by_hand
+    )
+    return f"\n{'、'.join(repos)} {gate.BY_HAND}" if repos else ""
+
+
 async def _merge(
     top: WorkTask | None, ask: Links, found: RepoGate | None, merged: PullRequest | None
 ) -> dict[str, Any] | str:
@@ -244,6 +253,8 @@ async def _merge(
     card = await merge_review.merged_facts(ask, merged)
     ship.attach_release(card, found)
     release, done = card.get("release"), f"PR 已经合并了{_commits([merged])}"
+    if card.get("by_hand"):
+        return f"{done}，没放到卡上：{gate.BY_HAND}"
     if release is None:
         return f"{done}，没放到卡上：要上线另用发布卡问"
     if await live_check.online(top, release) is None:
@@ -302,6 +313,7 @@ async def _releases(
     if len({ship.repo_of(ask) for ask in asks}) < len(asks):
         raise ValueError("同一个仓库在一张发布卡上只能放一次")
     gates = await _gates(session, [str(ask["repo_url"]) for ask in asks])
+    refuse(names, [gate.BY_HAND if found is not None and found.by_hand else "" for found in gates])
     opened = await live_check.still_open(session, top)
     # 写明了版本的看那里跑着的是不是它；要在平台给没写的填上版本之前看。
     # 带了依据说线上其实没有的，不再看。

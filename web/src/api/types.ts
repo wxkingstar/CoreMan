@@ -491,9 +491,11 @@ export interface RepoGateOut {
   repo: string; kind: RepoGateKind; approvers: RepoGateApprover[]; note: string; releases: RepoRelease[]
   /** 上线后要不要做线上验收。 */
   watch_live: boolean
+  /** 没有发布流程，合并后手工生效：不发发布卡。 */
+  by_hand: boolean
   updated_by: string | null; updated_at: string | null
 }
-export interface RepoGateIn { kind: RepoGateKind; approvers: string[]; note: string; releases: RepoRelease[]; watch_live: boolean }
+export interface RepoGateIn { kind: RepoGateKind; approvers: string[]; note: string; releases: RepoRelease[]; watch_live: boolean; by_hand: boolean }
 
 // ---- 公告 ----
 

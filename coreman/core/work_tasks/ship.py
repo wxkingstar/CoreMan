@@ -221,6 +221,8 @@ def attach_release(merge: dict[str, Any], found: RepoGate | None) -> None:
     """合并卡：仓库登记了发布步骤时带上第一步，点一次同意就能合并完接着发。"""
     match = merge_review.PR_URL.match(str(merge.get("pr_url") or ""))
     step = registered(found)
+    if found is not None and found.by_hand:
+        merge["by_hand"] = True
     if step is None or match is None or merge.get("into"):
         # 不是合进默认分支的，发布流程发不到这次的改动。
         return
@@ -2389,6 +2391,10 @@ async def _merged(
         waiting["unsent"] = _once([*(waiting.get("unsent") or []), job.card["release"]])
     if held := job.card.get("held"):
         waiting["held"] = _once([*(waiting.get("held") or []), held])
+    if job.card.get("by_hand"):
+        waiting["by_hand"] = list(
+            dict.fromkeys([*(waiting.get("by_hand") or []), gate.normalize(url)])
+        )
     if following := _unsent(waiting, bool(job.step.get("name"))):
         waiting["next"] = following
     if root.goal_kind != "development":
@@ -2475,6 +2481,8 @@ def _unsent(waiting: dict[str, Any], many: bool) -> str:
         lines.append(f"等到了再用{_release_card(early, many)}问上线，版本不用填")
     if after := [card for card in held if card["why"] == "with"]:
         lines.append(_later(after))
+    if by_hand := waiting.get("by_hand"):
+        lines.append(f"{'、'.join(by_hand)} {gate.BY_HAND}")
     return "\n".join(lines)
 
 
@@ -2701,6 +2709,8 @@ async def left(session: AsyncSession, root: WorkTask, live: set[str]) -> list[st
         if not name or name in live:
             continue
         found = await session.get(RepoGate, name)
+        if found is not None and found.by_hand and name in delivery.applied(root):
+            continue
         steps = (found.releases or []) if found is not None else []
         last = str(steps[-1]["env"]) if steps else ""
         if not last or delivery.deployed(root, name, last, delivery.merge_sha(root, name)) is None:

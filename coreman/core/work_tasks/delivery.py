@@ -662,6 +662,10 @@ async def _release_approver(
     named = gate.normalize(url)
     fallback = [gate.normalize(str((root.delivery or {}).get("pr_url") or ""))]
     repos = [named] if named else (pending_release(root) or fallback)
+    asked_for = [repo for repo in repos if not await _by_hand(session, repo)]
+    if repos and not asked_for:
+        raise WorkTaskError(422, f"{'、'.join(repos)} {gate.BY_HAND}")
+    repos = asked_for
     chosen, envs = [], {}
     for repo in repos:
         env = await _release_env(session, root, repo, str(args.get("release_env") or "").strip())
@@ -685,6 +689,30 @@ async def _release_approver(
     who = who or chosen[-1]
     only = list(envs.items())
     return who, {"env": only[0][1]} if len(only) == 1 else {"envs": envs}
+
+
+async def _by_hand(session: AsyncSession, repo: str) -> bool:
+    found = await gate.lookup(session, repo)
+    return found is not None and found.by_hand
+
+
+async def _applied(
+    session: AsyncSession, root: WorkTask, url: str, note: str
+) -> tuple[str, list[str]] | None:
+    """记已上线的是合并后手工生效的仓库：返回哪个仓库、这件事里还有哪些没上线；不是返回 None。"""
+    from coreman.core.work_tasks import ship  # ship 引用本模块
+
+    repo, pending = gate.normalize(url), pending_release(root) or []
+    if not repo and pending and all([await _by_hand(session, one) for one in pending]):
+        raise WorkTaskError(422, f"{'、'.join(pending)} {gate.BY_HAND}")
+    if not repo or not await _by_hand(session, repo):
+        return None
+    if repo not in pending:
+        raise WorkTaskError(422, f"{repo} 没有合并了、还没记已上线的改动：合并了再记")
+    if not note:
+        raise WorkTaskError(422, "手工生效的，note 写谁执行的、在哪个环境、怎么核对的")
+    rest = [one for one in await ship.left(session, root, {repo}) if one not in applied(root)]
+    return repo, [*rest, *(str(one["url"]) for one in open_prs(root).values())]
 
 
 async def record(
@@ -788,22 +816,30 @@ async def record(
                     422, f"开着 {len(opened)} 个 PR（{_short(opened)}）：url 写明合并的是哪个"
                 )
             url = str(next(iter(opened.values()))["url"])
+    rest: list[str] = []
     if stage == "released":
-        if "release_approved" not in done:
+        by_hand = await _applied(session, root, url, note)
+        if by_hand is None and "release_approved" not in done:
             raise WorkTaskError(422, "发布前要先有人批准发布（release_approved）")
         version = clip(str(args.get("version") or "").strip(), 100)
+        if by_hand is not None:
+            repo, rest = by_hand
+            entry["by_hand"] = True
+            version = version or merge_sha(root, repo)[:12]
         if not url or not version:
             raise WorkTaskError(422, "已上线要给 url（发布记录）和 version（线上版本号）作为证据")
-        data["release_url"], data["version"] = url, version
+        if not rest:
+            data["release_url"], data["version"] = url, version
         entry["version"] = version
     if url:
         entry["url"] = url
     if note:
         entry["note"] = note
     history.append(entry)
-    data["stage"], data["history"] = stage, history
+    # 还有别的没上线：只记这个仓库的，整件事停在原来的阶段。
+    data["stage"], data["history"] = data.get("stage") if rest else stage, history
     root.delivery = data
-    text = f"阶段：{STAGES[stage]}"
+    text = f"{gate.normalize(url)} 已手工生效" if rest else f"阶段：{STAGES[stage]}"
     if entry.get("approver"):
         text += f"（{entry['approver']}拍板）"
     if stage == "accepted" and note:
@@ -819,6 +855,12 @@ async def record(
         human_text=clip(text, 200),
         detail=entry,
     )
+    if rest:
+        return {
+            "ok": True,
+            "stage": data["stage"],
+            "next": f"记下了。还有 {'、'.join(rest)} 没有上线，接着推进{BY_BATCH}",
+        }
     return {"ok": True, "stage": stage}
 
 
@@ -1020,6 +1062,11 @@ def pending_release(root: WorkTask) -> list[str] | None:
             one = "" if entry.get("by") == "平台" else gate.normalize(str(entry.get("url") or ""))
             live.update(dict.fromkeys([one] if one and one in merged else merged, i))
     return [repo for repo, i in merged.items() if i > live.get(repo, -1)]
+
+
+def applied(root: WorkTask) -> set[str]:
+    """合并过、之后都记了「已上线」的仓库。"""
+    return {gate.normalize(url) for _, url in _merges(root)} - set(pending_release(root) or [])
 
 
 def closed(root: WorkTask) -> set[str]:

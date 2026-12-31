@@ -1172,6 +1172,7 @@ export default {
     releaseMigrate: '执行表结构改动时再加的输入，如 migrate=true', releaseMigrateShown: '{env} 执行表结构改动：{inputs}',
     releaseAdd: '加一个环境',
     verify: '合并后先派 AI 员工在测试环境复测，通过了才上线（没有测试环境的关掉）', verifyOffShown: '合并后不复测，直接上线',
+    byHand: '合并后手工生效', byHandHint: '没有发布流程、合并后由有权限的人执行的仓库（例如集群配置）打开：不再发发布卡，执行并核对过就算上线。不能同时登记发布步骤。',
     watchLive: '上线后做线上验收', watchLiveHint: '面向外部用户、有真实访问的仓库打开：上线后先盯正式环境的日志和数据，看够了再由调度员收尾。后台和内部系统不用打开。',
     releaseInvalid: '每个环境都要填环境名和流程文件（.yml），输入写成 名称=值，用逗号隔开',
     note: '备注',

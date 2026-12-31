@@ -12,7 +12,7 @@ const { ROW } = vi.hoisted(() => ({
       { env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}' } },
       { env: 'prod', workflow: 'promote.yml', inputs: { tag: '{tag}', 'to-prod': 'true' }, migrate_inputs: { 'run-migrations': 'true' } },
     ],
-    watch_live: true, updated_by: 'me', updated_at: '2026-12-09T00:00:00Z',
+    watch_live: true, by_hand: false, updated_by: 'me', updated_at: '2026-12-09T00:00:00Z',
   },
 }))
 
@@ -73,7 +73,7 @@ describe('RepoGatesView', () => {
     Object.assign(vm.form, { repo: ' example-org/admin-console ', kind: 'internal', approvers: ['u3', 'u1'], note: '后台' })
     await flushPromises()
     await clickSave()
-    expect(repoGates.save).toHaveBeenCalledWith('example-org/admin-console', { kind: 'internal', approvers: ['u3', 'u1'], note: '后台', releases: [], watch_live: false })
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/admin-console', { kind: 'internal', approvers: ['u3', 'u1'], note: '后台', releases: [], watch_live: false, by_hand: false })
     wrapper.unmount()
   })
 
@@ -99,7 +99,7 @@ describe('RepoGatesView', () => {
     await flushPromises()
     await clickSave()
     expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', {
-      kind: 'external', approvers: ['u1'], note: '', watch_live: false,
+      kind: 'external', approvers: ['u1'], note: '', watch_live: false, by_hand: false,
       releases: [{ env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}', 'dry-run': 'false' }, migrate_inputs: { migrate: 'true' } }],
     })
     wrapper.unmount()
@@ -158,7 +158,7 @@ describe('RepoGatesView', () => {
     vm.form.kind = 'internal'
     await flushPromises()
     await clickSave()
-    expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', { kind: 'internal', approvers: ['u2', 'u1'], note: '主站', releases: ROW.releases, watch_live: true })
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', { kind: 'internal', approvers: ['u2', 'u1'], note: '主站', releases: ROW.releases, watch_live: true, by_hand: false })
     wrapper.unmount()
   })
 

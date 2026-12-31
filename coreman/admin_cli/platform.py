@@ -2334,6 +2334,13 @@ def register_repo_gates(sub: Any) -> None:
         help="上线后要不要做线上验收：盯正式环境的日志和数据，看够了调度员再收尾。"
         "面向外部用户、有真实流量的仓库打开；不写保持原来登记的",
     )
+    p.add_argument(
+        "--by-hand",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="这个仓库没有发布流程，合并后由有权限的人手工生效（例如集群配置）：不发发布卡，"
+        "核对生效后直接算上线。不能和 --release 一起登记；不写保持原来登记的",
+    )
     leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
 
 
@@ -2370,6 +2377,8 @@ def repo_release(raw: str) -> dict[str, Any]:
 
 def repo_gate_releases(row: dict[str, Any]) -> str:
     """`sand（a.yml） → prod（b.yml，执行表结构改动：migrate=true）`"""
+    if row.get("by_hand"):
+        return "合并后手工生效"
     steps = []
     for item in row.get("releases") or []:
         extra = ",".join(f"{k}={v}" for k, v in (item.get("migrate_inputs") or {}).items())
@@ -2416,12 +2425,16 @@ async def repo_gates_set(c: AdminClient, args: argparse.Namespace) -> int:
         body["releases"] = releases
     if args.watch_live is not None:
         body["watch_live"] = args.watch_live
+    if args.by_hand is not None:
+        body["by_hand"] = args.by_hand
     data = await c.request("PUT", repo_gate_path(args.repo), body=body)
     if args.json:
         output.dump(data)
     else:
         print(f"已登记 {data['repo']}（{data['kind']}），放行人：{repo_gate_approvers(data)}")
-        if steps := repo_gate_releases(data):
+        if data.get("by_hand"):
+            print("合并后手工生效，不发发布卡")
+        elif steps := repo_gate_releases(data):
             print(f"点同意后平台发布：{steps}")
         if data.get("watch_live"):
             print("上线后要做线上验收")

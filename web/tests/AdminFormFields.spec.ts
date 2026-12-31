@@ -271,7 +271,7 @@ describe('repository release steps', () => {
   const REPO = 'example-org/web-app'
   const releases = [{ env: 'prod', workflow: 'promote.yml', inputs: { tag: '{tag}' }, migrate_inputs: { 'run-migrations': 'true' } }]
   const row = {
-    repo: REPO, kind: 'external', note: '主站', approvers: [{ id: 'u1', name: '甲', active: true }], releases: [], watch_live: false, updated_by: 'me', updated_at: '2030-01-01T00:00:00Z',
+    repo: REPO, kind: 'external', note: '主站', approvers: [{ id: 'u1', name: '甲', active: true }], releases: [], watch_live: false, by_hand: false, updated_by: 'me', updated_at: '2030-01-01T00:00:00Z',
   } as unknown as RepoGateOut
   beforeEach(() => { vi.mocked(repoGates.save).mockReset().mockResolvedValue(row) })
   const inputs = () => item(wrapper, t('repoGates.releases')).findAll('.release input')
@@ -283,7 +283,7 @@ describe('repository release steps', () => {
     await press(wrapper, 'add-release')
     for (const [i, value] of ['prod', 'promote.yml', 'tag={tag}', 'run-migrations=true'].entries()) await inputs()[i]!.setValue(value)
     await press(wrapper, 'save-repo-gate')
-    expect(vi.mocked(repoGates.save).mock.calls).toEqual([[REPO, { kind: 'external', approvers: ['u1'], note: '主站', releases, watch_live: false }]])
+    expect(vi.mocked(repoGates.save).mock.calls).toEqual([[REPO, { kind: 'external', approvers: ['u1'], note: '主站', releases, watch_live: false, by_hand: false }]])
   })
 
   it('shows the saved inputs in the box they belong to', async () => {
