@@ -1,5 +1,147 @@
 [
   {
+    "date": "2026-12-31",
+    "title": "任务卡先给人看要定什么，核对用的收进详情 等 17 项更新",
+    "items": [
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "任务卡先给人看要定什么，核对用的收进详情",
+        "prs": [
+          914
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "outputs/ 只放随回复发出的最终文件",
+        "prs": [
+          915
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "派给人的事能点「收到」「不用做」，没回音会提醒",
+        "prs": [
+          916
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "没有发布流程的仓库可登记为合并后手工生效",
+        "prs": [
+          917
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "每名员工的记忆文件上限提到 2000，超过 500 个不再停止回收",
+        "prs": [
+          918
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "要人做的事说清楚，能省的确认省掉",
+        "prs": [
+          919
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "同一主任务的子任务沿用一份代码副本",
+        "prs": [
+          920
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "定时任务没有变化不推送，连续失败每天最多提醒一次",
+        "prs": [
+          921
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "同一份 GitHub 令牌挡住的几件只算一件",
+        "prs": [
+          922
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "提问体检只读报告 coreman tasks asks",
+        "prs": [
+          923
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "问出去的卡要改就换一张，刚发的在原来那张上换",
+        "prs": [
+          924
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "知识库页数超过上限后照样读全，读不全就停；附平台知识库设计稿",
+        "prs": [
+          925
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "tasks",
+        "text": "补齐任务提问统计接口的登记，更新任务卡片查询台账",
+        "prs": [
+          926
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "提问体检里讨论结论的确认卡单独一类",
+        "prs": [
+          928
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "知识库内容同步进数据库，管理台可以浏览和搜索",
+        "prs": [
+          929
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "AI 员工可以查知识库，全体成员可以浏览和报错",
+        "prs": [
+          930
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "平台自己保管和编译知识库，可以在网页上改（默认关闭）",
+        "prs": [
+          931
+        ]
+      }
+    ]
+  },
+  {
     "date": "2026-12-30",
     "title": "支持外部自定义模型供应商与本机代理（一期仅开放 OpenCode） 等 11 项更新",
     "items": [
