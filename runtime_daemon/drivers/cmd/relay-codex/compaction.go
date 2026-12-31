@@ -131,7 +131,16 @@ func ensureCompaction(threadID, workingDir, model, systemPrompt string, maxConte
 		if err != nil {
 			compactFails[threadID] = time.Now()
 		} else {
-			delete(compactFails, threadID)
+			postUsed, postWindow := rolloutContextUse(path)
+			if maxContextTokens > 0 && compactionNeeded(postUsed, postWindow, maxContextTokens) {
+				// Compaction succeeded but the thread still exceeds the caller's
+				// max_context_tokens (e.g. a tight limit below the summary +
+				// instructions floor). Cool down so we do not re-compact on every turn.
+				compactFails[threadID] = time.Now()
+				log.Printf("[CODEX COMPACT] thread_id=%s post-compact context %d/%d still >= limit %d; cooling down", threadID, postUsed, postWindow, maxContextTokens)
+			} else {
+				delete(compactFails, threadID)
+			}
 		}
 		compactMu.Unlock()
 		close(job.done)

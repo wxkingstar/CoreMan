@@ -22,6 +22,7 @@ func clearOpencodeCompactionState(ids ...string) {
 	compactMu.Lock()
 	for _, id := range ids {
 		delete(compactFails, id)
+		delete(compactJobs, id)
 	}
 	compactMu.Unlock()
 	sessionContextTokens.Lock()
@@ -29,6 +30,73 @@ func clearOpencodeCompactionState(ids ...string) {
 		delete(sessionContextTokens.m, id)
 	}
 	sessionContextTokens.Unlock()
+}
+
+// TestDetachedCompactionSurvivesClientDisconnect verifies that cancelling the
+// waiting request context (e.g. a superseding message) stops waiting without
+// interrupting the background compaction, and the next turn joins the same job.
+func TestDetachedCompactionSurvivesClientDisconnect(t *testing.T) {
+	useGeneration(t, 2)
+	clearOpencodeCompactionState("ses_detach")
+	t.Cleanup(func() { clearOpencodeCompactionState("ses_detach") })
+	setSessionContextTokens("ses_detach", 500_000)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	var bgCtxCanceled atomic.Bool
+	prev := runCompaction
+	runCompaction = func(ctx context.Context, sessionID, _, _ string, _ []string) error {
+		calls.Add(1)
+		close(started)
+		<-release
+		if ctx.Err() != nil {
+			bgCtxCanceled.Store(true)
+			return ctx.Err()
+		}
+		return nil
+	}
+	t.Cleanup(func() { runCompaction = prev })
+
+	in := opencodeInput{
+		IsResume:         true,
+		Session:          "ses_detach",
+		SessionID:        "client-1",
+		MaxContextTokens: 400_000,
+		Args:             []string{"run", "--session", "ses_detach"},
+	}
+	job1 := ensureCompaction(in, t.TempDir(), nil)
+	if job1 == nil {
+		t.Fatal("expected compaction job to start")
+	}
+	<-started
+
+	// First request is cancelled while waiting.
+	reqCtx1, cancel1 := context.WithCancel(context.Background())
+	cancel1()
+	if awaitCompaction(reqCtx1, job1, nil) {
+		t.Fatal("awaitCompaction should return false when caller context is cancelled")
+	}
+
+	// Second request arrives while compaction is still running: must join job1.
+	job2 := ensureCompaction(in, t.TempDir(), nil)
+	if job2 != job1 {
+		t.Fatalf("second turn must join the running compaction job")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("runCompaction called %d times, want 1", calls.Load())
+	}
+
+	close(release)
+	if !awaitCompaction(context.Background(), job2, nil) {
+		t.Fatal("second turn should wait for detached compaction to complete")
+	}
+	if bgCtxCanceled.Load() {
+		t.Fatal("detached compaction context must not be cancelled when caller leaves")
+	}
+	if got := sessionContextUsed("ses_detach"); got != 0 {
+		t.Fatalf("sessionContextUsed after detached compaction = %d, want 0", got)
+	}
 }
 
 func TestBuildInputMaxContextTokens(t *testing.T) {
@@ -433,7 +501,7 @@ func TestHandlerCompacts2xBeforeTurn(t *testing.T) {
 		t.Fatalf("context tokens after the turn = %d, want the step's 100", got)
 	}
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls.txt"))
-	if string(calls) != "serve --stdio\nrun --server\n" {
+	if string(calls) != "serve --stdio\nserve --stdio\nrun --server\n" {
 		t.Fatalf("calls=%q", calls)
 	}
 }

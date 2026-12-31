@@ -556,6 +556,14 @@ func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]
 	args := input.Args
 	var srv *server
 	if v2() && input.SessionID != "" {
+		if job := ensureCompaction(input, workingDir, env); job != nil {
+			if cfg.notice != nil {
+				cfg.notice()
+			}
+			if !awaitCompaction(cfg.ctx, job, cfg.keepalive) {
+				return nil, cfg.ctx.Err()
+			}
+		}
 		if srv, err = startServer(input.SessionID, input.Uploads, workingDir, env); err != nil {
 			return nil, err
 		}
@@ -565,9 +573,6 @@ func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]
 				srv.close()
 			}
 		}()
-		if err = maybeCompactSession(cfg.ctx, srv, input, cfg.notice, cfg.keepalive); err != nil {
-			return nil, err
-		}
 		env = append(env, "OPENCODE_PASSWORD="+srv.password)
 		args = append([]string(nil), args...)
 		for i, arg := range args {

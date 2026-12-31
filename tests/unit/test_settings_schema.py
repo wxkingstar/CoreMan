@@ -170,17 +170,17 @@ def test_max_context_tokens_allows_none_or_bounded_strict_int() -> None:
     )
 
     assert SETTING_DEFAULTS["max_context_tokens"] is None
-    assert MIN_CONTEXT_TOKENS == 10_000 and MAX_CONTEXT_TOKENS == 2_000_000
+    assert MIN_CONTEXT_TOKENS == 100_000 and MAX_CONTEXT_TOKENS == 2_000_000
     assert SettingsPatch(max_context_tokens=None).changes() == {"max_context_tokens": None}
-    assert SettingsPatch(max_context_tokens=10_000).changes() == {"max_context_tokens": 10_000}
+    assert SettingsPatch(max_context_tokens=100_000).changes() == {"max_context_tokens": 100_000}
     assert SettingsPatch(max_context_tokens=2_000_000).changes() == {
         "max_context_tokens": 2_000_000
     }
-    for bad in (9_999, 2_000_001, True, False, 100_000.0, 100_000.5, "100000"):
+    for bad in (99_999, 2_000_001, True, False, 100_000.0, 100_000.5, "100000"):
         with pytest.raises(ValidationError):
             SettingsPatch(max_context_tokens=bad)  # type: ignore[arg-type]
     assert normalized_context_limit(None) is None
-    assert normalized_context_limit(10_000) == 10_000
+    assert normalized_context_limit(100_000) == 100_000
     assert normalized_context_limit(2_000_000) == 2_000_000
-    for bad in (None, 9_999, 2_000_001, True, False, 100_000.0, 100_000.5, "100000", {"a": 1}):
+    for bad in (None, 99_999, 2_000_001, True, False, 100_000.0, 100_000.5, "100000", {"a": 1}):
         assert normalized_context_limit(bad) is None

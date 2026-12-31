@@ -332,7 +332,7 @@ defineExpose({ form })
       >
         <el-input-number
           :model-value="form.max_context_tokens ?? null"
-          :min="10000"
+          :min="100000"
           :max="2000000"
           :step="1000"
           :value-on-clear="null"

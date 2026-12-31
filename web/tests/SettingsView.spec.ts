@@ -112,7 +112,7 @@ describe('SettingsView', () => {
     expect(settings.update).toHaveBeenCalledWith({ card_icon_url: '' })
   })
 
-  // 上下文压缩阈值可选：留空即关闭，真的提交 null（不是当成没改），范围 10k–2M。
+  // 上下文压缩阈值可选：留空即关闭，真的提交 null（不是当成没改），范围 100k–2M。
   it('shows the context compaction threshold and submits null when cleared', async () => {
     vi.mocked(settings.update).mockClear()
     const wrapper = mount(SettingsView, { global: { plugins: [ElementPlus, i18n] } })

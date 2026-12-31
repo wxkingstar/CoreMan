@@ -364,3 +364,33 @@ func TestCompactionLogsOmitSystemPrompt(t *testing.T) {
 		t.Fatalf("want a finished compaction without the system prompt in the logs:\n%s", logs)
 	}
 }
+
+func TestEnsureCompactionCooldownWhenPostTokensStillAboveLimit(t *testing.T) {
+	t.Setenv("ROLLOUT", writeContextRollout(t, "t-floor", 150000, 1000000))
+	var calls int
+	prev := runCompaction
+	runCompaction = func(_ context.Context, _, _, _, _, _ string) error {
+		calls++
+		// Rollout stays at 150000 (>= limit 120000) after compaction succeeds.
+		return nil
+	}
+	t.Cleanup(func() {
+		runCompaction = prev
+		compactMu.Lock()
+		delete(compactFails, "t-floor")
+		delete(compactJobs, "t-floor")
+		compactMu.Unlock()
+	})
+
+	job := ensureCompaction("t-floor", "", "", "", 120000)
+	if job == nil {
+		t.Fatal("first turn above maxContextTokens must compact")
+	}
+	<-job.done
+	if calls != 1 {
+		t.Fatalf("runCompaction called %d times, want 1", calls)
+	}
+	if next := ensureCompaction("t-floor", "", "", "", 120000); next != nil {
+		t.Fatal("a thread still above maxContextTokens after compaction must cool down instead of looping every turn")
+	}
+}

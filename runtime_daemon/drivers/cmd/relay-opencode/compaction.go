@@ -92,10 +92,25 @@ func maxContextTokensOf(req *openai.ChatCompletionRequest) int {
 	return 0
 }
 
+type compactJob struct{ done chan struct{} }
+
 var (
 	compactMu    sync.Mutex
+	compactJobs  = map[string]*compactJob{}
 	compactFails = map[string]time.Time{}
+	// runCompaction starts a private server and compacts sessionID in a
+	// detached background context. Swapped out in tests.
+	runCompaction = compactDetachedServer
 )
+
+func compactDetachedServer(ctx context.Context, sessionID, uploads, workingDir string, env []string) error {
+	srv, err := startServer("", uploads, workingDir, env)
+	if err != nil {
+		return err
+	}
+	defer srv.close()
+	return compactViaServer(ctx, srv, sessionID, nil, nil)
+}
 
 // compactionDue reports whether sessionID has reached maxContextTokens and is
 // not within the retry cooldown of a failed compaction.
@@ -109,6 +124,81 @@ func compactionDue(sessionID string, maxContextTokens int) bool {
 	compactMu.Lock()
 	defer compactMu.Unlock()
 	return time.Since(compactFails[sessionID]) >= compactRetryAfter
+}
+
+// ensureCompaction returns the compaction running on input.Session, first
+// starting one in a detached background context when the session's latest
+// context use has reached maxContextTokens. A client disconnect or superseding
+// message stops waiting without aborting the compaction; the next turn joins
+// the same job.
+func ensureCompaction(input opencodeInput, workingDir string, env []string) *compactJob {
+	if !v2() || !input.IsResume || input.Session == "" || input.Gone || slices.Contains(input.Args, "--fork") {
+		return nil
+	}
+	compactMu.Lock()
+	if job := compactJobs[input.Session]; job != nil {
+		compactMu.Unlock()
+		return job
+	}
+	if input.MaxContextTokens <= 0 || time.Since(compactFails[input.Session]) < compactRetryAfter {
+		compactMu.Unlock()
+		return nil
+	}
+	used := sessionContextUsed(input.Session)
+	if used < input.MaxContextTokens {
+		compactMu.Unlock()
+		return nil
+	}
+	job := &compactJob{done: make(chan struct{})}
+	compactJobs[input.Session] = job
+	compactMu.Unlock()
+
+	session := input.Session
+	uploads := input.Uploads
+	envCopy := append([]string(nil), env...)
+	log.Printf("[OPENCODE COMPACT] session=%s context %d/%d, compacting", session, used, input.MaxContextTokens)
+	go func() {
+		started := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), compactTimeout)
+		err := runCompaction(ctx, session, uploads, workingDir, envCopy)
+		cancel()
+		compactMu.Lock()
+		delete(compactJobs, session)
+		if err != nil {
+			compactFails[session] = time.Now()
+			log.Printf("[OPENCODE COMPACT] session=%s failed after %s: %v", session, time.Since(started).Round(time.Second), err)
+		} else {
+			delete(compactFails, session)
+			// A completed compaction reports the tokens fed INTO the summarizer (the
+			// pre-compaction context), not what remains. Clearing the observation lets
+			// the next real turn's step_finish record the actual post-compaction size.
+			resetSessionContextTokens(session, 0)
+			log.Printf("[OPENCODE COMPACT] session=%s done in %s", session, time.Since(started).Round(time.Second))
+		}
+		compactMu.Unlock()
+		close(job.done)
+	}()
+	return job
+}
+
+// awaitCompaction blocks until job finishes, calling keepalive every
+// compactKeepalive. false means the caller's context ended first; the detached
+// compaction keeps running in the background for the next turn.
+func awaitCompaction(ctx context.Context, job *compactJob, keepalive func()) bool {
+	tick := time.NewTicker(compactKeepalive)
+	defer tick.Stop()
+	for {
+		select {
+		case <-job.done:
+			return true
+		case <-ctx.Done():
+			return false
+		case <-tick.C:
+			if keepalive != nil {
+				keepalive()
+			}
+		}
+	}
 }
 
 // maybeCompactSession compacts a resumed 2.x session on the turn's private
