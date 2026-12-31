@@ -791,6 +791,9 @@ class OpenStage(ChatStageBase):
             if is_assistant(bot) or alert_turn or discussion
             else await effective_env(session, ctx.cipher, bot),
         )
+        if code is not None and develops(intake):
+            # 同一主任务的子任务先后改同一处：节点据此沿用空闲的代码副本，不用每次重建、重装依赖。
+            env["COREMAN_WORKTREE_GROUP"] = await work.root_code(session, code)
         if ctx.task.payload.get("origin") != "dispatch":
             # 调度员只安排不干活：调度回合不挂业务系统令牌。
             # 只给真人发起的私聊证明，单人群、后台轮次和其他员工没有。密钥留在 worker。

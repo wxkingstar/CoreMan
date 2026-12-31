@@ -2555,11 +2555,11 @@ class Workspace:
             # 带凭证、非 HTTPS/SSH 的远端不往外传，整仓复制。
             self.agent.git_source(url, any_host=True)
             head = self.git(["rev-parse", "--verify", "HEAD"], repo).strip()
-            # 储藏、会话 worktree 存下的未提交改动（worktree.UNCOMMITTED_REF）也克隆不回来。
+            # 储藏、平台自己的引用（worktree.UNCOMMITTED_REF、HANDED_REF）也克隆不回来。
             if (
                 not SHA.fullmatch(head)
                 or self.optional(["rev-parse", "--verify", "--quiet", "refs/stash"], repo)
-                or self.optional(["for-each-ref", "--count=1", "refs/coreman/uncommitted"], repo)
+                or self.optional(["for-each-ref", "--count=1", "refs/coreman"], repo)
             ):
                 return None
             branch = self.optional(["symbolic-ref", "--quiet", "--short", "HEAD"], repo)

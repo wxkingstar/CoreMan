@@ -23,6 +23,11 @@ worktree 放在工作目录下的 `.coreman-worktrees/<会话 id>`，分支 `cor
 Workspace.worktree_skips），两端都能放回存下的内容时有改动的也一样；元数据目录里留 REBUILD_MARK，
 到了这边下次用到时按 HEAD 检出回来（restore_skipped）。
 
+同一主任务拆出的子任务各有会话，多数先后进行、接着改同一处。平台给出主任务编号（GROUP_ENV）时，
+新会话先看同组有没有空闲又干净的 worktree，有就整个移交过来（take_over）：目录连同装好的依赖改名成
+新会话的，代码切到新会话该在的位置（没有自己的分支就是最新主干，和新建的一样）。一个会话一个目录的
+约定不变。原会话停在哪记在 HANDED_REF 里，再被叫起时按它重建。
+
 多仓库工作区：工作目录本身不是仓库，几个仓库放在子目录里（例如 `repos/<名字>`）。会话仍在工作
 目录里跑（续聊按目录），改哪个仓库就先用 `coreman-worktree <仓库目录>` 给本会话在那个仓库下建
 worktree（同样是 `<仓库>/.coreman-worktrees/<会话 id>`）；会话 id 由守护进程经环境变量 SESSION_ENV
@@ -33,13 +38,16 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import json
 import logging
 import os
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -69,6 +77,8 @@ CLEAN_KEEP = (".claude", ".agents", ".codex", ".cursor", ".idea", ".vscode")
 TRASH = ".trash"
 TRASH_SECONDS = 30 * 24 * 3600
 TRASH_LIMIT = 100 * 1024 * 1024
+# 移交 worktree 时替原会话留的文件，回收站里的目录名多这一段（见 hand_over）。
+HANDED = ".handed"
 # 没有提交进仓库的技能与项目 MCP 配置只在主检出里：链接进 worktree，并列入本地排除免得误提交。
 SHARED = (".mcp.json", ".agents/skills", ".claude/skills")
 # 换机时会话 worktree 里没提交的内容存成这个前缀下的提交（save_uncommitted），随主仓库 .git 走。
@@ -84,6 +94,13 @@ UNCOMMITTED_IDENTITY = {
 SESSION = re.compile(r"[A-Za-z0-9_-]{1,200}")
 # 开发模式这一轮的会话 id：守护进程放进对话进程的环境变量，coreman-worktree 靠它找 worktree。
 SESSION_ENV = "COREMAN_WORKTREE_SESSION"
+# 主任务编号，平台放进这一轮的环境变量；同组的会话可以移交 worktree。记在元数据目录的 GROUP_MARK。
+GROUP_ENV = "COREMAN_WORKTREE_GROUP"
+GROUP_MARK = "coreman-group"
+# 守护进程回答「哪些会话眼下不能碰」的本机 socket（daemon.serve_busy），coreman-worktree 靠它。
+BUSY_ENV = "COREMAN_WORKTREE_BUSY"
+# worktree 移交出去的会话停在哪：`<前缀>/<会话>/<移交时间>/<分支>`，没有分支时最后一段是 HEAD。
+HANDED_REF = "refs/coreman/handed"
 # 多仓库工作区里找仓库最多往下看几层（repos/<名字> 是两层）。
 NESTED_DEPTH = WORKTREES_DEPTH
 
@@ -168,31 +185,35 @@ def link_shared(repo: Path, tree: Path) -> None:
         exclude(repo, linked)
 
 
-def ensure(repo: Path, session_id: str) -> Path:
+def ensure(
+    repo: Path,
+    session_id: str,
+    group: str = "",
+    busy: Callable[[], set[str] | None] | None = None,
+) -> Path:
     """返回这个会话的 worktree；不是 Git 仓库（或会话 id 为空）时原样返回工作目录。
 
     多仓库工作区里，这个会话早先建过的 worktree 每轮都备好：Agent 记得路径，续聊时不一定再叫
-    `coreman-worktree`，收起了的（见 parking）、换机过来还没检出的不能让它看到空目录。"""
+    `coreman-worktree`，收起了的（见 parking）、换机过来还没检出的不能让它看到空目录；移交给了
+    别的会话的（take_over）也在原路径重建。
+
+    group 是主任务编号，busy 返回眼下不能碰的会话（问不出来返回 None）；都给了才会接手同组的
+    worktree。"""
     if not session_id or not is_repo(repo):
         if SESSION.fullmatch(session_id or ""):
             for nested in nested_repos(repo):
                 tree = nested / DIRECTORY / session_id
-                if (tree / ".git").is_file():
-                    wake(nested, tree)
+                if (tree / ".git").is_file() or handed(nested, session_id):
+                    prepare(nested, tree)
         return repo
     if not SESSION.fullmatch(session_id):
         raise OperationError("会话标识无效")
     tree = repo / DIRECTORY / session_id
-    if not (tree / ".git").is_file():
-        with locked(repo):
-            if not (tree / ".git").is_file() and not create(repo, tree, BRANCH_PREFIX + session_id):
-                # 仓库还没有任何提交（刚 git init、远端没拉下来）：没有起点可建 worktree，
-                # 这一轮直接在工作目录里跑，等有了提交再按会话分开。
-                LOG.warning("worktree skipped: repository has no commits yet")
-                return repo
-            restore_uncommitted(repo, tree)
-    else:
-        wake(repo, tree)
+    if not prepare(repo, tree, group if SESSION.fullmatch(group) else "", busy):
+        # 仓库还没有任何提交（刚 git init、远端没拉下来）：没有起点可建 worktree，
+        # 这一轮直接在工作目录里跑，等有了提交再按会话分开。
+        LOG.warning("worktree skipped: repository has no commits yet")
+        return repo
     # 每轮都补：worktree 建好之后才在主检出装的技能也要看得到。
     link_shared(repo, tree)
     # 记下最近一次使用，定期清理按它判断闲置。
@@ -200,13 +221,31 @@ def ensure(repo: Path, session_id: str) -> Path:
     return tree
 
 
-def wake(repo: Path, tree: Path) -> None:
-    """要用到一个已有的 worktree：没检出的检出、存着的改动放回来，并记下使用时间。都在仓库锁里做，
-    正在收起它的（parking.park）要么已经收完、这里检出回来，要么看到刚用过就不收。"""
+def prepare(
+    repo: Path,
+    tree: Path,
+    group: str = "",
+    busy: Callable[[], set[str] | None] | None = None,
+) -> bool:
+    """备好一个会话的 worktree：没有的接手同组的或新建，没检出的检出、存着的改动放回来，并记下使用
+    时间。仓库没有提交、建不了时返回 False。都在仓库锁里做，正在收起它的（parking.park）要么已经
+    收完、这里检出回来，要么看到刚用过就不收；正在移交它的（take_over）要么已经移走、这里重建，
+    要么看到会话在跑就不动。"""
     with locked(repo):
-        restore_skipped(tree)
+        if (tree / ".git").is_file():
+            restore_skipped(tree)
+        else:
+            if not take_over(repo, tree, group, busy) and not create(repo, tree):
+                return False
+            for ref, _, _ in handed(repo, tree.name):
+                put_back(repo, tree)
+                git(repo, "update-ref", "-d", ref)
         restore_uncommitted(repo, tree)
         mark_used(tree)
+        admin = admin_dir(tree)
+        if group and admin is not None:
+            replace_file(admin / GROUP_MARK, (group + "\n").encode())
+    return True
 
 
 def mark_used(tree: Path, when: float | None = None) -> None:
@@ -253,32 +292,199 @@ def adopt(tree: Path) -> None:
         mark_used(tree, stamp.st_mtime)
 
 
-def create(repo: Path, tree: Path, branch: str) -> bool:
+def create(repo: Path, tree: Path) -> bool:
     """建会话 worktree；仓库没有任何提交可作起点时不建，返回 False。"""
     exclude(repo, ["/" + DIRECTORY + "/"])
     git(repo, "worktree", "prune")
     if tree.exists() and any(tree.iterdir()):
         raise OperationError("会话 worktree 目录已存在且不是 worktree")
+    place = placement(repo, tree.name)
+    if place is None:
+        return False
+    branch, start = place
+    if branch is None:
+        git(repo, "worktree", "add", "--detach", "--", str(tree), start)
+    elif start is None:
+        git(repo, "worktree", "add", "--", str(tree), branch)
+    else:
+        git(repo, "worktree", "add", "--no-track", "-b", branch, "--", str(tree), start)
+    return True
+
+
+def placement(repo: Path, session_id: str) -> tuple[str | None, str | None] | None:
+    """这个会话的 worktree 该停在哪：(分支, None) 检出已有的分支；(分支, 起点) 从起点新建分支；
+    (None, 提交) 不带分支停在提交上。仓库没有任何提交时返回 None。"""
+    branch = BRANCH_PREFIX + session_id
+    left = handed(repo, session_id)
+    if left:
+        # 移交出去之前停在哪就回哪：分支没了（收尾时被删）按当时的提交重建。
+        ref, _, name = left[-1]
+        if name is None:
+            return None, ref
+        branch = name
+        if not succeeds(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
+            return branch, ref
     if succeeds(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
-        if f"branch refs/heads/{branch}" in git(repo, "worktree", "list", "--porcelain").split(
-            "\n"
-        ):
+        listing = git(repo, "worktree", "list", "--porcelain").split("\n")
+        if f"branch refs/heads/{branch}" in listing:
             # 分支被别的 worktree 检出着（另一个会话接着这条分支在做）：同一分支不能检出两处，
             # 停在分支当前提交上建，这一轮照常能跑，提交后推回这条分支。
             LOG.warning("worktree branch is checked out elsewhere: detached at its tip")
-            git(repo, "worktree", "add", "--detach", "--", str(tree), branch)
-        else:
-            git(repo, "worktree", "add", "--", str(tree), branch)
-        return True
+            return None, f"refs/heads/{branch}"
+        return branch, None
     base = fetch(repo)
     if base:
-        start = f"origin/{base}"
-    elif succeeds(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"):
-        start = "HEAD"
-    else:
+        return branch, f"origin/{base}"
+    if succeeds(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"):
+        return branch, "HEAD"
+    return None
+
+
+def handed(repo: Path, session_id: str = "") -> list[tuple[str, float, str | None]]:
+    """移交出去的会话停在哪（见 HANDED_REF）：[(引用, 移交时间, 分支或 None)]；给了会话只看它的。"""
+    prefix = f"{HANDED_REF}/{session_id}" if session_id else HANDED_REF
+    try:
+        listing = git(repo, "for-each-ref", "--format=%(refname)", prefix)
+    except OperationError:
+        # 多仓库工作区里每轮都要看各个仓库：有一个看不了，不能让整轮起不来。
+        return []
+    found = []
+    for ref in listing.splitlines():
+        stamp, _, name = ref.removeprefix(HANDED_REF + "/").partition("/")[2].partition("/")
+        if stamp.isdigit() and name:
+            found.append((ref, float(stamp), None if name == "HEAD" else name))
+    return found
+
+
+def group_of(tree: Path) -> str:
+    admin = admin_dir(tree)
+    try:
+        return (admin / GROUP_MARK).read_text(errors="replace")[:200].strip() if admin else ""
+    except OSError:
+        return ""
+
+
+def take_over(
+    repo: Path,
+    tree: Path,
+    group: str,
+    busy: Callable[[], set[str] | None] | None,
+) -> bool:
+    """接手同一主任务里另一个会话空闲的 worktree，成了返回 True；没有合适的由调用方新建。在仓库锁
+    里调用。
+
+    能接手的条件和收起（parking.keep_reason）一样，只是不等闲置满一天：会话没在跑、没有进程在里面、
+    没有做到一半的 Git 操作、没有改动也没有未跟踪文件。文件已经收起的不接手，没有依赖可以沿用。"""
+    from . import parking
+
+    if not group or busy is None or os.path.lexists(tree):
         return False
-    git(repo, "worktree", "add", "--no-track", "-b", branch, "--", str(tree), start)
+    peers = [
+        peer
+        for peer in (repo / DIRECTORY).glob("*")
+        if not peer.is_symlink() and (peer / ".git").is_file() and group_of(peer) == group
+    ]
+    sessions = busy() if peers else None
+    if sessions is None:
+        return False
+    directories = parking.working_directories()
+    for peer in sorted(peers, key=last_used, reverse=True):
+        if peer.name in sessions:
+            continue
+        try:
+            if parking.keep_reason(peer, directories, time.time(), idle=0) is None:
+                if hand_over(repo, peer, tree):
+                    LOG.info("worktree handed over within the same task")
+                    return True
+        except (OperationError, OSError) as exc:
+            LOG.warning("worktree handover skipped: %s", str(exc)[:200])
+    return False
+
+
+def hand_over(repo: Path, peer: Path, tree: Path) -> bool:
+    """把 peer 移交成 tree。原会话停的位置先记下。被忽略的东西里只有 node_modules 跟着走：构建产物是
+    原来那份代码的，虚拟环境里写死了原来的路径，都删掉；其余的（`.env`、本地数据库）是原会话的，
+    挪进回收站等它重建时放回。中途失败全部还原，返回 False。"""
+    from . import housekeeping, parking
+
+    if any(peer.joinpath(*housekeeping.AGENT_TREES).glob("*")):
+        # Claude 子代理在里面又建了 worktree：元数据里是绝对路径，改名就失效了。
+        return False
+    now = time.time()
+    head = git(peer, "rev-parse", "HEAD")
+    branch = git(peer, "branch", "--show-current")
+    generated, other = parking.split_ignored(peer)
+    names = [path.relative_to(peer).as_posix() for path in other]
+    names = [name for name in names if name not in SHARED]
+    record = f"{HANDED_REF}/{peer.name}/{int(now)}/{branch or 'HEAD'}"
+    created = ""
+    try:
+        if names and not stash_untracked(repo, peer, names, now, HANDED):
+            return False
+        for ref, _, _ in handed(repo, peer.name):
+            git(repo, "update-ref", "-d", ref)
+        git(repo, "update-ref", record, head)
+        # 先松开原来的分支：新会话可能正要接着它做。
+        git(peer, "switch", "--quiet", "--detach")
+        place = placement(repo, tree.name)
+        if place is None:
+            raise OperationError("没有可用的起点")
+        target, start = place
+        if target is None:
+            git(peer, "switch", "--quiet", "--detach", start, timeout=600)
+        elif start is None:
+            git(peer, "switch", "--quiet", target, timeout=600)
+        else:
+            git(peer, "switch", "--quiet", "--no-track", "-c", target, start, timeout=600)
+            created = target
+        git(repo, *folded(peer), "worktree", "move", "--", str(peer), str(tree))
+    except (OperationError, OSError) as exc:
+        LOG.warning("worktree handover undone: %s", str(exc)[:200])
+        git(peer, "switch", "--quiet", *([branch] if branch else ["--detach", head]), timeout=600)
+        if created:
+            git(repo, "branch", "-D", created)
+        put_back(repo, peer)
+        git(repo, "update-ref", "-d", record)
+        return False
+    for path in generated:
+        if path.name != "node_modules":
+            shutil.rmtree(tree / path.relative_to(peer), ignore_errors=True)
+    admin = admin_dir(tree)
+    if admin is not None:
+        (admin / REBUILD_MARK).unlink(missing_ok=True)
     return True
+
+
+def put_back(repo: Path, tree: Path) -> None:
+    """移交时替这个会话留着的文件（hand_over）放回它的 worktree；已经有同名的不覆盖，留在回收站。"""
+
+    def restore(source: Path, target: Path) -> None:
+        for entry in source.iterdir():
+            dest = target / entry.name
+            if not os.path.lexists(dest):
+                os.rename(entry, dest)
+            elif entry.is_dir() and not entry.is_symlink() and dest.is_dir():
+                restore(entry, dest)
+
+    for kept in sorted((repo / DIRECTORY / TRASH).glob(f"{tree.name}{HANDED}-*"), reverse=True):
+        try:
+            restore(kept, tree)
+        except OSError as exc:
+            LOG.warning("files kept for a session not restored: %s", type(exc).__name__)
+
+
+def drop_handed(repo: Path, base: str | None, now: float) -> None:
+    """移交出去、闲置满 IDLE_SECONDS、停的位置又已合并的会话：和 prune 删 worktree 一样，连分支
+    一起清掉；没合并的留着。"""
+    for ref, stamp, name in handed(repo):
+        if not base or now - stamp <= IDLE_SECONDS:
+            continue
+        alive = name and succeeds(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}")
+        if name == base or not merged(repo, name if alive else ref, base):
+            continue
+        session = ref.removeprefix(HANDED_REF + "/").partition("/")[0]
+        git(repo, "update-ref", "-d", ref)
+        drop_branches(repo, name or "", session, base)
 
 
 def nested_repos(root: Path) -> list[Path]:
@@ -342,6 +548,7 @@ def refresh(repo: Path, now: float | None = None) -> None:
             except (OperationError, OSError) as exc:
                 # 一个 worktree 处理失败不影响别的。
                 LOG.warning("worktree cleanup failed: %s", str(exc)[:200])
+        drop_handed(repo, base, now)
         drop_orphans(repo / DIRECTORY, now)
         git(repo, "worktree", "prune")
         purge_trash(repo / DIRECTORY / TRASH, now)
@@ -584,9 +791,12 @@ def remove_worktree(repo: Path, tree: Path) -> None:
     Git 按字符串核对路径：参数、主仓库登记的、worktree 的 `.git` 指回去的。不分大小写的盘（macOS
     默认）上，这几处可以只差大小写（工作目录根照节点配置的写，Git 记的是系统给的写法）；仓库是从
     Linux 节点换过来的就没有 core.ignorecase，Git 会认不出。所以在这样的盘上带着这个配置删。"""
-    folded = same_dir(tree / ".git", tree / ".GIT")
-    options = ("-c", "core.ignorecase=true") if folded else ()
-    git(repo, *options, "worktree", "remove", "--", str(tree))
+    git(repo, *folded(tree), "worktree", "remove", "--", str(tree))
+
+
+def folded(tree: Path) -> tuple[str, ...]:
+    """tree 在不分大小写的盘上时，按路径认 worktree 的 Git 命令要带的配置（见 remove_worktree）。"""
+    return ("-c", "core.ignorecase=true") if same_dir(tree / ".git", tree / ".GIT") else ()
 
 
 def merged(repo: Path, branch: str, base: str) -> bool:
@@ -632,14 +842,19 @@ def prune(repo: Path, tree: Path, base: str | None, now: float) -> bool:
     if untracked and not stash_untracked(repo, tree, untracked, now):
         return False
     remove_worktree(repo, tree)
+    drop_branches(repo, branch, tree.name, base)
+    return True
+
+
+def drop_branches(repo: Path, branch: str, session: str, base: str) -> None:
+    """已合并的会话不再有 worktree 之后，删它留下的分支；还被别的 worktree 检出着的 Git 不让删。"""
     if branch.startswith(BRANCH_PREFIX):
-        git(repo, "branch", "-D", branch)
-        return True
+        succeeds(repo, "branch", "-D", branch)
+        return
     # 另起分支后剩下的会话分支同样处理：下次这个会话再来，从最新主干重建，不停在旧提交上。
-    for name in (branch, BRANCH_PREFIX + tree.name):
+    for name in (branch, BRANCH_PREFIX + session):
         if succeeds(repo, "merge-base", "--is-ancestor", f"refs/heads/{name}", f"origin/{base}"):
             succeeds(repo, "branch", "-D", name)
-    return True
 
 
 def size_of(path: Path, limit: int) -> int:
@@ -655,21 +870,21 @@ def size_of(path: Path, limit: int) -> int:
     return total
 
 
-def stash_untracked(repo: Path, tree: Path, names: list[str], now: float) -> bool:
-    """已合并的 worktree 里剩下的未跟踪文件挪进回收站；太大时不挪，返回 False。"""
+def stash_untracked(repo: Path, tree: Path, names: list[str], now: float, label: str = "") -> bool:
+    """worktree 里没被跟踪的文件挪进回收站（目录名里会话后面接 label）；太大时不挪，返回 False。"""
     total = 0
     for name in names:
         total += size_of(tree / name.rstrip("/"), TRASH_LIMIT)
         if total > TRASH_LIMIT:
             return False
     stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(now))
-    target = repo / DIRECTORY / TRASH / f"{tree.name}-{stamp}"
+    target = repo / DIRECTORY / TRASH / f"{tree.name}{label}-{stamp}"
     for name in names:
         source = tree / name.rstrip("/")
         dest = target / name.rstrip("/")
         dest.parent.mkdir(parents=True, exist_ok=True)
         os.rename(source, dest)
-    LOG.info("moved %d untracked entries of a merged worktree to trash", len(names))
+    LOG.info("moved %d untracked entries of a worktree to trash", len(names))
     return True
 
 
@@ -718,6 +933,8 @@ def main(argv: list[str] | None = None) -> int:
         description="开发模式的多仓库工作区：给本会话要改的仓库建好自己的 worktree，输出路径",
     )
     parser.add_argument("repository", help="仓库主检出的目录，例如 repos/api")
+    from . import parking
+
     args = parser.parse_args(argv)
     session = os.environ.get(SESSION_ENV, "")
     if not session:
@@ -730,16 +947,33 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    existed = (repo / DIRECTORY / session / ".git").is_file()
     try:
-        tree = ensure(repo, session)
+        tree = ensure(repo, session, os.environ.get(GROUP_ENV, ""), ask_busy)
     except OperationError as exc:
         print(f"失败：{str(exc)[:200]}", file=sys.stderr)
         return 1
     if tree == repo:
         print("这个仓库还没有任何提交，建不了 worktree", file=sys.stderr)
         return 1
+    if not existed and parking.split_ignored(tree)[0]:
+        # 新备好的 worktree 里就有依赖：是从同一主任务接手来的。
+        print("依赖是同一任务之前装的，代码已换过；锁文件有变化时先重新安装", file=sys.stderr)
     print(tree)
     return 0
+
+
+def ask_busy() -> set[str] | None:
+    """问守护进程哪些会话眼下不能碰；问不到返回 None。"""
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(5)
+            sock.connect(os.environ[BUSY_ENV])
+            with sock.makefile("rb") as answer:
+                sessions = json.loads(answer.read())
+    except (KeyError, OSError, ValueError):
+        return None
+    return set(sessions) if isinstance(sessions, list) else None
 
 
 def command_script(release: Path) -> str:
