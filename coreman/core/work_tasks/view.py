@@ -160,6 +160,10 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         # 对方附的话；选「其他」写过、已经收到的话。
         "said": ask.get("said") or "",
         "noted": ask.get("noted") or "",
+        # 代替了哪张旧卡、改了什么、哪几条没变（见 replacing）。
+        "replaces": {k: ask["replaces"][k] for k in ("codes", "note", "same")}
+        if ask.get("replaces")
+        else None,
         "items": ask.get("items") or [],
         "other": service.takes_words(row, ask),
         "needs_text": sorted(service.NEEDS_TEXT),

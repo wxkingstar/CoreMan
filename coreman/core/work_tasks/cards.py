@@ -513,6 +513,7 @@ def ask_elements(
     question = f"{number}. {question_of(ask)}" if number else question_of(ask)
     if not titled or len(question) > TITLE_FITS:
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
+    elements += _replaced(ask)
     if opening := todo.lines(row, ask):
         # 里面有员工写的话、上级的标题和计划：去掉 markdown 记号，只当文字显示。
         shown = [f"**{todo.LABELS[key]}**：{_plain(text)}" for key, text in opening]
@@ -639,6 +640,17 @@ def ask_elements(
     if links:
         elements.append(_side_by_side(links))
     return elements + details
+
+
+def _replaced(ask: dict[str, Any]) -> list[dict[str, Any]]:
+    """这张代替了哪张、改了什么、哪几条没变。员工写的话，只放进纯文本。"""
+    swap = ask.get("replaces")
+    if not swap:
+        return []
+    text = f"代替 {'、'.join(swap['codes'])}，改了：{swap['note']}"
+    if swap["same"]:
+        text += f"\n第 {'、'.join(map(str, swap['same']))} 条和之前一样"
+    return [{"tag": "div", "text": {"tag": "plain_text", "content": text}}]
 
 
 def _receipt(ask: dict[str, Any]) -> str:
@@ -1246,6 +1258,7 @@ def notice_card(
         "body": {
             "elements": [
                 {"tag": "markdown", "content": f"{mention} 先按推荐定了，正接着往下做：".strip()},
+                *_replaced(ask),
                 {"tag": "markdown", "content": "\n".join(decided)},
                 *context_elements(row, ask["context"], folded=True),
                 {
@@ -1319,7 +1332,23 @@ def child_card(parent: WorkTask, child: WorkTask, said: str, base_url: str) -> d
 
 
 def _ask_key(row: WorkTask, ask_id: str) -> str:
-    return f"work-task:{row.id}:ask:{ask_id}"
+    return _key_of(row.id, ask_id)
+
+
+def _key_of(row_id: int, ask_id: str) -> str:
+    return f"work-task:{row_id}:ask:{ask_id}"
+
+
+async def _sent_card(session: AsyncSession, key: str) -> tuple[OutboxItem, str] | None:
+    """私聊发出去的那张卡和它的消息编号；没发出去是空。原来那张没送到、由调度员补发的，
+    是补发的那张。"""
+    sent = await session.scalar(
+        select(OutboxItem).where(
+            OutboxItem.dedupe_key.in_((key, key + reach.RESENT)), OutboxItem.status == "sent"
+        )
+    )
+    message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
+    return (sent, str(message_id)) if sent is not None and message_id else None
 
 
 async def group_mention(
@@ -1435,7 +1464,7 @@ async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None
         # 从群里发起的事：问题画在群里那张进展卡上，卡片挪到最新的位置并 @ 他，不另发一张。
         await progress.refresh(session, row, base_url=base_url)
         return
-    if not to or not pid:
+    if not to or not pid or await _send_in_place(session, row, ask, pid, base_url):
         return
     bot = await sender(session, row, to=uuid.UUID(to))
     if bot is None:
@@ -1469,16 +1498,10 @@ async def close_ask(
 
     `step`：同一张卡改第几回（例如点了同意合并后先写「平台正在合并」，合并完再写结果）。
     """
-    key = _ask_key(row, ask_id)
-    # 原来那张没送到、由调度员补发的，改补发的那张。
-    sent = await session.scalar(
-        select(OutboxItem).where(
-            OutboxItem.dedupe_key.in_((key, key + reach.RESENT)), OutboxItem.status == "sent"
-        )
-    )
-    message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
-    if sent is None or not message_id:
+    found = await _sent_card(session, _ask_key(row, ask_id))
+    if found is None:
         return
+    sent, message_id = found
     await outbox.add(
         session,
         bot_id=sent.bot_id,
@@ -1490,6 +1513,48 @@ async def close_ask(
     )
 
 
+async def close_replaced(
+    session: AsyncSession, old: WorkTask, ask_id: str, new: WorkTask, line: str, base_url: str
+) -> None:
+    """换掉的旧卡写明由哪张代替；新问题就画在这张上的不动。"""
+    found = await _sent_card(session, _ask_key(old, ask_id))
+    drawn = await session.scalar(
+        select(OutboxItem.id).where(
+            OutboxItem.dedupe_key == _ask_key(new, str((new.ask or {}).get("id"))),
+            OutboxItem.target["message_id"].astext == (found[1] if found else ""),
+        )
+    )
+    if drawn is None:
+        links = [{"title": f"打开 {new.code}", "url": task_url(base_url, new.code)}]
+        await close_ask(session, old, ask_id, line, base_url, links=links)
+
+
+async def _send_in_place(
+    session: AsyncSession, row: WorkTask, ask: dict[str, Any], pid: str, base_url: str
+) -> bool:
+    """刚发给他的旧卡要换：新问题画在那张上，不再发一条（见 replacing）。"""
+    for row_id, ask_id in (ask.get("replaces") or {}).get("quick") or []:
+        found = await _sent_card(session, _key_of(row_id, ask_id))
+        if found is None or (found[0].target or {}).get("user_id") != pid:
+            continue
+        sent, message_id = found
+        await outbox.add(
+            session,
+            bot_id=sent.bot_id,
+            platform="feishu",
+            kind="card_update",
+            # 和单独发的卡同一种键、记着消息编号：之后更新、收卡、核对点击都认得它。
+            dedupe_key=_ask_key(row, ask["id"]),
+            target={"chat_id": "", "message_id": message_id, "user_id": pid},
+            payload={
+                "card": ask_card(row, ask, base_url, root=await _root(session, row)),
+                "_feishu_message_id": message_id,
+            },
+        )
+        return True
+    return False
+
+
 async def redraw_ask(session: AsyncSession, row: WorkTask, base_url: str, step: str) -> None:
     """问题没换、卡上写的变了：原来那张原地更新（画在群里进展卡上的更新进展卡）。"""
     ask = row.ask or {}
@@ -1498,14 +1563,10 @@ async def redraw_ask(session: AsyncSession, row: WorkTask, base_url: str, step: 
         await progress.refresh(session, row, base_url=base_url)
         return
     key = _ask_key(row, ask["id"])
-    sent = await session.scalar(
-        select(OutboxItem).where(
-            OutboxItem.dedupe_key.in_((key, key + reach.RESENT)), OutboxItem.status == "sent"
-        )
-    )
-    message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
-    if sent is None or not message_id:
+    found = await _sent_card(session, key)
+    if found is None:
         return
+    sent, message_id = found
     await outbox.add(
         session,
         bot_id=sent.bot_id,

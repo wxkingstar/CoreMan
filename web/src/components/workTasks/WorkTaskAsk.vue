@@ -207,6 +207,16 @@ async function submit(option: string): Promise<void> {
       >（{{ t('workTasks.onBehalf', { name: ask.to?.name ?? '' }) }}）</span>
     </div>
     <div
+      v-if="ask.replaces"
+      data-test="ask-replaces"
+    >
+      {{ t('workTasks.askReplaces', { codes: ask.replaces.codes.join('、'), note: ask.replaces.note }) }}
+      <span
+        v-if="ask.replaces.same.length"
+        class="muted"
+      >{{ t('workTasks.askSame', { items: ask.replaces.same.join('、') }) }}</span>
+    </div>
+    <div
       v-if="ask.said"
       class="task-ask-said"
       data-test="ask-said"
