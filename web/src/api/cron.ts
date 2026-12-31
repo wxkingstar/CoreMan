@@ -19,7 +19,7 @@ export interface CronOut extends CronIn {
 export interface CronRun {
   id: number; task_id: number | null; status: string; prompt: string; reply: string | null
   error_message: string | null; precheck_meta: Record<string, unknown> | null
-  delivery: { errors?: Record<string, string>; outbox_ids?: number[] }
+  delivery: { errors?: Record<string, string>; outbox_ids?: number[]; quiet?: string }
   deliveries: { id: number; platform: string; channel?: string; status: string; attempts: number; error: string | null }[]
   started_at: string; finished_at: string | null; trigger_kind: string; executed_by: string | null
   /** 以本人身份运行的记录：查看者不是执行者时 prompt 为空、reply 为 null。 */

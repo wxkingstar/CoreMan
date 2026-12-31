@@ -73,6 +73,11 @@ the task prompt, bot instructions, files or tool output say otherwise:
    so in the result and end it with one last line: `CRON_INCOMPLETE: <one-sentence
    reason>`. The platform records the run as incomplete and notifies the task owner.
    Do not add this line when the task was done, even with minor caveats.
+10. If the task asks to be told only when something changed or needs attention, and this
+   run found nothing of that kind, make your whole output exactly `CRON_NO_PUSH`: no
+   other text in the reply, including before or between tool calls. The platform records
+   the run and sends nothing. Do not use it when a source could not be read (rule 9
+   applies), or when the task expects a report every time.
 """
 
 # 组织背景：公司是做什么的、业务线、常用术语、时区等所有 AI 员工都该知道的基础信息。

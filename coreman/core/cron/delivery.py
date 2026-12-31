@@ -60,7 +60,7 @@ async def enqueue_result(
     config: dict[str, Any],
     run_id: int | str,
     content: str,
-    cipher: Cipher,
+    cipher: Cipher | None = None,
     locale: str = "zh",
     fallback_user_id: uuid.UUID | str | None = None,
 ) -> dict[str, Any]:
@@ -74,7 +74,7 @@ async def enqueue_result(
     notice = msg("cron_delivery_truncated", locale)
     webhook_enc = config.get("notify_webhook_url_enc")
     # 仅兼容升级前已入队的任务快照；新任务总会包含独立地址字段。
-    if "notify_webhook_url_enc" not in config and bot.notify_webhook_url:
+    if cipher and "notify_webhook_url_enc" not in config and bot.notify_webhook_url:
         webhook_enc = cipher.encrypt(bot.notify_webhook_url, "notifications.webhook_url")
     recipients = list(dict.fromkeys(config.get("target_users", [])))
     has_channel = bool(
@@ -219,6 +219,9 @@ def delivery_summary(delivery: dict[str, Any] | None, statuses: dict[int, str]) 
     """Only outbox evidence implies sent; absent/deleted evidence is unknown."""
     if delivery is None:
         return "no_run"
+    if delivery.get("quiet"):
+        # 有意不投递的，说清是哪一种（见 cron.quiet）。
+        return str(delivery["quiet"])
     values = {"failed"} if delivery.get("errors") else set()
     for item_id in delivery.get("outbox_ids", []):
         status = statuses.get(int(item_id))

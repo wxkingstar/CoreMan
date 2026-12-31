@@ -8,6 +8,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.bus import tasks
+from coreman.core.cron import quiet
 from coreman.core.cron.access import job_config, require_operator
 from coreman.core.cron.schedule import next_run
 from coreman.core.crypto import Cipher
@@ -93,6 +94,8 @@ async def run_tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> 
                             precheck_meta={"reason": "job_or_actor_unavailable"},
                         )
                     )
+                if not force:
+                    await quiet.tell_stopped(session, job, bot, now)
                 count += 1
                 continue
             running = await session.get(Task, job.running_task_id) if job.running_task_id else None
@@ -137,6 +140,7 @@ async def run_tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> 
             except ValueError:
                 job.enabled = False
                 job.last_status = "failed"
+                await quiet.tell_stopped(session, job, bot, now)
                 continue
             if due is None:
                 continue
@@ -239,20 +243,26 @@ async def recover_runs(
                     and task.status != "cancelled"
                     and job.execution_mode != "self_reminder"
                 ):
-                    run.delivery = await enqueue_result(
-                        session,
-                        bot=bot,
-                        config=task.payload.get("config", {}),
-                        run_id=run.id,
-                        content=msg(
-                            "cron_failed",
-                            name=run.job_name,
-                            bot=bot.name,
-                            reason=msg("cron_worker_lost"),
-                        ),
-                        cipher=cipher,
-                        fallback_user_id=job.created_by,
-                    )
+                    before = await quiet.streak(session, job, now, run.id)
+                    if run.trigger_kind == "scheduled" and before.told:
+                        run.delivery = {"quiet": quiet.REPEATED}
+                    else:
+                        sent = await enqueue_result(
+                            session,
+                            bot=bot,
+                            config=task.payload.get("config", {}),
+                            run_id=run.id,
+                            content=quiet.failure_text(
+                                job,
+                                before,
+                                name=run.job_name,
+                                bot=bot.name,
+                                reason=msg("cron_worker_lost"),
+                            ),
+                            cipher=cipher,
+                            fallback_user_id=job.created_by,
+                        )
+                        run.delivery = quiet.mark_told(sent, job)
                 # 调用过模型的执行已有进行中的记录：原地结掉，保留开始时写下的会话与模型。
                 lost = "执行进程中断，未自动重复调用模型"
                 closed = run.task_id is not None and await chat_logs.close_running(

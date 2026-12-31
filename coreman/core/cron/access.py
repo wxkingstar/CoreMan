@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,7 +33,7 @@ async def require_operator(session: AsyncSession, bot: Bot, actor: User) -> Spea
     return Speaker(ident.platform_user_id, actor.id, actor.login_name, actor.display_name)
 
 
-def job_config(job: object) -> dict[str, object]:
+def job_config(job: object) -> dict[str, Any]:
     from coreman.core.db.models import CronJob
 
     assert isinstance(job, CronJob)
