@@ -237,6 +237,101 @@ func noteAssistantContextUsage(sessionID string, ev *claudeEvent) {
 	}
 }
 
+// transcriptTailBytes is how much of a transcript's end is read first. Package
+// var so tests can shorten it.
+var transcriptTailBytes int64 = 1 << 20
+
+// transcriptContextTokens recovers a session's context size from Claude Code's
+// own transcript, for sessions this relay has no record of. A personal
+// assistant's turn runs in a sandbox of its own that gets back only the
+// transcript, never contextTokensFile. 0 means unknown.
+func transcriptContextTokens(sessionID string, envVars map[string]string) int {
+	if !validSessionPathID(sessionID) {
+		return 0
+	}
+	dir := envVars["CLAUDE_CONFIG_DIR"]
+	if dir == "" {
+		dir = os.Getenv("CLAUDE_CONFIG_DIR")
+	}
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return 0
+		}
+		dir = filepath.Join(home, ".claude")
+	}
+	// The same session can have a transcript per working directory; the one
+	// written last is current.
+	paths, _ := filepath.Glob(filepath.Join(dir, "projects", "*", sessionID+".jsonl"))
+	var latest string
+	var latestAt time.Time
+	for _, path := range paths {
+		if info, err := os.Stat(path); err == nil && (latest == "" || info.ModTime().After(latestAt)) {
+			latest, latestAt = path, info.ModTime()
+		}
+	}
+	if latest == "" {
+		return 0
+	}
+	f, err := os.Open(latest)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0
+	}
+	// The answer is normally near the end: read a tail, and more only when a
+	// long run of tool results or images hides it.
+	for size := transcriptTailBytes; ; size *= 4 {
+		start := max(info.Size()-size, 0)
+		data := make([]byte, info.Size()-start)
+		if _, err := f.ReadAt(data, start); err != nil {
+			return 0
+		}
+		lines := bytes.Split(data, []byte("\n"))
+		if start > 0 {
+			lines = lines[1:] // cut off at the front
+		}
+		for i := len(lines) - 1; i >= 0; i-- {
+			if used, ok := transcriptLineContext(lines[i]); ok {
+				return used
+			}
+		}
+		if start == 0 {
+			return 0
+		}
+	}
+}
+
+// transcriptLineContext is the context size one transcript line tells: that of
+// a main-chain assistant message, or what a compaction left.
+func transcriptLineContext(line []byte) (int, bool) {
+	if !bytes.Contains(line, []byte(`"assistant"`)) && !bytes.Contains(line, []byte(`"compact_boundary"`)) {
+		return 0, false
+	}
+	var entry struct {
+		Type        string `json:"type"`
+		Subtype     string `json:"subtype"`
+		IsSidechain bool   `json:"isSidechain"`
+		Message     struct {
+			Usage *claudeUsage `json:"usage"`
+		} `json:"message"`
+		CompactMetadata struct {
+			PostTokens int `json:"postTokens"`
+		} `json:"compactMetadata"`
+	}
+	if json.Unmarshal(line, &entry) != nil || entry.IsSidechain {
+		return 0, false
+	}
+	if entry.Type == "system" && entry.Subtype == "compact_boundary" {
+		return entry.CompactMetadata.PostTokens, true
+	}
+	used := contextTokensOf(entry.Message.Usage)
+	return used, entry.Type == "assistant" && used > 0
+}
+
 // withAutoCompactWindow adds CLAUDE_CODE_AUTO_COMPACT_WINDOW for limits large
 // enough to rely on Claude Code's own in-turn protection. Unset or smaller
 // limits leave the inherited environment untouched.
@@ -305,14 +400,33 @@ func compactionJobFor(args []string, sessionID, workingDir, model string, maxCon
 	if sessionID == "" || !hasArg(args, "--resume") || hasArg(args, "--fork-session") {
 		return nil
 	}
-	return ensureCompaction(sessionID, workingDir, model, maxContextTokens, envVars)
+	return ensureCompaction(sessionID, workingDir, model, maxContextTokens, envVars, managedArgs(args)...)
+}
+
+// managedArgs is the part of a managed assistant turn's args that keeps the
+// project's own settings, hooks and MCP servers out. The compaction before the
+// turn runs in the same directory and needs the same limits. Other turns have
+// none.
+func managedArgs(args []string) []string {
+	if !hasArg(args, "--strict-mcp-config") {
+		return nil
+	}
+	out := []string{"--strict-mcp-config"}
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--setting-sources", "--settings", "--disallowedTools":
+			out = append(out, args[i], args[i+1])
+			i++
+		}
+	}
+	return out
 }
 
 // ensureCompaction returns the compaction running on sessionID, first starting
 // one when the session's latest context use has reached maxContextTokens. nil
 // means the session is ready for a turn now. A failed compaction keeps the
 // session from waiting on another failing attempt for compactRetryAfter.
-func ensureCompaction(sessionID, workingDir, model string, maxContextTokens int, envVars map[string]string) *compactJob {
+func ensureCompaction(sessionID, workingDir, model string, maxContextTokens int, envVars map[string]string, extraArgs ...string) *compactJob {
 	if sessionID == "" {
 		return nil
 	}
@@ -327,6 +441,9 @@ func ensureCompaction(sessionID, workingDir, model string, maxContextTokens int,
 	}
 	threshold := driverCompactThreshold(maxContextTokens)
 	used := sessionContextUsed(sessionID)
+	if used == 0 {
+		used = transcriptContextTokens(sessionID, envVars)
+	}
 	if used < threshold {
 		compactMu.Unlock()
 		return nil
@@ -338,7 +455,7 @@ func ensureCompaction(sessionID, workingDir, model string, maxContextTokens int,
 	go func() {
 		started := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), compactTimeout)
-		postTokens, err := runCompaction(ctx, sessionID, workingDir, model, envVars)
+		postTokens, err := runCompaction(ctx, sessionID, workingDir, model, envVars, extraArgs...)
 		cancel()
 		compactMu.Lock()
 		delete(compactJobs, sessionID)
@@ -391,7 +508,8 @@ func awaitCompaction(ctx context.Context, job *compactJob, keepalive func()) boo
 // compact_boundary event, or 0 when the CLI did not report one. The turn's
 // cleaned environment and working directory apply, so the compaction sees the
 // same model, credentials and project context as the turn it precedes.
-func compactViaClaudeCLI(ctx context.Context, sessionID, workingDir, model string, envVars map[string]string) (int, error) {
+// extraArgs are the turn's own limits (see managedArgs).
+func compactViaClaudeCLI(ctx context.Context, sessionID, workingDir, model string, envVars map[string]string, extraArgs ...string) (int, error) {
 	args := []string{"-p", "/compact", "--resume", sessionID, "--output-format", "stream-json", "--verbose"}
 	if model != "" {
 		args = append(args, "--model", model)
@@ -399,6 +517,7 @@ func compactViaClaudeCLI(ctx context.Context, sessionID, workingDir, model strin
 	if takesPromptSnapshot() {
 		args = append(args, "--system-prompt-snapshot", "off")
 	}
+	args = append(args, extraArgs...)
 	cmd := exec.Command("claude", args...)
 	proc.SetNewProcessGroup(cmd)
 	cmd.Env = cleanEnv(envVars)
