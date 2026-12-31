@@ -40,7 +40,7 @@ USAGE_BOT_SHARE = 0.2
 LEVELS = ((100.0, "很常用"), (10.0, "常用"), (1.0, "时常用到"), (0.0, "偶尔用到"))
 
 
-async def _readable(session: AsyncSession) -> set[tuple[str, str]]:
+async def readable_chats(session: AsyncSession) -> set[tuple[str, str]]:
     """群名单里判定为可读的群；从没查过的不算。"""
     rows = (
         await session.execute(
@@ -88,7 +88,7 @@ async def reports(
             .order_by(Bot.bot_key, CronJob.name, CronJob.id)
         )
     ).all()
-    readable = await _readable(session)
+    readable = await readable_chats(session)
     creators = {
         user_id: name
         for user_id, name in (

@@ -26,6 +26,7 @@ describe('knowledge base pages', () => {
     vi.mocked(knowledge.overview).mockResolvedValue({
       enabled: true, bot_key: 'lead', bot_problem: null, schedule: { hour: 2, timezone: 'UTC' }, quota: { seven_day: 70, five_hour: 80 },
       review: 'daily', sensitive_keywords: [], cold_start: false, purge_pending: false, items: {}, last_run: null, candidates: [],
+      readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }],
     })
     vi.mocked(knowledge.pages).mockResolvedValue({ items: [row], total: 1, page: 1, per_page: 20 })
     vi.mocked(knowledge.page).mockImplementation(async (path) => detail({ path }))

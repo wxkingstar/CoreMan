@@ -58,6 +58,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.feishu_docs import consent as doc_consents
 from coreman.core.i18n.messages import msg
+from coreman.core.kb import tools as kb_tools
 from coreman.core.knowledge.installation import recover_installations
 from coreman.core.logging import get_logger
 from coreman.core.personal_credentials import service as credential_requests
@@ -823,6 +824,7 @@ async def run_retention(
         "old_account_readings": cleanup_account_readings,
         "old_credential_requests": credential_requests.cleanup,
         "old_doc_consents": doc_consents.cleanup,
+        "old_knowledge_queries": kb_tools.cleanup,
         # 个人助理的访问记录留 180 天。
         "old_assistant_access_log": access_log.cleanup,
     }

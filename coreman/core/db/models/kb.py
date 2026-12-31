@@ -43,6 +43,7 @@ KNOWLEDGE_CHAT_SKIPS = ("external", "sensitive_name", "unknown", "solo")
 KNOWLEDGE_TOPICS = ("company", "systems", "roles", "bots", "decisions", "playbooks", "other")
 KNOWLEDGE_VISIBILITIES = ("visible", "held", "hidden", "released")
 KNOWLEDGE_STATEMENT_STATUSES = ("current", "unconfirmed", "superseded")
+KNOWLEDGE_FEEDBACK_STATUSES = ("open", "resolved", "dismissed")
 
 
 class KnowledgeItem(Base):
@@ -215,4 +216,66 @@ class KnowledgeCitation(Base):
     )
     item_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("knowledge_items.id", ondelete="CASCADE")
+    )
+
+
+class KnowledgeQuery(Base):
+    """AI 员工查知识库的一次搜索，保留 30 天：看哪些主题查不到、查到的有没有人打开。"""
+
+    __tablename__ = "knowledge_queries"
+    __table_args__ = (
+        Index("knowledge_queries_created_idx", "created_at"),
+        Index("knowledge_queries_task_idx", "task_id"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    bot_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("bots.id", ondelete="CASCADE"))
+    task_id: Mapped[int] = mapped_column(BigInteger)
+    # 命中敏感规则的查询词不存，只存「已隐去」。
+    query: Mapped[str] = mapped_column(Text)
+    # 命中的页，和其中后来被打开的页。
+    pages: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=sql("'{}'"))
+    opened: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=sql("'{}'"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=sql("now()")
+    )
+
+
+class KnowledgeFeedback(Base):
+    """AI 员工或成员报的错：哪一句、哪一页不对，或缺了什么。只记下来，不改知识。"""
+
+    __tablename__ = "knowledge_feedback"
+    __table_args__ = (
+        CheckConstraint(enum_check("status", KNOWLEDGE_FEEDBACK_STATUSES), name="status"),
+        Index("knowledge_feedback_status_idx", "status", "id"),
+        # 同一轮对同一处只记一次。
+        Index(
+            "knowledge_feedback_once_idx",
+            "task_id",
+            "target",
+            unique=True,
+            postgresql_where=sql("task_id IS NOT NULL AND target <> ''"),
+        ),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    # AI 员工报的有 bot_id 和 task_id；成员在网页上报的只有 user_id。
+    bot_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("bots.id", ondelete="CASCADE")
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    task_id: Mapped[int | None] = mapped_column(BigInteger)
+    # `S-<句>` 或页面路径；缺内容时为空。句会随同步删掉，所以不设外键，并留下当时的原文。
+    target: Mapped[str] = mapped_column(Text, server_default=sql("''"))
+    page: Mapped[str] = mapped_column(Text, server_default=sql("''"))
+    quote: Mapped[str] = mapped_column(Text, server_default=sql("''"))
+    problem: Mapped[str] = mapped_column(Text)
+    evidence: Mapped[str] = mapped_column(Text, server_default=sql("''"))
+    status: Mapped[str] = mapped_column(Text, server_default=sql("'open'"))
+    handled_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=sql("now()")
     )

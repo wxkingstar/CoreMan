@@ -10,8 +10,11 @@ vi.mock('@/api/admin', () => ({ auth: { providers: vi.fn().mockResolvedValue({ w
 
 vi.mock('@/api/workTasks', () => ({ workTasks: { list: vi.fn().mockResolvedValue({ items: [], counts: {}, needs_me: 0 }) } }))
 
+vi.mock('@/api/knowledge', () => ({ knowledgeBrowse: { overview: vi.fn().mockResolvedValue({ open: false }) } }))
+
 import { flushPromises } from '@vue/test-utils'
 import { auth as authApi } from '@/api/admin'
+import { knowledgeBrowse } from '@/api/knowledge'
 import { workTasks } from '@/api/workTasks'
 import { i18n } from '@/i18n'
 import AdminLayout, { MENU } from '@/layouts/AdminLayout.vue'
@@ -68,6 +71,18 @@ describe('AdminLayout menu', () => {
     const entry = MENU.find((m) => m.key === 'autoSwitch')
     expect(entry?.path).toBe('/auto-switch')
     expect(entry?.roles).toEqual(['ai_committee', 'platform_admin'])
+  })
+
+  it('shows the knowledge base to members only after it is opened to them', async () => {
+    const label = i18n.global.t('menu.knowledge')
+    const closed = mountAs('member'); await flushPromises()
+    expect(closed.text()).not.toContain(label)
+    vi.mocked(knowledgeBrowse.overview).mockResolvedValueOnce({ open: true })
+    const opened = mountAs('member'); await flushPromises()
+    expect(opened.text()).toContain(label)
+    vi.mocked(knowledgeBrowse.overview).mockClear()
+    expect(mountAs('platform_admin').text()).toContain(label)
+    expect(knowledgeBrowse.overview).not.toHaveBeenCalled()
   })
 
   it('lists My WeCom next to My Feishu for every signed-in user', () => {

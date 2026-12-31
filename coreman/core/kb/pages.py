@@ -153,6 +153,11 @@ def plain(text: str) -> str:
     return " ".join(re.sub(r"^\s*[-*+]\s+", "", text).split())
 
 
+def markers(text: str) -> list[str]:
+    """句子里的来源标记，如「（T-128，K-345）」。"""
+    return _MARKER.findall(text)
+
+
 def parse_tree(tree: Mapping[str, str]) -> list[Page]:
     """整套 Wiki 拆成页；目录页里的一句话说明成为页面的说明。"""
     pages: list[Page] = []
@@ -223,7 +228,7 @@ def settled() -> ColumnElement[bool]:
     )
 
 
-def _found(text: str, keywords: Sequence[str]) -> list[str]:
+def words_in(text: str, keywords: Sequence[str]) -> list[str]:
     """文字里出现的敏感词。英文词按整词算：`hr` 不该匹配到 `chrome`。"""
     lowered = text.lower()
     return [
@@ -281,7 +286,7 @@ async def sync(
         for page in pages:
             row = rows.pop(page.path, None)
             names = f"{page.path}\n{page.title}\n" + "\n".join(s.section for s in page.statements)
-            words = _found(names, keywords)
+            words = words_in(names, keywords)
             state, held_for = _visibility(row, words)
             if row is None:
                 row = KnowledgePage(path=page.path, title=page.title, topic=page.topic)
@@ -291,7 +296,7 @@ async def sync(
             row.visibility, row.held_for = state, held_for
             row.mentions = [
                 word
-                for word in _found("\n".join(s.text for s in page.statements), keywords)
+                for word in words_in("\n".join(s.text for s in page.statements), keywords)
                 if word not in words
             ]
             touched = await _sync_statements(

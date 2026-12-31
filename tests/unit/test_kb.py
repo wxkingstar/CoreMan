@@ -6,6 +6,7 @@ import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -416,3 +417,71 @@ def test_recheck_goes_to_whoever_waited_longest() -> None:
         "busy",
     ]
     assert runner.recheck_state(None) == {}
+
+
+async def test_command_line_opens_the_knowledge_base_and_handles_feedback(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    from coreman.admin_cli import knowledge
+
+    calls: list[tuple[Any, ...]] = []
+
+    class Client:
+        async def request(
+            self, method: str, path: str, *, params: Any = None, body: Any = None
+        ) -> Any:
+            if method == "GET":
+                assert params == {"path": "systems/orders"}
+                return {"id": 5, "path": "systems/orders", "content": "# 订单系统"}
+            calls.append((method, path, body))
+            return {"path": "systems/orders", "visibility": "released"}
+
+        async def get(self, path: str, **params: Any) -> Any:
+            calls.append(("GET", path, params))
+            if path.endswith("/usage"):
+                return {
+                    "searches": 9,
+                    "tasks": 4,
+                    "missed": 2,
+                    "opened": 5,
+                    "bots": [{"name": "demo-bot", "count": 9}],
+                    "missed_queries": [{"query": "换货", "count": 2}],
+                }
+            if path.endswith("/pages"):
+                shown = {"path": "systems/orders", "title": "订单系统", "visibility": "held"}
+                return {"items": [{**shown, "held_for": [], "mentions": ["财务"], "snippets": []}]}
+            row = {"id": 3, "status": "open", "bot": None, "user": "张三", "page": ""}
+            return {"items": [{**row, "problem": "缺换货流程"}]}
+
+    parser = argparse.ArgumentParser()
+    knowledge.register(parser.add_subparsers())
+
+    async def run(*argv: str) -> str:
+        args = parser.parse_args(["knowledge", *argv])
+        args.json = False
+        assert await args.admin(Client(), args) == 0
+        return capsys.readouterr().out
+
+    await run("set", "--readers", "selected", "--reader-bots", "demo-bot, other")
+    await run("set", "--reader-topics", "", "--no-members-can-browse")
+    await run("handle", "3", "--status", "dismissed")
+    assert [body for _, _, body in calls] == [
+        {"readers": "selected", "reader_bots": ["demo-bot", "other"]},
+        {"members_can_browse": False, "reader_topics": []},
+        {"status": "dismissed"},
+    ]
+    said = await run("usage")
+    assert "查了 9 次" in said and "换货" in said
+    said = await run("feedback", "--status", "open")
+    assert "张三" in said and "（缺内容）" in said
+    assert "财务" in await run("pages", "--search", "退货")
+    assert "# 订单系统" in await run("page", "systems/orders")
+    assert "released" in await run("page", "systems/orders", "--released")
+    assert calls[-1] == (
+        "POST",
+        "/api/admin/knowledge/pages/5/visibility",
+        {"hidden": False},
+    )
+    assert knowledge.readers_text({"mode": "off"}) == "没有开放"

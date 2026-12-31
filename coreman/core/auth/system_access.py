@@ -35,6 +35,8 @@ from coreman.core.db.models import (
     Skill,
     User,
 )
+from coreman.core.kb import access as kb_access
+from coreman.core.kb import tools as kb_tools
 from coreman.core.prompting.system_prompt import Speaker
 from coreman.core.relay.models import backend_of
 from coreman.core.systems_catalog import policy as catalog_policy
@@ -503,6 +505,10 @@ async def build_system_access(
     # 目录工具只挂给能挂载它的运行时，而且至少一个系统配了 OpenAPI 地址：没配的系统挂上也查不到。
     mounted = catalog is not None and any(system.openapi_url for system in systems)
     prompt = systems_prompt(systems, mounted=mounted, mcp_supported=mcp_supported)
+    # 知识库的工具在同一个端点上：对这位员工开放了就挂，和有没有业务系统无关。
+    knowledge = catalog is not None and await kb_access.open_to(session, bot)
+    if knowledge:
+        prompt = "\n\n".join(part for part in (prompt, kb_tools.PROMPT) if part)
     if withhold:
         disabled = [
             {"key": system.key, "url": ""}
@@ -523,7 +529,7 @@ async def build_system_access(
         external_key=external_key,
         providers=providers,
         task_timeout_seconds=task_timeout_seconds,
-        catalog=catalog if mounted else None,
+        catalog=catalog if mounted or knowledge else None,
         mcp_supported=mcp_supported,
         systems=systems,
         prompt=prompt,
@@ -536,6 +542,15 @@ async def build_system_access(
         # 不论签没签出来都写上：云签名代理不随业务系统授权，可能照样挂着。
         access.note = "\n".join(note for note in (OWNER_ABSENT_NOTE, access.note) if note)
     return access
+
+
+def _catalog_env(cipher: Cipher, catalog: catalog_policy.Mount, user: User) -> dict[str, str]:
+    return {
+        catalog_policy.URL_ENV: catalog.url,
+        catalog_policy.TOKEN_ENV: catalog_policy.issue_capability(
+            cipher, task_id=catalog.task_id, user_id=user.id, ttl_seconds=catalog.ttl_seconds
+        ),
+    }
 
 
 async def _issue(
@@ -578,9 +593,12 @@ async def _issue(
         )
     if not systems:
         # 没有业务系统也下发 sub：提示词把它写成权威身份之一，就不能时有时无。
-        return SystemAccess({"COREMAN_USER_SUBJECT": subject}, subject=subject)
+        env = {"COREMAN_USER_SUBJECT": subject}
+        if catalog is not None:
+            env.update(_catalog_env(cipher, catalog, user))
+        return SystemAccess(env, prompt, subject=subject)
     ttl_seconds = min(bot.sse_timeout_seconds, task_timeout_seconds or bot.sse_timeout_seconds)
-    env: dict[str, str] = {}
+    env = {}
     configs: list[dict[str, object]] = []
     failures: list[str] = []
     issued: list[IssuedRecord] = []
@@ -674,10 +692,7 @@ async def _issue(
     if mounts:
         env[MCP_MOUNTS_ENV] = json.dumps(mounts)
     if catalog is not None:
-        env[catalog_policy.URL_ENV] = catalog.url
-        env[catalog_policy.TOKEN_ENV] = catalog_policy.issue_capability(
-            cipher, task_id=catalog.task_id, user_id=user.id, ttl_seconds=catalog.ttl_seconds
-        )
+        env.update(_catalog_env(cipher, catalog, user))
     notes = [ISSUE_FAILURE_NOTE, *failures] if failures else []
     if withheld and unprompted_note:
         notes.append(UNPROMPTED_NOTE.format(names="、".join(withheld)))

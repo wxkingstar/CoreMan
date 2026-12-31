@@ -41,6 +41,8 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.db.models.oauth import OAuthGrant
+from coreman.core.kb import access as kb_access
+from coreman.core.kb import tools as kb_tools
 from coreman.core.oauth import server as oauth
 from coreman.core.systems_catalog import (
     context,
@@ -158,6 +160,22 @@ async def refresh_catalog(
     return {"code": 0, "data": await refresh_as(request, session, user, system)}
 
 
+async def call_knowledge(
+    request: Request, session: AsyncSession, scope: policy.Scope, name: str, arguments: Any
+) -> dict[str, Any]:
+    """知识库的工具：和目录工具共用这一轮的次数上限，不涉及业务系统。"""
+    task = await session.get(Task, scope.task.id, with_for_update=True, populate_existing=True)
+    assert task is not None
+    state = dict(task.payload.get(context.BUDGET_KEY) or {})
+    stop = tools.charge(state, name, arguments)
+    task.payload = {**task.payload, context.BUDGET_KEY: state}
+    await session.commit()
+    if stop is not None:
+        return stop
+    asker = kb_tools.Asker(task, scope.bot, scope.user)
+    return await kb_tools.dispatch(session, request.app.state.cipher, asker, name, arguments)
+
+
 async def call_tool(
     request: Request,
     session: AsyncSession,
@@ -246,7 +264,14 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     if isinstance(parsed, Response):
         return parsed
     rid, method, params = parsed
-    hello = mcp_rpc.hello(rid, method, params, "coreman-systems", instructions=tools.INSTRUCTIONS)
+    calling = method == "tools/call"
+    knowledge = not calling and await kb_access.open_to(session, scope.bot)
+    systems = [] if calling else await runtime_systems(session, scope.bot)
+    # 只有知识库、没有带目录的系统时，只列知识库的工具。
+    catalog = not knowledge or any(system.openapi_url for system in systems)
+    guides = [tools.INSTRUCTIONS] if catalog else []
+    guides += [kb_tools.INSTRUCTIONS] if knowledge else []
+    hello = mcp_rpc.hello(rid, method, params, "coreman-systems", instructions="\n".join(guides))
     if hello is not None:
         return hello
     result: dict[str, Any]
@@ -256,9 +281,13 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
         if method == "ping":
             result = {}
         else:
-            systems = await runtime_systems(session, scope.bot)
             proxied = any(system.token_delivery == "proxy" for system in systems)
-            result = {"tools": tools.tool_definitions(proxied=proxied)}
+            listed = tools.tool_definitions(proxied=proxied) if catalog else []
+            if knowledge:
+                listed += tools.definitions(
+                    kb_tools.MODELS, kb_tools.DESCRIPTIONS, kb_tools.ANNOTATIONS
+                )
+            result = {"tools": listed}
     elif method == "tools/call":
         if (
             set(params) - {"name", "arguments"}
@@ -266,8 +295,11 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
             or not isinstance(params.get("arguments", {}), dict)
         ):
             return mcp_rpc.error(rid, -32602, "Invalid params")
-        value = await call_tool(
-            request, session, capability, scope, params["name"], params.get("arguments", {})
+        name, arguments = params["name"], params.get("arguments", {})
+        value = (
+            await call_knowledge(request, session, scope, name, arguments)
+            if name in kb_tools.MODELS
+            else await call_tool(request, session, capability, scope, name, arguments)
         )
         result = {
             "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}],

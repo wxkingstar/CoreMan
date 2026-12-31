@@ -248,6 +248,8 @@ describe('pages limited to some roles', () => {
   // 菜单和页面各写了一份角色限制：看得见就要进得去，进得去就要看得见。
   it.each(['member', 'team_lead', 'ai_committee', 'platform_admin'])('lists exactly the pages open to %s in the menu', async (role) => {
     server['GET /api/admin/auth/me'] = signedIn(role)
+    // 知识库对成员开放后才列出来；没开放时进去也只有一句说明。
+    server['GET /api/knowledge'] = { data: { open: true } }
     const router = await open('/nowhere')
     const { MENU } = await import('@/layouts/AdminLayout.vue')
     const { i18n } = await import('@/i18n')

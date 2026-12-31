@@ -84,5 +84,5 @@ def test_real_looking_ids_survive_parsing() -> None:
 
 def test_sensitive_words_match_whole_english_words() -> None:
     words = ("hr", "财务")
-    assert pages._found("Chrome 与 three", words) == []
-    assert pages._found("HR 与财务口径", words) == ["hr", "财务"]
+    assert pages.words_in("Chrome 与 three", words) == []
+    assert pages.words_in("HR 与财务口径", words) == ["hr", "财务"]

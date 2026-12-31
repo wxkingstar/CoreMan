@@ -17,7 +17,7 @@ const overview = (over: Partial<KnowledgeOverview> = {}): KnowledgeOverview => (
   enabled: true, bot_key: 'lead', bot_problem: null, schedule: { hour: 2, timezone: 'Asia/Shanghai' },
   quota: { seven_day: 95, five_hour: 80 }, review: 'daily', sensitive_keywords: ['薪酬'], cold_start: false, purge_pending: false,
   items: { compiled: 12, pending: 3, dropped: 2 }, last_run: { at: '2026-11-28T18:00:00Z', status: 'ok', error: null },
-  candidates: [{ bot_key: 'lead', name: '调度员' }], ...over,
+  candidates: [{ bot_key: 'lead', name: '调度员' }], readers: { mode: 'off', bot_keys: [], topics: [], members_can_browse: false }, reader_candidates: [{ bot_key: 'demo-bot', name: 'demo-bot' }], ...over,
 })
 const run = (over: Partial<KnowledgeRun> = {}): KnowledgeRun => ({
   id: 7, mode: 'daily', status: 'needs_review', provider: 'claude', model: 'm', batches: 4, failed_batches: 0, extracted: 9, dropped: 1, compiled: 8,
@@ -54,11 +54,11 @@ beforeEach(() => {
 })
 
 describe('dispatcher knowledge base (admin)', () => {
-  it('is open to the AI committee and platform administrators', () => {
+  it('can be opened by every member, who then only browses', () => {
     expect(MENU.find((entry) => entry.key === 'knowledge')).toMatchObject({ path: '/knowledge', roles: ['ai_committee', 'platform_admin'] })
     const route = router.resolve({ name: 'knowledge' })
     expect(route.path).toBe('/knowledge')
-    expect(route.meta.roles).toEqual(['ai_committee', 'platform_admin'])
+    expect(route.meta.roles).toBeUndefined()
   })
 
   it('shows where things stand and what stops it from running', async () => {
@@ -78,6 +78,7 @@ describe('dispatcher knowledge base (admin)', () => {
     await wrapper.get('[data-test="save"]').trigger('click'); await flushPromises()
     expect(knowledge.save).toHaveBeenCalledWith({
       bot_key: 'lead', enabled: true, hour: 2, timezone: 'Asia/Shanghai', quota_7d: 95, quota_5h: 80, review: 'daily', sensitive_keywords: ['薪酬'],
+      readers: 'off', reader_bots: [], reader_topics: [], members_can_browse: false,
     })
     expect(ElMessage.success).toHaveBeenCalledWith(t('knowledge.settings.saved'))
 

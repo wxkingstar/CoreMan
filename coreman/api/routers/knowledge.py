@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
@@ -29,13 +30,16 @@ from coreman.core.db.models import (
     Bot,
     KnowledgeChat,
     KnowledgeCitation,
+    KnowledgeFeedback,
     KnowledgeItem,
     KnowledgePage,
+    KnowledgeQuery,
     KnowledgeRun,
     KnowledgeStatement,
     User,
 )
 from coreman.core.kb import chats, notify, pages, runner
+from coreman.core.kb import tools as kb_tools
 from coreman.core.settings_store import SettingsStore
 
 _require_managers = require_roles("ai_committee", "platform_admin")
@@ -52,11 +56,13 @@ SETTING_FIELDS = (
     "review",
     "review_recipient_id",
     "sensitive_keywords",
+    "readers",
 )
 PURGE_MAX = 200
 # 搜索结果里每页最多带几句命中的原文，每句最多多长。
 SNIPPETS = 3
 SNIPPET_CHARS = 200
+USAGE_ROWS = 20
 
 
 class SettingsIn(BaseModel):
@@ -69,6 +75,10 @@ class SettingsIn(BaseModel):
     review: Literal["daily", "weekly", "off"] | None = None
     review_only_me: bool | None = None
     sensitive_keywords: list[str] | None = Field(None, max_length=100)
+    readers: Literal["off", "selected", "all"] | None = None
+    reader_bots: list[str] | None = Field(None, max_length=500)
+    reader_topics: list[str] | None = Field(None, max_length=20)
+    members_can_browse: bool | None = None
 
 
 class ChatIn(BaseModel):
@@ -80,6 +90,10 @@ class VisibilityIn(BaseModel):
     hidden: bool
 
 
+class FeedbackIn(BaseModel):
+    status: Literal["open", "resolved", "dismissed"]
+
+
 class PurgeIn(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=PURGE_MAX)
 
@@ -89,13 +103,18 @@ async def _overview(
 ) -> dict[str, Any]:
     data = await runner.status(request.app.state.session_factory, store)
     data["review_recipient_id"] = await store.get(notify.RECIPIENT_KEY)
+    rows = (
+        await session.execute(
+            select(Bot.bot_key, Bot.name, Bot.group_role)
+            .where(Bot.kind == "standard", Bot.enabled)
+            .order_by(Bot.name)
+        )
+    ).all()
+    data["reader_candidates"] = [{"bot_key": key, "name": name} for key, name, _ in rows]
     # 只有调度员能承接知识库。
-    rows = await session.execute(
-        select(Bot.bot_key, Bot.name)
-        .where(Bot.kind == "standard", Bot.enabled, Bot.group_role == "dispatcher")
-        .order_by(Bot.name)
-    )
-    data["candidates"] = [{"bot_key": key, "name": name} for key, name in rows.all()]
+    data["candidates"] = [
+        {"bot_key": key, "name": name} for key, name, role in rows if role == "dispatcher"
+    ]
     return data
 
 
@@ -155,6 +174,10 @@ async def update_settings(
             five_hour=body.quota_5h,
             review=body.review,
             keywords=body.sensitive_keywords,
+            readers=body.readers,
+            reader_bots=body.reader_bots,
+            reader_topics=body.reader_topics,
+            members_can_browse=body.members_can_browse,
         )
     except runner.KnowledgeError as exc:
         raise ApiError(422, 422, str(exc)) from exc
@@ -500,6 +523,9 @@ async def set_page_visibility(
         raise ApiError(404, 404, "知识库里没有这一页")
     before = row.visibility
     row.visibility = "hidden" if body.hidden else "released"
+    if not body.hidden:
+        # 放开就是整页都看过了：正文里已有的敏感词也不再挡，之后新出现的照样挡。
+        row.held_for = list(dict.fromkeys([*row.held_for, *row.mentions]))
     data = await _page_detail(session, row)
     await _audit(
         request,
@@ -511,3 +537,128 @@ async def set_page_visibility(
         {"visibility": row.visibility},
     )
     return {"code": 0, "data": data}
+
+
+@router.get("/feedback")
+async def list_feedback(
+    status: Literal["open", "resolved", "dismissed"] | None = None,
+    params: PageParams = Depends(),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """AI 员工和成员报的错、报的缺。"""
+    stmt = select(KnowledgeFeedback).order_by(KnowledgeFeedback.id.desc())
+    if status:
+        stmt = stmt.where(KnowledgeFeedback.status == status)
+    page = await paginate(session, stmt, params)
+    return {"code": 0, "data": {**page, "items": await _feedback_out(session, page["items"])}}
+
+
+async def _feedback_out(
+    session: AsyncSession, rows: list[KnowledgeFeedback]
+) -> list[dict[str, Any]]:
+    bots = {
+        key: name
+        for key, name in (
+            await session.execute(
+                select(Bot.id, Bot.name).where(Bot.id.in_({row.bot_id for row in rows}))
+            )
+        ).all()
+    }
+    people = {
+        key: name
+        for key, name in (
+            await session.execute(
+                select(User.id, User.display_name).where(
+                    User.id.in_({value for row in rows for value in (row.user_id, row.handled_by)})
+                )
+            )
+        ).all()
+    }
+    return [
+        {
+            "id": row.id,
+            "bot": bots.get(row.bot_id) if row.bot_id else None,
+            "user": people.get(row.user_id) if row.user_id else None,
+            "target": row.target,
+            "page": row.page,
+            "quote": pages.plain(row.quote),
+            "problem": row.problem,
+            "evidence": row.evidence,
+            "status": row.status,
+            "handled_by": people.get(row.handled_by) if row.handled_by else None,
+            "handled_at": row.handled_at,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+@router.post("/feedback/{feedback_id}")
+async def handle_feedback(
+    feedback_id: int,
+    body: FeedbackIn,
+    request: Request,
+    user: User = Depends(_require_managers),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """把一条反馈记为处理过了、不用处理，或重新打开。"""
+    row = await session.get(KnowledgeFeedback, feedback_id, with_for_update=True)
+    if row is None:
+        raise ApiError(404, 404, "没有这条反馈")
+    before = row.status
+    row.status = body.status
+    row.handled_by, row.handled_at = (
+        (None, None) if body.status == "open" else (user.id, datetime.now(UTC))
+    )
+    await _audit(
+        request,
+        session,
+        user,
+        "knowledge.feedback.handle",
+        str(row.id),
+        {"status": before},
+        {"status": row.status},
+    )
+    return {"code": 0, "data": (await _feedback_out(session, [row]))[0]}
+
+
+@router.get("/usage")
+async def usage(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    """近 30 天 AI 员工查了多少次、查到没有、打开没有，以及最常查不到的说法。"""
+    missed = func.cardinality(KnowledgeQuery.pages) == 0
+    opened = func.cardinality(KnowledgeQuery.opened) > 0
+    total, tasks, empty, read = (
+        await session.execute(
+            select(
+                func.count(),
+                func.count(func.distinct(KnowledgeQuery.task_id)),
+                func.count().filter(missed),
+                func.count().filter(opened),
+            )
+        )
+    ).one()
+    bots = await session.execute(
+        select(Bot.name, func.count())
+        .join(KnowledgeQuery, KnowledgeQuery.bot_id == Bot.id)
+        .group_by(Bot.name)
+        .order_by(func.count().desc(), Bot.name)
+        .limit(USAGE_ROWS)
+    )
+    queries = await session.execute(
+        select(KnowledgeQuery.query, func.count())
+        .where(missed, KnowledgeQuery.query != kb_tools.HIDDEN)
+        .group_by(KnowledgeQuery.query)
+        .order_by(func.count().desc(), func.max(KnowledgeQuery.id).desc())
+        .limit(USAGE_ROWS)
+    )
+    return {
+        "code": 0,
+        "data": {
+            "searches": total,
+            "tasks": tasks,
+            "missed": empty,
+            "opened": read,
+            "bots": [{"name": name, "count": count} for name, count in bots.all()],
+            "missed_queries": [{"query": text, "count": count} for text, count in queries.all()],
+        },
+    }
