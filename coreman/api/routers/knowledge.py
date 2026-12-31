@@ -555,6 +555,8 @@ async def set_page_visibility(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """隐藏一页，或看过之后放开。只记在库里，不改 Wiki，之后的同步也不会改回去。"""
+    # 和正在进行的整理互斥：等模型时隐藏的页，内容不能再被搬走。
+    await editions.lock(session)
     row = (
         await session.execute(
             select(KnowledgePage)
@@ -569,6 +571,8 @@ async def set_page_visibility(
     if not body.hidden:
         # 放开就是整页都看过了：正文里已有的敏感词也不再挡，之后新出现的照样挡。
         row.held_for = list(dict.fromkeys([*row.held_for, *row.mentions]))
+    row.version += 1
+    await editions.share_visibility(session, row)
     data = await _page_detail(session, row)
     await _audit(
         request,

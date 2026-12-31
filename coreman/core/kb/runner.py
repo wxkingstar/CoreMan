@@ -410,6 +410,9 @@ class _Run:
         self.rechecked: list[str] = []
         # 平台自己编译的结果，一次运行里可能有两段。
         self.platform: list[dict[str, Any]] = []
+        # 平台也在编（影子版或正本）：规则文档没抽成的下次重抽，那之前不判断它的依据没了。
+        self.retry_rules = False
+        self.unread: set[str] = set()
 
     @contextlib.asynccontextmanager
     async def timed(self, phase: str) -> AsyncIterator[None]:
@@ -446,7 +449,7 @@ async def _extract(
             state.more = True
             break
         drafts: list[extract.Draft] = []
-        blocked = False
+        blocked = unparsed = False
         for batch in unit.batches:
             # 材料是运行开始时收进来的，群可能在这之后被拉黑：不再交给模型。
             if unit.source == chats.SOURCE:
@@ -468,8 +471,13 @@ async def _extract(
                 )
             except extract.ParseError:
                 state.failed_batches += 1
+                unparsed = True
                 log.warning("kb_extract_unparsed", source=batch.source, refs=list(batch.refs)[:5])
         if blocked:
+            continue
+        if unparsed and unit.source == "rules" and state.retry_rules:
+            # 旧写法会因为原文没了而失效，新写法不能就这么漏掉。
+            state.unread.update(ref.removeprefix("rules:") for b in unit.batches for ref in b.refs)
             continue
         async with factory() as session:
             # 抽取要几分钟，入库前在同一个事务里再看一次。
@@ -737,7 +745,8 @@ async def _platform(
         await compiler.place(job)
         if found is not None:
             # 没抽完的来源里可能有同一件事的新写法：抽完了再判断哪些依据没了。
-            await compiler.lapse(job, {} if state.more else found.present)
+            present = {k: v for k, v in found.present.items() if k not in state.unread}
+            await compiler.lapse(job, {} if state.more else present)
             await compiler.recheck(job, found.arch_docs, recheck_order, recheck_state)
             await compiler.tidy(job)
     except compiler.Stopped:
@@ -1220,6 +1229,7 @@ async def run(
     found = sources.Collected()
     async with factory() as session:
         platform = await pages.source_of(session) == pages.PLATFORM
+    state.retry_rules = platform or config.shadow
     status: str = "ok"
     error: str | None = None
     crash: Exception | None = None

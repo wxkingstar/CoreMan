@@ -85,6 +85,10 @@ def upgrade() -> None:
     op.add_column("knowledge_items", sa.Column("placed", sa.Text()))
     op.add_column(
         "knowledge_items",
+        sa.Column("lapsed", sa.Boolean(), nullable=False, server_default=sa.text("false")),
+    )
+    op.add_column(
+        "knowledge_items",
         sa.Column("place_attempts", sa.Integer(), nullable=False, server_default=sa.text("0")),
     )
     op.create_check_constraint(
@@ -135,7 +139,7 @@ def downgrade() -> None:
     op.drop_constraint("status", "knowledge_items", type_="check")
     op.create_check_constraint("status", "knowledge_items", ITEMS_BEFORE)
     op.drop_constraint("placed", "knowledge_items", type_="check")
-    for name in ("place_attempts", "placed", "source_parts"):
+    for name in ("lapsed", "place_attempts", "placed", "source_parts"):
         op.drop_column("knowledge_items", name)
     op.execute("DELETE FROM knowledge_pages WHERE edition <> 'live'")
     op.execute("DELETE FROM knowledge_statements WHERE status = 'withdrawn'")

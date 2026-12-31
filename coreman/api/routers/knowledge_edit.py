@@ -246,6 +246,8 @@ async def change_page(
         found = editor.book.pages.get(body.merge_into)
         if found is None or found is page:
             raise ApiError(422, 422, "要并进的页不存在")
+        if editor.book.open(found) and not editor.book.open(page):
+            raise ApiError(409, 409, "这一页隐藏着或还没放开，并过去内容就公开了；先放开它")
         editor.merge_page(page, found, "管理员合并")
         into = found
     await editor.finish()
@@ -324,12 +326,17 @@ async def undo(
     row = editor.book.statements.get(found.statement_id or 0)
     if row is None or found.after is None or found.action not in UNDOABLE:
         raise ApiError(409, 409, "这处改动不能撤销")
-    if editions.snapshot(row) != found.after:
+    # 整理页面时会换小节，不算改过内容。
+    now, then = editions.snapshot(row), dict(found.after)
+    if {**now, "section": ""} != {**then, "section": ""}:
         raise ApiError(409, 409, "这句话之后又改过，先撤销后面的改动")
     if found.before is None:
         editor.withdraw(row, "撤销新增")
     else:
-        await editor.undo(row, found.action, found.before)
+        try:
+            await editor.undo(row, found.action, found.before)
+        except editions.EditError as exc:
+            raise ApiError(409, 409, str(exc)) from exc
     await editor.finish()
     await _audit(request, session, user, "knowledge.revision.undo", str(found.id), {})
     await session.commit()

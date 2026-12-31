@@ -17,7 +17,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots.rules_backup import ARCH_DOC
-from coreman.core.db.models import KnowledgeItem, KnowledgePage, KnowledgeStatement
+from coreman.core.db.models import KnowledgeItem, KnowledgeStatement
 from coreman.core.kb import changes, editions, extract, pages, sources, wiki
 from coreman.core.kb.changes import Finder, View
 from coreman.core.kb.editions import Book, EditError, Editor
@@ -198,6 +198,7 @@ def similar(book: Book, seen: Collection[str]) -> list[tuple[int, int]]:
     rows = [
         row
         for page in book.pages.values()
+        if book.open(page)
         for row in book.on_page[page.id]
         if row.status == "current" and not row.text.lstrip().startswith("|")
     ]
@@ -251,18 +252,27 @@ def parse_pairs(output: str, found: Sequence[tuple[int, int]]) -> list[tuple[int
     return out
 
 
-async def merge(editor: Editor, keep: int, drop: int) -> None:
-    """合两句。留依据强的：模型选了弱的就换过来；两句都是人写的不动。"""
+async def merge(editor: Editor, keep: int, drop: int) -> KnowledgeStatement | None:
+    """合两句，返回留下的那句；不该合时返回 None。
+
+    人写的、现行的、依据强的留下：模型选反了就换过来。两句都是人写的不动；留下的那句还待确认时，
+    也不能让现行的那句从此查不到。
+    """
     book = editor.book
     one, two = book.statements[keep], book.statements[drop]
-    if "human" in (one.origin, two.origin) or book.basis(two)[0] > book.basis(one)[0]:
-        if one.origin == two.origin == "human":
-            return
-        if one.origin != "human" and (
-            two.origin == "human" or book.basis(two)[0] > book.basis(one)[0]
-        ):
-            one, two = two, one
+    alive = ("current", "unconfirmed")
+    if one.origin == two.origin == "human" or {one.status, two.status} - set(alive):
+        return None
+
+    def rank(row: KnowledgeStatement) -> tuple[bool, bool, int]:
+        return row.origin == "human", row.status == "current", book.basis(row)[0]
+
+    if rank(two) > rank(one):
+        one, two = two, one
+    if one.status != "current" and two.status == "current":
+        return None
     await editor.merge(one, [two], "和另一句说的是同一件事")
+    return one
 
 
 # ---- 归并页面 ----
@@ -274,7 +284,7 @@ def jobs(book: Book, seen: Collection[str]) -> list[Job]:
     for path, page in sorted(book.pages.items()):
         rows = [row for row in book.on_page[page.id] if row.status in ("current", "unconfirmed")]
         size = sum(len(row.text) for row in rows)
-        if not rows or f"{path}@{page.version}" in seen:
+        if not rows or not book.open(page) or f"{path}@{page.version}" in seen:
             continue
         if page.topic == "decisions":
             why = "它是按月记的决策流水，要把每句归到它管的那件事所在的页"
@@ -298,7 +308,11 @@ def page_view(book: Book, job: Job) -> tuple[View, View]:
     finder = Finder(book)
     page_id = book.pages[job.path].id
     near = [
-        [other for other in finder.find(pages.plain(row.text), 6) if other.page_id != page_id][:2]
+        [
+            other
+            for other in finder.find(pages.plain(row.text), 6)
+            if other.page_id != page_id and book.open(book.page_of(other))
+        ][:2]
         for row in mine.statements
     ]
     return mine, changes.view(book, near, 20_000)
@@ -308,7 +322,7 @@ def page_content(book: Book, job: Job, mine: View, near: View) -> tuple[str, str
     """（系统提示，正文）。"""
     system = PAGE_PROMPT.format(why=job.why, cover=EVERY if job.whole else SOME)
     text = (
-        f"<页面目录>\n{changes.catalog(book, {*near.versions})}\n</页面目录>\n\n"
+        f"<页面目录>\n{changes.catalog(book, {*near.versions}, closed=False)}\n</页面目录>\n\n"
         f"<要整理的页>\n{changes.show(book, mine.statements)}\n</要整理的页>\n\n"
         f"<别的页里相近的句>\n{changes.show(book, near.statements)}\n</别的页里相近的句>\n\n"
         "只输出 JSON 数组。"
@@ -321,7 +335,7 @@ def parse_page(
 ) -> tuple[list[changes.Op], list[str]]:
     ops: list[changes.Op] = []
     errors: list[str] = []
-    known = set(changes.targets(book)) - {job.path}
+    known = {path for path, page in changes.targets(book).items() if book.open(page)} - {job.path}
     left = mine.ids
     for number, raw in enumerate(extract.array(output), start=1):
         try:
@@ -370,7 +384,9 @@ def fold_changed(editor: Editor) -> None:
     for path, page in list(book.pages.items()):
         base, mark, _ = path.rpartition(f"-{pages.CHANGED}")
         into = book.pages.get(base) if mark else None
-        if into is None or any(row.status == "current" for row in book.on_page[page.id]):
+        if into is None or (book.open(into) and not book.open(page)):
+            continue
+        if any(row.status == "current" for row in book.on_page[page.id]):
             continue
         editor.merge_page(page, into, "旧说法并回原页")
 
@@ -384,36 +400,32 @@ async def regroup(editor: Editor, job: Job, ops: Sequence[changes.Op]) -> None:
     for op in ops:
         rows: list[KnowledgeStatement] = [book.statements[value] for value in op.s]
         if op.kind == "move":
-            target = await _target(editor, op.page, made)
+            target = await changes.target(editor, op.page, made)
             for row in rows:
                 editor.move(row, target, op.section, "归并页面")
                 # 决策页按「背景、结论、日期」分行写，离开那里就不用这个开头了。
                 editor.change(row, "move", "归并页面", text=_LEAD.sub(r"\1", row.text, count=1))
-            went[op.page] += len(rows)
+            went[target.path] += len(rows)
         elif op.kind == "merge":
-            await editor.merge(rows[0], rows[1:], "和另一句说的是同一件事")
-            went[book.page_of(rows[0]).path] += len(rows) - 1
+            keep, home = rows[0], book.page_of(rows[0])
+            for row in rows[1:]:
+                kept = await merge(editor, keep.id, row.id)
+                if kept is None:
+                    continue
+                if kept is not keep:
+                    # 留下的是这一页的那句：挪过去顶上。
+                    section = " / ".join(editions.headings(keep.section))
+                    editor.move(kept, home, section, "归并页面")
+                    keep = kept
+                went[home.path] += 1
         elif op.kind == "retire":
             for row in rows:
-                editor.change(
-                    row,
-                    "retire",
-                    op.reason or "过程记录",
-                    status="superseded",
-                    changed_on=editor.today,
-                    lost_on=None,
-                )
+                editor.shelve(row, "retire", op.reason or "过程记录")
     rest = [row for row in book.on_page[page.id] if row.status in ("current", "unconfirmed")]
     if job.whole and not rest and went:
-        editor.close(page, book.pages[went.most_common(1)[0][0]], "归并页面")
+        # 收进历史的句跟着过去，不然哪里都看不到。
+        editor.merge_page(page, book.pages[went.most_common(1)[0][0]], "归并页面")
     await editor.finish()
-
-
-async def _target(editor: Editor, path: str, made: dict[str, changes.Op]) -> KnowledgePage:
-    if (page := editor.book.pages.get(path)) is not None:
-        return page
-    op = made[path]
-    return await editor.create(editor.new_page(op.page, op.title, op.text))
 
 
 async def fresh(

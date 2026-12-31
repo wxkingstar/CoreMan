@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, func, insert, or_, select, update
+from sqlalchemy import Text, cast, delete, func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -96,6 +96,11 @@ class Book:
         else:
             self.pages[page.path] = page
 
+    @staticmethod
+    def open(page: KnowledgePage) -> bool:
+        """给大家看的页。隐藏、扣下的页里的句不能搬到别处去。"""
+        return page.visibility in search.READABLE
+
     def basis(self, statement: KnowledgeStatement) -> tuple[int, date | None]:
         """（依据的强弱，最近的依据日期）。失效和清除了的条目不算。"""
         if statement.origin == "human":
@@ -110,7 +115,7 @@ class Book:
 
 
 def usable(item: KnowledgeItem) -> bool:
-    return item.status not in ("purged", "retracted")
+    return item.status not in ("purged", "retracted") and not item.lapsed
 
 
 def strength(item: KnowledgeItem) -> int:
@@ -419,24 +424,33 @@ class Editor:
         self, row: KnowledgeStatement, new: str, items: Sequence[KnowledgeItem], reason: str = ""
     ) -> KnowledgeStatement:
         fresh = await self.add(self.book.page_of(row), "", new, items, after=row, reason=reason)
-        self.change(
-            row,
-            "supersede",
-            reason,
-            status="superseded",
-            superseded_by=fresh.id,
-            changed_on=self.today,
-            lost_on=None,
-        )
+        self.shelve(row, "supersede", reason, superseded_by=fresh.id)
         return fresh
 
+    def shelve(self, row: KnowledgeStatement, action: str, reason: str, **to: Any) -> None:
+        """收进历史。从没确认过的不算历史：历史是给大家看的，它只能撤下。"""
+        never = row.status == "unconfirmed" and row.lost_on is None
+        status = "withdrawn" if never else "superseded"
+        self.change(row, action, reason, status=status, changed_on=self.today, lost_on=None, **to)
+
     async def undo(self, row: KnowledgeStatement, action: str, before: dict[str, Any]) -> None:
-        """退回到某次改动之前：那次补上的依据拿掉，那次写的新说法撤下。"""
+        """退回到某次改动之前：依据和那时的对齐，那次写的新说法撤下。所在的页和小节不变。
+
+        Raises:
+            EditError: 那时的依据里有已经清除的
+        """
+        wanted = wiki.cited({"": str(before["text"])})
+        items = (
+            await self.session.execute(select(KnowledgeItem).where(KnowledgeItem.id.in_(wanted)))
+        ).scalars()
+        found = [item for item in items if item.status != "purged"]
+        if len(found) < len(wanted):
+            raise EditError("那时的依据已经清除，不能恢复")
         if action in ("supersede", "merge") and row.superseded_by is not None:
             successor = self.book.statements.get(row.superseded_by)
             if action == "supersede" and successor is not None:
                 self.withdraw(successor, "撤销取代")
-        extra = wiki.cited({"": row.text}) - wiki.cited({"": str(before["text"])})
+        extra = wiki.cited({"": row.text}) - wanted
         if extra:
             await self.session.execute(
                 delete(KnowledgeCitation).where(
@@ -445,7 +459,9 @@ class Editor:
                 )
             )
             self.book.cites[row.id] -= extra
-        self.change(row, "undo", "", **before, superseded_by=None, disputes=None, lost_on=None)
+        await self._link(row, found)
+        to = {name: value for name, value in before.items() if name in ("text", "status", "origin")}
+        self.change(row, "undo", "", **to, superseded_by=None, disputes=None, lost_on=None)
 
     def withdraw(self, row: KnowledgeStatement, reason: str) -> None:
         self.change(row, "withdraw", reason, status="withdrawn", changed_on=self.today)
@@ -510,15 +526,7 @@ class Editor:
                 if (item := self.book.items.get(value)) is not None and usable(item)
             ]
             await self.cite(keep, items)
-            self.change(
-                row,
-                "merge",
-                reason,
-                status="superseded",
-                superseded_by=keep.id,
-                changed_on=self.today,
-                lost_on=None,
-            )
+            self.shelve(row, "merge", reason, superseded_by=keep.id)
 
     def merge_page(self, page: KnowledgePage, into: KnowledgePage, reason: str = "") -> None:
         """整页并过去：小节名不变，旧路径留着指向新页。"""
@@ -538,22 +546,29 @@ class Editor:
             "merge_page", page.path, None, {"page": page.path}, {"page": into.path}, reason
         )
 
+    def _judge(self, page: KnowledgePage) -> None:
+        shown = [row for row in self.book.on_page[page.id] if row.status != "withdrawn"]
+        named = f"{page.path}\n{page.title}\n" + "\n".join(row.section for row in shown)
+        words = pages.words_in(named, self.keywords)
+        page.visibility, page.held_for = pages.visibility(page, words)
+        page.mentions = [
+            word
+            for word in pages.words_in("\n".join(row.text for row in shown), self.keywords)
+            if word not in words
+        ]
+
+    def judge(self) -> None:
+        """敏感词名单可能改过：每一页都重新判断。"""
+        for page in self.book.pages.values():
+            self._judge(page)
+
     async def finish(self) -> None:
         """重排顺序、加版本号、重新判断敏感词。"""
         for page in self._touched.values():
-            rows = self.book.on_page[page.id]
-            for position, row in enumerate(rows):
+            for position, row in enumerate(self.book.on_page[page.id]):
                 if row.position != position:
                     row.position = position
-            shown = [row for row in rows if row.status != "withdrawn"]
-            named = f"{page.path}\n{page.title}\n" + "\n".join(row.section for row in shown)
-            words = pages.words_in(named, self.keywords)
-            page.visibility, page.held_for = pages.visibility(page, words)
-            page.mentions = [
-                word
-                for word in pages.words_in("\n".join(row.text for row in shown), self.keywords)
-                if word not in words
-            ]
+            self._judge(page)
             page.version = (page.version or 1) + 1
             page.updated_at = datetime.now(UTC)
         await self.session.flush()
@@ -627,12 +642,45 @@ async def start_shadow(session: AsyncSession) -> dict[str, int]:
         )
         .values(placed="skipped")
     )
+    # 工作目录里还没清掉的内容不能带过来：之后清除时不会再轮到它们。
+    purged = await session.scalars(
+        select(KnowledgeItem.id).where(
+            KnowledgeItem.id.in_(cited), KnowledgeItem.status == "purged"
+        )
+    )
+    await purge(session, purged.all(), live=False)
     return {"pages": len(book.pages), "statements": copied}
 
 
 async def _rename(session: AsyncSession, old: str, new: str) -> None:
     for model in (KnowledgePage, KnowledgeRevision):
         await session.execute(update(model).where(model.edition == old).values(edition=new))
+
+
+async def share_visibility(session: AsyncSession, page: KnowledgePage) -> None:
+    """管理员隐藏、放开 live 的一页：别的版本跟着变，换正本之后不会又露出来。"""
+    others = await session.scalars(
+        select(KnowledgePage).where(
+            KnowledgePage.edition.in_((SHADOW, ARCHIVE)), KnowledgePage.path == page.path
+        )
+    )
+    for other in others.all():
+        twin: KnowledgePage | None = other
+        if other.merged_into is not None:
+            if page.visibility != "hidden":
+                continue
+            # 已经并掉了：接走它内容的那一页跟着隐藏。
+            twin = await session.scalar(
+                select(KnowledgePage).where(
+                    KnowledgePage.edition == other.edition, KnowledgePage.path == other.merged_into
+                )
+            )
+        if twin is None:
+            continue
+        twin.visibility = page.visibility
+        if page.visibility == "released":
+            twin.held_for = list(dict.fromkeys([*twin.held_for, *twin.mentions]))
+        twin.version += 1
 
 
 async def switch(session: AsyncSession, to: str, now: datetime) -> None:
@@ -672,7 +720,13 @@ async def switch(session: AsyncSession, to: str, now: datetime) -> None:
         await session.execute(
             update(KnowledgeItem)
             .where(KnowledgeItem.status == "pending", KnowledgeItem.placed == "done")
-            .values(status="compiled", compiled_at=func.now())
+            .values(status="compiled", compiled_at=now)
+        )
+        await session.execute(
+            update(KnowledgeItem).where(KnowledgeItem.lapsed).values(status="retracted")
+        )
+        await session.execute(
+            update(KnowledgeItem).where(KnowledgeItem.lapsed).values(lapsed=False)
         )
         return
     await session.execute(delete(KnowledgePage).where(KnowledgePage.edition == SHADOW))
@@ -680,6 +734,12 @@ async def switch(session: AsyncSession, to: str, now: datetime) -> None:
     await _rename(session, ARCHIVE, LIVE)
     # 切到平台之后才编进去的条目，工作目录里没有：重新排队。
     if since is not None:
+        # 平台判断失效的，对工作目录里原有的内容不算数。
+        await session.execute(
+            update(KnowledgeItem)
+            .where(KnowledgeItem.status == "retracted", KnowledgeItem.compiled_at < since)
+            .values(status="compiled", lapsed=True)
+        )
         await session.execute(
             update(KnowledgeItem)
             .where(KnowledgeItem.status == "compiled", KnowledgeItem.compiled_at >= since)
@@ -724,6 +784,17 @@ async def purge(session: AsyncSession, gone: Collection[int], *, live: bool) -> 
     ).scalars()
     touched = list(rows)
     ids = [row.id for row in touched]
+    # 改过又撤销的，句子上已经没有这条依据，历史里还有当时的原文。
+    marks = rf"K-({'|'.join(str(value) for value in sorted(gone))})\M"
+    await session.execute(
+        update(KnowledgeRevision)
+        .where(
+            KnowledgeRevision.statement_id.in_(ids)
+            | func.coalesce(cast(KnowledgeRevision.before, Text), "").op("~")(marks)
+            | func.coalesce(cast(KnowledgeRevision.after, Text), "").op("~")(marks)
+        )
+        .values(before=None, after=None, reason="已清除")
+    )
     if not ids:
         return 0
     for row in touched:
@@ -747,11 +818,6 @@ async def purge(session: AsyncSession, gone: Collection[int], *, live: bool) -> 
         )
         row.text, row.status, row.changed_on = "", "withdrawn", datetime.now(UTC).date()
         row.disputes = None
-    await session.execute(
-        update(KnowledgeRevision)
-        .where(KnowledgeRevision.statement_id.in_(ids))
-        .values(before=None, after=None, reason="已清除")
-    )
     touched_pages = {row.page_id for row in touched}
     # 说明是从正文取的，说不清有没有带出来：一并清空。
     await session.execute(
@@ -767,8 +833,12 @@ async def purge(session: AsyncSession, gone: Collection[int], *, live: bool) -> 
     return len(ids)
 
 
-async def retract(session: AsyncSession, present: Mapping[str, Collection[str]]) -> list[int]:
+async def retract(
+    session: AsyncSession, present: Mapping[str, Collection[str]], *, settle: bool
+) -> list[int]:
     """规则文档里已经没有的段：只由它们支持的条目失效。`present` 是每个员工现在全部的段。
+
+    `settle` 为假时正本还在工作目录里：只记在影子版一侧，不影响大家查到的。
 
     段挪了位置、内容没变的，在这个员工的全部文档里还找得到同样的哈希，不算没了。
     """
@@ -779,6 +849,7 @@ async def retract(session: AsyncSession, present: Mapping[str, Collection[str]])
                 KnowledgeItem.source_kind == "rules",
                 KnowledgeItem.source_ref == f"rules:{key}",
                 KnowledgeItem.status.in_(("pending", "compiled")),
+                ~KnowledgeItem.lapsed,
                 func.cardinality(KnowledgeItem.source_parts) > 0,
             )
         )
@@ -788,8 +859,9 @@ async def retract(session: AsyncSession, present: Mapping[str, Collection[str]])
             if not any(part.rpartition("#")[2] in hashes for part in parts)
         ]
     if gone:
+        mark: dict[str, Any] = {"status": "retracted"} if settle else {"lapsed": True}
         await session.execute(
-            update(KnowledgeItem).where(KnowledgeItem.id.in_(gone)).values(status="retracted")
+            update(KnowledgeItem).where(KnowledgeItem.id.in_(gone)).values(**mark)
         )
     return gone
 
@@ -845,6 +917,7 @@ def unplaced() -> Any:
     """平台还没给去处的条目；命中规则过滤的（没有正文）、清除和失效的不算。"""
     return (
         KnowledgeItem.placed.is_(None)
+        & ~KnowledgeItem.lapsed
         & (KnowledgeItem.text != "")
         & or_(
             KnowledgeItem.status.in_(("pending", "compiled")),

@@ -150,7 +150,17 @@ async def place(job: Job) -> None:
                     break
                 async with job.factory() as session:
                     book = await editions.load(session, job.edition)
+                    left = await session.scalars(
+                        select(KnowledgeItem)
+                        .where(
+                            editions.unplaced(), KnowledgeItem.id.in_([item.id for item in items])
+                        )
+                        .order_by(KnowledgeItem.id)
+                    )
+                    items = list(left)
                     session.expunge_all()
+                if not items:
+                    break
 
 
 async def _place(
@@ -167,9 +177,11 @@ async def _place(
     for attempt in range(2):
         output = await job.ask(changes.PROMPT, text + (changes.problems(errors) if attempt else ""))
         try:
-            ops, errors = changes.parse(output, book, given, ids)
+            found, errors = changes.parse(output, book, given, ids)
         except extract.ParseError as exc:
-            ops, errors = [], [str(exc)]
+            found, errors = [], [str(exc)]
+        # 重问反而更差时，留上一次的。
+        ops = max(ops, found, key=len)
         if not errors:
             break
     if errors:
@@ -191,11 +203,12 @@ async def lapse(job: Job, present: Mapping[str, frozenset[str]]) -> None:
     """规则文档里删掉、改掉的段：条目失效，全靠它们的句转为待确认；太久没有新依据的撤下。"""
     async with job.factory() as session:
         editor = await job.editor(session, [])
-        gone = await editions.retract(session, present)
+        gone = await editions.retract(session, present, settle=job.settle)
         for value in gone:
             if value in editor.book.items:
                 await session.refresh(editor.book.items[value])
         editions.refresh(editor)
+        editor.judge()
         await editor.finish()
         await session.commit()
     job.counts.update(editor.counts)
@@ -300,9 +313,10 @@ async def _regroup(job: Job, book: editions.Book, task: upkeep.Job) -> None:
     for attempt in range(2):
         output = await job.ask(system, text + (changes.problems(errors) if attempt else ""))
         try:
-            ops, errors = upkeep.parse_page(output, book, task, mine, near)
+            found, errors = upkeep.parse_page(output, book, task, mine, near)
         except extract.ParseError as exc:
-            ops, errors = [], [str(exc)]
+            found, errors = [], [str(exc)]
+        ops = max(ops, found, key=len)
         if not errors:
             break
     if errors:

@@ -370,3 +370,55 @@ async def test_a_purged_sentence_cannot_be_brought_back(site: Site) -> None:
         select(KnowledgeCitation).where(KnowledgeCitation.item_id == site.items[0])
     )
     assert links.first() is None
+
+
+async def test_hiding_a_page_survives_switching_both_ways(site: Site) -> None:
+    async def visible() -> set[str]:
+        return set((await site.index()).pages)
+
+    page = await site.page("systems/refund")
+    await site.client.post(f"{BASE}/pages/{page['id']}/visibility", json={"hidden": True})
+    await switched(site)
+    assert await visible() == {"playbooks/refund"}
+    other = await site.page("playbooks/refund")
+    await site.client.post(f"{BASE}/pages/{other['id']}/visibility", json={"hidden": True})
+    await site.client.post(f"{BASE}/source", json={"to": "workspace"})
+    assert await visible() == set()
+
+
+async def test_a_hidden_page_cannot_be_merged_into_an_open_one(site: Site) -> None:
+    await switched(site)
+    page = await site.page("playbooks/refund")
+    path = f"{BASE}/pages/{page['id']}"
+    await site.client.post(f"{path}/visibility", json={"hidden": True})
+    page = await site.page("playbooks/refund")
+    body = {"version": page["version"], "merge_into": "systems/refund"}
+    response = await site.client.patch(path, json=body)
+    assert response.status_code == 409 and "公开" in response.json()["message"]
+
+
+async def test_retiring_can_be_undone_after_the_page_is_gone(site: Site) -> None:
+    await switched(site)
+    from coreman.core.kb import changes, upkeep
+
+    async with site.factory() as session:
+        editor = await upkeep.fresh(session, "live", [], today=date(2026, 12, 31), keywords=[])
+        rows = {pages.plain(row.text): row for row in editor.book.statements.values()}
+        small = editor.book.pages["playbooks/refund"]
+        extra = await editor.add(small, "", "只是当时的过程", [])
+        await upkeep.regroup(
+            editor,
+            upkeep.Job("playbooks/refund", "", True),
+            [
+                changes.Op("move", s=(rows["先查订单"].id,), page="systems/refund", section="规则"),
+                changes.Op("retire", s=(extra.id,)),
+            ],
+        )
+        await session.commit()
+    line = await site.line("systems/refund", "只是当时的过程")
+    assert line["status"] == "superseded"
+    listed = (await site.client.get(f"{BASE}/revisions")).json()["data"]["items"]
+    retired = next(row for row in listed if row["action"] == "retire")
+    response = await site.client.post(f"{BASE}/revisions/{retired['id']}/undo")
+    assert response.status_code == 200, response.text
+    assert (await site.line("systems/refund", "只是当时的过程"))["status"] == "current"

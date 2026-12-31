@@ -98,7 +98,19 @@ def content(batch: Batch) -> str:
     )
 
 
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
 _FENCE = re.compile(r"```(?:json)?\s*(\[.*?\])\s*```", re.DOTALL)
+
+
+def _printable(value: Any) -> Any:
+    """去掉数据库存不了的控制字符。"""
+    if isinstance(value, str):
+        return _CONTROL.sub("", value)
+    if isinstance(value, list):
+        return [_printable(item) for item in value]
+    if isinstance(value, dict):
+        return {_printable(key): _printable(item) for key, item in value.items()}
+    return value
 
 
 def array(output: str) -> list[Any]:
@@ -117,7 +129,8 @@ def array(output: str) -> list[Any]:
         except ValueError:
             continue
         if isinstance(value, list):
-            return value
+            cleaned: list[Any] = _printable(value)
+            return cleaned
     raise ParseError("输出里没有 JSON 数组")
 
 

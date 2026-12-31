@@ -86,6 +86,8 @@ class KnowledgeItem(Base):
     # 平台自己编译（见 core/kb/changes.py）时的去处，和写进工作目录的那一套分开记；空是还没处理。
     placed: Mapped[str | None] = mapped_column(Text)
     place_attempts: Mapped[int] = mapped_column(Integer, server_default=sql("0"))
+    # 正本还在工作目录时，影子版一侧发现原文没了：只影响影子版，换正本时才并进 `status`。
+    lapsed: Mapped[bool] = mapped_column(Boolean, server_default=sql("false"))
     run_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("knowledge_runs.id", ondelete="SET NULL")
     )

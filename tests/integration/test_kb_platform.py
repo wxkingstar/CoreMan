@@ -19,7 +19,7 @@ from coreman.core.db.models import (
     KnowledgeStatement,
 )
 from coreman.core.db.session import make_session_factory
-from coreman.core.kb import changes, compiler, editions, pages, runner, search, upkeep
+from coreman.core.kb import changes, compiler, editions, extract, pages, runner, search, upkeep
 from tests.integration.test_kb_runner import (
     ALPHA_DIR,
     ALPHA_RULES,
@@ -391,7 +391,9 @@ async def test_sentences_follow_their_evidence(desk: Desk, db_engine) -> None:
     rows = await desk.rows()
     assert rows["只有旧段说过"].status == "unconfirmed" and rows["只有旧段说过"].lost_on == TODAY
     assert rows["新段也说"].status == "current" and rows["人写的"].status == "current"
-    assert (await desk.item(gone)).status == "retracted"
+    # 正本还在工作目录：条目本身不动，大家查到的不受影响。
+    item = await desk.item(gone)
+    assert item.lapsed and item.status == "compiled"
 
     # 换了写法又出现：补上新依据就恢复。
     (again,) = await add_items(db_engine, {"status": "pending"})
@@ -732,3 +734,287 @@ async def test_a_failing_shadow_does_not_fail_the_run(
     report = await runner.run(factory, store, NOW)
 
     assert report["status"] == "ok" and report["shadow_error"] == "坏了"
+
+
+async def hide(desk: Desk, path: str, *editions_: str) -> None:
+    async with desk.factory() as session:
+        await session.execute(
+            update(KnowledgePage)
+            .where(KnowledgePage.path == path, KnowledgePage.edition.in_(editions_))
+            .values(visibility="hidden")
+        )
+        await session.commit()
+
+
+async def test_hidden_pages_are_left_out_of_the_nightly_tidy(desk: Desk, db_engine) -> None:
+    a, b = await add_items(db_engine, {}, {})
+    same = "客户申请退款以后三天之内原路到账"
+    await start(
+        desk,
+        {
+            "decisions/2026-11": f"# 十一月\n- {same}（来源，K-{a}）\n",
+            "systems/退款": f"# 退款\n- {same}户（来源，K-{b}）\n- 二\n- 三\n- 四\n",
+        },
+    )
+    await hide(desk, "decisions/2026-11", editions.SHADOW)
+
+    await compiler.tidy(desk.job())
+
+    assert desk.asked == []
+    # 反过来，整理别的页时也看不到隐藏页里的句。
+    await hide(desk, "systems/退款", editions.SHADOW)
+    book = await _book(desk)
+    book.pages["decisions/2026-11"].visibility = "visible"
+    (job,) = upkeep.jobs(book, set())
+    mine, near = upkeep.page_view(book, job)
+    assert near.statements == []
+    assert "systems/退款" not in upkeep.page_content(book, job, mine, near)[1]
+    raw = json.dumps([{"op": "move", "s": [f"S-{min(mine.ids)}"], "page": "systems/退款"}])
+    assert upkeep.parse_page(raw, book, job, mine, near)[0] == []
+
+
+async def test_nothing_is_written_from_an_item_purged_meanwhile(desk: Desk, db_engine) -> None:
+    await start(desk, {"systems/退款": "# 退款\n- 一\n"})
+    kept, secret = await add_items(
+        db_engine, {"status": "pending"}, {"status": "pending", "text": "甲的安排"}
+    )
+    both = {
+        "op": "add",
+        "items": [f"K-{kept}", f"K-{secret}"],
+        "page": "systems/退款",
+        "text": "顺延，另有甲的安排",
+    }
+
+    async def purged(_: str) -> str:
+        await runner.purge_items(desk.factory, desk.store, [secret])
+        return json.dumps([both], ensure_ascii=False)
+
+    desk.replies = [purged]
+    await compiler.place(desk.job())
+
+    assert list(await desk.rows()) == ["一"]
+    assert (await desk.item(kept)).placed is None
+
+
+async def test_a_page_merged_away_meanwhile_does_not_stop_the_run(desk: Desk, db_engine) -> None:
+    await start(desk, {"systems/退款": "# 退款\n- 一\n", "playbooks/怎么退": "# 怎么退\n- 二\n"})
+    (item, odd) = await add_items(db_engine, {"status": "pending"}, {"status": "pending"})
+    answer = [
+        op("add", item, page="playbooks/怎么退", text="先查订单再退"),
+        op("add", odd, page="systems/退款", text="带\x00控制字符的一句"),
+    ]
+
+    async def merged(_: str) -> str:
+        async with desk.factory() as session:
+            book = await editions.load(session, editions.SHADOW)
+            editor = editions.Editor(session, book, {}, TODAY, WORDS)
+            editor.merge_page(book.pages["playbooks/怎么退"], book.pages["systems/退款"])
+            await editor.finish()
+            await session.commit()
+        return json.dumps(answer, ensure_ascii=False)
+
+    # 两条条目不提到那一页，模型是从目录里选的。
+    desk.replies = [merged, answer]
+    await compiler.place(desk.job())
+
+    rows = await desk.rows()
+    assert {"先查订单再退", "带控制字符的一句"} <= set(rows)
+    assert rows["先查订单再退"].page_id == rows["一"].page_id
+    # 目录里的页整个没了，也只是留到下次。
+    (gone,) = await add_items(db_engine, {"status": "pending"})
+    book = await _book(desk)
+    with pytest.raises(editions.Conflict):
+        await changes.target(editions.Editor(None, book, {}, TODAY, WORDS), "systems/没有", {})  # type: ignore[arg-type]
+    assert (await desk.item(gone)).placed is None
+
+
+async def test_what_was_never_confirmed_does_not_become_history(desk: Desk, db_engine) -> None:
+    chat, newer = await add_items(
+        db_engine,
+        {**WEAK, "status": "compiled"},
+        {**WEAK, "occurred_on": TODAY, "text": "审批"},
+    )
+    rule = "退款一律由张三审批"
+    await start(desk, {"systems/退款": f"# 退款\n- （待确认）{rule}（群聊，K-{chat}）\n- 二\n"})
+    row = (await desk.rows())[rule]
+    desk.replies = [[op("supersede", newer, s=f"S-{row.id}", text="退款由李四处理")]]
+
+    await compiler.place(desk.job())
+    await runner.switch_source(desk.factory, desk.store, "platform", NOW)
+
+    assert (await desk.rows(editions.LIVE))[rule].status == "withdrawn"
+    assert "张三" not in str([s.lines for s in (await desk.search()).sections])
+
+
+async def test_merging_never_loses_what_a_person_wrote_or_what_is_current(
+    desk: Desk, db_engine
+) -> None:
+    a, b, c, d = await add_items(db_engine, {}, {**WEAK, "status": "compiled"}, {}, {})
+    await start(
+        desk,
+        {
+            "decisions/2026-11": f"# 十一月\n- 人写的（来源，K-{a}）\n- 现行的（来源，K-{c}）\n",
+            "systems/退款": f"# 退款\n## 规则\n- 编译的（来源，K-{d}）\n"
+            f"- （待确认）还没确认（群聊，K-{b}）\n- 二\n- 三\n",
+        },
+    )
+    async with desk.factory() as session:
+        await session.execute(
+            update(KnowledgeStatement)
+            .where(KnowledgeStatement.text.contains("人写的"))
+            .values(origin="human")
+        )
+        await session.commit()
+    rows = await desk.rows()
+    book = await _book(desk)
+    async with desk.factory() as session:
+        editor = await upkeep.fresh(session, editions.SHADOW, [], today=TODAY, keywords=WORDS)
+        await upkeep.regroup(
+            editor,
+            next(job for job in upkeep.jobs(book, set()) if job.whole),
+            [
+                changes.Op("merge", s=(rows["编译的"].id, rows["人写的"].id)),
+                changes.Op("merge", s=(rows["还没确认"].id, rows["现行的"].id)),
+            ],
+        )
+        await session.commit()
+
+    after = await desk.rows()
+    # 人写的留下，挪到那一页顶上；现行的换过来留下。
+    for kept, dropped in (("人写的", "编译的"), ("现行的", "还没确认")):
+        assert after[kept].status == "current" and after[kept].page_id == rows["编译的"].page_id
+        assert after[kept].section == "## 规则"
+        assert after[dropped].superseded_by == after[kept].id
+
+
+async def test_a_table_is_not_replaced_by_a_sentence(desk: Desk, db_engine) -> None:
+    table = "| 系统 | 归谁 |\n|---|---|\n| 订单 | 甲 |\n| 仓库 | 乙 |"
+    await start(desk, {"systems/退款": f"# 退款\n\n{table}\n"})
+    (row,) = (await desk.rows()).values()
+    one, two = await add_items(db_engine, {"status": "pending"}, {"status": "pending"})
+    desk.replies = [
+        [
+            op("revise", one, s=f"S-{row.id}", text="订单归甲负责"),
+            op("supersede", two, s=f"S-{row.id}", text="仓库改归丙负责"),
+        ]
+    ]
+
+    await compiler.place(desk.job())
+
+    rows = await desk.rows()
+    assert any(r.text.startswith("| 系统") and r.status == "current" for r in rows.values())
+    assert rows["订单归甲负责"].status == "current"
+    assert rows["仓库改归丙负责"].status == "unconfirmed"
+
+
+async def test_the_trial_copy_never_holds_purged_text(desk: Desk, db_engine) -> None:
+    secret, other = await add_items(db_engine, {}, {})
+    tree = {
+        "docs/systems/退款.md": f"# 退款\n- 甲的安排（T-1，K-{secret}）\n- 二（T-2，K-{other}）\n"
+    }
+    await pages.sync(desk.factory, tree, WORDS)
+    await runner.purge_items(desk.factory, desk.store, [secret])
+
+    await compiler.prepare(desk.factory)
+
+    assert "甲的安排" in await desk.rows(editions.LIVE)  # 等清除回合
+    assert "甲的安排" not in await desk.rows()
+
+
+async def test_undone_text_is_purged_from_the_history_too(desk: Desk, db_engine) -> None:
+    old, secret = await add_items(db_engine, {}, {})
+    await start(desk, {"systems/退款": f"# 退款\n- 三天到账（来源，K-{old}）\n"})
+
+    async def step(what: str) -> None:
+        async with desk.factory() as session:
+            book = await editions.load(session, editions.SHADOW)
+            editor = editions.Editor(session, book, {}, TODAY, WORDS)
+            (row,) = book.statements.values()
+            if what == "revise":
+                item = await session.get(KnowledgeItem, secret)
+                assert item is not None
+                await editor.revise(row, "三天到账，甲除外", [item])
+            else:
+                last = await session.scalar(
+                    select(KnowledgeRevision).order_by(KnowledgeRevision.id.desc()).limit(1)
+                )
+                assert last is not None and last.before is not None
+                await editor.undo(row, last.action, last.before)
+            await editor.finish()
+            await session.commit()
+
+    await step("revise")
+    await step("undo")
+    await step("undo")
+    # 撤销的撤销：内容回来，依据也要回来。
+    async with desk.factory() as session:
+        book = await editions.load(session, editions.SHADOW)
+        assert next(iter(book.cites.values())) == {old, secret}
+    await step("undo")
+
+    await runner.purge_items(desk.factory, desk.store, [secret])
+
+    assert list(await desk.rows()) == ["三天到账"]
+    async with desk.factory() as session:
+        history = (await session.execute(select(KnowledgeRevision))).scalars().all()
+        assert history and "甲除外" not in str([(row.before, row.after) for row in history])
+        book = await editions.load(session, editions.SHADOW)
+        editor = editions.Editor(session, book, {}, TODAY, WORDS)
+        (row,) = book.statements.values()
+        with pytest.raises(editions.EditError, match="已经清除"):
+            await editor.undo(
+                row, "undo", {"text": f"- 甲（来源，K-{secret}）", "status": "current"}
+            )
+
+
+async def test_lapsed_evidence_counts_only_after_the_switch(desk: Desk, db_engine) -> None:
+    (rule,) = await add_items(db_engine, {"source_parts": ["AGENTS.md#aaa"]})
+    async with desk.factory() as session:
+        await session.execute(update(KnowledgeItem).values(compiled_at=NOW - timedelta(days=9)))
+        await session.commit()
+    text = "退款必须先审批"
+    await start(desk, {"systems/退款": f"# 退款\n- {text}（规则文档，K-{rule}）\n"})
+
+    await compiler.lapse(desk.job(), {"alpha": frozenset()})
+
+    # 大家查到的还是原来那样，只有影子版里失效。
+    assert text in str([s.lines for s in (await desk.search()).sections])
+    assert (await desk.rows())[text].status == "unconfirmed"
+    await runner.switch_source(desk.factory, desk.store, "platform", NOW)
+    item = await desk.item(rule)
+    assert item.status == "retracted" and not item.lapsed
+    assert text not in str([s.lines for s in (await desk.search()).sections])
+    await runner.switch_source(desk.factory, desk.store, "workspace", NOW + timedelta(days=1))
+    item = await desk.item(rule)
+    assert item.status == "compiled" and item.lapsed
+    assert text in str([s.lines for s in (await desk.search()).sections])
+
+
+async def test_rules_that_could_not_be_read_are_tried_again(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    scripted,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.configure(factory, store, shadow=True)
+    await runner.run(factory, store, NOW)
+    model.node.files[ALPHA_DIR] = {"AGENTS.md": "# 订单助手\n\n## 发布\n发布走发布流程。\n"}
+    original = runner.extract_batch
+
+    async def unreadable(*_: Any, **__: Any) -> Any:
+        raise extract.ParseError("不是 JSON")
+
+    async def lapsed() -> int:
+        async with factory() as session:
+            return len((await session.scalars(select(KnowledgeItem.id).where(L))).all())
+
+    L = KnowledgeItem.lapsed
+    monkeypatch.setattr(runner, "extract_batch", unreadable)
+    report = await runner.run(factory, store, NOW + timedelta(days=1))
+    assert report["failed_batches"] >= 1 and await lapsed() == 0
+
+    monkeypatch.setattr(runner, "extract_batch", original)
+    report = await runner.run(factory, store, NOW + timedelta(days=2))
+    assert report["extracted"] >= 1 and await lapsed() >= 1

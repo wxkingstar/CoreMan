@@ -206,12 +206,17 @@ def targets(book: Book) -> dict[str, KnowledgePage]:
     }
 
 
-def catalog(book: Book, near: Collection[int] = ()) -> str:
-    """能往里写的页。和这一批相关的（`near`）带说明和小节名，其余只列路径和标题。"""
+def catalog(book: Book, near: Collection[int] = (), *, closed: bool = True) -> str:
+    """能往里写的页。和这一批相关的（`near`）带说明和小节名，其余只列路径和标题。
+
+    `closed` 为假时不列隐藏和扣下的页。
+    """
     out: list[str] = []
     size = 0
     found = sorted(targets(book).items(), key=lambda item: (item[1].id not in near, item[0]))
     for path, page in found:
+        if not closed and not book.open(page):
+            continue
         line = path if path.rpartition("/")[2] == page.title else f"{path}｜{page.title}"
         if page.id in near:
             names = dict.fromkeys(
@@ -415,15 +420,14 @@ async def apply(
     made = {op.page: op for op in ops if op.kind == "new_page"}
     for op in ops:
         given = [items[value] for value in op.items if value in items]
-        if not given:
+        # 等回复时有一条被清除了：这句话里可能有它的内容，整处不写，剩下的条目下次再来。
+        if not given or (len(given) < len(op.items) and op.kind != "skip"):
             continue
         if op.kind == "skip":
             done.update((item.id, "skipped") for item in given)
             continue
         if op.kind == "add":
-            page = book.pages.get(op.page)
-            if page is None:
-                page = await _create(editor, made[op.page])
+            page = await target(editor, op.page, made)
             out.downgraded += await _add(editor, page, op.section, op.text, given)
         else:
             row = book.statements[op.s[0]]
@@ -449,7 +453,18 @@ async def apply(
     return out
 
 
-async def _create(editor: Editor, op: Op) -> KnowledgePage:
+async def target(editor: Editor, path: str, made: dict[str, Op]) -> KnowledgePage:
+    """要写进去的那一页：并掉了的用接收的那页，清单里要新建的就建。
+
+    Raises:
+        editions.Conflict: 等回复时没了
+    """
+    book = editor.book
+    page = book.pages.get(path) or book.pages.get(book.merged.get(path, ""))
+    if page is not None:
+        return page
+    if (op := made.get(path)) is None:
+        raise editions.Conflict
     return await editor.create(editor.new_page(op.page, op.title, op.text))
 
 
@@ -478,6 +493,15 @@ async def _add(
     return int(waiting)
 
 
+def block(row: KnowledgeStatement) -> bool:
+    """表格、代码块和很长的一段：一句话换不掉它。"""
+    return (
+        row.text.lstrip().startswith("|")
+        or "```" in row.text
+        or len(pages.plain(row.text)) > editions.STATEMENT_CHARS
+    )
+
+
 async def weigh(
     editor: Editor,
     kind: str,
@@ -496,12 +520,13 @@ async def weigh(
         # 同一批里前面的改动已经取代了它。
         return await _add(editor, editor.book.page_of(row), "", text, items, after=row)
     if kind == "revise":
-        if mine >= have and row.origin != "human" and not unproven(text, items):
+        free = row.origin != "human" and not block(row)
+        if free and mine >= have and not unproven(text, items):
             await editor.revise(row, text, items, reason=reason)
             return 0
         # 不矛盾，只是依据不如它：另写一句，不动原来的。
         return await _add(editor, editor.book.page_of(row), "", text, items, after=row)
-    if kind == "supersede" and row.origin != "human":
+    if kind == "supersede" and row.origin != "human" and not block(row):
         latest = max((item.occurred_on for item in items if item.occurred_on), default=None)
         older = since is not None and latest is not None and latest < since
         if mine > have or (mine == have and not older):
