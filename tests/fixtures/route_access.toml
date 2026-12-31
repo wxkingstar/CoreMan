@@ -448,6 +448,7 @@
 
 [work_tasks]
 "GET /api/admin/work-tasks" = "login"  # 任务对全公司公开
+"GET /api/admin/work-tasks/asks" = "admin"
 "GET /api/admin/work-tasks/signals" = "login"
 "GET /api/admin/work-tasks/stats" = "login"
 "GET /api/admin/work-tasks/tiers" = "login"

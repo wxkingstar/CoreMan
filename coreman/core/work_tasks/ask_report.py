@@ -60,7 +60,7 @@ class _Line:
     # 先定了的：有人点开提交过的、改了或写了备注的。
     responded: int = 0
     changed: int = 0
-    # 合并、发布、验收、批准：点了同意（通过）的。
+    # 合并、发布、验收、讨论结论、批准：点了同意（通过）的。
     agreed: int = 0
     # 一张卡算一次，几条一起问的不重复计。
     seconds: list[float] = field(default_factory=list)
@@ -105,6 +105,10 @@ def _asked(
     if "acceptance" in detail:
         agreed = reply.get("chosen") == "accepted"
         yield _One("acceptance", False, done, agreed=agreed, seconds=took)
+        return
+    if "plan" in detail:
+        # 讨论结论的确认卡（propose_plan）：选项固定是「同意」（PLAN_APPROVE），不用写理由。
+        yield _One("plan", False, done, agreed=reply.get("chosen") == "o1", seconds=took)
         return
     items = detail.get("items") or []
     if not items:
@@ -166,7 +170,7 @@ def _rate(part: int, whole: int) -> float | None:
 
 def _out(bot: str, kind: str, line: _Line) -> dict[str, Any]:
     settled = kind == SETTLED
-    consent = kind in ("merge", "release", "acceptance", "approval")
+    consent = kind in ("merge", "release", "acceptance", "plan", "approval")
     hours = sorted(s / 3600 for s in line.seconds)
     return {
         "bot": bot,

@@ -154,6 +154,7 @@ GET /api/admin/platform-apps/{app_id}/sync-runs
 POST /api/admin/platform-apps/{app_id}/test
 GET /api/admin/sync-runs/{run_id}
 POST /api/admin/systems/{key}/detach-mcp
+GET /api/admin/work-tasks/asks
 POST /api/dev/inject-message
 GET /api/dev/tasks/{task_id}
 """,

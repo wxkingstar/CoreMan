@@ -2210,6 +2210,7 @@ ASK_KINDS = {
     "cleanup": "要不要清理",
     "settled": "先定了发给他看",
     "acceptance": "验收",
+    "plan": "确认讨论结论",
     "merge": "合并",
     "release": "发布",
     "approval": "请他批准",

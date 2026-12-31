@@ -38,8 +38,9 @@ ENTITY_SELECTS = {
     # 批量写操作的批次列表：个人助理不开放批量，没有封存的行；只出元数据
     "coreman/api/routers/system_batches.py": 1,
     "coreman/core/api_tasks/service.py": 1,  # session.scalar，自动还原
-    # 任务卡片的发送记录：只读 _feishu_message_id 与机器人；个人助理不接任务
-    "coreman/core/work_tasks/cards.py": 2,
+    # 任务卡片的发送记录：session.scalar 取出站项整行（自动还原），只读 _feishu_message_id 与
+    # 机器人；个人助理不接任务
+    "coreman/core/work_tasks/cards.py": 1,
     # 群里的进展卡：两处都是 session.scalar 取出站项整行（自动还原），任务卡片不属于个人助理
     "coreman/core/work_tasks/progress.py": 2,
     # 群里没人答的提问卡：session.scalar 取那张卡的出站项整行（自动还原），只读消息编号与所在群
