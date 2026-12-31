@@ -1064,7 +1064,7 @@ async def refresh(
         await session.refresh(current, with_for_update=True)
         locked = current.id
     # 会话里早先读过的不会自己变新：这件事和下面各件都重读一遍（前面已经写回）。
-    (
+    below = (
         await session.scalars(
             select(WorkTask)
             .where(or_(WorkTask.id == root.id, WorkTask.root_id == root.id))
@@ -1152,7 +1152,14 @@ async def refresh(
         return
     if shown.payload.get("card") == before.get("fallback") and rendered.sig == before.get("sig"):
         return
-    fresh = [key for key in rendered.attn if key not in (before.get("attn") or [])]
+    seen = set(before.get("attn") or [])
+    # 换掉的是这张上刚问的（见 replacing）：原地换，不为它再发一张、再 @ 他一次。
+    swapped = {
+        f"ask:{ask['id']}"
+        for ask in (row.ask for row in below if row.ask and row.ask.get("replaces"))
+        if any(f"ask:{old}" in seen for _, old in ask["replaces"]["quick"])
+    }
+    fresh = [key for key in rendered.attn if key not in seen | swapped]
     changed = rendered.sig != before.get("sig")
     # 刚发的那张卡上已经有在问人的事：接着冒出来的问题原地加上，不再一问一张。
     asking = any(key.startswith("ask:") for key in before.get("attn") or [])

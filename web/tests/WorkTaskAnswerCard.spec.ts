@@ -155,6 +155,15 @@ describe('what a card shows before deciding', () => {
     expect(open().find('[data-test="ask-noted"]').exists()).toBe(false)
   })
 
+  it('says which card this one replaces and what changed', () => {
+    const swap = { codes: ['T-1-Q1', 'T-1-Q2'], note: '多了一个选项', same: [1, 3] }
+    const text = open({ replaces: swap }).get('[data-test="ask-replaces"]').text()
+    expect(text).toContain(t('workTasks.askReplaces', { codes: 'T-1-Q1、T-1-Q2', note: '多了一个选项' }))
+    expect(text).toContain(t('workTasks.askSame', { items: '1、3' }))
+    expect(open({ replaces: { ...swap, same: [] } }).get('[data-test="ask-replaces"]').text()).not.toContain('1、3')
+    expect(open().find('[data-test="ask-replaces"]').exists()).toBe(false)
+  })
+
   it('names the person being answered for', () => {
     const text = t('workTasks.onBehalf', { name: '李雷' })
     expect(open({}, { onBehalf: true }).text()).toContain(text)
