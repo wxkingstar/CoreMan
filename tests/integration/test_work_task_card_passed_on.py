@@ -7,18 +7,19 @@ from copy import deepcopy
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import BotAllowedUser, OutboxItem, User, WorkTask
+from coreman.core.db.models import BotAllowedUser, OutboxItem, User
 from coreman.core.work_tasks import handover, service
 from tests.integration.test_work_task_approval import _answer, _asked, _queued
 from tests.integration.test_work_task_group_create import _person
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_handover import _ask, _hand_over, _refused
 from tests.integration.test_work_task_people import STUCK, _employee, _ends, _tool
+from tests.integration.whose_helpers import needs
 
 
 async def _needs(db_session, user: User) -> list[str]:
     """他的「待我处理」。"""
-    found = await db_session.scalars(select(WorkTask.code).where(service.needs_me(user.id)))
+    found = [t.code for t in await needs(db_session, user)]
     return [str(code) for code in found]
 
 

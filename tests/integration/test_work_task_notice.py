@@ -27,6 +27,7 @@ from tests.integration.test_work_task_progress import (
     _subtitle,
     _tool,
 )
+from tests.integration.whose_helpers import needs
 
 NOTICE: dict[str, Any] = {
     "question": "列表页的两处细节",
@@ -443,7 +444,7 @@ async def test_what_he_never_answered_is_not_his_word(db_session):
     assert await delivery.approver(db_session, root, str(alice.id)) is None
     child.ask = {**child.ask, "created_at": (utcnow() - timedelta(days=2)).isoformat()}
     await db_session.commit()
-    mine = set(await db_session.scalars(select(WorkTask.code).where(service.needs_me(alice.id))))
+    mine = {t.code for t in await needs(db_session, alice)}
     assert child.code not in mine
     assert await waiting_digest.collect(db_session, utcnow()) == {}
     # 他改过就是答过。

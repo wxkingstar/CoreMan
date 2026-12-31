@@ -497,6 +497,7 @@ const en = {
     myOpen: 'Started by me, still in progress', upcoming: 'Coming your way', upcomingHint: 'These are still in progress and a later step names you; nothing to do yet.',
     statuses: { shadow: 'Observing', todo: 'To do', in_progress: 'In progress', waiting: 'Waiting', review: 'In review', done: 'Done', cancelled: 'Cancelled' },
     views: { needs_me: 'Needs me', created: 'Created by me', watching: 'Watching', all: 'All', stats: 'Stats' },
+    sameToken: { missing: 'Add a GitHub token once and these {n} tasks move on', refused: 'Give your GitHub token access to {repo} and these {n} tasks move on', hint: 'Counted as one. The token needs access to: {repos}', fill: 'Add token' },
     source: 'Source', sources: { dispatch: 'Group dispatcher', web: 'Web', agent: 'AI employee', api: 'API task', collaboration: 'Help request', chat: 'Private chat', system: 'Business system' },
     statHandoffs: 'Average handoffs', statFirstPass: 'AI first-pass review rate ({n} tasks)', statBySource: 'By source, last {days} days', statRecords: 'Automatic records (API tasks and help requests, not counted in the backlog)', statCreated: 'Created', statDone: 'Done', statAvgHours: 'Average hours', statBacklog: 'Backlog (open tasks)', statOpen: 'Open', statOverdue: 'Overdue',
     create: 'New task', person: 'Colleague', aiEmployee: 'AI employee', pickBot: 'Choose an AI employee', pickPerson: 'Choose a colleague',

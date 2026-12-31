@@ -308,6 +308,8 @@ export interface WorkTaskAttachment {
   /** 当前用户能不能删：上传的人，或发起人、代表人、执行人、验收人、管理员。 */
   can_delete?: boolean
 }
+/** `repo` 有值：存的令牌对这个仓库没有权限；空：还没有能用的令牌。 */
+export interface WorkTaskSameCause { kind: string; repo: string; tasks: { code: string; title: string; repos: string[] }[] }
 const base = '/api/admin/work-tasks'
 const one = (code: string) => `${base}/${encodeURIComponent(code)}`
 export const workTasks = {
@@ -316,6 +318,8 @@ export const workTasks = {
       items: (WorkTask & { id: number })[]; counts: Record<string, number>; needs_me: number
       /** 「待我处理」才有：还在进行的事里，后续步骤点到我名字的。 */
       upcoming?: { code: string; title: string; step: string }[]
+      /** 「待我处理」才有：同一份 GitHub 令牌挡住的几件，在 needs_me 里只算一件。 */
+      same_cause?: WorkTaskSameCause[]
     }>(http.get(base, { params })),
   /**
    * afterEvent：只要这条之后的经过（events_after 会回带它），其余字段照旧全量；定时刷新用。

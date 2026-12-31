@@ -872,7 +872,7 @@ coreman tasks attachments-upload T-12 ./报价.pdf      # 上传一个附件
 ```
 
 - 执行人可以是 AI 员工（标识、名称或 id）或成员（登录名、邮箱或姓名）；同一个名字两边都有时写 `bot:sales_bot` 或 `user:bob`。
-- `list` 默认不含调度员旁听（shadow）时的记录，加 `--include-shadow` 或 `--status shadow` 查看；`--view needs_me` 是待我处理（要我回答、我手上的、等我验收的）。
+- `list` 默认不含调度员旁听（shadow）时的记录，加 `--include-shadow` 或 `--status shadow` 查看；`--view needs_me` 是待我处理（要我回答、我手上的、等我验收的），和每天的「等你处理」汇总卡是同一个判断；同一份 GitHub 令牌挡住的几件只算一件，末尾写明是哪几件。
 - `answer` 默认回答任务当前的问题，选项 key 见 `show` 的「选项」行；问题已经变了会报错，重新 `show` 一下再答。
 - 截止时间不带时区时按本机时区。
 - 完成或取消一件任务时，它下面还没结束的子任务（含孙任务）一并取消；正在执行的先叫停。`complete` 遇到正在执行的子任务会先列出来，确认后加 `--yes`；`cancel` 本来就要 `--yes`。取消的子任务可以 `reopen`。

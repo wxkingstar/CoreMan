@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, delete, exists, func, or_, select
+from sqlalchemy import delete, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -1669,7 +1669,7 @@ async def _try_ai(
             "kind": "human",
             "user_id": str(user.id),
             "human_text": clip(f"{who}想让 AI 先试，等{bot.name}安排", SUMMARY_MAX),
-            # 轮到 AI 员工安排，不算还在等他（见 needs_me）。
+            # 轮到 AI 员工安排，不算还在等他（见 whose）。
             "trying": True,
         }
         return None
@@ -1849,58 +1849,6 @@ def parent_open() -> Any:
     return or_(
         WorkTask.parent_id.is_(None),
         exists().where(parent.id == WorkTask.parent_id, parent.status.in_(WORK_TASK_OPEN)),
-    )
-
-
-def _ship_stuck() -> Any:
-    """点过同意的合并、发布又停下来等人的（见 ship_wait.waits）；平台正在做的不算。"""
-    waiting = WorkTask.waiting_on
-    return and_(
-        ~waiting.has_key("paused"),
-        or_(
-            waiting["state"].astext == "token",
-            waiting["memo"]["confirm_at"].astext.is_not(None),
-            waiting["memo"]["blocked"].astext.is_not(None),
-        ),
-    )
-
-
-def needs_me(user_id: uuid.UUID) -> Any:
-    """「待我处理」：我手上的、问我的、在等我的，以及我派给 AI 员工还没被领取的。"""
-    me = str(user_id)
-    return and_(
-        parent_open(),
-        or_(
-            and_(
-                WorkTask.assignee_user_id == user_id,
-                WorkTask.status.in_(HELD),
-                # 我有话要问、在等提出人回复的，现在不用我处理。
-                func.coalesce(WorkTask.ask["kind"].astext, "") != "asked",
-                # 我点过了、停在等平台或等 AI 员工安排的，也不用我处理。
-                or_(WorkTask.status != "waiting", WorkTask.ask["id"].astext.is_not(None)),
-            ),
-            # 先定下、发给我看的（见 is_notice）已经完成，不用我处理。
-            and_(WorkTask.status.in_(WORK_TASK_OPEN), WorkTask.ask["to_user_id"].astext == me),
-            and_(
-                WorkTask.status == "waiting",
-                WorkTask.waiting_on["user_id"].astext == me,
-                ~WorkTask.waiting_on.has_key("trying"),
-                or_(WorkTask.waiting_on["kind"].astext != "ship", _ship_stuck()),
-            ),
-            and_(
-                WorkTask.principal_user_id == user_id,
-                WorkTask.assignee_bot_id.is_not(None),
-                WorkTask.start_mode == "manual",
-                WorkTask.claimed_at.is_(None),
-                WorkTask.status == "todo",
-            ),
-            and_(
-                WorkTask.requester_user_id == user_id,
-                WorkTask.assignee_bot_id.is_(None),
-                WorkTask.assignee_user_id.is_(None),
-                WorkTask.status == "todo",
-            ),
-        ),
     )
 
 

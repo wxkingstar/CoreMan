@@ -26,6 +26,7 @@ from tests.integration.test_work_task_done_card import _handed, _labels, _made_o
 from tests.integration.test_work_task_follow_up import _answer, _deliver, _items, _planned
 from tests.integration.test_work_task_progress import BASE, _person, _setup
 from tests.integration.test_work_task_waiting_digest import TEN, _age, _cards, _click
+from tests.integration.whose_helpers import needs
 
 
 async def _below(db_session, row: WorkTask, bot, **fields: Any) -> WorkTask:
@@ -64,7 +65,7 @@ def _ship(user, **fields: Any) -> dict[str, Any]:
 
 
 async def _mine(db_session, user) -> list[int]:
-    return list(await db_session.scalars(select(WorkTask.id).where(service.needs_me(user.id))))
+    return [t.id for t in await needs(db_session, user)]
 
 
 # ---- 做完、验收 ------------------------------------------------------------------------------

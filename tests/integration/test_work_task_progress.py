@@ -42,6 +42,7 @@ from coreman.runtime.gateway_feishu.transport import FeishuTransport, card_json,
 from coreman.runtime.worker import work_task_cards
 from coreman.runtime.worker.chat import work
 from tests.integration.lockstep import TIMEOUT, waiting_on_locks
+from tests.integration.whose_helpers import needs
 from tests.integration.worker_helpers import seed_bot
 
 BASE = "https://coreman.example.com"
@@ -1288,13 +1289,13 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
     assert todo.assignee_user_id == bob.id and todo.ask["kind"] == "accept"
     assert todo.due_at is not None and todo.parent_id is None
     assert todo.principal_user_id == alice.id
-    mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(bob.id)))
+    mine = [t.code for t in await needs(db_session, bob)]
     assert todo.code in set(mine)
     # AI 接着做：派给那位员工，等代表人叫它开工。
     ai = made["补一个重试上限的自动化测试"]
     assert ai.assignee_bot_id == helper.id and ai.start_mode == "manual"
     assert ai.status == "todo" and ai.claimed_at is None
-    mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(alice.id)))
+    mine = [t.code for t in await needs(db_session, alice)]
     assert ai.code in set(mine)
     # 拍板：交回交付的员工另起一件事，回到原来的群，马上排一轮去问他。
     decide = next(t for title, t in made.items() if title.startswith("定："))
@@ -1371,7 +1372,7 @@ async def test_check_waits_for_the_named_reviewer(db_session):
     assert root.ask["to_user_id"] == str(bob.id)
     assert root.ask["question"] == "请验收：打开正式页看配色"
     assert [o["key"] for o in root.ask["options"]] == ["pass", "reject"]
-    mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(bob.id)))
+    mine = [t.code for t in await needs(db_session, bob)]
     assert root.code in set(mine)
     # 到期自动通过见 test_work_task_review_pass。
     left = datetime.fromisoformat(root.ask[service.PASS_AT]) - datetime.now(UTC)

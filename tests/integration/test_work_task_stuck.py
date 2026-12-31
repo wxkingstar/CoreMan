@@ -20,6 +20,7 @@ from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import agent_tools, execute, service
 from tests.fakes import fake_relay
 from tests.integration.test_work_task_execution import _run
+from tests.integration.whose_helpers import needs
 from tests.integration.worker_helpers import seed_bot
 
 
@@ -142,8 +143,7 @@ async def test_stuck_with_a_handler_goes_to_that_person_and_their_comment_resume
     assert row.status == "waiting" and row.assignee_bot_id == bot.id
     assert row.waiting_on["user_id"] == str(bob.id)
     assert row.ask["kind"] == "handle" and row.ask["to_user_id"] == str(bob.id)
-    mine = await db_session.scalar(select(WorkTask.id).where(service.needs_me(bob.id)))
-    assert mine == row.id
+    assert [t.id for t in await needs(db_session, bob)] == [row.id]
 
     # 处理人在任务页评论：以他的身份交回 AI 员工接着做。
     await service.comment(db_session, row, bob, "权限开好了")

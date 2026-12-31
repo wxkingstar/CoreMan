@@ -73,6 +73,17 @@ async def has_token(session: AsyncSession, user_id: uuid.UUID) -> bool:
     return (await session.execute(_mine(user_id).limit(1))).first() is not None
 
 
+async def newest(session: AsyncSession, user_id: uuid.UUID) -> datetime | None:
+    """他最近一次填写或绑定令牌的时间，没存过是空；算法和 `Token.at` 一样，不解密。"""
+    return max(
+        (
+            max(credential.updated_at, binding.updated_at) if binding else credential.updated_at
+            for credential, binding in (await session.execute(_mine(user_id))).all()
+        ),
+        default=None,
+    )
+
+
 async def tokens(
     session: AsyncSession, cipher: Cipher, user_id: uuid.UUID, bot_id: uuid.UUID | None
 ) -> list[Token]:
@@ -156,10 +167,17 @@ class Person:
         self._reader = reader
         # 用他的令牌写成过：这条令牌有权限。
         self.wrote = False
+        # 他的令牌各是因为什么被拒的（最近一次的状态码）。
+        self._refused: dict[str, int] = {}
 
     @property
     def armed(self) -> bool:
         return bool(self._values)
+
+    @property
+    def expired(self) -> bool:
+        """他存的令牌都失效了（401）：对哪个仓库都用不了，不是缺某个仓库的权限。"""
+        return self.armed and all(self._refused.get(value) == 401 for value in self._values)
 
     async def _try(
         self, values: list[str], method: str, path: str, body: dict[str, Any] | None
@@ -170,7 +188,9 @@ class Person:
                 out = await request(self._http, value, method, path, body)
             except Refused as exc:
                 refused = refused or exc
+                self._refused[value] = exc.status
                 continue
+            self._refused.pop(value, None)
             if value in self._values and value != self._values[0]:
                 self._values.remove(value)
                 self._values.insert(0, value)
