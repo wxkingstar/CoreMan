@@ -633,7 +633,9 @@ export default {
     "failed": "发送失败",
     "skipped": "已跳过",
     "unknown": "送达待确认",
-    "sending": "发送中"
+    "sending": "发送中",
+    "nothing_to_report": "没有要推送的内容",
+    "repeated_failure": "连续失败，未重复提醒"
   },
   "clearAddress": "移除已保存的地址"
 },

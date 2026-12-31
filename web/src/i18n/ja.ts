@@ -639,7 +639,9 @@ const ja = {
     "failed": "失敗",
     "skipped": "スキップ",
     "unknown": "配信未確認",
-    "sending": "送信中"
+    "sending": "送信中",
+    "nothing_to_report": "お知らせなし",
+    "repeated_failure": "連続失敗のため再通知なし"
   },
   "clearAddress": "保存した URL を削除"
 },

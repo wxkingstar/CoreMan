@@ -299,6 +299,8 @@ async def runs(
                     for i in (row.delivery or {}).get("outbox_ids", [])
                 ],
                 "delivery_errors": (row.delivery or {}).get("errors") or {},
+                # 有意没推送的原因：nothing_to_report 没有要说的，repeated_failure 接连失败。
+                "quiet": (row.delivery or {}).get("quiet"),
             }
         )
     return {"code": 0, "data": {"job": schedules.job_view(job), "items": items}}

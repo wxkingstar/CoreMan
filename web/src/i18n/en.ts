@@ -590,7 +590,9 @@ const en = {
     "failed": "Failed",
     "skipped": "Skipped",
     "unknown": "Delivery uncertain",
-    "sending": "Sending"
+    "sending": "Sending",
+    "nothing_to_report": "Nothing to report",
+    "repeated_failure": "Repeated failure, not sent again"
   },
   "clearAddress": "Remove saved address"
 },

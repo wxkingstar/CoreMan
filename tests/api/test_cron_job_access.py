@@ -10,12 +10,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.db.models import (
     BotMember,
     CronJob,
+    CronRun,
     InboundEvent,
     OutboxItem,
     UserIdentity,
     UserReached,
 )
+from coreman.core.i18n.messages import msg
 from coreman.core.personal_schedules import MODE as PERSONAL_MODE
+from coreman.core.timeutils import utcnow
 from tests.api.conftest import login_as
 from tests.integration.assistant_helpers import seed_standard
 from tests.integration.worker_helpers import seed_bot
@@ -136,3 +139,54 @@ async def test_group_choices_need_the_platform_identity(
     await db_session.commit()
     listed = await client.get(f"{PATH}/notification-chats", params=params)
     assert listed.json()["data"] == ["group-1"]
+
+
+async def test_disabling_a_failing_job_tells_the_others(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """接连失败时停用：群里收过失败提醒，告诉他们没有下文了；没在失败的不说。列表写明没推送的原因。"""
+    bot, _, _ = await seed_bot(db_session)
+    helper = await login_as(client, db_session)
+    db_session.add_all(
+        [
+            BotMember(bot_id=bot.id, user_id=helper.id),
+            UserIdentity(user_id=helper.id, platform="wecom", platform_user_id="helper"),
+        ]
+    )
+    failing, healthy = (
+        CronJob(
+            bot_id=bot.id,
+            name=name,
+            cron_expression="0 9 * * *",
+            prompt="写日报",
+            created_by=helper.id,
+            target_chats=["group-1"],
+        )
+        for name in ("日报", "周报")
+    )
+    db_session.add_all([failing, healthy])
+    await db_session.flush()
+    db_session.add(
+        CronRun(
+            cron_job_id=failing.id,
+            bot_id=bot.id,
+            job_name="日报",
+            status="failed",
+            prompt="写日报",
+            started_at=utcnow(),
+            delivery={"quiet": "repeated_failure"},
+        )
+    )
+    await db_session.commit()
+    listed = (await client.get(PATH)).json()["data"]["items"]
+    assert {i["name"]: i["delivery_status"] for i in listed} == {
+        "日报": "repeated_failure",
+        "周报": "no_run",
+    }
+    for job in (failing, healthy):
+        headers = {"If-Match": f'"{job.version}"'}
+        done = await client.post(f"{PATH}/{job.id}/disable", headers=headers)
+        assert done.status_code == 200, done.text
+    [item] = list(await db_session.scalars(select(OutboxItem)))
+    assert item.target == {"chat_id": "group-1"}
+    assert item.payload["markdown"] == msg("cron_stopped", name="日报", bot=bot.name, count=1)

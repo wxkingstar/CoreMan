@@ -31,7 +31,7 @@ from coreman.core.chat.rate_limit import (
 )
 from coreman.core.chat.redaction import collect_secrets
 from coreman.core.cloud_proxy import resume as approval_resume
-from coreman.core.cron import outcome
+from coreman.core.cron import outcome, quiet
 from coreman.core.cron.access import require_operator
 from coreman.core.cron.delivery import enqueue_result
 from coreman.core.cron.precheck import PrecheckError, PrecheckResult, run_precheck_in_thread
@@ -986,7 +986,36 @@ class CronRunHandler:
             actor = await session.get(User, task.user_id) if task.user_id else None
             if bot is not None:
                 config = task.payload.get("config", {})
-                if status != "skipped" and error != "cancelled":
+                before = (
+                    await quiet.streak(session, job, now, run.id)
+                    if job is not None and error != "cancelled"
+                    else quiet.Streak(0, False, None)
+                )
+                body = quiet.body(reply)
+                # 人点的「立即运行」，和答应过会推送结果的续跑，都要有回音。
+                scheduled = run.trigger_kind == "scheduled"
+                recovered = bool(before.failures) and (
+                    # 执行前检查跳过的没有调用模型：只说明检查本身恢复了。
+                    before.last_status == "failed_precheck"
+                    if status == "skipped"
+                    else status == "success" and not body and scheduled
+                )
+                if recovered:
+                    # 没有内容要推送，但人最后听到的还是「失败」：说一声已经好了。
+                    content = msg(
+                        "cron_recovered",
+                        ctx.locale,
+                        name=run.job_name,
+                        bot=bot.name,
+                        count=before.failures,
+                    )
+                    run.delivery = await self._push(ctx, session, bot, job, run, config, content)
+                    run.delivery = {**run.delivery, "recovered": before.failures}
+                elif status == "success" and not body and scheduled:
+                    run.delivery = {"quiet": quiet.NOTHING}
+                elif status in quiet.FAILED and error != "cancelled" and scheduled and before.told:
+                    run.delivery = {"quiet": quiet.REPEATED}
+                elif status != "skipped" and error != "cancelled":
                     if status in {"success", "incomplete"}:
                         # 头尾标明是哪个定时任务、跑了多久：主动推送和对话回复长得一样，
                         # 不加标记用户会把它当成某次对话的回答。cron_runs.reply 仍存原文。
@@ -1004,27 +1033,34 @@ class CronRunHandler:
                                 if status == "incomplete"
                                 else ""
                             )
-                            + reply
+                            + (
+                                msg(
+                                    "cron_recovered_notice",
+                                    ctx.locale,
+                                    count=before.failures,
+                                )
+                                if before.failures and status == "success"
+                                else ""
+                            )
+                            + (
+                                body
+                                if body or status == "incomplete"
+                                else msg("cron_nothing_to_report", ctx.locale)
+                            )
                             + msg("cron_push_footer", ctx.locale)
                         )
                     else:
-                        content = msg(
-                            "cron_failed",
-                            ctx.locale,
+                        content = quiet.failure_text(
+                            job,
+                            before,
                             name=run.job_name,
                             bot=bot.name,
                             reason=detail or error or status,
+                            locale=ctx.locale,
                         )
-                    run.delivery = await enqueue_result(
-                        session,
-                        bot=bot,
-                        config=config,
-                        run_id=run.id,
-                        content=content,
-                        cipher=ctx.cipher,
-                        locale=ctx.locale,
-                        fallback_user_id=job.created_by if job else None,
-                    )
+                    run.delivery = await self._push(ctx, session, bot, job, run, config, content)
+                    if status in quiet.FAILED:
+                        run.delivery = quiet.mark_told(run.delivery, job)
                     if status == "incomplete" and job is not None:
                         await self._tell_owner(ctx, session, bot, job, run, config, detail)
                 # 这次执行暂存的业务系统写操作：跑完了就把确认卡私聊发给执行人，到下次执行前有效；
@@ -1078,6 +1114,27 @@ class CronRunHandler:
             # 同事务里没写成（已记告警）：交给写入端事后补写，别让记录停在进行中。
             ctx.chat_logs.submit_finish(unlogged)
         return limited
+
+    @staticmethod
+    async def _push(
+        ctx: TaskContext,
+        session: AsyncSession,
+        bot: Bot,
+        job: CronJob | None,
+        run: CronRun,
+        config: dict[str, Any],
+        content: str,
+    ) -> dict[str, Any]:
+        return await enqueue_result(
+            session,
+            bot=bot,
+            config=config,
+            run_id=run.id,
+            content=content,
+            cipher=ctx.cipher,
+            locale=ctx.locale,
+            fallback_user_id=job.created_by if job else None,
+        )
 
     @staticmethod
     async def _tell_owner(
