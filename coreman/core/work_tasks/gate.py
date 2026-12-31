@@ -26,6 +26,14 @@ DEFAULT = "*"
 # `WorkTask.owners` 里主需求负责人（requirement）之外的几位，写成列表；连主的最多几位。
 MORE_OWNERS = "requirement_more"
 OWNERS_MAX = 5
+# 登记了合并后手工生效（`RepoGate.by_hand`）的仓库，合并之后怎么办，写给调度员。
+BY_HAND = (
+    "登记的是合并后手工生效：没有发布流程，不发发布卡，也不记批准发布。还没生效的，"
+    "派有权限的人照 PR 写的步骤执行（标题和说明写具体动作，不写发布、上线）；"
+    "已经有人执行过的不用再派，也不要请他补点同意。"
+    "核对生效后用 record_stage 记 released：url 填这个仓库合并的 PR，"
+    "note 写谁执行的、在哪个环境、怎么核对的"
+)
 
 
 def normalize(raw: str) -> str:

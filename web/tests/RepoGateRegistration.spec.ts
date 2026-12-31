@@ -21,7 +21,7 @@ const OTHER = 'example-org/api'
 const step = (env: string) => ({ env, workflow: `${env}.yml`, inputs: {} })
 const gate = (over: Partial<RepoGateOut> = {}): RepoGateOut => ({
   repo: REPO, kind: 'external', note: '主站', approvers: [{ id: 'u1', name: '甲', active: true }],
-  releases: [step('test'), step('stage'), step('prod')], watch_live: true, updated_by: 'me', updated_at: '2026-12-09T00:00:00Z', ...over,
+  releases: [step('test'), step('stage'), step('prod')], watch_live: true, by_hand: false, updated_by: 'me', updated_at: '2026-12-09T00:00:00Z', ...over,
 })
 type Form = { repo: string; approvers: string[]; note: string; watchLive: boolean; releases: { env: string }[] }
 
@@ -187,4 +187,15 @@ it('says why the list could not be loaded and loads it on retry', async () => {
   await flushPromises()
   expect(wrapper.find('.cm-state .el-alert').exists()).toBe(false)
   expect(el(`row-${REPO}`)).not.toBeNull()
+})
+
+it('drops release steps once the repository is applied by hand', async () => {
+  await render()
+  await click(`edit-${REPO}`)
+  expect(el('form-releases')).not.toBeNull()
+  el('form-by-hand')!.querySelector<HTMLElement>('.el-switch')!.click()
+  await flushPromises()
+  expect(el('form-releases')).toBeNull()
+  await click('save-repo-gate')
+  expect(api.save).toHaveBeenCalledWith(REPO, expect.objectContaining({ by_hand: true, releases: [] }))
 })

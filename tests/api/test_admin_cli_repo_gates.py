@@ -115,3 +115,18 @@ async def test_repo_gates_watch_live(cli, db_session):  # noqa: F811
     code, out, _ = await cli(*base, "--no-watch-live")
     assert code == 0 and "上线后要做线上验收" not in out
     assert await db_session.scalar(select(RepoGate.watch_live)) is False
+
+
+async def test_repo_gates_by_hand(cli, db_session):  # noqa: F811
+    await add_user(db_session, "ops", "ai_committee")
+    await add_user(db_session, "alice")
+    base = (
+        "repo-gates", "set", "example-org/cluster-config", "--kind", "external",
+        "--approver", "alice", "--as", "ops",
+    )  # fmt: skip
+    code, out, err = await cli(*base, "--by-hand")
+    assert code == 0 and "合并后手工生效" in out, err
+    assert "合并后手工生效" in (await cli(*base))[1]
+    assert "合并后手工生效" in (await cli("repo-gates", "list", "--as", "ops"))[1]
+    code, out, _ = await cli(*base, "--no-by-hand")
+    assert code == 0 and "手工生效" not in out

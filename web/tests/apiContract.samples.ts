@@ -153,7 +153,7 @@ export const SAMPLES = {
   } satisfies Calls<typeof admin.bots>,
   'admin.repoGates': {
     list: [[]],
-    save: [['demo-org/demo-repo', { kind: 'internal', approvers: [USER], note: '说明', watch_live: true, releases: [{ env: 'prod', workflow: 'release.yml', inputs: { tag: '{tag}' }, migrate_inputs: { migrate: 'true' }, verify: false }] }]],
+    save: [['demo-org/demo-repo', { kind: 'internal', approvers: [USER], note: '说明', watch_live: true, by_hand: false, releases: [{ env: 'prod', workflow: 'release.yml', inputs: { tag: '{tag}' }, migrate_inputs: { migrate: 'true' }, verify: false }] }]],
     remove: [['demo-org/demo-repo']],
   } satisfies Calls<typeof admin.repoGates>,
   'admin.announcements': {

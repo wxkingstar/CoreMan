@@ -66,6 +66,8 @@ class RepoGateIn(BaseModel):
     releases: list[RepoReleaseIn] | None = Field(default=None, max_length=5)
     # 上线后要不要做线上验收；同样不传就保持原来的。
     watch_live: bool | None = None
+    # 没有发布流程、合并后手工生效；同样不传就保持原来的。
+    by_hand: bool | None = None
 
     @field_validator("approvers")
     @classmethod
@@ -89,6 +91,7 @@ def _snapshot(row: RepoGate) -> dict[str, Any]:
         "note": row.note,
         "releases": row.releases or [],
         "watch_live": bool(row.watch_live),
+        "by_hand": bool(row.by_hand),
     }
 
 
@@ -115,6 +118,7 @@ async def _out(session: AsyncSession, rows: list[RepoGate]) -> list[dict[str, An
             "note": row.note,
             "releases": row.releases or [],
             "watch_live": bool(row.watch_live),
+            "by_hand": bool(row.by_hand),
             "updated_by": str(row.updated_by) if row.updated_by else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         }
@@ -153,8 +157,15 @@ async def upsert_repo_gate(
         raise ApiError(422, 422, "默认那一条管的是没登记的仓库，不能登记发布步骤")
     if name == gate.DEFAULT and body.watch_live:
         raise ApiError(422, 422, "默认那一条管的是没登记的仓库，线上验收要在具体的仓库上打开")
+    if name == gate.DEFAULT and body.by_hand:
+        raise ApiError(422, 422, "默认那一条管的是没登记的仓库，手工生效要在具体的仓库上登记")
     row = await session.get(RepoGate, name)
     before = _snapshot(row) if row is not None else {}
+    steps = body.releases if body.releases is not None else before.get("releases")
+    if steps and (body.by_hand if body.by_hand is not None else before.get("by_hand")):
+        raise ApiError(
+            422, 422, "合并后手工生效的仓库不能登记发布步骤：先清掉发布步骤，或关掉手工生效"
+        )
     if row is None:
         row = RepoGate(repo=name)
         session.add(row)
@@ -165,6 +176,8 @@ async def upsert_repo_gate(
         row.releases = [item.saved() for item in body.releases]
     if body.watch_live is not None:
         row.watch_live = body.watch_live
+    if body.by_hand is not None:
+        row.by_hand = body.by_hand
     row.updated_by = actor.id
     row.updated_at = datetime.now(UTC)
     await record_audit(

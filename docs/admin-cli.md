@@ -891,7 +891,7 @@ coreman tasks attachments-upload T-12 ./报价.pdf      # 上传一个附件
 coreman repo-gates list
 coreman repo-gates set example-org/web-app --kind external --approver alice --approver bob [--note 备注] \
   [--release 'sand=promote.yml,tag={tag}' --release 'prod=prod.yml,tag={tag},migrate:run-migrations=true' [--no-verify] | --no-releases] \
-  [--watch-live | --no-watch-live]
+  [--watch-live | --no-watch-live] [--by-hand | --no-by-hand]
 coreman repo-gates remove example-org/web-app
 ```
 
@@ -902,7 +902,8 @@ coreman repo-gates remove example-org/web-app
 - `--release` 里 `migrate:` 开头的输入（如 `migrate:run-migrations=true`）只在这次带表结构改动（PR 改到了数据库迁移文件）、放行人在发布卡上看过并点了同意时才加上。没登记的，发布卡写明「平台发布时不会执行表结构改动，要先由人执行」。发布服务（`WORK_TASK_SHIP_SYSTEM`）带不了这些输入：放行人都没有 GitHub 令牌、只经它发布的仓库不要登记，登记了遇到表结构改动就发不出去。
 - 只登记了一个环境的仓库（一步就到正式环境），点了「同意，合并并上线」后，平台合并、等主干构建好，先派一位 AI 员工在测试环境复测，通过了才接着上线，不再问人；没通过、60 分钟没有结论的停下交回。没有测试环境的仓库加 `--no-verify` 关掉。
 - `--watch-live` 打开线上验收，面向外部用户的仓库用：上线后调度员要派一位 AI 员工只读地看正式环境的日志和数据，看到够多的真实访问（什么时候再看由平台按访问量定，最多看 4 次、最长 3 天）再由调度员收尾，任务才算完，不用请人确认。发布卡上会写明上线后盯什么、什么情况退回，或这次为什么不做（只影响后台、还没有流量）。不写保持原来的，`--no-watch-live` 关掉。没打开、没登记的仓库不做。
-- 没登记的仓库照旧由调度员决定问谁。默认那一条 `*` 不能登记发布步骤，也不能打开线上验收。
+- `--by-hand` 用于没有发布流程、合并后由有权限的人手工生效的仓库（例如集群配置）：平台不发发布卡，也不要求批准发布。调度员派人执行、核对生效后直接记「已上线」，写明谁执行的、在哪个环境、怎么核对的。不能和发布步骤同时登记；不写保持原来的，`--no-by-hand` 关掉。
+- 没登记的仓库照旧由调度员决定问谁。默认那一条 `*` 不能登记发布步骤，也不能打开线上验收、登记手工生效。
 
 ## 调度员知识库
 

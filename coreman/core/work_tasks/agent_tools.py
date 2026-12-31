@@ -401,6 +401,8 @@ DESCRIPTIONS = {
         "或请需求负责人、技术负责人在验收卡上点通过。"
         "验收按 PR 分开算：你自己记 accepted 时，开着几个 PR 的用 url 写明是哪个，一次记一个；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
+        "仓库登记了合并后手工生效的（平台会说），不记 release_approved：核对生效后直接记 released，"
+        "url 填这个仓库合并的 PR，note 写谁执行的、在哪个环境、怎么核对的，version 可以不填。"
     ),
     "submit_verification": (
         "上线前的复测提交结论：passed 写通过没有（true 或 false），evidence 写怎么测的、看到什么"
@@ -2494,6 +2496,7 @@ async def submit_result(
             "开发类要上线才算完：合并、发布前用 ask_human 问技术负责人（合并卡、发布卡），"
             "他点同意后平台以他的身份合并、发布并把结果交回你（平台没配时派做 PR 的 AI 员工以他的"
             "身份做），拿到发布记录和线上版本号后用 record_stage 记 released，再交付。"
+            "仓库登记了合并后手工生效的，不发发布卡，核对生效后直接记 released。"
             "这一批原来要做的都上线了、剩下的是后来新报的，带 next_batch 按批交付"
         )
     skips = (

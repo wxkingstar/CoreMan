@@ -1104,6 +1104,7 @@
      ],
      "note": "说明",
      "watch_live": true,
+     "by_hand": false,
      "releases": [
       {
        "env": "prod",
