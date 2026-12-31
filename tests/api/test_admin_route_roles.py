@@ -70,6 +70,9 @@ POST /api/admin/knowledge/chats/include
 GET /api/admin/knowledge/items
 POST /api/admin/knowledge/items/purge
 GET /api/admin/knowledge/runs
+GET /api/admin/knowledge/page
+GET /api/admin/knowledge/pages
+POST /api/admin/knowledge/pages/{page_id}/visibility
 PUT /api/admin/knowledge/settings
 POST /api/admin/model-catalog
 POST /api/admin/model-catalog/replace

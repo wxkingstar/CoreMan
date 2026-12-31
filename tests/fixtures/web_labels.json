@@ -389,6 +389,14 @@
    "labels": ["knowledge.items.statuses.{}"],
    "values": ["compiled", "dropped", "pending", "purged"]
   },
+  "kb.page_topic": {
+   "labels": ["knowledge.pages.topics.{}"],
+   "values": ["bots", "company", "decisions", "other", "playbooks", "roles", "systems"]
+  },
+  "kb.page_visibility": {
+   "labels": ["knowledge.pages.visibilities.{}"],
+   "values": ["held", "hidden", "released", "visible"]
+  },
   "kb.run_mode": {
    "labels": ["knowledge.runs.modes.{}"],
    "values": ["cold_start", "daily", "purge"]

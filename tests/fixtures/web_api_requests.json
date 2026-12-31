@@ -3190,6 +3190,26 @@
    }
   ]
  },
+ "knowledge.knowledge.page": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/page",
+    "path": "/api/admin/knowledge/page",
+    "query": "path=systems%2Forders"
+   }
+  ]
+ },
+ "knowledge.knowledge.pages": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/pages",
+    "path": "/api/admin/knowledge/pages",
+    "query": "page=1&per_page=20&topic=systems&visibility=held&q=%E5%8F%91%E7%A5%A8"
+   }
+  ]
+ },
  "knowledge.knowledge.purge": {
   "requests": [
    {
@@ -3251,6 +3271,18 @@
     "weekly"
    ]
   }
+ },
+ "knowledge.knowledge.setHidden": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/pages/{}/visibility",
+    "path": "/api/admin/knowledge/pages/71/visibility",
+    "body": {
+     "hidden": true
+    }
+   }
+  ]
  },
  "memories.memories.collect": {
   "requests": [

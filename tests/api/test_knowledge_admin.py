@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
-from coreman.core.db.models import AuditLog, Bot, KnowledgeChat, KnowledgeItem, KnowledgeRun
-from coreman.core.kb import runner
+from coreman.core.db.models import (
+    AuditLog,
+    Bot,
+    KnowledgeChat,
+    KnowledgeItem,
+    KnowledgePage,
+    KnowledgeRun,
+)
+from coreman.core.db.session import make_session_factory
+from coreman.core.kb import pages, runner
 from tests.api.conftest import login_as
 from tests.fakes.runtime_node import add_node_relay
 
@@ -85,6 +93,8 @@ async def test_only_managers_reach_the_knowledge_base(client, db_session) -> Non
         ("get", "/runs"),
         ("get", "/chats"),
         ("get", "/items"),
+        ("get", "/pages"),
+        ("get", "/page?path=a"),
     ):
         assert (await getattr(client, method)(BASE + path)).status_code == 403
     assert (await client.put(BASE + "/settings", json={"enabled": True})).status_code == 403
@@ -229,3 +239,72 @@ async def test_blocking_a_group_and_purging_items(client, db_session) -> None:
         "knowledge.chat.include",
         "knowledge.item.purge",
     ]
+
+
+async def test_browsing_searching_and_hiding_pages(client, db_session, db_engine) -> None:
+    admin = await login_as(client, db_session, role="ai_committee")
+    await seed(db_session, admin.id)
+    refund = (
+        await db_session.execute(select(KnowledgeItem.id).where(KnowledgeItem.topic == "退款"))
+    ).scalar_one()
+    tree = {
+        "docs/systems/orders.md": "# 订单系统\n## 归属\n"
+        f"- 退款由订单助手处理（T-1，K-{refund}）\n- 库存_不归它\n- （待确认）能导出\n"
+        "## 已变更\n- 以前归运营\n",
+        "docs/playbooks/pay.md": "# 财务对账\n- 每月一次\n",
+    }
+    await pages.sync(make_session_factory(db_engine), tree, ("财务",))
+
+    async def find(**params) -> list[dict]:
+        found = await client.get(BASE + "/pages", params=params)
+        assert found.status_code == 200, found.text
+        return found.json()["data"]["items"]
+
+    assert [row["path"] for row in await find()] == ["playbooks/pay", "systems/orders"]
+    assert [row["path"] for row in await find(topic="systems")] == ["systems/orders"]
+    assert [row["held_for"] for row in await find(visibility="held")] == [["财务"]]
+    assert (await client.get(BASE + "/pages", params={"topic": "nope"})).status_code == 422
+    (hit,) = await find(q="退款")
+    assert hit["snippets"] == ["退款由订单助手处理"]
+    assert hit["counts"] == {"current": 2, "unconfirmed": 1, "superseded": 1}
+    assert [row["path"] for row in await find(q=f"k-{refund}")] == ["systems/orders"]
+    assert [row["path"] for row in await find(q="对账")] == ["playbooks/pay"]
+    # 下划线不是通配符。
+    assert await find(q="退款_") == [] and len(await find(q="库存_")) == 1
+
+    shown = await client.get(BASE + "/page", params={"path": "systems/orders"})
+    content = shown.json()["data"]["content"]
+    assert content.startswith("## 归属\n") and f"K-{refund}" in content
+    assert (await client.get(BASE + "/page", params={"path": "nope"})).status_code == 404
+
+    # 条目被清除后，等清除回合期间就不再显示。
+    await db_session.execute(
+        update(KnowledgeItem).where(KnowledgeItem.id == refund).values(status="purged")
+    )
+    await db_session.commit()
+    assert await find(q="退款由") == [] and await find(q=f"K-{refund}") == []
+    shown = await client.get(BASE + "/page", params={"path": "systems/orders"})
+    assert "退款" not in shown.text
+
+    (held,) = await find(visibility="held")
+    url = f"{BASE}/pages/{held['id']}/visibility"
+    freed = await client.post(url, json={"hidden": False})
+    assert freed.json()["data"]["visibility"] == "released"
+    assert (await client.post(url, json={"hidden": True})).json()["data"]["visibility"] == "hidden"
+    assert (
+        await client.post(f"{BASE}/pages/999999/visibility", json={"hidden": True})
+    ).status_code == 404
+    db_session.expire_all()
+    row = (
+        await db_session.execute(select(KnowledgePage).where(KnowledgePage.id == held["id"]))
+    ).scalar_one()
+    assert row.visibility == "hidden"
+    logged = (
+        await db_session.execute(
+            select(AuditLog.target_id).where(AuditLog.action == "knowledge.page.visibility")
+        )
+    ).scalars()
+    assert list(logged) == ["playbooks/pay", "playbooks/pay"]
+
+    await login_as(client, db_session, role="team_lead")
+    assert (await client.post(url, json={"hidden": False})).status_code == 403

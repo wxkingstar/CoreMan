@@ -23,7 +23,7 @@ vi.mock('@/api/infrastructure', () => ({
 }))
 vi.mock('@/api/cron', () => ({ cron: { list: vi.fn(), run: vi.fn() } }))
 vi.mock('@/api/knowledge', () => ({
-  knowledge: { overview: vi.fn(), save: vi.fn() },
+  knowledge: { overview: vi.fn(), save: vi.fn(), pages: vi.fn() },
 }))
 
 import { bots, catalog, relays, settings } from '@/api/admin'

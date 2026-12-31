@@ -274,6 +274,7 @@ export const SAMPLES = {
     runs: [[{ page: 1, per_page: 20 }]], chats: [[{ page: 1, per_page: 20, state: 'manual' }]],
     exclude: [['feishu', 'oc_demo']], include: [['feishu', 'oc_demo']],
     items: [[{ page: 1, per_page: 20, source_kind: 'chat', kind: 'fact', status: 'pending', q: '发票' }]], purge: [[[71]]],
+    pages: [[{ page: 1, per_page: 20, topic: 'systems', visibility: 'held', q: '发票' }]], page: [['systems/orders']], setHidden: [[71, true]],
   } satisfies Calls<typeof knowledge.knowledge>,
   'memories.memories': {
     list: [[BOT, true]], get: [[BOT, ITEM]],

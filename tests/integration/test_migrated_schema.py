@@ -89,6 +89,8 @@ WRITTEN_BY_CODE = {
     "escalations",
     "feishu_app_registrations",
     "feishu_personal_grants",
+    "knowledge_pages",
+    "knowledge_statements",
     "memories",
     "personal_credential_bindings",
     "personal_credential_items",

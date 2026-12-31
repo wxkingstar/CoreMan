@@ -22,10 +22,11 @@ from sqlalchemy import (
     Integer,
     PrimaryKeyConstraint,
     Text,
+    UniqueConstraint,
     Uuid,
 )
 from sqlalchemy import text as sql
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from coreman.core.db.base import Base, enum_check
@@ -38,6 +39,10 @@ KNOWLEDGE_RUN_MODES = ("daily", "cold_start", "purge")
 KNOWLEDGE_RUN_STATUSES = ("running", "ok", "skipped", "needs_review", "failed")
 # 一个群没被扫描的自动原因：外部群、群名敏感、查不到群信息（按外部群处理）、其实只有一个人。
 KNOWLEDGE_CHAT_SKIPS = ("external", "sensitive_name", "unknown", "solo")
+
+KNOWLEDGE_TOPICS = ("company", "systems", "roles", "bots", "decisions", "playbooks", "other")
+KNOWLEDGE_VISIBILITIES = ("visible", "held", "hidden", "released")
+KNOWLEDGE_STATEMENT_STATUSES = ("current", "unconfirmed", "superseded")
 
 
 class KnowledgeItem(Base):
@@ -136,4 +141,78 @@ class KnowledgeChat(Base):
     excluded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=sql("now()")
+    )
+
+
+class KnowledgePage(Base):
+    """知识库的一页。
+
+    正本还在承接员工的工作目录里，每次运行后同步过来（见 core/kb/pages.py）；`visibility` 只存在
+    这里，不被同步覆盖：held 是标题或小节名带敏感词、等管理员看，hidden 和 released 是管理员定的。
+    """
+
+    __tablename__ = "knowledge_pages"
+    __table_args__ = (
+        UniqueConstraint("path"),
+        CheckConstraint(enum_check("topic", KNOWLEDGE_TOPICS), name="topic"),
+        CheckConstraint(enum_check("visibility", KNOWLEDGE_VISIBILITIES), name="visibility"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    # `docs/` 下的路径，不带扩展名，如 `systems/orders`。
+    path: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str] = mapped_column(Text, server_default=sql("''"))
+    topic: Mapped[str] = mapped_column(Text)
+    visibility: Mapped[str] = mapped_column(Text, server_default=sql("'visible'"))
+    # 标题和小节名里的敏感词；管理员放开后留着当时的词，之后多出新的词要重新看。
+    held_for: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=sql("'{}'"))
+    # 只在正文里提到的敏感词：不隐藏，给管理员筛选用。
+    mentions: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=sql("'{}'"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=sql("now()")
+    )
+    # 内容最近一次变化的时间；同步时没有变化不动它。
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=sql("now()")
+    )
+
+
+class KnowledgeStatement(Base):
+    """一页里的一句：一行列表、一段话或一张表格，Markdown 原样保存，句末带来源标记。"""
+
+    __tablename__ = "knowledge_statements"
+    __table_args__ = (
+        CheckConstraint(enum_check("status", KNOWLEDGE_STATEMENT_STATUSES), name="status"),
+        Index("knowledge_statements_page_idx", "page_id", "position"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    page_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("knowledge_pages.id", ondelete="CASCADE")
+    )
+    # 所在小节的标题行，带 `#`；一页开头还没有小节时为空。三级标题下带上它的二级标题，用换行隔开。
+    section: Mapped[str] = mapped_column(Text)
+    position: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=sql("now()")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=sql("now()")
+    )
+
+
+class KnowledgeCitation(Base):
+    """一句由哪些条目支持。"""
+
+    __tablename__ = "knowledge_citations"
+    __table_args__ = (
+        PrimaryKeyConstraint("statement_id", "item_id"),
+        Index("knowledge_citations_item_idx", "item_id"),
+    )
+    statement_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("knowledge_statements.id", ondelete="CASCADE")
+    )
+    item_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("knowledge_items.id", ondelete="CASCADE")
     )

@@ -337,9 +337,14 @@ from coreman.core.db.models.kb import (
     KNOWLEDGE_ITEM_STATUSES,
     KNOWLEDGE_KINDS,
     KNOWLEDGE_SOURCES,
+    KNOWLEDGE_TOPICS,
+    KNOWLEDGE_VISIBILITIES,
     KnowledgeChat,
+    KnowledgeCitation,
     KnowledgeItem,
+    KnowledgePage,
     KnowledgeRun,
+    KnowledgeStatement,
 )
 from coreman.core.db.models.personal_credentials import (
     CREDENTIAL_ORIGINS,
@@ -476,7 +481,12 @@ __all__ += [
     "KNOWLEDGE_ITEM_STATUSES",
     "KNOWLEDGE_KINDS",
     "KNOWLEDGE_SOURCES",
+    "KNOWLEDGE_TOPICS",
+    "KNOWLEDGE_VISIBILITIES",
     "KnowledgeChat",
+    "KnowledgeCitation",
     "KnowledgeItem",
+    "KnowledgePage",
     "KnowledgeRun",
+    "KnowledgeStatement",
 ]

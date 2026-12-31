@@ -475,6 +475,8 @@ SOURCES: dict[str, Values] = {
     "kb.item_source": lambda: _check(m.KnowledgeItem, "source_kind"),
     "kb.item_kind": lambda: _check(m.KnowledgeItem, "kind"),
     "kb.item_status": lambda: _check(m.KnowledgeItem, "status"),
+    "kb.page_topic": lambda: _check(m.KnowledgePage, "topic"),
+    "kb.page_visibility": lambda: _check(m.KnowledgePage, "visibility"),
     "kb.run_mode": lambda: _check(m.KnowledgeRun, "mode"),
     "kb.run_status": lambda: _check(m.KnowledgeRun, "status"),
     "kb.lint": lambda: _passed("Problem", 0, wiki, runner),

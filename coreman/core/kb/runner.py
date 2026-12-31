@@ -18,7 +18,7 @@ import contextlib
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -37,7 +37,7 @@ from coreman.core.db.models import (
     KnowledgeItem,
     KnowledgeRun,
 )
-from coreman.core.kb import activity, chats, extract, filters, notify, rounds, sources, wiki
+from coreman.core.kb import activity, chats, extract, filters, notify, pages, rounds, sources, wiki
 from coreman.core.logging import get_logger
 from coreman.core.relay.agent_client import AgentError
 from coreman.core.settings_store import SettingsStore
@@ -624,6 +624,24 @@ async def _cleanup(
     return backend
 
 
+async def _publish(
+    factory: async_sessionmaker[AsyncSession],
+    bot: Bot,
+    backend: rounds.Backend,
+    keywords: Sequence[str],
+    report: dict[str, Any],
+    state: _Run,
+) -> None:
+    """把这一刻的 Wiki 同步进数据库，给管理台浏览。同步不成不算这次运行失败，下一次再来。"""
+    try:
+        async with state.timed("publish"):
+            tree = await wiki.read_tree(backend.relay, bot)
+            report["published"] = await pages.sync(factory, tree, keywords)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("kb_publish_failed", bot_key=bot.bot_key, exc_info=True)
+        report["published"] = {"error": _failure(exc)}
+
+
 async def _stale(
     factory: async_sessionmaker[AsyncSession], tree: Mapping[str, str], now: datetime
 ) -> list[wiki.Problem]:
@@ -895,6 +913,7 @@ async def _finish(
         incomplete=state.incomplete,
     )
     kept = (
+        "published",
         "timings",
         "rechecked",
         "sources",
@@ -1074,6 +1093,7 @@ async def run(
             if state.stopped is None and not state.out_of_time():
                 async with state.timed("tidy"):
                     backend = await _tidy(factory, store, bot, backend, config.quota, state)
+            await _publish(factory, bot, backend, config.keywords, report, state)
     except (rounds.RoundError, AgentError, rules_backup.BackupError) as exc:
         status, error = "failed", _failure(exc)
         state.incomplete = isinstance(exc, wiki.WikiIncomplete)
@@ -1128,6 +1148,7 @@ async def cleanup(
                 now.astimezone(config.zone).date().isoformat(),
                 state,
             )
+            await _publish(factory, bot, backend, config.keywords, report, state)
     except (rounds.RoundError, AgentError, rules_backup.BackupError) as exc:
         status, error = "failed", _failure(exc)
         state.incomplete = isinstance(exc, wiki.WikiIncomplete)
