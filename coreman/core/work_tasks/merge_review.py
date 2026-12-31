@@ -66,6 +66,8 @@ class PullRequest:
     default: str = ""
     # 合并的时间：同一个仓库先后合并了几个 PR 的，看得出哪个在后。
     merged_at: str = ""
+    # 谁合并的（GitHub 登录名）。
+    merged_by: str = ""
 
     @property
     def into(self) -> str:
@@ -185,6 +187,7 @@ def pull_request(pr: dict[str, Any]) -> PullRequest:
         merge_commit=str(pr.get("merge_commit_sha") or "") if pr.get("merged") else "",
         default=str((base.get("repo") or {}).get("default_branch") or ""),
         merged_at=str(pr.get("merged_at") or ""),
+        merged_by=str((pr.get("merged_by") or {}).get("login") or ""),
     )
 
 

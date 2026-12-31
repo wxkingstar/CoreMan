@@ -92,8 +92,9 @@ REVIVE_GAP = 60.0
 STOP = "stop"
 # Card verbs: carry on after a pause; run the items not run yet, or the failed ones, again.
 GO, CONTINUE, RETRY = "go", "continue", "retry"
-# A batch of more than `TRIAL_OVER` items first runs `TRIAL_ITEMS` and pauses for the asker to
-# check them in the business system.
+# A batch of more than `TRIAL_OVER` items first runs `TRIAL_ITEMS`: all of them succeeding, it
+# carries on; otherwise, or when the items cannot be undone (`destructive`), it pauses for the
+# asker to check them in the business system.
 TRIAL_ITEMS = 5
 TRIAL_OVER = 50
 # This many items in a row without success pause the batch: the business system is probably down
@@ -104,6 +105,15 @@ PAUSE_TTL = confirm.TTL
 PAUSE_TRIAL, PAUSE_FAILURES = "pause_trial", "pause_failures"
 FAILED = ("http_error", "unreachable")
 NOT_OK = (*FAILED, "unknown")
+
+
+def trial_line(destructive: bool) -> str:
+    """确认卡上写的：确认后先试跑几项，什么时候停下来等他。"""
+    if destructive:
+        return f"确认后先执行前 {TRIAL_ITEMS} 项并暂停，你核对无误后再继续其余各项。"
+    return f"确认后先执行前 {TRIAL_ITEMS} 项：都成功就接着做完，有没成功的就暂停等你决定。"
+
+
 LABELS = {
     "ok": "成功",
     "http_error": "失败",
@@ -120,7 +130,8 @@ NOTE_REQUIRED = (
 )
 HINT = (
     "已整批暂存，没有执行。本轮结束时平台给提问人发一张确认卡（总数、字段统计、抽样预览和完整"
-    "明细下载），点确认后平台逐项执行；超过 50 项时先执行前 5 项并暂停，等提问人核对后继续。"
+    "明细下载），点确认后平台逐项执行；超过 50 项时先执行前 5 项：都成功就接着做完，"
+    "有没成功的、或是删除后无法恢复的就暂停，等提问人核对后继续。"
     "告诉用户需要在卡片上确认，不要说已经完成。"
 )
 # 任务回合：卡片发到任务群或私聊，只有这一轮以其身份做事的人能点（见 `confirm.work_origin`）。
@@ -713,7 +724,7 @@ def _card_body(
         intro += f"，并抽样预览 {len(preview)} 项" if len(preview) < count else "，并列出全部各项"
         intro += "，完整明细见下载。" if url else "。"
         if count > TRIAL_OVER:
-            intro += f"\n确认后先执行前 {TRIAL_ITEMS} 项并暂停，你核对无误后再继续其余各项。"
+            intro += f"\n{trial_line(destructive)}"
         if destructive:
             intro += "\n⚠️ 删除后无法恢复。"
         # The AI's sentence for the whole batch goes above its counts.
@@ -916,7 +927,7 @@ async def card(
             state,
             str(state.state["system_name"]),
             warn=state.state["risk"] in confirm.WARNINGS,
-            trial=TRIAL_ITEMS if count > TRIAL_OVER else 0,
+            trial=count > TRIAL_OVER,
         )
     rows = await _rows(session, cipher, state.id)
     url = await _csv_link(
@@ -1265,7 +1276,8 @@ async def run_chunk(
     `DONE` when no item is left or the asker asked to stop, `MORE` when the stretch is used up,
     `WAIT` while an item of an earlier stretch may still be in flight, `SUPERSEDED` when another
     stretch was queued in this one's place (or the batch is paused), `CANCELLED` when this run
-    task was cancelled or taken for lost, `PAUSE_TRIAL` after the first items of a large batch,
+    task was cancelled or taken for lost, `PAUSE_TRIAL` after the first items of a large batch
+    unless they all succeeded and can be undone,
     `PAUSE_FAILURES` after `FAIL_STREAK` items in a row without success; `Halt` when the rest
     cannot run, `ItemCrashed` when sending an item raised.
 
@@ -1305,6 +1317,7 @@ async def run_chunk(
     done_before = int(meta["count"]) - int(await _pending_count(session, state.id))
     started = clock()
     handled = 0
+    tried = False
     while handled < CHUNK_ITEMS and clock() - started < CHUNK_SECONDS:
         if cancelled():
             return CANCELLED
@@ -1318,8 +1331,10 @@ async def run_chunk(
         ):
             raise Halt(why)
         trial = state.state.get("trial")
-        if trial and await _handled(session, state.id) >= int(trial):
-            return PAUSE_TRIAL
+        if trial and not tried and await _handled(session, state.id) >= int(trial):
+            if meta["risk"] == "destructive" or not await _all_ok(session, state.id, int(trial)):
+                return PAUSE_TRIAL
+            tried = True
         item = await session.scalar(
             select(SystemBatchItem)
             .where(SystemBatchItem.batch_id == state.id, SystemBatchItem.status == "pending")
@@ -2080,6 +2095,17 @@ async def _handled(session: AsyncSession, batch_id: uuid.UUID) -> int:
         .where(SystemBatchItem.batch_id == batch_id, SystemBatchItem.status != "pending")
     )
     return int(done or 0)
+
+
+async def _all_ok(session: AsyncSession, batch_id: uuid.UUID, first: int) -> bool:
+    """最前面这几项是不是都成功了。"""
+    head = (
+        select(SystemBatchItem.status)
+        .where(SystemBatchItem.batch_id == batch_id)
+        .order_by(SystemBatchItem.seq)
+        .limit(first)
+    )
+    return all(status == "ok" for status in await session.scalars(head))
 
 
 async def _give_up(

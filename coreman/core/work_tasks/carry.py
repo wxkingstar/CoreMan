@@ -22,6 +22,9 @@
 - 合并：他同意之后没有人在这个 PR 上说过话、要求修改，他也没有收回批准（见
   `early_approval.doubted`）；涉及钱、有表结构改动的，上次得是在卡上点的。
 
+发到第一个环境（后面还有别的环境的）不用另外同意：合并时同意过、不涉及钱和表结构的，合并完直接发
+（见 `_straight`）。发正式环境每次都要他在卡上点。
+
 他在群里说过先不合、先不发的平台看不出来：调度员带 `recheck` 照常发卡。
 """
 
@@ -60,6 +63,14 @@ class Given:
     since: str = ""
     # 那次是在哪张卡上、什么时候、从哪里点的（见 `ship.queue`）。
     agreed: dict[str, str] = field(default_factory=dict)
+    # 合并后直接发第一个环境的：哪几个仓库的哪次合并，每次合并只这样发一回。
+    straight: list[str] = field(default_factory=list)
+
+    @property
+    def basis(self) -> str:
+        """凭什么不用再点。"""
+        how = f"在 {self.code} 上同意过" if self.code else "在 GitHub 上合并的"
+        return f"{how}，{self.since}"
 
 
 async def find(
@@ -73,6 +84,10 @@ async def find(
     action = "merge" if ask.get("merge") else "release"
     cards = copy.deepcopy(merge_review.each(ask[action]))
     given = await _carried(session, root, ask, action, cards)
+    if given is None and action == "release":
+        given = await _straight(session, root, ask, cards)
+    for card in cards:
+        card.pop("no_money", None)
     if given is None:
         # 重新发卡：他看的是这张卡上列的，不再按上一次看过的比。
         for card in cards:
@@ -117,6 +132,117 @@ async def _carried(
     if int(used or 0) >= CARRY_MAX:
         return None
     return replace(given, since="，".join(changes))
+
+
+async def _straight(
+    session: AsyncSession, root: WorkTask, ask: dict[str, Any], cards: list[dict[str, Any]]
+) -> Given | None:
+    """问的是合并后发到第一个环境（后面还有别的环境）：合并的人同意过合并，这次又不涉及钱和表结构、
+    不是回滚、主干构建也过了，就直接发，算他的。说不清的、他选过「先不发布」的，照常问。"""
+    if root.goal_kind != "development":
+        return None
+    found: list[Given] = []
+    for card in cards:
+        given = await _merged_by_him(session, root, card)
+        if given is None or (found and found[0].user.id != given.user.id):
+            return None
+        found.append(given)
+    user = found[0].user
+    if user.status != "active" or not ship.permitted(root, ask, user.id):
+        return None
+    if not await ship.able(session, ask, "release", user):
+        return None
+    marks = [mark for given in found for mark in given.straight]
+    envs = "、".join(dict.fromkeys(str(card["env"]) for card in cards))
+    return replace(found[0], straight=marks, since=f"不涉及钱和表结构，合并后直接发到 {envs}")
+
+
+async def _merged_by_him(
+    session: AsyncSession, root: WorkTask, card: dict[str, Any]
+) -> Given | None:
+    repo, env = gate.normalize(str(card["repo_url"])), str(card["env"])
+    plan, sha = card.get("plan"), str(card.get("merge_sha") or "")
+    schema = card.get("schema") or {"unknown": True}
+    if (
+        not (sha and card.get("workflow") and card.get("next_env"))
+        or any(card.get(key) for key in ("before", "tag", "evidence", "broken"))
+        or "replaces" in card
+        or schema.get("prs")
+        or schema.get("unknown")
+        or ship.rolls_back(plan)
+        or ship.stopped(root, card)
+    ):
+        return None
+
+    def same(old: dict[str, Any]) -> bool:
+        return gate.normalize(str(old.get("repo_url") or "")) == repo and old.get("env") == env
+
+    mark = f"{repo}@{sha}"
+    if await _asked_before(session, root, same) or await _went_straight(session, mark):
+        return None
+    last = delivery.last_merged(root, repo)
+    prs = shipped(root, repo, [last], plan)
+    given: Given | None = None
+    for url in (str(pr["pr_url"]) for pr in prs):
+        old = await approved_merge(session, root, url)
+        if old is not None:
+            # 他看着「合并并发布」选了只合并的；在 GitHub 上批准的没见过这个选项，不算。
+            held_back = old.card.get("release") and old.option != merge_review.SHIP_KEY
+            if old.card.get("held") or (held_back and not old.card.get("exact")):
+                return None
+        elif not card.get("no_money"):
+            return None  # 没在合并卡上问过，也没说清涉不涉及钱
+        from coreman.core.work_tasks import early_approval  # 它引用本模块
+
+        if await early_approval.money_before(session, root, url):
+            return None
+        if merge_review.same_pr(url, last):
+            given = old or await _merged_on_github(session, url)
+    if given is None or await _doubted(session, root, given, prs):
+        return None
+    return replace(given, straight=[mark])
+
+
+async def _merged_on_github(session: AsyncSession, url: str) -> Given | None:
+    """没在卡上问过、有人自己在 GitHub 上合并的：是谁合的。"""
+    from coreman.core.work_tasks import github_hooks  # 它引用本模块
+
+    pr = await merge_review.read(url)
+    user = await github_hooks._user_for(session, pr.merged_by) if pr and pr.merged else None
+    if pr is None or user is None or not pr.merged_at:
+        return None
+    clicked = {"code": "", "at": pr.merged_at, "channel": "github"}
+    return Given(0, "", user, merge_review.APPROVE["key"], {}, [url], agreed=clicked)
+
+
+async def _asked_before(
+    session: AsyncSession, root: WorkTask, same: Callable[[dict[str, Any]], bool]
+) -> bool:
+    """这个仓库发到这个环境单独问过、答过了，或那张卡没人点就收掉了：之后都照常问。"""
+    details = await session.scalars(
+        select(WorkTaskEvent.agent_detail)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(
+            delivery.under(root),
+            WorkTaskEvent.kind == "answer",
+            WorkTaskEvent.agent_detail.has_key("release"),
+        )
+    )
+    if any(same(card) for detail in details for _, card, _ in ship.answered(detail)):
+        return True
+    return await ship.unclicked(session, root, "release", same)
+
+
+async def _went_straight(session: AsyncSession, mark: str) -> bool:
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.kind == "ship",
+            WorkTaskEvent.agent_detail["straight"].contains([mark]),
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -> Given | None:
@@ -432,12 +558,12 @@ async def proceed(
 ) -> dict[str, Any]:
     """不发卡，问题子任务直接停在「平台正在做」；返回给调度员的话。"""
     action = "merge" if ask.get("merge") else "release"
-    who, basis = name_of(given.user), f"在 {given.code} 上同意过，{given.since}"
+    who, basis = name_of(given.user), given.basis
     if action == "merge" and given.card.get("reviewed"):
         # 他是在 GitHub 上正式批准的：动手合并之前照样看他收回了没有。
         ask = {**ask, "merge": {**ask["merge"], "reviewed": True}}
     row.ask, row.assignee_user_id = None, given.user.id
-    row.summary = f"沿用 {given.code} 的同意"
+    row.summary = "合并后直接发布" if given.straight else f"沿用 {given.code} 的同意"
     await ship.approve(session, root, given.user, ask, action, carried=basis)
     doing = ship.queue(row, given.user, action, {**ask, "id": None}, given.option, given.agreed)
     resolved = [
@@ -454,7 +580,10 @@ async def proceed(
         actor_type="system",
         actor_id=None,
         human_text=f"{who}{basis}：不用再点，{doing}",
-        detail={"carried": given.event_id, action: ask[action]},
+        detail={
+            **({"straight": given.straight} if given.straight else {"carried": given.event_id}),
+            action: ask[action],
+        },
     )
     return {
         "skipped": "approved",

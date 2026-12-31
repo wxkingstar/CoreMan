@@ -10,6 +10,7 @@ import { ElMessage } from 'element-plus'
 import { workTasks, type AssigneeIn, type WorkTaskAsk, type WorkTaskAskMerge, type WorkTaskDetail } from '@/api/workTasks'
 import { errorMessage } from '@/utils/errors'
 import { formatClock } from '@/utils/format'
+import MarkdownContent from '@/components/MarkdownContent.vue'
 import AssigneePicker from './AssigneePicker.vue'
 import WorkTaskAskWarnings from './WorkTaskAskWarnings.vue'
 import WorkTaskReleasePlan from './WorkTaskReleasePlan.vue'
@@ -89,6 +90,16 @@ const shipNote = computed(() => {
   return t(several.value ? 'workTasks.shipReleaseAll' : 'workTasks.shipRelease')
 })
 
+// 开头几句：要你做什么、你点了之后会怎样、为什么找你。合并、发布的「点了之后」用下面本地化的那句。
+const guide = computed(() => {
+  const { todo, then, why } = props.ask.guide ?? {}
+  return [
+    { label: t('workTasks.stepTodo'), text: todo },
+    { label: t('workTasks.guideThen'), text: shipNote.value ? '' : then },
+    { label: t('workTasks.guideWhy'), text: why },
+  ].filter(line => line.text)
+})
+
 // 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示；他自己做的列方案和要他做什么、去哪做。
 const proposal = computed(() => {
   const p = props.ask.proposal
@@ -99,7 +110,6 @@ const proposal = computed(() => {
       { label: t('workTasks.planImpact'), text: doing?.impact },
       { label: t('workTasks.planVerify'), text: doing?.verify },
       { label: t('workTasks.planRollback'), text: doing?.rollback },
-      { label: t('workTasks.stepTodo'), text: steps?.todo },
       { label: t('workTasks.stepWhere'), text: steps?.where },
     ].filter(line => line.text)
   }
@@ -210,12 +220,30 @@ async function submit(option: string): Promise<void> {
     >
       {{ t('workTasks.askNoted', { text: ask.noted }) }}
     </div>
+    <dl
+      v-if="guide.length"
+      class="task-ask-proposal"
+      data-test="ask-guide"
+    >
+      <template
+        v-for="line in guide"
+        :key="line.label"
+      >
+        <dt>{{ line.label }}</dt>
+        <dd>{{ line.text }}</dd>
+      </template>
+    </dl>
     <div
-      v-if="ask.why"
+      v-else-if="ask.why"
       class="muted"
     >
       {{ ask.why }}
     </div>
+    <MarkdownContent
+      v-if="ask.body && !compact"
+      :content="ask.body"
+      data-test="ask-body"
+    />
     <div
       v-if="ask.follow?.length"
       class="task-ask-said"

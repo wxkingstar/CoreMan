@@ -231,8 +231,18 @@ describe('WorkTaskAsk', () => {
   it('他自己做的列出方案，AI 卡住的写明要他做什么、去哪做', () => {
     const own = mountIt({ compact: true, ask: ask({ ...mine, doing: { action: '更新 12 条记录', verify: '再查一遍' } }) })
     expect(own.get('[data-test="ask-proposal"]').text()).toBe('做什么更新 12 条记录怎么核对再查一遍')
-    const stuck = mountIt({ ask: ask({ ...mine, steps: { todo: '开通账号', where: 'https://example.com/accounts' } }) })
-    expect(stuck.get('[data-test="ask-proposal"]').text()).toBe('要你做开通账号去哪做https://example.com/accounts')
+    const steps = { todo: '开通账号', where: 'https://example.com/accounts' }
+    const stuck = mountIt({ ask: ask({ ...mine, steps, guide: { todo: '开通账号', why: '只有你有权限' } }) })
+    expect(stuck.get('[data-test="ask-guide"]').text()).toBe('要你做开通账号为什么找你只有你有权限')
+    expect(stuck.get('[data-test="ask-proposal"]').text()).toBe('去哪做https://example.com/accounts')
+  })
+
+  it('派给他的事：正文按 Markdown 排版，紧凑卡不展开', () => {
+    const body = '1. 打开 [权限页](https://example.com/p)\n2. **勾选**导出'
+    const wrapper = mountIt({ ask: ask({ ...mine, body }) })
+    expect(wrapper.get('[data-test="ask-body"]').findAll('li')).toHaveLength(2)
+    expect(wrapper.get('[data-test="ask-body"] a').attributes('href')).toBe('https://example.com/p')
+    expect(mountIt({ compact: true, ask: ask({ ...mine, body }) }).find('[data-test="ask-body"]').exists()).toBe(false)
   })
 
   // 已经发出去的旧数据：选项还是「接受」，照样能答。

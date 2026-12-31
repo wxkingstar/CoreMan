@@ -511,6 +511,40 @@ async def unanswered(
     )
 
 
+async def waiting_on(
+    session: AsyncSession, root: WorkTask, user_id: uuid.UUID, heads: dict[str, str] | None
+) -> str:
+    """他手上还没答的、问到同样 PR 的验收卡编号；没有是空。"""
+    rows = await session.scalars(
+        select(WorkTask)
+        .where(
+            WorkTask.root_id == root.id,
+            WorkTask.status.in_(WORK_TASK_OPEN),
+            WorkTask.assignee_user_id == user_id,
+            WorkTask.ask.has_key("acceptance"),
+        )
+        .order_by(WorkTask.id)
+    )
+    return next(
+        (r.code for r in rows if _same_prs((r.ask or {})["acceptance"].get("heads"), heads)), ""
+    )
+
+
+async def seen_before(
+    session: AsyncSession, root: WorkTask, user_id: uuid.UUID, heads: dict[str, str] | None
+) -> str:
+    """他最近一次在卡上验过同样 PR 的那张卡的编号；没有是空。没点卡、员工收掉的不算。"""
+    for one in await _checked(session, root):
+        if one.user_id == user_id and one.chosen and _same_prs(one.heads, heads):
+            return one.code
+    return ""
+
+
+def _same_prs(asked: dict[str, str] | None, heads: dict[str, str] | None) -> bool:
+    """两张验收卡问的有没有同一个 PR；都没记过 PR 的也算。"""
+    return bool(set(asked) & set(heads)) if asked and heads else not asked and not heads
+
+
 async def accept(
     session: AsyncSession, question: WorkTask, user: User, asked: dict[str, Any]
 ) -> str:

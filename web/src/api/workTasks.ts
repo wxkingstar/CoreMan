@@ -118,6 +118,10 @@ export interface WorkTaskAskRelease extends WorkTaskReleaseWarnings {
 
 export interface WorkTaskAsk {
   id: string; kind: string; to: WorkTaskActor | null; question: string; why: string
+  /** 和飞书卡片开头一样的几句：要他做什么、点了之后会怎样、为什么找他；没有的不带。 */
+  guide?: { todo?: string; then?: string; why?: string }
+  /** 派给他做的事的正文（步骤、链接），Markdown。 */
+  body?: string
   /** 问的员工写的背景（太长的截断）。 */
   context?: string
   /** 背景全文，保留原来的分行；任务页上展示这一份。 */

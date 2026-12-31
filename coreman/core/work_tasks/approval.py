@@ -48,7 +48,7 @@ UNSENT = "approval_unsent"
 
 _STR = {"type": "string"}
 SHIPS = "ships_code"
-WRITES_MAX = 10
+WRITES_MAX = 50
 _OBJECT = {"type": "object"}
 WRITES_SCHEMA: dict[str, Any] = {
     "type": "array",

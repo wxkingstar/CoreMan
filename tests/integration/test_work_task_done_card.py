@@ -70,7 +70,7 @@ async def test_the_card_says_why_a_person_and_what_happens_next(db_session):
     assert _labels(child) == ["已完成", "收到", "交给 AI 试试", "不该我做", "不用做"]
     text = str(cards.ask_card(child, child.ask, BASE))
     assert "按清单打包三件样品" in text and "目前只能由你执行：线下动作：要到仓库打包" in text
-    assert f"做完点「已完成」，{lead.name}会接着推进「出上周经营周报」" in text
+    assert f"**你点了之后**：{lead.name}会接着推进「出上周经营周报」" in text
     assert "接受" not in text and "拒绝" not in text
 
 
@@ -364,9 +364,8 @@ async def test_a_stuck_card_says_what_to_do_and_where(db_session):
     )
     card = cards.ask_card(row, row.ask, BASE)
     text = str(card)
-    assert "要你做：给执行账号开写权限" in text and "去哪做：权限管理页" in text
+    assert "**要你做**：给执行账号开写权限" in text and "去哪做：权限管理页" in text
     assert "https://example.com/admin/perm'" in text  # 有链接的能直接点开
-    assert "做完点「已完成」" in text
     assert _labels(row) == ["已完成", "不该我做", "不用做"]
 
 

@@ -217,18 +217,18 @@ async def test_agreeing_leaves_the_work_to_the_employee(db_session):
 
 
 async def test_what_a_colleague_wrote_stays_on_the_task_page(db_session):
-    """同事在网页上派的，正文是人写的：不当 markdown 画到卡上。"""
+    """同事在网页上派的，正文是人写的：分行、标题照样画，标签不当真，@ 不到人。"""
     lead, _, alice, _, _ = await _setup(db_session)
     bob = await _person(db_session, lead, "bob", "ou_b")
     row = await service.create(
         db_session,
         alice,
         title="整理名单",
-        brief="<at id=all></at> 看这里",
+        brief="## 步骤\n<at id=all></at> 看这里",
         assignee=service.Assignee("human", bob.id),
     )
     assert row.ask["kind"] == "accept"
-    assert _todo(cards.ask_elements(row, row.ask)) == []
+    assert _todo(cards.ask_elements(row, row.ask)) == ["## 步骤\n‹at id=all›‹/at› 看这里"]
     # 在私聊里请 AI 员工建的，简报是它写的：照样画。
     row.source, row.brief = "chat", TODO
     assert _todo(cards.ask_elements(row, row.ask)) == [SHOWN]

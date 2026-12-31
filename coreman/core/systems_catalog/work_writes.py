@@ -633,10 +633,10 @@ def page_url(meta: dict[str, Any]) -> str:
 
 
 def brief_card(
-    state: InteractionState, systems: str, *, warn: bool, trial: int = 0
+    state: InteractionState, systems: str, *, warn: bool, trial: bool = False
 ) -> dict[str, Any]:
     """发在任务群里的确认卡：哪个系统、几项、为什么；不写具体改什么。"""
-    from coreman.core.systems_catalog import confirm
+    from coreman.core.systems_catalog import batch, confirm
 
     meta = state.state
     count, ref = int(meta["count"]), confirm.card_ref(state)
@@ -670,7 +670,7 @@ def brief_card(
     if warn:
         lines.append("⚠️ 其中有删除后无法恢复或涉及资金的操作，请先看全文再确认。")
     if trial:
-        lines.append(f"确认后先执行前 {trial} 项并暂停，核对无误后再继续其余各项。")
+        lines.append(batch.trial_line(warn))
     return {
         "schema": "2.0",
         "task_id": ref,
