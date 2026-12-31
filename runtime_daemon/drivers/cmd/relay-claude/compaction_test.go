@@ -38,7 +38,7 @@ func stubCompaction(t *testing.T, fn func(context.Context, string, string, strin
 	t.Helper()
 	var calls atomic.Int32
 	old := runCompaction
-	runCompaction = func(ctx context.Context, sessionID, workingDir, model string, envVars map[string]string) (int, error) {
+	runCompaction = func(ctx context.Context, sessionID, workingDir, model string, envVars map[string]string, _ ...string) (int, error) {
 		calls.Add(1)
 		return fn(ctx, sessionID, workingDir, model, envVars)
 	}
@@ -592,5 +592,112 @@ func TestCompactFailsPruning(t *testing.T) {
 	}
 	if _, ok := compactFails["fail-0"]; ok {
 		t.Fatal("oldest compactFails entry must be pruned once over the cap")
+	}
+}
+
+func writeTranscript(t *testing.T, configDir, project, sid string, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(configDir, "projects", project, sid+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestTranscriptContextTokens(t *testing.T) {
+	const (
+		big      = `{"type":"assistant","isSidechain":false,"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":900,"cache_creation_input_tokens":90,"output_tokens":7}}}`
+		small    = `{"type":"assistant","isSidechain":false,"message":{"usage":{"input_tokens":300}}}`
+		side     = `{"type":"assistant","isSidechain":true,"message":{"usage":{"input_tokens":5}}}`
+		apiError = `{"type":"assistant","isSidechain":false,"message":{"model":"<synthetic>","usage":{"input_tokens":0}}}`
+		boundary = `{"type":"system","subtype":"compact_boundary","isSidechain":false,"compactMetadata":{"trigger":"manual","preTokens":1000,"postTokens":200}}`
+		quoting  = `{"type":"user","message":{"content":"\"assistant\" \"compact_boundary\""}}`
+	)
+	long := `{"type":"user","message":{"content":"` + strings.Repeat("x", 500) + `"}}`
+	old := transcriptTailBytes
+	transcriptTailBytes = 64
+	t.Cleanup(func() { transcriptTailBytes = old })
+	for name, tc := range map[string]struct {
+		lines []string
+		want  int
+	}{
+		"latest assistant":          {[]string{small, big}, 1000},
+		"sub-agent and errors":      {[]string{big, side, apiError, quoting}, 1000},
+		"behind long tool results":  {[]string{small, big, long, long}, 1000},
+		"compacted since":           {[]string{big, boundary, long}, 200},
+		"answered after compaction": {[]string{big, boundary, small}, 300},
+		"half-written last line":    {[]string{big, `{"type":"assistant","mess`}, 1000},
+		"nothing usable":            {[]string{long, quoting}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeTranscript(t, dir, "-work", "sess-t", tc.lines...)
+			if got := transcriptContextTokens("sess-t", map[string]string{"CLAUDE_CONFIG_DIR": dir}); got != tc.want {
+				t.Fatalf("context tokens = %d, want %d", got, tc.want)
+			}
+		})
+	}
+	t.Run("newest of several, from the relay's own environment", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Setenv("CLAUDE_CONFIG_DIR", dir)
+		stale := writeTranscript(t, dir, "-a", "sess-t", big)
+		writeTranscript(t, dir, "-b", "sess-t", small)
+		past := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(stale, past, past); err != nil {
+			t.Fatal(err)
+		}
+		if got := transcriptContextTokens("sess-t", nil); got != 300 {
+			t.Fatalf("context tokens = %d, want 300", got)
+		}
+		if got := transcriptContextTokens("sess-none", nil); got != 0 {
+			t.Fatalf("unknown session = %d, want 0", got)
+		}
+	})
+}
+
+// A personal assistant's turn starts a new relay that has only the restored
+// transcript. It still compacts first, under the turn's own limits.
+func TestManagedAssistantCompactsFromRestoredTranscript(t *testing.T) {
+	const sid = "sess-managed"
+	const settings = `{"disableAllHooks":true}`
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	writeTranscript(t, config, "-work", sid, `{"type":"assistant","isSidechain":false,"message":{"usage":{"input_tokens":1500}}}`)
+	for name, managed := range map[string]bool{"managed": true, "ordinary": false} {
+		t.Run(name, func(t *testing.T) {
+			clearCompactionState(sid)
+			t.Cleanup(func() { clearCompactionState(sid) })
+			dir := installRecordingClaude(t, `case " $* " in
+*" /compact "*) echo '{"type":"result","subtype":"success","result":"Compacted"}'; exit 0 ;;
+esac
+`+replyOK)
+			body := postChatRequest(t, "hi", map[string]any{
+				"stream": true, "session_id": sid, "max_context_tokens": 1000,
+				"managed_assistant": managed, "settings": settings,
+			})
+			if !strings.Contains(body, "正在压缩上下文") {
+				t.Fatalf("compaction notice missing:\n%s", body)
+			}
+			launches := recordedLaunches(t, dir)
+			if len(launches) != 2 || !hasArg(launches[0], "/compact") {
+				t.Fatalf("want compaction then turn: %q", launches)
+			}
+			compact, turn := launches[0], launches[1]
+			if hasArg(compact, "--strict-mcp-config") != managed {
+				t.Fatalf("compaction args = %q", compact)
+			}
+			for _, flag := range []string{"--setting-sources", "--settings", "--disallowedTools"} {
+				if !managed {
+					if hasArg(compact, flag) {
+						t.Fatalf("ordinary compaction got %s: %q", flag, compact)
+					}
+				} else if got, want := flagValue(compact, flag), flagValue(turn, flag); !hasArg(compact, flag) || got != want {
+					t.Fatalf("%s = %q, want %q", flag, got, want)
+				}
+			}
+		})
 	}
 }
