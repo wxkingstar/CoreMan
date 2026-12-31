@@ -16,6 +16,8 @@ from coreman.core.errors import ApiError
 from coreman.core.timeutils import aware_utc
 
 MAX_FILE_BYTES = 256 * 1024
+# 每名员工的记忆文件数，删除墓碑也算；节点一批上报整名员工的，所以也是一批的上限。
+MAX_FILES = 2000
 MAX_BATCH_BYTES = 4 * 1024 * 1024
 # 节点把员工记忆放在工作目录的这个子目录里，Claude 与 Codex 共用。
 MEMORY_DIR = ".coreman-memory"
@@ -85,7 +87,10 @@ async def collect(
     *,
     allow_migrating: bool = False,
 ) -> dict[str, int]:
-    if len(entries) > 500 or sum(len(row.content.encode()) for row in entries) > MAX_BATCH_BYTES:
+    if (
+        len(entries) > MAX_FILES
+        or sum(len(row.content.encode()) for row in entries) > MAX_BATCH_BYTES
+    ):
         raise ApiError(413, 413, "记忆批次超过限制")
     if any(row.file_mtime > now + timedelta(seconds=300) for row in entries):
         raise ApiError(422, 422, "记忆时间超前，请检查实例时钟")
@@ -124,7 +129,7 @@ async def collect(
             count = await session.scalar(
                 select(func.count()).select_from(Memory).where(Memory.bot_id == bot.id)
             )
-            if count is not None and count >= 500:
+            if count is not None and count >= MAX_FILES:
                 raise ApiError(409, 409, "机器人记忆文件已达上限，整个批次未写入")
             session.add(
                 Memory(

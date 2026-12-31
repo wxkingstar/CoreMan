@@ -2398,7 +2398,8 @@ async def _merged(
     waiting["landed"] = [*(waiting.get("landed") or []), str(job.step.get("name") or "")]
     releases = [step["card"] for step in job.rest if step["do"] == "release"]
     if job.card.get("release") and not releases:
-        waiting["unsent"] = _once([*(waiting.get("unsent") or []), job.card["release"]])
+        left_out = {**job.card["release"], **({"exact": True} if job.card.get("exact") else {})}
+        waiting["unsent"] = _once([*(waiting.get("unsent") or []), left_out])
     if held := job.card.get("held"):
         waiting["held"] = _once([*(waiting.get("held") or []), held])
     if job.card.get("by_hand"):
@@ -2475,7 +2476,12 @@ def _unsent(waiting: dict[str, Any], many: bool) -> str:
     """合并了、这次没接着发布的，之后怎么发，写给调度员。"""
     lines, held = [], waiting.get("held") or []
     if unsent := waiting.get("unsent"):
-        lines.append(f"他选了先不发布：要发布时用{_release_card(unsent, many)}问，版本不用填")
+        said = (
+            "他在 GitHub 上批准的，没问过发布：接着"
+            if unsent[0].get("exact")
+            else ("他选了先不发布：要发布时")
+        )
+        lines.append(f"{said}用{_release_card(unsent, many)}问，版本不用填")
     if schema := [card for card in held if card["why"] == "schema"]:
         lines.append(
             f"含表结构改动，这次只合并：接着用{_release_card(schema, many)}问发布，版本不用填，"

@@ -115,7 +115,7 @@ async def test_an_approval_nobody_clicked_is_nudged_once(db_session):
     at = await _waiting(db_session)
     await _shown(db_session, at.root)
     assert await due.remind_asks(db_session, datetime.now(UTC)) == 0
-    await _asked_ago(db_session, at.child, 11)
+    await _asked_ago(db_session, at.child, 61)
     assert await due.remind_asks(db_session, datetime.now(UTC)) == 1
     await db_session.commit()
     nudge = await db_session.scalar(

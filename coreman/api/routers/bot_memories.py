@@ -20,7 +20,13 @@ from coreman.core.audit import record_audit
 from coreman.core.bots.permissions import is_bot_admin
 from coreman.core.bots.relay_policy import relay_available
 from coreman.core.db.models import Bot, BotMember, Memory, RelayServer, User
-from coreman.core.knowledge.memory import MAX_BATCH_BYTES, MAX_FILE_BYTES, content_hash, file_name
+from coreman.core.knowledge.memory import (
+    MAX_BATCH_BYTES,
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    content_hash,
+    file_name,
+)
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.timeutils import utcnow
 
@@ -110,7 +116,7 @@ async def list_memories(
     query = select(Memory).where(Memory.bot_id == bot.id)
     if not include_deleted:
         query = query.where(Memory.deleted_at.is_(None))
-    rows = await session.scalars(query.order_by(Memory.file_name).limit(500))
+    rows = await session.scalars(query.order_by(Memory.file_name).limit(MAX_FILES))
     return {"code": 0, "data": [memory_out(row) for row in rows]}
 
 
@@ -167,8 +173,8 @@ async def create_memory(
             select(func.count()).select_from(Memory).where(Memory.bot_id == bot.id)
         )
         or 0
-    ) >= 500:
-        raise ApiError(409, 409, "每个机器人最多保留 500 个记忆文件（含已删除）")
+    ) >= MAX_FILES:
+        raise ApiError(409, 409, f"每个机器人最多保留 {MAX_FILES} 个记忆文件（含已删除）")
     row = Memory(bot_id=bot.id, file_name=body.file_name)
     apply(row, body)
     session.add(row)
@@ -269,7 +275,7 @@ async def deploy_memory(
             select(Memory).where(Memory.bot_id == bot.id).order_by(Memory.file_name)
         )
     )
-    if len(rows) > 500 or sum(len(row.content.encode()) for row in rows) > MAX_BATCH_BYTES:
+    if len(rows) > MAX_FILES or sum(len(row.content.encode()) for row in rows) > MAX_BATCH_BYTES:
         raise ApiError(413, 413, "记忆总量过大，请先减少文件")
     versions = {row.id: row.version for row in rows}
     bot_version = bot.version

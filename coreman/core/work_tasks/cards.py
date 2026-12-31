@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox
-from coreman.core.chat.liveness import clock, escape_markdown
+from coreman.core.chat.liveness import clock
 from coreman.core.db.models import (
     Bot,
     InboundEvent,
@@ -48,6 +48,7 @@ from coreman.core.work_tasks import (
     progress,
     reach,
     review_pass,
+    todo,
 )
 from coreman.core.work_tasks.service import (
     ACCEPT,
@@ -441,18 +442,18 @@ def _missing(text: str) -> str:
 
 
 def todo_elements(row: WorkTask) -> list[dict[str, Any]]:
-    """派给人的事「要你做的」：卡在他手上时一直看得到。同事自己在网页上派的，
-    正文是人写的，不当 markdown 画，只放一段纯文本。"""
+    """派给人的事「要你做的」：卡在他手上时一直看得到；一句话的说明已经写在卡片开头（见 todo）。
+    同事自己在网页上派的，正文是人写的：标签不当真，@ 不到人。"""
     if row.source in ("agent", "chat"):
         return _whole(row, "要你做的", row.brief) if row.brief else []
-    # 只写了一句说明的也要看得到；说明和正文一样时不重复。
-    parts = [part for part in dict.fromkeys((row.summary, row.brief)) if part]
-    if not parts:
+    if not row.brief or row.brief.strip() == row.summary.strip():
         return []
-    text = "\n".join(parts)
-    more = "\n（只显示前一部分，全文见任务页）" if len(text) > CONTEXT_CARD_MAX else ""
-    shown = f"要你做的：{text[:CONTEXT_CARD_MAX]}{more}"
-    return [{"tag": "div", "text": {"tag": "plain_text", "content": shown}}]
+    return _whole(row, "要你做的", _no_tags(row.brief))
+
+
+def _no_tags(text: str) -> str:
+    """人写的 Markdown：标签按原样显示；图片只留链接，飞书不认外面的图片，整张卡会发不出去。"""
+    return text.replace("<", "‹").replace(">", "›").replace("![", "[")
 
 
 _URL = re.compile(r"https?://[^\s，。；、）)」》<>]+")
@@ -472,7 +473,8 @@ def plan_lines(ask: dict[str, Any]) -> list[str]:
     plan, steps = ask.get("doing") or {}, ask.get("steps") or {}
     names = {"action": "做什么", **{k: v for k, v in approval.FIELDS.items() if k != "action"}}
     lines = [f"{name}：{plan[key]}" for key, name in names.items() if plan.get(key)]
-    lines += [f"{name}：{steps[key]}" for key, name in STEPS.items() if steps.get(key)]
+    # 要他做什么写在卡片开头（见 todo），这里只写去哪做。
+    lines += [f"{STEPS['where']}：{steps['where']}"] if steps.get("where") else []
     if ask.get("human_only"):
         lines.append(f"目前只能由你执行：{ask['human_only']}")
     return lines
@@ -511,9 +513,11 @@ def ask_elements(
     question = f"{number}. {question_of(ask)}" if number else question_of(ask)
     if not titled or len(question) > TITLE_FITS:
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
-    if why := why_of(ask):
-        if ask.get("kind") == ACCEPT:
-            why = escape_markdown(why)  # 里面有上级的标题、计划，按原样显示
+    if opening := todo.lines(row, ask):
+        # 里面有员工写的话、上级的标题和计划：去掉 markdown 记号，只当文字显示。
+        shown = [f"**{todo.LABELS[key]}**：{_plain(text)}" for key, text in opening]
+        elements.append({"tag": "markdown", "content": "\n".join(shown)})
+    elif why := why_of(ask):
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{why}</font>"})
     elements += stages or []
     if plan := plan_lines(ask):
@@ -724,12 +728,6 @@ def _open_button(label: str, url: str, primary: bool) -> dict[str, Any]:
     }
 
 
-def _ship_note(line: str) -> dict[str, Any]:
-    """仓库登记了发布步骤的合并卡、发布卡：点同意之后平台接着做什么，写在按钮上面。"""
-    text = f"点同意后平台以你的身份{line}"
-    return {"tag": "markdown", "content": f"<font color='grey'>{text}</font>"}
-
-
 def _grey(text: str) -> str:
     return f"<font color='grey'>{text}</font>"
 
@@ -914,17 +912,11 @@ def _disputed(wrong: str) -> str:
 
 
 def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
-    if into := merge.get("into"):
-        return [{"tag": "markdown", "content": _not_main(into)}]
+    """合并后接着发布的：会一起带上哪些、要留意什么。做到哪一步写在卡片开头（见 todo）。"""
     release = merge.get("release")
     if not release:
         return []
-    then = "上线到" if release.get("last") else "发布到"
-    line = f"合并，构建好就{then} {_env(release)}"
-    if release.get("verify"):
-        line = f"合并，构建好先由 AI 员工在测试环境复测，通过了就{then} {_env(release)}"
-        line += "；没通过、没等到结论的不上线，会告诉你"
-    elements = [_ship_note(line)]
+    elements: list[dict[str, Any]] = []
     if release.get("plan"):
         elements.append({"tag": "markdown", "content": plan_text(release["plan"], besides=True)})
     return elements + [{"tag": "markdown", "content": line} for line in _heads_up(release)]
@@ -985,7 +977,6 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         *elements,
         *({"tag": "markdown", "content": f"**{line}**"} for line in _held(cards)),
-        _ship_note(_in_order(cards)),
     ]
 
 
@@ -993,34 +984,6 @@ def _same(cards: list[dict[str, Any]], key: str) -> str:
     """每一项的这个链接都是同一个时返回它。"""
     urls = {str(card.get(key) or "") for card in cards}
     return urls.pop() if len(urls) == 1 else ""
-
-
-def _in_order(cards: list[dict[str, Any]]) -> str:
-    """几个 PR 点了同意之后怎么做：同一个仓库的只发布一次。"""
-    targets: dict[str, dict[str, None]] = {}
-    live = tested = False
-    only: list[str] = []
-    for card, name in zip(cards, merge_review.names(cards), strict=True):
-        if release := card.get("release"):
-            live = live or bool(release.get("last"))
-            tested = tested or bool(release.get("verify"))
-            repos = targets.setdefault(_env(release), {})
-            repos[merge_review.repo_name(card)] = None
-        else:
-            only.append(name)
-    line = "按这个顺序合并（等每个都能合并了才开始）"
-    if not targets:
-        return line
-    where = (
-        f"到 {next(iter(targets))}"
-        if len(targets) == 1 and not only
-        else "：" + "，".join(f"{'、'.join(repos)} 到 {env}" for env, repos in targets.items())
-    )
-    word = ("依次" if sum(map(len, targets.values())) > 1 else "一起") + (
-        "上线" if live else "发布"
-    )
-    after = "，都合并、构建好后" + ("先由 AI 员工在测试环境复测，都通过了" if tested else "")
-    return f"{line}{after}{word}{where}" + (f"；{'、'.join(only)} 只合并" if only else "")
 
 
 def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
@@ -1063,8 +1026,6 @@ def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
         elements.append({"tag": "markdown", "content": plan_text(release["plan"], brief=brief)})
     if release.get("report_url"):
         elements.append(_side_by_side([_open_button("看测试报告", release["report_url"], False)]))
-    if release.get("workflow"):
-        elements.append(_ship_note("发布，跟到发布完成"))
     return elements
 
 
@@ -1099,8 +1060,6 @@ def _releases_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elements.append({"tag": "markdown", "content": "\n".join(lines)})
     if report:
         elements.append(_side_by_side([_open_button("看测试报告", report, False)]))
-    if all(card.get("workflow") for card in cards):
-        elements.append(_ship_note("依次发布，跟到都发布完成"))
     return elements
 
 
@@ -1225,9 +1184,11 @@ def _side_by_side(
     }
 
 
-def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any]:
-    """发到被问的人私聊的那张卡：一个问题、几个选项按钮。"""
-    elements = ask_elements(row, ask, base_url=base_url)
+def ask_card(
+    row: WorkTask, ask: dict[str, Any], base_url: str, *, root: WorkTask | None = None
+) -> dict[str, Any]:
+    """发到被问的人私聊的那张卡：标题就是要定的事，是哪件任务的写在下面。"""
+    elements = ask_elements(row, ask, base_url=base_url, titled=True)
     elements.append(
         {"tag": "markdown", "content": f"[在任务页查看 {row.code}]({task_url(base_url, row.code)})"}
     )
@@ -1236,7 +1197,11 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
         "task_id": card_task_id(row),
         "header": {
             "template": "blue",
-            "title": {"tag": "plain_text", "content": clip(f"{row.code} {row.title}", 60)},
+            "title": {"tag": "plain_text", "content": clip(question_of(ask), 60)},
+            "subtitle": {
+                "tag": "plain_text",
+                "content": clip(f"{row.code} {(root or row).title}", 60),
+            },
         },
         "body": {"elements": elements},
     }
@@ -1455,6 +1420,10 @@ async def _send_notice(
     )
 
 
+async def _root(session: AsyncSession, row: WorkTask) -> WorkTask | None:
+    return await session.get(WorkTask, row.root_id) if row.root_id else None
+
+
 async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None:
     ask = row.ask or {}
     if ask.get("notice"):
@@ -1479,7 +1448,7 @@ async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None
         dedupe_key=_ask_key(row, ask["id"]),
         target={"user_id": pid},
         payload={
-            "card": ask_card(row, ask, base_url),
+            "card": ask_card(row, ask, base_url, root=await _root(session, row)),
             "_fallback": progress.link_card(row, base_url),
             **reach.mark([row], uuid.UUID(to), ask_id=ask["id"]),
         },
@@ -1544,7 +1513,7 @@ async def redraw_ask(session: AsyncSession, row: WorkTask, base_url: str, step: 
         kind="card_update",
         dedupe_key=f"{key}:{step}",
         target={"chat_id": "", "message_id": message_id},
-        payload={"card": ask_card(row, ask, base_url)},
+        payload={"card": ask_card(row, ask, base_url, root=await _root(session, row))},
     )
 
 

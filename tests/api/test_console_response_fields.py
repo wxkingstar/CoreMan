@@ -331,6 +331,8 @@ async def test_task_pages(client: httpx.AsyncClient, db_session: AsyncSession) -
             "WorkTask": counted,
             "WorkTaskDetail": counted | {"start_error"},
             "WorkTaskAsk.proposal": {"writes"},
+            "WorkTaskAsk.guide": {"why"},
+            "WorkTaskOverview.asks[].guide": {"why"},
             "WorkTaskOverview.asks[].proposal": {"writes"},
         },
     )

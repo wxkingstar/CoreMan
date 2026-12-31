@@ -499,6 +499,7 @@ async def take(
     return {
         "skipped": "approved",
         "code": child.code,
-        "next": f"{said}：没有再发卡。只合并，不接着发布，要发布的合并之后再问。"
+        "next": f"{said}：没有再发卡。只合并，不接着发布："
+        "要发布的，合并好之后用发布卡问（照样写 touches_money）。"
         "调用 wait_for 后结束这一轮，合并的结果会交回你",
     }

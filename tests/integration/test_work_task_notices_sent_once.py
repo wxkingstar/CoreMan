@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import select, update
 
 from coreman.core.db.models import (
@@ -193,7 +194,7 @@ async def test_one_reminder_per_task_and_deadline(db_session):
 
 
 async def _nudges(db_session) -> list[OutboxItem]:
-    return [item for item in await _all(db_session) if "还在等你定" in str(item.payload)]
+    return [item for item in await _all(db_session) if "还在等你：" in str(item.payload)]
 
 
 async def _asked_in_group(db_session) -> tuple[WorkTask, WorkTask, datetime]:
@@ -220,7 +221,7 @@ async def test_a_question_asked_again_is_reminded_again(db_session):
     _, question, later = await _asked_in_group(db_session)
     for text in ("作废还是放宽？", "放宽到几天？"):
         # 卡发出去有一阵了：新问题另发一张，不在旧卡上改。
-        await db_session.execute(update(OutboxItem).values(sent_at=later - timedelta(hours=1)))
+        await db_session.execute(update(OutboxItem).values(sent_at=later - timedelta(hours=2)))
         question.ask = {**question.ask, "id": uuid.uuid4().hex, "question": text}
         await progress.refresh(db_session, question, base_url=BASE)
         await db_session.commit()
@@ -233,6 +234,20 @@ async def test_a_question_asked_again_is_reminded_again(db_session):
     nudges = await _nudges(db_session)
     assert ["放宽到几天" in item.payload["markdown"] for item in nudges] == [False, True]
     assert all(item.target["chat_id"] == GROUP for item in nudges)
+
+
+@pytest.mark.parametrize("priority", ["normal", "urgent"])
+async def test_an_urgent_question_is_reminded_sooner(db_session, priority):
+    """平常的等一小时再提醒，紧急的十分钟；提醒里写明要他做什么。"""
+    _, question, late = await _asked_in_group(db_session)
+    question.priority = priority
+    question.ask = {**question.ask, "todo": "选一种处理办法"}
+    await db_session.commit()
+    soon = late - due.ASK_REMIND_AFTER + due.ASK_REMIND_URGENT
+    assert await due.remind_asks(db_session, soon) == (1 if priority == "urgent" else 0)
+    assert await due.remind_asks(db_session, late) == (0 if priority == "urgent" else 1)
+    (nudge,) = await _nudges(db_session)
+    assert "要你做：选一种处理办法" in nudge.payload["markdown"]
 
 
 # ---- 代表人的私聊 ----

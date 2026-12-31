@@ -71,12 +71,12 @@ async def test_clicking_the_older_card_last_keeps_the_newer_pass(
     dev: Dev,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """先后请他验了两版：新的那版通过了，再点旧卡不把它盖掉；之后只同步了主干的照样沿用。"""
+    """先后请两位验了两版：新的那版通过了，再点旧卡不把它盖掉；之后只同步了主干的照样沿用。"""
     first = await dev.ask()
     dev.pull["head"] = NEXT
-    second = await dev.ask()
-    for question in (second, first):
-        await dev.click(question, dev.alice)
+    second = await dev.ask(to_user_id=str(dev.bob.id))
+    await dev.click(second, dev.bob)
+    await dev.click(first, dev.alice)
     assert [h["heads"] for h in dev.accepted()] == [{KEY: NEXT}, {KEY: FIRST}]
     assert (await dev.merge()).get("code")
 
@@ -94,7 +94,7 @@ async def test_clicking_the_older_card_last_keeps_the_newer_pass(
     dev.pull["head"] = LAST
     assert (await dev.merge()).get("code")
     kept = dev.accepted()[-1]
-    assert (kept["heads"], kept["approver"], kept["by"]) == ({KEY: LAST}, "alice", "平台")
+    assert (kept["heads"], kept["approver"], kept["by"]) == ({KEY: LAST}, "bob", "平台")
     assert f"沿用提交 {NEXT[:7]} 的验收" in kept["note"]
 
 
