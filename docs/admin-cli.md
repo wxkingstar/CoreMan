@@ -915,6 +915,13 @@ AI 委员会与平台管理员能用，与管理台「知识库」页一致，�
 coreman knowledge status                               # 设置、条目计数、最近几次运行、可承接的调度员
 coreman knowledge set [--bot 调度员] [--enable | --disable] [--hour 2] [--timezone Asia/Shanghai] \
   [--quota-7d 60] [--quota-5h 70] [--review daily|weekly|off] [--review-only-me | --no-review-only-me] [--keywords 董事会,并购]
+coreman knowledge set --readers off|selected|all [--reader-bots 标识,标识] [--reader-topics systems,playbooks]   # 哪些 AI 员工能查
+coreman knowledge set --members-can-browse | --no-members-can-browse   # 全体成员能不能在网页上浏览
+coreman knowledge pages [--topic …] [--visibility visible|held|hidden|released] [--search 词或 K-123] [--limit 50]
+coreman knowledge page <页面路径> [--hidden | --released]   # 看一页；隐藏或放开它
+coreman knowledge usage                                # 近 30 天 AI 员工的查询，最常查不到什么
+coreman knowledge feedback [--status open|resolved|dismissed] [--limit 50]
+coreman knowledge handle <反馈编号> [--status resolved|dismissed|open]
 coreman knowledge runs [--limit 20]
 coreman knowledge chats [--state scanning|skipped|manual]
 coreman knowledge exclude <群标识> [--platform feishu|wecom] --yes

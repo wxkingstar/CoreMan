@@ -3158,6 +3158,35 @@
    }
   ]
  },
+ "knowledge.knowledge.feedback": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/feedback",
+    "path": "/api/admin/knowledge/feedback",
+    "query": "page=1&per_page=20&status=open"
+   }
+  ]
+ },
+ "knowledge.knowledge.handleFeedback": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/knowledge/feedback/{}",
+    "path": "/api/admin/knowledge/feedback/71",
+    "body": {
+     "status": "resolved"
+    }
+   }
+  ],
+  "values": {
+   "status": [
+    "dismissed",
+    "open",
+    "resolved"
+   ]
+  }
+ },
  "knowledge.knowledge.include": {
   "requests": [
    {
@@ -3250,7 +3279,15 @@
      "review": "daily",
      "sensitive_keywords": [
       "薪资"
-     ]
+     ],
+     "readers": "selected",
+     "reader_bots": [
+      "demo-bot"
+     ],
+     "reader_topics": [
+      "systems"
+     ],
+     "members_can_browse": true
     }
    }
   ],
@@ -3258,8 +3295,12 @@
    "bot_key",
    "enabled",
    "hour",
+   "members_can_browse",
    "quota_5h",
    "quota_7d",
+   "reader_bots",
+   "reader_topics",
+   "readers",
    "review",
    "sensitive_keywords",
    "timezone"
@@ -3269,6 +3310,11 @@
     "daily",
     "off",
     "weekly"
+   ],
+   "readers": [
+    "all",
+    "off",
+    "selected"
    ]
   }
  },
@@ -3280,6 +3326,57 @@
     "path": "/api/admin/knowledge/pages/71/visibility",
     "body": {
      "hidden": true
+    }
+   }
+  ]
+ },
+ "knowledge.knowledge.usage": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/admin/knowledge/usage",
+    "path": "/api/admin/knowledge/usage"
+   }
+  ]
+ },
+ "knowledge.knowledgeBrowse.overview": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/knowledge",
+    "path": "/api/knowledge"
+   }
+  ]
+ },
+ "knowledge.knowledgeBrowse.page": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/knowledge/page",
+    "path": "/api/knowledge/page",
+    "query": "path=systems%2Forders"
+   }
+  ]
+ },
+ "knowledge.knowledgeBrowse.pages": {
+  "requests": [
+   {
+    "method": "GET",
+    "route": "/api/knowledge/pages",
+    "path": "/api/knowledge/pages",
+    "query": "page=1&per_page=20&topic=systems&q=%E9%80%80%E8%B4%A7"
+   }
+  ]
+ },
+ "knowledge.knowledgeBrowse.report": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/knowledge/feedback",
+    "path": "/api/knowledge/feedback",
+    "body": {
+     "target": "systems/orders",
+     "problem": "归属写错了"
     }
    }
   ]

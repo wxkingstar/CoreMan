@@ -195,12 +195,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth_oidc.router)
     app.include_router(platform_apps.router)
     app.include_router(platform_apps.runs_router)
-    from coreman.api.routers import assistant_extensions, assistants_admin
+    from coreman.api.routers import assistant_extensions, assistants_admin, knowledge_browse
     from coreman.api.routers import knowledge as knowledge_admin
 
     app.include_router(assistants_admin.router)
     app.include_router(assistant_extensions.router)
     app.include_router(knowledge_admin.router)
+    app.include_router(knowledge_browse.router)
 
     from coreman.api.routers import (
         me_advice,

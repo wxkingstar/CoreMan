@@ -106,8 +106,7 @@ export const router = createRouter({
         {
           path: 'knowledge',
           name: 'knowledge',
-          component: () => import('@/views/KnowledgeView.vue'),
-          meta: { roles: ['ai_committee', 'platform_admin'] },
+          component: () => import('@/views/KnowledgeEntryView.vue'),
         },
         {
           path: 'settings',

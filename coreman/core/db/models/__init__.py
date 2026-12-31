@@ -334,6 +334,7 @@ from coreman.core.db.models.group_observe import (
 )
 from coreman.core.db.models.kb import (
     KNOWLEDGE_CHAT_SKIPS,
+    KNOWLEDGE_FEEDBACK_STATUSES,
     KNOWLEDGE_ITEM_STATUSES,
     KNOWLEDGE_KINDS,
     KNOWLEDGE_SOURCES,
@@ -341,8 +342,10 @@ from coreman.core.db.models.kb import (
     KNOWLEDGE_VISIBILITIES,
     KnowledgeChat,
     KnowledgeCitation,
+    KnowledgeFeedback,
     KnowledgeItem,
     KnowledgePage,
+    KnowledgeQuery,
     KnowledgeRun,
     KnowledgeStatement,
 )
@@ -478,6 +481,7 @@ __all__ += ["OAuthAccessToken", "OAuthClient", "OAuthGrant"]
 
 __all__ += [
     "KNOWLEDGE_CHAT_SKIPS",
+    "KNOWLEDGE_FEEDBACK_STATUSES",
     "KNOWLEDGE_ITEM_STATUSES",
     "KNOWLEDGE_KINDS",
     "KNOWLEDGE_SOURCES",
@@ -485,8 +489,10 @@ __all__ += [
     "KNOWLEDGE_VISIBILITIES",
     "KnowledgeChat",
     "KnowledgeCitation",
+    "KnowledgeFeedback",
     "KnowledgeItem",
     "KnowledgePage",
+    "KnowledgeQuery",
     "KnowledgeRun",
     "KnowledgeStatement",
 ]

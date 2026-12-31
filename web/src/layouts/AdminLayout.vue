@@ -53,6 +53,7 @@ import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { auth as authApi } from '@/api/admin'
+import { knowledgeBrowse } from '@/api/knowledge'
 import { workTasks } from '@/api/workTasks'
 import { getLocale, setLocale, type Locale } from '@/i18n'
 import { errorMessage } from '@/utils/errors'
@@ -81,13 +82,20 @@ async function loadNeedsMe() {
   try { needsMe.value = (await workTasks.list({ limit: 1 })).needs_me } catch { needsMe.value = 0 }
 }
 onMounted(loadNeedsMe)
+// 知识库平时只给管理员；管理员打开「全体成员可浏览」后其他人也看得到。
+const knowledgeOpen = ref(false)
+onMounted(async () => {
+  if (KNOWLEDGE.roles?.includes(auth.user?.role as Role)) return
+  try { knowledgeOpen.value = (await knowledgeBrowse.overview()).open } catch { /* 取不到就不显示 */ }
+})
 const groups = [
   { key: 'collaboration', keys: ['bots', 'workTasks', 'repoGates', 'batches', 'skills', 'cron', 'chatLogs'] },
   { key: 'personal', keys: ['myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders', 'myAdvice'] },
   { key: 'governance', keys: ['statistics', 'releaseNotes', 'skillApprovals', 'announcements', 'audit'] },
   { key: 'platform', keys: ['relays', 'autoSwitch', 'modelProviders', 'runtime', 'assistants', 'knowledge', 'users', 'apps', 'systems', 'credentials', 'settings'] },
 ]
-function visible(item: MenuItem): boolean { return !item.roles || !!auth.user && item.roles.includes(auth.user.role as Role) }
+const KNOWLEDGE = MENU.find(item => item.key === 'knowledge')!
+function visible(item: MenuItem): boolean { return !item.roles || item === KNOWLEDGE && knowledgeOpen.value || !!auth.user && item.roles.includes(auth.user.role as Role) }
 const visibleGroups = computed(() => groups.map(group => ({ ...group, items: group.keys.map(key => MENU.find(item => item.key === key)!).filter(visible) })).filter(group => group.items.length))
 const activePath = computed(() => route.path.startsWith('/bots/') ? '/bots' : route.path.startsWith('/my-credentials/') ? '/my-credentials' : route.path.startsWith('/work-tasks/') ? '/work-tasks' : route.path === '/api-tasks-guide' ? '/my-api-tokens' : route.path)
 const title = computed(() => t('menu.' + (MENU.find(item => item.path === activePath.value)?.key ?? 'home')))

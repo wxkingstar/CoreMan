@@ -25,6 +25,7 @@ from starlette.routing import BaseRoute, Route
 from coreman.api.infra_auth import INFRA_SCOPES
 from coreman.core.auth.signatures import sign_request
 from coreman.core.config import CLOUD_PROXY_PRODUCTS
+from coreman.core.db.models import Setting
 from tests.api.route_access_helpers import (
     AGENT_USERS,
     CLIENT_SECRET,
@@ -85,6 +86,7 @@ async def world(app: FastAPI, db_session: AsyncSession, tmp_path: Path) -> World
             "feishu_preview_verification_token": secret,
         }
     )
+    db_session.add(Setting(key="knowledge.members_can_browse", value=True))
     # 启动时的后台补算先做完，免得算进「被拒的请求改了什么」。
     await asyncio.gather(*app.state.background_tasks)
     return await build_world(app, db_session)

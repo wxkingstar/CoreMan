@@ -67,9 +67,12 @@ GET /api/admin/knowledge
 GET /api/admin/knowledge/chats
 POST /api/admin/knowledge/chats/exclude
 POST /api/admin/knowledge/chats/include
+GET /api/admin/knowledge/feedback
+POST /api/admin/knowledge/feedback/{feedback_id}
 GET /api/admin/knowledge/items
 POST /api/admin/knowledge/items/purge
 GET /api/admin/knowledge/runs
+GET /api/admin/knowledge/usage
 GET /api/admin/knowledge/page
 GET /api/admin/knowledge/pages
 POST /api/admin/knowledge/pages/{page_id}/visibility

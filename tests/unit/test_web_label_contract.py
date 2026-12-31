@@ -484,6 +484,8 @@ SOURCES: dict[str, Values] = {
         _passed("note", 0, activity, chats, runner, sources)
         | {f"group_skipped_{why}" for why in _check(m.KnowledgeChat, "skip_reason") | {"manual"}}
     ),
+    "kb.reader_mode": lambda: _literal(knowledge.SettingsIn, "readers"),
+    "kb.feedback_status": lambda: _check(m.KnowledgeFeedback, "status"),
     "kb.review": lambda: _literal(knowledge.SettingsIn, "review"),
     # 我的飞书、我的企业微信
     "my_feishu.status": lambda: (

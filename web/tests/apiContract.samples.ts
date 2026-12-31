@@ -270,12 +270,16 @@ export const SAMPLES = {
   } satisfies Calls<typeof infrastructure.credentials>,
   'knowledge.knowledge': {
     overview: [[]],
-    save: [[{ bot_key: 'demo-bot', enabled: true, hour: 3, timezone: 'Asia/Shanghai', quota_7d: 80, quota_5h: 60, review: 'daily', sensitive_keywords: ['薪资'] }]],
+    save: [[{ bot_key: 'demo-bot', enabled: true, hour: 3, timezone: 'Asia/Shanghai', quota_7d: 80, quota_5h: 60, review: 'daily', sensitive_keywords: ['薪资'], readers: 'selected', reader_bots: ['demo-bot'], reader_topics: ['systems'], members_can_browse: true }]],
     runs: [[{ page: 1, per_page: 20 }]], chats: [[{ page: 1, per_page: 20, state: 'manual' }]],
     exclude: [['feishu', 'oc_demo']], include: [['feishu', 'oc_demo']],
     items: [[{ page: 1, per_page: 20, source_kind: 'chat', kind: 'fact', status: 'pending', q: '发票' }]], purge: [[[71]]],
     pages: [[{ page: 1, per_page: 20, topic: 'systems', visibility: 'held', q: '发票' }]], page: [['systems/orders']], setHidden: [[71, true]],
+    feedback: [[{ page: 1, per_page: 20, status: 'open' }]], handleFeedback: [[71, 'resolved']], usage: [[]],
   } satisfies Calls<typeof knowledge.knowledge>,
+  'knowledge.knowledgeBrowse': {
+    overview: [[]], pages: [[{ page: 1, per_page: 20, topic: 'systems', q: '退货' }]], page: [['systems/orders']], report: [['systems/orders', '归属写错了']],
+  } satisfies Calls<typeof knowledge.knowledgeBrowse>,
   'memories.memories': {
     list: [[BOT, true]], get: [[BOT, ITEM]],
     create: [[BOT, { file_name: 'a.md', content: '正文', name: '名字', description: '说明', type: 'user' }]],

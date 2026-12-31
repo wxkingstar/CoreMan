@@ -7,6 +7,7 @@ import { useI18n } from 'vue-i18n'
 import { knowledge, type KnowledgePageDetail } from '@/api/knowledge'
 import { errorMessage } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
+import { relativeLinks } from '@/utils/knowledgeLinks'
 
 /** 知识库的一页。`path` 为空时收起；页里指向别的页的链接在原地打开。 */
 const path = defineModel<string>({ required: true })
@@ -35,31 +36,19 @@ async function load() {
 watch(path, load, { immediate: true })
 
 const hidden = computed(() => page.value?.visibility === 'held' || page.value?.visibility === 'hidden')
-async function toggle() {
+async function setHidden(value: boolean) {
   const current = page.value
   if (!current) return
   saving.value = true
   try {
-    const saved = await knowledge.setHidden(current.id, !hidden.value)
+    const saved = await knowledge.setHidden(current.id, value)
     if (page.value?.id === saved.id) page.value = saved
     ElMessage.success(t('knowledge.settings.saved'))
     emit('changed')
   } catch (e) { ElMessage.error(errorMessage(e)) } finally { saving.value = false }
 }
 
-const LINK = /\[([^[\]\n|]+)\]\(([^)#\s]+?)\.md(?:#[^)\s]*)?\)/g
-/** 页里的相对链接（`../systems/orders.md`）换成能在原地打开的双链；站外地址不动。 */
-const content = computed(() => (page.value?.content ?? '').replace(LINK, (whole, label: string, target: string) => {
-  if (target.includes('://') || target.startsWith('/')) return whole
-  const parts = path.value.split('/').slice(0, -1)
-  for (const part of target.split('/')) {
-    if (part === '..') parts.pop()
-    else if (part !== '.') parts.push(part)
-  }
-  // 目录页和旧日志不同步过来，指向它们的只留文字。
-  if (/^(?:index|log)(?:-|$)/.test(parts.join('/'))) return label
-  return `[[${parts.join('/')}|${label}]]`
-}))
+const content = computed(() => relativeLinks(page.value?.content ?? '', path.value))
 </script>
 
 <template>
@@ -93,10 +82,25 @@ const content = computed(() => (page.value?.content ?? '').replace(LINK, (whole,
         class="toggle"
         :loading="saving"
         data-test="page-toggle"
-        @click="toggle"
+        @click="setHidden(!hidden)"
       >
         {{ t(hidden ? 'knowledge.pages.release' : 'knowledge.pages.hide') }}
       </el-button>
+      <el-button
+        v-if="page.visibility === 'visible' && page.mentions.length"
+        class="toggle"
+        :loading="saving"
+        data-test="page-allow"
+        @click="setHidden(false)"
+      >
+        {{ t('knowledge.pages.allow') }}
+      </el-button>
+      <p
+        v-if="page.visibility === 'visible' && page.mentions.length"
+        class="meta"
+      >
+        {{ t('knowledge.pages.mentionsNote', { detail: page.mentions.join('、') }) }}
+      </p>
       <NoteMarkdown
         :content="content"
         :resolve="(target) => [target]"

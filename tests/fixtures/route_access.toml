@@ -311,6 +311,15 @@
 "POST /api/admin/knowledge/chats/include" = "managers"
 "GET /api/admin/knowledge/items" = "managers"
 "POST /api/admin/knowledge/items/purge" = "managers"
+"GET /api/admin/knowledge/usage" = "managers"
+"GET /api/admin/knowledge/feedback" = "managers"
+"POST /api/admin/knowledge/feedback/{feedback_id}" = "managers"
+
+[knowledge_browse]  # 管理员打开「全体成员可浏览」之前，后三条对谁都是 403
+"GET /api/knowledge" = "login"
+"GET /api/knowledge/pages" = "login"
+"GET /api/knowledge/page" = "login"
+"POST /api/knowledge/feedback" = "login"
 
 [me_advice]
 "GET /api/me/advice" = "in_person"

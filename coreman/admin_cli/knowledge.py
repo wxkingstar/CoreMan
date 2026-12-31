@@ -12,7 +12,14 @@ from typing import Any
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, group, leaf, require_yes
 from coreman.admin_cli.client import AdminClient, CliError
-from coreman.core.db.models import KNOWLEDGE_ITEM_STATUSES, KNOWLEDGE_KINDS, KNOWLEDGE_SOURCES
+from coreman.core.db.models import (
+    KNOWLEDGE_FEEDBACK_STATUSES,
+    KNOWLEDGE_ITEM_STATUSES,
+    KNOWLEDGE_KINDS,
+    KNOWLEDGE_SOURCES,
+    KNOWLEDGE_TOPICS,
+    KNOWLEDGE_VISIBILITIES,
+)
 
 KB = "/api/admin/knowledge"
 PLATFORMS = ("feishu", "wecom")
@@ -44,6 +51,40 @@ def register(sub: Any) -> Any:
     p.add_argument(
         "--keywords", help="敏感群名关键词，逗号分隔，空字符串为清空；群名带其中一个就不读这个群"
     )
+    p.add_argument(
+        "--readers",
+        choices=("off", "selected", "all"),
+        help="哪些 AI 员工能查知识库：都不能、只有 --reader-bots 指定的、全部",
+    )
+    p.add_argument("--reader-bots", help="能查知识库的 AI 员工标识，逗号分隔，整份替换")
+    p.add_argument(
+        "--reader-topics",
+        help=f"AI 员工能查的主题，逗号分隔（{'、'.join(KNOWLEDGE_TOPICS)}）；空字符串为全部",
+    )
+    p.add_argument(
+        "--members-can-browse",
+        action=argparse.BooleanOptionalAction,
+        help="全体成员可以在网页上浏览知识库、报错",
+    )
+    p = leaf(ops, "pages", "列出知识库的页面，或搜索正文", list_pages)
+    p.add_argument("--topic", choices=KNOWLEDGE_TOPICS, help="按主题筛选")
+    p.add_argument("--visibility", choices=KNOWLEDGE_VISIBILITIES, help="按可见状态筛选")
+    p.add_argument("--search", metavar="关键词", help="标题或正文包含；写 K-123 按条目编号查")
+    p.add_argument("--limit", type=int, default=50, help="最多列出多少页（默认 50）")
+    p = leaf(ops, "page", "看一页的内容；也可以隐藏或放开它", show_page)
+    p.add_argument("path", help="页面路径（见 pages 的输出）")
+    toggle = p.add_mutually_exclusive_group()
+    toggle.add_argument("--hidden", action="store_true", help="隐藏：AI 员工查不到，成员也看不到")
+    toggle.add_argument(
+        "--released", action="store_true", help="放开：标了敏感词的页看过没问题，允许查和看"
+    )
+    p = leaf(ops, "usage", "近 30 天 AI 员工查了多少次、最常查不到什么", usage)
+    p = leaf(ops, "feedback", "列出 AI 员工和成员报的错（新的在前）", feedback)
+    p.add_argument("--status", choices=KNOWLEDGE_FEEDBACK_STATUSES, help="按状态筛选")
+    p.add_argument("--limit", type=int, default=50, help="最多列出多少条（默认 50）")
+    p = leaf(ops, "handle", "把一条反馈记为处理过、不用处理，或重新打开", handle)
+    p.add_argument("id", type=int, help="反馈编号（见 feedback 的输出）")
+    p.add_argument("--status", choices=KNOWLEDGE_FEEDBACK_STATUSES, default="resolved")
     p = leaf(ops, "runs", "查看运行记录（新的在前）", runs)
     p.add_argument("--limit", type=int, default=20, help="最多列出多少条（默认 20）")
     p = leaf(ops, "chats", "列出见过的群：在读的、自动跳过的（带原因）、黑名单里的", list_chats)
@@ -88,6 +129,9 @@ async def status(c: AdminClient, args: argparse.Namespace) -> int:
             ("额度上限", "quota"),
             ("审阅通知", "review"),
             ("敏感群名关键词", "sensitive_keywords"),
+            ("能查的 AI 员工", lambda d: readers_text(d["readers"])),
+            ("能查的主题", lambda d: d["readers"]["topics"] or "全部"),
+            ("全体成员可浏览", lambda d: d["readers"]["members_can_browse"]),
             ("等待冷启动", "cold_start"),
             ("等待清除", "purge_pending"),
             ("条目计数", "items"),
@@ -110,13 +154,20 @@ async def set_settings(c: AdminClient, args: argparse.Namespace) -> int:
             ("quota_5h", args.quota_5h),
             ("review", args.review),
             ("review_only_me", args.review_only_me),
+            ("readers", args.readers),
+            ("members_can_browse", args.members_can_browse),
         )
         if value is not None
     }
     if args.enable or args.disable:
         body["enabled"] = bool(args.enable)
-    if args.keywords is not None:
-        body["sensitive_keywords"] = [w.strip() for w in args.keywords.split(",") if w.strip()]
+    for key, given in (
+        ("sensitive_keywords", args.keywords),
+        ("reader_bots", args.reader_bots),
+        ("reader_topics", args.reader_topics),
+    ):
+        if given is not None:
+            body[key] = [w.strip() for w in given.split(",") if w.strip()]
     if not body:
         raise CliError("没有要修改的项")
     data = await c.request("PUT", f"{KB}/settings", body=body)
@@ -124,6 +175,97 @@ async def set_settings(c: AdminClient, args: argparse.Namespace) -> int:
         output.dump(data)
     else:
         print("已更新知识库设置")
+    return 0
+
+
+def readers_text(readers: dict[str, Any]) -> str:
+    if readers["mode"] == "selected":
+        return ", ".join(readers["bot_keys"])
+    return {"off": "没有开放", "all": "全部"}[readers["mode"]]
+
+
+async def list_pages(c: AdminClient, args: argparse.Namespace) -> int:
+    rows = (
+        await c.get(
+            f"{KB}/pages",
+            topic=args.topic,
+            visibility=args.visibility,
+            q=args.search,
+            page=1,
+            per_page=args.limit,
+        )
+    )["items"]
+    if args.json:
+        output.dump(rows)
+        return 0
+    output.table(
+        rows,
+        [
+            ("路径", "path"),
+            ("标题", "title"),
+            ("可见状态", "visibility"),
+            ("敏感词", lambda r: [*r["held_for"], *r["mentions"]]),
+            ("命中", lambda r: " / ".join(r["snippets"])),
+        ],
+        empty="（没有页面）",
+    )
+    return 0
+
+
+async def show_page(c: AdminClient, args: argparse.Namespace) -> int:
+    page = await c.request("GET", f"{KB}/page", params={"path": args.path})
+    if args.hidden or args.released:
+        path = f"{KB}/pages/{page['id']}/visibility"
+        page = await c.request("POST", path, body={"hidden": args.hidden})
+    if args.json:
+        output.dump(page)
+    elif args.hidden or args.released:
+        print(f"{page['path']} 现在是 {page['visibility']}")
+    else:
+        print(page["content"])
+    return 0
+
+
+async def usage(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{KB}/usage")
+    if args.json:
+        output.dump(data)
+        return 0
+    print(
+        f"近 30 天查了 {data['searches']} 次（{data['tasks']} 轮），"
+        f"没查到 {data['missed']} 次，查到后打开看的 {data['opened']} 次"
+    )
+    print()
+    output.table(data["bots"], [("AI 员工", "name"), ("次数", "count")])
+    print()
+    output.table(data["missed_queries"], [("没查到的说法", "query"), ("次数", "count")])
+    return 0
+
+
+async def feedback(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{KB}/feedback", status=args.status, page=1, per_page=args.limit)
+    if args.json:
+        output.dump(data)
+        return 0
+    output.table(
+        data["items"],
+        [
+            ("编号", "id"),
+            ("状态", "status"),
+            ("谁报的", lambda row: row["bot"] or row["user"]),
+            ("页面", lambda row: row["page"] or "（缺内容）"),
+            ("问题", "problem"),
+        ],
+    )
+    return 0
+
+
+async def handle(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.request("POST", f"{KB}/feedback/{args.id}", body={"status": args.status})
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"反馈 {args.id} 已记为 {args.status}")
     return 0
 
 
