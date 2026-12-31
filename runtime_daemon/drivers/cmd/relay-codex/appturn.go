@@ -56,7 +56,7 @@ func newAppTurn(req *openai.ChatCompletionRequest, model, threadID string, mount
 	default:
 		turn.Sandbox = req.PermissionMode
 	}
-	turn.Config = threadConfig(req, mounts, skills, literals)
+	turn.Config = threadConfig(req, mounts, skills, literals, threadID)
 	if req.ManagedAssistant {
 		// app-server has no --ignore-user-config / --ignore-rules. The sandbox
 		// of an assistant starts with an empty CODEX_HOME and working

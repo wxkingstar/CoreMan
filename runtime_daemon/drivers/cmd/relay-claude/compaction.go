@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,28 +37,139 @@ const (
 	compactingNotice     = "⏳ 对话内容较长，正在压缩上下文，请稍等…\n\n"
 	autoCompactWindowMin = 100_000
 	autoCompactWindowEnv = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+	// customCompactRatio is the share of the caller's max_context_tokens at
+	// which the relay compacts before a turn. The CLI's own in-turn protection
+	// (CLAUDE_CODE_AUTO_COMPACT_WINDOW) keeps the full limit as a 100% backstop.
+	customCompactRatio = 0.85
+	// sessionContextTTL and maxSessionContextEntries bound the in-memory maps
+	// so a long-lived relay serving many sessions does not grow without limit.
+	sessionContextTTL        = 7 * 24 * time.Hour
+	maxSessionContextEntries = 2048
+	contextTokensFile        = "context_tokens.json"
 )
+
+// driverCompactThreshold is the pre-turn compaction threshold for a caller's
+// max_context_tokens: 85% of it, leaving headroom below the CLI's own in-turn
+// auto-compaction limit. 0 when unset.
+func driverCompactThreshold(maxContextTokens int) int {
+	if maxContextTokens <= 0 {
+		return 0
+	}
+	return int(customCompactRatio * float64(maxContextTokens))
+}
 
 // compactKeepalive paces the keepalive comments sent while a turn waits for
 // compaction. Package var so tests can shorten it.
 var compactKeepalive = 30 * time.Second
 
+// sessionContextEntry is one session's latest observed context size and when
+// it was recorded.
+type sessionContextEntry struct {
+	Tokens    int       `json:"tokens"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 // sessionContextTokens holds, per session, the context size of the latest
 // assistant call: input_tokens + cache_read_input_tokens +
 // cache_creation_input_tokens. Zero/absent means unknown, which never triggers
-// compaction.
+// compaction. The latest value is persisted under the session's directory so
+// it survives relay restarts and sandbox recreations.
 var sessionContextTokens = struct {
 	sync.Mutex
-	m map[string]int
-}{m: map[string]int{}}
+	m map[string]sessionContextEntry
+}{m: map[string]sessionContextEntry{}}
+
+// validSessionPathID reports whether sessionID can be a single path segment
+// under the sessions root.
+func validSessionPathID(sessionID string) bool {
+	return sessionID != "" && sessionID != "." && sessionID != ".." && filepath.Base(sessionID) == sessionID && !strings.ContainsAny(sessionID, `/\`)
+}
+
+func contextTokensPath(sessionID string) string {
+	if sessionStore == nil || !validSessionPathID(sessionID) {
+		return ""
+	}
+	return filepath.Join(sessionStore.AbsDir(), sessionID, contextTokensFile)
+}
+
+// persistSessionContextTokens writes entry to disk. Best effort: a missing
+// sessionStore, unwritable directory or rename failure is a no-op.
+func persistSessionContextTokens(sessionID string, entry sessionContextEntry) {
+	path := contextTokensPath(sessionID)
+	if path == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	// tmp+rename keeps a crash from leaving a truncated file.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func loadPersistedSessionContextTokens(sessionID string) (sessionContextEntry, bool) {
+	var entry sessionContextEntry
+	path := contextTokensPath(sessionID)
+	if path == "" {
+		return entry, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return entry, false
+	}
+	if err := json.Unmarshal(data, &entry); err != nil || entry.Tokens < 0 {
+		return sessionContextEntry{}, false
+	}
+	return entry, true
+}
+
+// pruneSessionContextLocked drops entries older than sessionContextTTL and,
+// when still over maxSessionContextEntries, the oldest ones. Caller holds
+// sessionContextTokens.Lock.
+func pruneSessionContextLocked(now time.Time) {
+	m := sessionContextTokens.m
+	for id, e := range m {
+		if now.Sub(e.UpdatedAt) > sessionContextTTL {
+			delete(m, id)
+		}
+	}
+	if len(m) <= maxSessionContextEntries {
+		return
+	}
+	type item struct {
+		id string
+		at time.Time
+	}
+	items := make([]item, 0, len(m))
+	for id, e := range m {
+		items = append(items, item{id, e.UpdatedAt})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
+	for _, it := range items[:len(items)-maxSessionContextEntries] {
+		delete(m, it.id)
+	}
+}
 
 func setSessionContextTokens(sessionID string, used int) {
 	if sessionID == "" || used < 0 {
 		return
 	}
+	now := time.Now()
+	entry := sessionContextEntry{Tokens: used, UpdatedAt: now}
 	sessionContextTokens.Lock()
-	sessionContextTokens.m[sessionID] = used
+	sessionContextTokens.m[sessionID] = entry
+	pruneSessionContextLocked(now)
 	sessionContextTokens.Unlock()
+	persistSessionContextTokens(sessionID, entry)
 }
 
 func sessionContextUsed(sessionID string) int {
@@ -63,8 +177,25 @@ func sessionContextUsed(sessionID string) int {
 		return 0
 	}
 	sessionContextTokens.Lock()
-	defer sessionContextTokens.Unlock()
-	return sessionContextTokens.m[sessionID]
+	entry, ok := sessionContextTokens.m[sessionID]
+	sessionContextTokens.Unlock()
+	if ok {
+		return entry.Tokens
+	}
+	loaded, ok := loadPersistedSessionContextTokens(sessionID)
+	if !ok {
+		return 0
+	}
+	now := time.Now()
+	sessionContextTokens.Lock()
+	if cur, exists := sessionContextTokens.m[sessionID]; exists {
+		sessionContextTokens.Unlock()
+		return cur.Tokens
+	}
+	sessionContextTokens.m[sessionID] = loaded
+	pruneSessionContextLocked(now)
+	sessionContextTokens.Unlock()
+	return loaded.Tokens
 }
 
 func resetSessionContextTokens(sessionID string, tokens int) {
@@ -74,9 +205,11 @@ func resetSessionContextTokens(sessionID string, tokens int) {
 	if tokens < 0 {
 		tokens = 0
 	}
+	entry := sessionContextEntry{Tokens: tokens, UpdatedAt: time.Now()}
 	sessionContextTokens.Lock()
-	sessionContextTokens.m[sessionID] = tokens
+	sessionContextTokens.m[sessionID] = entry
 	sessionContextTokens.Unlock()
+	persistSessionContextTokens(sessionID, entry)
 }
 
 func contextTokensOf(u *claudeUsage) int {
@@ -138,6 +271,32 @@ var (
 	runCompaction = compactViaClaudeCLI
 )
 
+// pruneCompactFailsLocked drops cooldown entries older than sessionContextTTL
+// and, when still over maxSessionContextEntries, the oldest ones. Caller holds
+// compactMu.
+func pruneCompactFailsLocked(now time.Time) {
+	for id, at := range compactFails {
+		if now.Sub(at) > sessionContextTTL {
+			delete(compactFails, id)
+		}
+	}
+	if len(compactFails) <= maxSessionContextEntries {
+		return
+	}
+	type item struct {
+		id string
+		at time.Time
+	}
+	items := make([]item, 0, len(compactFails))
+	for id, at := range compactFails {
+		items = append(items, item{id, at})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
+	for _, it := range items[:len(items)-maxSessionContextEntries] {
+		delete(compactFails, it.id)
+	}
+}
+
 // compactionJobFor returns the running compaction for a resumed session or
 // starts one when the session's latest context use has reached
 // maxContextTokens. Fresh sessions, forks and calls without a limit or without
@@ -166,15 +325,16 @@ func ensureCompaction(sessionID, workingDir, model string, maxContextTokens int,
 		compactMu.Unlock()
 		return nil
 	}
+	threshold := driverCompactThreshold(maxContextTokens)
 	used := sessionContextUsed(sessionID)
-	if used < maxContextTokens {
+	if used < threshold {
 		compactMu.Unlock()
 		return nil
 	}
 	job := &compactJob{done: make(chan struct{})}
 	compactJobs[sessionID] = job
 	compactMu.Unlock()
-	log.Printf("[CLAUDE COMPACT] session_id=%s context %d/%d, compacting", sessionID, used, maxContextTokens)
+	log.Printf("[CLAUDE COMPACT] session_id=%s context %d/%d (threshold %d), compacting", sessionID, used, maxContextTokens, threshold)
 	go func() {
 		started := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), compactTimeout)
@@ -184,16 +344,18 @@ func ensureCompaction(sessionID, workingDir, model string, maxContextTokens int,
 		delete(compactJobs, sessionID)
 		if err != nil {
 			compactFails[sessionID] = time.Now()
+			pruneCompactFailsLocked(time.Now())
 			log.Printf("[CLAUDE COMPACT] session_id=%s failed after %s: %v", sessionID, time.Since(started).Round(time.Second), err)
 		} else {
 			log.Printf("[CLAUDE COMPACT] session_id=%s done in %s", sessionID, time.Since(started).Round(time.Second))
 			resetSessionContextTokens(sessionID, postTokens)
-			if postTokens >= maxContextTokens {
-				// The summary cannot shrink below the configured limit (e.g.
-				// the system prompt alone is larger). Cool down instead of
-				// compacting on every following turn.
+			if postTokens >= threshold {
+				// The summary cannot shrink below the configured threshold
+				// (e.g. the system prompt alone is larger). Cool down instead
+				// of compacting on every following turn.
 				compactFails[sessionID] = time.Now()
-				log.Printf("[CLAUDE COMPACT] session_id=%s post_tokens %d still >= limit %d; cooling down", sessionID, postTokens, maxContextTokens)
+				pruneCompactFailsLocked(time.Now())
+				log.Printf("[CLAUDE COMPACT] session_id=%s post_tokens %d still >= threshold %d; cooling down", sessionID, postTokens, threshold)
 			} else {
 				delete(compactFails, sessionID)
 			}

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"clawrelay-api/pkg/openai"
 )
@@ -299,6 +300,57 @@ func TestAppTurnReceivesMaxContextTokensLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// During a compaction cooldown both the exec args and the thread config omit
+// model_auto_compact_token_limit so codex does not immediately re-compact
+// in-turn; once the cooldown expires the full limit is passed again.
+func TestCooldownSuppressesAutoCompactLimit(t *testing.T) {
+	const tid = "thread-cooldown"
+	t.Cleanup(func() {
+		compactMu.Lock()
+		delete(compactFails, tid)
+		compactMu.Unlock()
+	})
+	req := &openai.ChatCompletionRequest{
+		Messages:         []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		MaxContextTokens: intPtr(200000),
+	}
+	assertLimit := func(t *testing.T, present bool) {
+		t.Helper()
+		in := buildCodexInput(req, "codex/gpt-5.4", tid, "")
+		arg := false
+		for i := 0; i+1 < len(in.Args); i++ {
+			if in.Args[i] == "-c" && strings.HasPrefix(in.Args[i+1], "model_auto_compact_token_limit=") {
+				arg = true
+			}
+		}
+		if arg != present {
+			t.Fatalf("CLI arg present=%v, want %v: %v", arg, present, in.Args)
+		}
+		_, cfg := in.App.Config["model_auto_compact_token_limit"]
+		if cfg != present {
+			t.Fatalf("thread config present=%v, want %v: %v", cfg, present, in.App.Config)
+		}
+	}
+
+	assertLimit(t, true)
+
+	compactMu.Lock()
+	compactFails[tid] = time.Now()
+	compactMu.Unlock()
+	if !inCompactionCooldown(tid) {
+		t.Fatal("a recent failure must be in cooldown")
+	}
+	assertLimit(t, false)
+
+	compactMu.Lock()
+	compactFails[tid] = time.Now().Add(-compactRetryAfter - time.Second)
+	compactMu.Unlock()
+	if inCompactionCooldown(tid) {
+		t.Fatal("an expired cooldown must not suppress the limit")
+	}
+	assertLimit(t, true)
 }
 
 func jsonEscape(s string) string {

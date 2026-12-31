@@ -6,10 +6,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"clawrelay-api/pkg/sessions"
 )
 
 func clearCompactionState(sessionIDs ...string) {
@@ -24,6 +27,11 @@ func clearCompactionState(sessionIDs ...string) {
 		delete(sessionContextTokens.m, id)
 	}
 	sessionContextTokens.Unlock()
+	for _, id := range sessionIDs {
+		if path := contextTokensPath(id); path != "" {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 func stubCompaction(t *testing.T, fn func(context.Context, string, string, string, map[string]string) (int, error)) *atomic.Int32 {
@@ -360,5 +368,229 @@ func TestAutoCompactWindowEnvPropagation(t *testing.T) {
 				t.Fatalf("CLAUDE_CODE_AUTO_COMPACT_WINDOW = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// Pre-turn compaction triggers at 85% of max_context_tokens while
+// CLAUDE_CODE_AUTO_COMPACT_WINDOW keeps the full limit as the in-turn backstop.
+func TestPreTurnCompactionUses85PercentThreshold(t *testing.T) {
+	const sid = "sess-85"
+	const limit = 200000
+	clearCompactionState(sid)
+	t.Cleanup(func() { clearCompactionState(sid) })
+
+	if got := driverCompactThreshold(limit); got != 170000 {
+		t.Fatalf("driverCompactThreshold(%d) = %d, want 170000", limit, got)
+	}
+	if got := driverCompactThreshold(0); got != 0 {
+		t.Fatalf("driverCompactThreshold(0) = %d, want 0", got)
+	}
+	if got := withAutoCompactWindow(nil, limit)[autoCompactWindowEnv]; got != "200000" {
+		t.Fatalf("%s = %q, want full limit 200000", autoCompactWindowEnv, got)
+	}
+
+	calls := stubCompaction(t, func(context.Context, string, string, string, map[string]string) (int, error) {
+		return 80000, nil
+	})
+	setSessionContextTokens(sid, 169999)
+	if job := ensureCompaction(sid, "", "m", limit, nil); job != nil {
+		t.Fatal("below 85% must not compact")
+	}
+	setSessionContextTokens(sid, 170000)
+	job := ensureCompaction(sid, "", "m", limit, nil)
+	if job == nil {
+		t.Fatal("at 85% must compact")
+	}
+	<-job.done
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("compaction calls = %d, want 1", got)
+	}
+}
+
+// When post-compaction tokens remain at or above the 85% threshold the session
+// cools down instead of compacting on every turn.
+func TestPostCompactionCooldownAbove85Percent(t *testing.T) {
+	const sid = "sess-post-85"
+	const limit = 200000
+	clearCompactionState(sid)
+	t.Cleanup(func() { clearCompactionState(sid) })
+	calls := stubCompaction(t, func(context.Context, string, string, string, map[string]string) (int, error) {
+		return 170000, nil
+	})
+	setSessionContextTokens(sid, 180000)
+	job := ensureCompaction(sid, "", "m", limit, nil)
+	if job == nil {
+		t.Fatal("above 85% must compact")
+	}
+	<-job.done
+	compactMu.Lock()
+	_, cooled := compactFails[sid]
+	compactMu.Unlock()
+	if !cooled {
+		t.Fatal("post_tokens at 85% of the limit must enter cooldown")
+	}
+	if next := ensureCompaction(sid, "", "m", limit, nil); next != nil {
+		t.Fatal("a cooled-down session must not compact again right away")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("compaction calls = %d, want 1", got)
+	}
+}
+
+// The latest context size survives losing the in-memory map (relay restart or
+// sandbox recreation) by round-tripping through the session directory.
+func TestContextTokensPersistAcrossRestart(t *testing.T) {
+	const sid = "sess-persist"
+	oldStore := sessionStore
+	sessionStore = sessions.New(t.TempDir())
+	t.Cleanup(func() { sessionStore = oldStore })
+	clearCompactionState(sid)
+	t.Cleanup(func() { clearCompactionState(sid) })
+
+	setSessionContextTokens(sid, 123456)
+	if _, err := os.Stat(filepath.Join(sessionStore.AbsDir(), sid, contextTokensFile)); err != nil {
+		t.Fatalf("context tokens file not written: %v", err)
+	}
+	// Drop memory as a restart would.
+	sessionContextTokens.Lock()
+	delete(sessionContextTokens.m, sid)
+	sessionContextTokens.Unlock()
+	if got := sessionContextUsed(sid); got != 123456 {
+		t.Fatalf("sessionContextUsed after restart = %d, want 123456", got)
+	}
+	// The read populated memory again.
+	sessionContextTokens.Lock()
+	_, inMem := sessionContextTokens.m[sid]
+	sessionContextTokens.Unlock()
+	if !inMem {
+		t.Fatal("fallback read must repopulate memory")
+	}
+
+	// reset also persists the post-compaction count.
+	resetSessionContextTokens(sid, 4321)
+	sessionContextTokens.Lock()
+	delete(sessionContextTokens.m, sid)
+	sessionContextTokens.Unlock()
+	if got := sessionContextUsed(sid); got != 4321 {
+		t.Fatalf("sessionContextUsed after reset+restart = %d, want 4321", got)
+	}
+}
+
+// Path-traversal session ids are never read from or written to disk.
+func TestContextTokensPersistenceRejectsUnsafeSessionID(t *testing.T) {
+	const unsafe = "../escape"
+	oldStore := sessionStore
+	sessionStore = sessions.New(t.TempDir())
+	t.Cleanup(func() { sessionStore = oldStore })
+	clearCompactionState(unsafe)
+	t.Cleanup(func() { clearCompactionState(unsafe) })
+
+	setSessionContextTokens(unsafe, 999)
+	if got := sessionContextUsed(unsafe); got != 999 {
+		t.Fatalf("in-memory value = %d, want 999", got)
+	}
+	if path := contextTokensPath(unsafe); path != "" {
+		t.Fatalf("unsafe session id must not map to a path: %q", path)
+	}
+}
+
+// Without a sessionStore, persistence is a silent no-op.
+func TestContextTokensPersistenceNoStoreIsNoop(t *testing.T) {
+	const sid = "sess-no-store"
+	oldStore := sessionStore
+	sessionStore = nil
+	t.Cleanup(func() { sessionStore = oldStore })
+	clearCompactionState(sid)
+	t.Cleanup(func() { clearCompactionState(sid) })
+
+	setSessionContextTokens(sid, 777)
+	if got := sessionContextUsed(sid); got != 777 {
+		t.Fatalf("in-memory value = %d, want 777", got)
+	}
+	sessionContextTokens.Lock()
+	delete(sessionContextTokens.m, sid)
+	sessionContextTokens.Unlock()
+	if got := sessionContextUsed(sid); got != 0 {
+		t.Fatalf("without a store nothing is persisted, got %d", got)
+	}
+}
+
+func TestSessionContextTokensPruning(t *testing.T) {
+	oldStore := sessionStore
+	sessionStore = nil
+	t.Cleanup(func() { sessionStore = oldStore })
+	now := time.Now()
+
+	sessionContextTokens.Lock()
+	sessionContextTokens.m = map[string]sessionContextEntry{
+		"stale": {Tokens: 1, UpdatedAt: now.Add(-sessionContextTTL - time.Minute)},
+		"fresh": {Tokens: 2, UpdatedAt: now.Add(-time.Minute)},
+	}
+	sessionContextTokens.Unlock()
+
+	setSessionContextTokens("newer", 3)
+	sessionContextTokens.Lock()
+	_, stale := sessionContextTokens.m["stale"]
+	_, fresh := sessionContextTokens.m["fresh"]
+	sessionContextTokens.Unlock()
+	if stale {
+		t.Fatal("entry older than TTL must be pruned")
+	}
+	if !fresh {
+		t.Fatal("fresh entry must be kept")
+	}
+
+	// Exceeding the cap drops the oldest entries.
+	sessionContextTokens.Lock()
+	sessionContextTokens.m = make(map[string]sessionContextEntry, maxSessionContextEntries+100)
+	base := now.Add(-time.Hour)
+	for i := 0; i < maxSessionContextEntries+100; i++ {
+		id := "sess-" + strconv.Itoa(i)
+		sessionContextTokens.m[id] = sessionContextEntry{Tokens: i, UpdatedAt: base.Add(time.Duration(i) * time.Second)}
+	}
+	sessionContextTokens.Unlock()
+	setSessionContextTokens("newest", 42)
+
+	sessionContextTokens.Lock()
+	size := len(sessionContextTokens.m)
+	_, oldest := sessionContextTokens.m["sess-0"]
+	_, newest := sessionContextTokens.m["newest"]
+	sessionContextTokens.Unlock()
+	if size > maxSessionContextEntries {
+		t.Fatalf("map size = %d, want <= %d", size, maxSessionContextEntries)
+	}
+	if oldest {
+		t.Fatal("oldest entry must be pruned once over the cap")
+	}
+	if !newest {
+		t.Fatal("newest entry must be kept")
+	}
+}
+
+func TestCompactFailsPruning(t *testing.T) {
+	compactMu.Lock()
+	defer compactMu.Unlock()
+	saved := compactFails
+	compactFails = map[string]time.Time{}
+	t.Cleanup(func() { compactFails = saved })
+	now := time.Now()
+
+	compactFails["stale"] = now.Add(-sessionContextTTL - time.Minute)
+	for i := 0; i < maxSessionContextEntries+50; i++ {
+		compactFails["fail-"+strconv.Itoa(i)] = now.Add(-time.Hour + time.Duration(i)*time.Second)
+	}
+	compactFails["recent"] = now
+	pruneCompactFailsLocked(now)
+	if _, ok := compactFails["stale"]; ok {
+		t.Fatal("stale compactFails entry must be pruned")
+	}
+	if len(compactFails) > maxSessionContextEntries {
+		t.Fatalf("compactFails size = %d, want <= %d", len(compactFails), maxSessionContextEntries)
+	}
+	if _, ok := compactFails["recent"]; !ok {
+		t.Fatal("recent compactFails entry must be kept")
+	}
+	if _, ok := compactFails["fail-0"]; ok {
+		t.Fatal("oldest compactFails entry must be pruned once over the cap")
 	}
 }

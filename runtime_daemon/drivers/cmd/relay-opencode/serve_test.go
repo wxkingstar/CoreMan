@@ -127,6 +127,29 @@ func fakeServer(dir, scenario string) {
 	mux.HandleFunc("POST /api/session/{id}/compact", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		note("compact %s %s", r.PathValue("id"), strings.TrimSpace(string(raw)))
+		if scenario == "compact-provider" {
+			status := "missing"
+			var cfg struct {
+				Provider map[string]struct {
+					Options struct {
+						BaseURL string `json:"baseURL"`
+					} `json:"options"`
+				} `json:"provider"`
+			}
+			if json.Unmarshal([]byte(os.Getenv("OPENCODE_CONFIG_CONTENT")), &cfg) == nil {
+				if p, ok := cfg.Provider["coreman_ext"]; ok && p.Options.BaseURL != "" {
+					req, _ := http.NewRequest(http.MethodGet, p.Options.BaseURL+"/models", nil)
+					req.Header.Set("Authorization", "Bearer "+os.Getenv("COREMAN_EXT_API_KEY"))
+					if resp, err := http.DefaultClient.Do(req); err == nil {
+						resp.Body.Close()
+						status = fmt.Sprint(resp.StatusCode)
+					} else {
+						status = err.Error()
+					}
+				}
+			}
+			note("provider %s", status)
+		}
 		if scenario == "compact-fail" {
 			http.Error(w, "compaction failed", http.StatusInternalServerError)
 			return

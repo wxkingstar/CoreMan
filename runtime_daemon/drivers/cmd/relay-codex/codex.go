@@ -162,9 +162,11 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 		out.Args = append(out.Args, "-c", "model_reasoning_effort="+req.Effort)
 	}
 	// A caller-supplied context limit also bounds codex's own in-turn
-	// auto-compaction, matching the relay's compaction threshold.
+	// auto-compaction as the 100% backstop behind the relay's 85% pre-turn
+	// threshold. While the thread is cooling down after a compaction that
+	// could not shrink it enough, drop it so codex does not retry in-turn.
 	out.MaxContextTokens = maxContextTokensOf(req)
-	if out.MaxContextTokens > 0 {
+	if out.MaxContextTokens > 0 && !inCompactionCooldown(threadID) {
 		out.Args = append(out.Args, "-c", fmt.Sprintf("model_auto_compact_token_limit=%d", out.MaxContextTokens))
 	}
 

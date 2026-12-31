@@ -72,7 +72,7 @@ func (t *turn) observe(ev opencodeEvent) {
 		}
 	case "step_finish":
 		t.tokens.add(ev.Part)
-		noteStepContextTokens(t.opencode, ev.Part)
+		noteStepContextTokensFor(t.sessionID, t.opencode, ev.Part)
 		if ev.Part != nil && ev.Part.Reason != "tool-calls" {
 			t.finished = true
 		}

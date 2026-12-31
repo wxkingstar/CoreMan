@@ -39,6 +39,12 @@ import (
 // fires in the middle of a turn.
 const compactRatio = 0.8
 
+// customCompactRatio is the share of the caller's max_context_tokens at which
+// the relay compacts before a turn, leaving headroom below the CLI's own
+// in-turn auto-compaction limit (which keeps the full max_context_tokens as a
+// 100% backstop).
+const customCompactRatio = 0.85
+
 const compactTimeout = 15 * time.Minute
 
 // compactRetryAfter keeps a thread whose compaction failed from making every
@@ -68,21 +74,43 @@ func maxContextTokensOf(req *openai.ChatCompletionRequest) int {
 	return 0
 }
 
+// driverCompactThreshold is the pre-turn compaction threshold for a caller's
+// max_context_tokens: 85% of it, leaving headroom so the CLI's own in-turn
+// auto-compaction (the full limit) rarely fires mid-turn. 0 when unset.
+func driverCompactThreshold(maxContextTokens int) int {
+	if maxContextTokens <= 0 {
+		return 0
+	}
+	return int(customCompactRatio * float64(maxContextTokens))
+}
+
+// inCompactionCooldown reports whether threadID failed to compact (or stayed
+// above its limit after compacting) recently enough that its next turn should
+// skip pre-turn compaction, and drop the CLI's auto-compact limit too so codex
+// does not immediately re-compact in-turn either.
+func inCompactionCooldown(threadID string) bool {
+	if threadID == "" {
+		return false
+	}
+	compactMu.Lock()
+	defer compactMu.Unlock()
+	return time.Since(compactFails[threadID]) < compactRetryAfter
+}
+
 // compactionNeeded reports whether a thread that last used `used` tokens of a
 // `window`-token context has reached its compaction threshold. maxContextTokens
 // is the caller's requested limit; 0 keeps the default compactRatio of the
-// window. A smaller limit compacts earlier; a larger one never delays past the
-// default threshold.
+// window. A smaller limit compacts earlier (85% of it); a larger one never
+// delays past the default threshold.
 func compactionNeeded(used, window, maxContextTokens int) bool {
 	if maxContextTokens > 0 {
-		base := 0
+		limit := driverCompactThreshold(maxContextTokens)
 		if window > 0 {
-			base = int(compactRatio * float64(window))
+			if base := int(compactRatio * float64(window)); base < limit {
+				limit = base
+			}
 		}
-		if window <= 0 || maxContextTokens < base {
-			return used > 0 && used >= maxContextTokens
-		}
-		return used >= base
+		return used > 0 && used >= limit
 	}
 	if window <= 0 {
 		return false

@@ -1259,7 +1259,7 @@ const ja = {
     effortNone: '設定しない',
     maxContextTokens: 'コンテキスト圧縮のしきい値（トークン）',
     maxContextTokensPlaceholder: '空欄 = ランタイムの既定',
-    maxContextTokensHint: '設定すると、ランタイムドライバーが Agent のコンテキストをこのトークン数付近でネイティブに圧縮します（Claude Code、Codex、OpenCode 2.x、Antigravity に対応）。空欄の場合は各ランタイムの既定値を使用します。',
+    maxContextTokensHint: '設定すると、ランタイムドライバーが Agent のコンテキストをこのトークン数付近でネイティブに圧縮します（Claude Code、Codex、OpenCode 2.x、Antigravity に対応。OpenCode 1.x には影響せず、古いランタイムノードはこの設定を無視します）。範囲は 150,000–2,000,000。空欄の場合は各ランタイムの既定値を使用します。',
     sessionTtl: 'セッション有効期間（時間）',
     jwtIssuer: 'JWT issuer',
     maxConcurrent: '全体の同時実行上限',

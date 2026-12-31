@@ -240,6 +240,16 @@ type opencodeInput struct {
 	// resumed session at or above it is compacted on its private server before
 	// the prompt runs (see compaction.go).
 	MaxContextTokens int
+	// CompactProvider is the turn's external provider without the waiting
+	// request's runtime loopback route. A detached compaction registers a route
+	// of its own from it so it outlives the waiting HTTP request (compaction.go).
+	CompactProvider *openai.ProviderConfig
+	// SystemFile, PermissionMode, AddDirs and EnvVars let a detached compaction
+	// rebuild the turn's OPENCODE_CONFIG_CONTENT with its own provider route.
+	SystemFile     string
+	PermissionMode string
+	AddDirs        []string
+	EnvVars        map[string]string
 }
 
 // buildInput converts the request into an `opencode run` invocation. With a
@@ -249,7 +259,16 @@ type opencodeInput struct {
 // server (--standalone) and auto-approves what the permission policy does not
 // deny (--auto); its failures arrive as events, so no logs are read.
 func buildInput(req *openai.ChatCompletionRequest, model, session, uploadDir, systemFile string) opencodeInput {
-	out := opencodeInput{SessionID: req.SessionID, Uploads: uploadDir, MaxContextTokens: maxContextTokensOf(req)}
+	out := opencodeInput{
+		SessionID:        req.SessionID,
+		Uploads:          uploadDir,
+		MaxContextTokens: maxContextTokensOf(req),
+		CompactProvider:  cloneProviderConfig(req.ProviderConfig),
+		SystemFile:       systemFile,
+		PermissionMode:   req.PermissionMode,
+		AddDirs:          append([]string(nil), req.AddDirs...),
+		EnvVars:          req.EnvVars,
+	}
 	modern := v2()
 	if modern {
 		out.Args = []string{"run", "--standalone", "--format", "json", "--auto"}

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"clawrelay-api/pkg/openai"
 )
 
 // writeContextRollout puts a rollout for threadID under a fresh CODEX_HOME whose last
@@ -237,12 +239,12 @@ func TestCompactionNeededThreshold(t *testing.T) {
 		{"unset below default ratio", 379999, 475000, 0, false},
 		{"unset at default ratio", 380000, 475000, 0, true},
 		{"unset unknown window", 400000, 0, 0, false},
-		{"limit below default ratio below limit", 199999, 475000, 200000, false},
-		{"limit below default ratio at limit", 200000, 475000, 200000, true},
+		{"limit below default ratio below 85%", 169999, 475000, 200000, false},
+		{"limit below default ratio at 85%", 170000, 475000, 200000, true},
 		{"limit above default ratio below ratio", 379999, 475000, 500000, false},
 		{"limit above default ratio at ratio", 380000, 475000, 500000, true},
-		{"limit with unknown window below limit", 199999, 0, 200000, false},
-		{"limit with unknown window at limit", 200000, 0, 200000, true},
+		{"limit with unknown window below 85%", 169999, 0, 200000, false},
+		{"limit with unknown window at 85%", 170000, 0, 200000, true},
 		{"limit with unknown window zero used", 0, 0, 200000, false},
 	}
 	for _, c := range cases {
@@ -252,8 +254,8 @@ func TestCompactionNeededThreshold(t *testing.T) {
 	}
 }
 
-// A requested limit below the default 80% threshold compacts earlier; a
-// higher one never delays past the default threshold.
+// A requested limit below the default 80% threshold compacts earlier (at 85%
+// of the limit); a higher one never delays past the default threshold.
 func TestEnsureCompactionHonorsMaxContextTokens(t *testing.T) {
 	release, calls := stubCompaction(t)
 
@@ -264,18 +266,61 @@ func TestEnsureCompactionHonorsMaxContextTokens(t *testing.T) {
 
 	writeContextRollout(t, "t-max-early-low-use", 150000, 475000)
 	if job := ensureCompaction("t-max-early-low-use", "", "", "", 200000); job != nil {
-		t.Fatal("below the requested limit must not compact")
+		t.Fatal("below 85% of the requested limit must not compact")
 	}
 
 	writeContextRollout(t, "t-max-early", 150000, 475000)
 	job := ensureCompaction("t-max-early", "", "", "", 150000)
 	if job == nil {
-		t.Fatal("reaching the requested limit must compact before 80% of the window")
+		t.Fatal("reaching 85% of the requested limit must compact before 80% of the window")
 	}
 	close(release)
 	<-job.done
 	if *calls != 1 {
 		t.Fatal(*calls)
+	}
+}
+
+// The relay triggers pre-turn compaction at 85% of max_context_tokens while
+// the CLI's in-turn backstop keeps the full limit.
+func TestPreTurnThresholdLeavesCLIBackstopAtFullLimit(t *testing.T) {
+	const limit = 200000
+	if got := driverCompactThreshold(limit); got != 170000 {
+		t.Fatalf("driverCompactThreshold(%d)=%d, want 170000", limit, got)
+	}
+	if driverCompactThreshold(0) != 0 || driverCompactThreshold(-1) != 0 {
+		t.Fatal("unset limit has no threshold")
+	}
+	release, _ := stubCompaction(t)
+	writeContextRollout(t, "t-85-low", 169999, 1000000)
+	if job := ensureCompaction("t-85-low", "", "", "", limit); job != nil {
+		t.Fatal("below 85% must not compact")
+	}
+	writeContextRollout(t, "t-85-at", 170000, 1000000)
+	job := ensureCompaction("t-85-at", "", "", "", limit)
+	if job == nil {
+		t.Fatal("85% must compact")
+	}
+	close(release)
+	<-job.done
+
+	req := &openai.ChatCompletionRequest{
+		Messages:         []openai.ChatMessage{{Role: "user", Content: []byte(`"hi"`)}},
+		MaxContextTokens: intPtr(limit),
+	}
+	in := buildCodexInput(req, "codex/gpt-5.4", "", "")
+	want := "model_auto_compact_token_limit=200000"
+	found := false
+	for i := 0; i+1 < len(in.Args); i++ {
+		if in.Args[i] == "-c" && in.Args[i+1] == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("CLI backstop must keep the full limit: %v", in.Args)
+	}
+	if got := in.App.Config["model_auto_compact_token_limit"]; got != limit {
+		t.Fatalf("thread config limit = %v, want %d", got, limit)
 	}
 }
 
