@@ -352,8 +352,8 @@ async def test_duplicates_and_long_lists_are_refused(client, app, db_session, fa
     same = {**listed("SKU-1"), "body": {"quantity": 1, "sku": "SKU-1"}}
     out = await _request(db_session, bot, task, row, [listed("SKU-1"), same])
     assert out["error"] == "invalid_arguments" and "重复" in out["message"]
-    out = await _request(db_session, bot, task, row, [listed(f"SKU-{n}") for n in range(11)])
-    assert out["error"] == "invalid_arguments" and "10" in out["message"]
+    out = await _request(db_session, bot, task, row, [listed(f"SKU-{n}") for n in range(51)])
+    assert out["error"] == "invalid_arguments" and "50" in out["message"]
 
 
 async def test_the_employee_needs_the_write_grant(client, app, db_session, fake) -> None:

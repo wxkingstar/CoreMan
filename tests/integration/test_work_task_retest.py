@@ -116,7 +116,7 @@ async def test_passing_retest_goes_live_without_asking_again(
     case.github.pushes = [_push(status="in_progress", conclusion=None)]
     question = await case.ask(MERGE_CARD)
     shown = str(cards.ask_elements(question, question.ask))
-    assert "构建好先由 AI 员工在测试环境复测，通过了就上线到 `sand`（正式环境）" in shown
+    assert "构建好先由 AI 员工在测试环境复测，通过了就上线到 sand（正式环境）" in shown
     await _click(db_session, question, case.bob, "ship_ok")
     assert "合并后先在测试环境复测" in question.waiting_on["human_text"]
     await case.tick()

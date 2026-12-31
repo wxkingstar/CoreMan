@@ -11,6 +11,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowLeft } from '@element-plus/icons-vue'
 import LoadState from '@/components/LoadState.vue'
+import MarkdownContent from '@/components/MarkdownContent.vue'
 import AssigneePicker from '@/components/workTasks/AssigneePicker.vue'
 import WorkTaskActor from '@/components/workTasks/WorkTaskActor.vue'
 import WorkTaskCode from '@/components/workTasks/WorkTaskCode.vue'
@@ -962,7 +963,7 @@ function commentKey(e: KeyboardEvent): void {
             :title="t('workTasks.brief')"
             name="brief"
           >
-            <pre>{{ detail.agent.brief }}</pre>
+            <MarkdownContent :content="detail.agent.brief" />
           </el-collapse-item>
           <el-collapse-item
             v-if="detail.agent.digest"
