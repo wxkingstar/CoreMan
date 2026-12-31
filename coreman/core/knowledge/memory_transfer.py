@@ -23,7 +23,7 @@ from coreman.core.db.models import (
     UserIdentity,
 )
 from coreman.core.errors import ApiError
-from coreman.core.knowledge.memory import MAX_BATCH_BYTES, MemoryInput, collect
+from coreman.core.knowledge.memory import MAX_BATCH_BYTES, MAX_FILES, MemoryInput, collect
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.timeutils import utcnow
 
@@ -186,7 +186,7 @@ async def recover(
             502, 502, "无法回收最新记忆；请恢复原运行时，或明确选择使用上次记忆快照"
         ) from exc
     raw = snapshot.get("memories")
-    if not isinstance(raw, list) or len(raw) > 500:
+    if not isinstance(raw, list) or len(raw) > MAX_FILES:
         raise ApiError(502, 502, "原运行时记忆快照无效")
     try:
         entries = [MemoryInput.model_validate(row) for row in raw]
@@ -265,7 +265,7 @@ async def deploy(
             ],
         }
         if (
-            len(memories) > 500
+            len(memories) > MAX_FILES
             or len(json.dumps(payload, ensure_ascii=False).encode()) > MAX_BATCH_BYTES - 1024
         ):
             raise ApiError(413, 413, "记忆总量超过目标运行时请求限制")

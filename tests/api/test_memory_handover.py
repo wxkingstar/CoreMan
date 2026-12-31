@@ -14,7 +14,12 @@ from sqlalchemy import func, select
 from coreman.core.bots import workspace_transfer
 from coreman.core.db.models import Bot, Memory
 from coreman.core.knowledge import memory_transfer
-from coreman.core.knowledge.memory import MAX_BATCH_BYTES, MAX_FILE_BYTES, content_hash
+from coreman.core.knowledge.memory import (
+    MAX_BATCH_BYTES,
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    content_hash,
+)
 from coreman.core.relay.agent_client import AgentError
 from tests.api.test_infra_memories import prepare as reporting
 from tests.api.test_memory_transfer import prepare as switching
@@ -129,10 +134,10 @@ async def test_an_oversized_batch_is_refused_whole(client, db_session) -> None: 
     assert (await client.post(COLLECT, json=body, headers=headers)).status_code == 200
 
 
-async def test_an_employee_keeps_at_most_five_hundred_files(client, db_session) -> None:  # type: ignore[no-untyped-def]
+async def test_an_employee_keeps_at_most_the_file_limit(client, db_session) -> None:  # type: ignore[no-untyped-def]
     bot, relay, headers = await reporting(db_session)
     colleague = await neighbour(db_session, relay.id)
-    db_session.add_all([stored(bot, f"file-{n}.md") for n in range(499)])
+    db_session.add_all([stored(bot, f"file-{n}.md") for n in range(MAX_FILES - 1)])
     # 上限按员工各算各的：同事的不占名额。
     db_session.add_all([stored(colleague, f"theirs-{n}.md") for n in range(2)])
     await db_session.commit()
@@ -143,15 +148,15 @@ async def test_an_employee_keeps_at_most_five_hundred_files(client, db_session) 
     refused = await client.post(COLLECT, json=body, headers=headers)
     assert refused.status_code == 409 and "上限" in refused.json()["message"]
     kept = await memories(db_session, bot.id)
-    assert len(kept) == 499 and set(kept.values()) == {"kept"}
+    assert len(kept) == MAX_FILES - 1 and set(kept.values()) == {"kept"}
 
-    # 正好到 500 个可以；到了上限，已有的文件照常更新。
+    # 正好到上限可以；到了上限，已有的文件照常更新。
     body["memories"].pop()
     assert (await client.post(COLLECT, json=body, headers=headers)).status_code == 200
     body["memories"] = [entry(bot, "file-1.md", "changed too")]
     assert (await client.post(COLLECT, json=body, headers=headers)).status_code == 200
     kept = await memories(db_session, bot.id)
-    assert len(kept) == 500
+    assert len(kept) == MAX_FILES
     assert (kept["file-0.md"], kept["file-1.md"]) == ("changed", "changed too")
 
 
@@ -238,7 +243,10 @@ def _snapshot(change: str, bot: Bot, stranger: Bot) -> dict[str, Any]:
     if change == "not_a_list":
         return {"success": True, "memories": {"latest.md": "latest"}}
     if change == "too_many":
-        return {"success": True, "memories": [entry(bot, f"f-{n}.md") for n in range(501)]}
+        return {
+            "success": True,
+            "memories": [entry(bot, f"f-{n}.md") for n in range(MAX_FILES + 1)],
+        }
     if change == "incomplete":
         broken = {key: value for key, value in good.items() if key != "content"}
         return {"success": True, "memories": [good, broken]}
@@ -355,7 +363,7 @@ async def test_more_memories_than_the_target_takes_in_one_go_stops_the_move(
         # 按字节算超了，按字数还远没到。
         size, count = MAX_FILE_BYTES // 3, MAX_BATCH_BYTES // MAX_FILE_BYTES
     else:
-        size, count = 1, 500  # 加上那份已删除的，501 个
+        size, count = 1, MAX_FILES  # 加上那份已删除的，多出 1 个
     db_session.add_all([stored(move.bot, f"f-{n}.md", "记" * size) for n in range(count)])
     await db_session.commit()
     await move.assert_stopped(await move.start(), 413, "记忆总量超过")
@@ -365,9 +373,9 @@ async def test_more_memories_than_the_target_takes_in_one_go_stops_the_move(
 
 
 async def test_as_many_memories_as_the_target_takes_are_all_moved(db_session, move: Move) -> None:  # type: ignore[no-untyped-def]
-    """正好 500 个、约 3 MB 汉字：没超就照常换，不能把记忆多的员工挡在原机器上。"""
-    kept = {f"f-{n}.md" for n in range(499)}  # 加上那份已删除的，500 个
-    db_session.add_all([stored(move.bot, name, "记" * 2000) for name in kept])
+    """正好到个数上限、约 3 MB 汉字：没超就照常换，不能把记忆多的员工挡在原机器上。"""
+    kept = {f"f-{n}.md" for n in range(MAX_FILES - 1)}  # 加上那份已删除的，正好到上限
+    db_session.add_all([stored(move.bot, name, "记" * 500) for name in kept])
     await db_session.commit()
     done = await move.start()
     assert done.status_code == 200, done.text

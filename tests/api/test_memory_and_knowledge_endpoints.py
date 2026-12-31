@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from coreman.core.db.models import AuditLog, Bot, KnowledgeChat, KnowledgeItem, Memory
-from coreman.core.knowledge.memory import content_hash
+from coreman.core.knowledge.memory import MAX_FILES, content_hash
 from coreman.core.relay import agent_client
 from coreman.core.relay.agent_client import AgentError
 from coreman.core.timeutils import utcnow
@@ -139,7 +139,8 @@ async def test_deploy_is_rechecked_against_changes_made_meanwhile(
 
 
 @pytest.mark.parametrize(
-    ("files", "size"), [pytest.param(501, 1, id="count"), pytest.param(17, 256 * 1024, id="bytes")]
+    ("files", "size"),
+    [pytest.param(MAX_FILES + 1, 1, id="count"), pytest.param(17, 256 * 1024, id="bytes")],
 )
 async def test_deploy_too_large_for_the_node_is_refused_before_sending(
     client, db_session, monkeypatch, files, size
