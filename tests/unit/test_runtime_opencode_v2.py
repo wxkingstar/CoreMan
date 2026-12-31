@@ -46,7 +46,19 @@ def test_v2_commands_run_standalone_and_keep_the_data_directory(monkeypatch, tmp
         "--standalone",
     ]
     # 2.x 会把数据目录里的 auth.json 复制进共用的库：席位目录不再当数据目录。
-    assert seats.cli_env(env) == {"HOME": str(tmp_path), "X": "1"}
+    assert seats.cli_env(env) == {
+        "HOME": str(tmp_path),
+        "X": "1",
+        "OPENCODE_DISABLE_FILEWATCHER": "1",
+    }
+    assert seats.cli_env({"HOME": str(tmp_path), "OPENCODE_DISABLE_FILEWATCHER": "0"}) == {
+        "HOME": str(tmp_path),
+        "OPENCODE_DISABLE_FILEWATCHER": "0",
+    }
+    assert seats.cli_env({"HOME": str(tmp_path), "OPENCODE_FILEWATCHER_DISABLE": "0"}) == {
+        "HOME": str(tmp_path),
+        "OPENCODE_FILEWATCHER_DISABLE": "0",
+    }
     assert seats.opencode_auth_file(env) == tmp_path / "seat/opencode/auth.json"
     use_generation(monkeypatch, 1)
     assert seats.opencode_command("export", "ses_a") == ["opencode", "export", "ses_a"]

@@ -141,12 +141,13 @@ def cli_env(env: dict[str, str]) -> dict[str, str]:
     """运行 opencode 的环境。
 
     1.x：席位目录换成它的 XDG_DATA_HOME，会话库仍用默认位置。2.x：数据目录不动（换成席位目录
-    会把席位的 auth.json 复制进共用的库），席位的 Key 由驱动导入库里并设为当前凭据。"""
+    会把席位的 auth.json 复制进共用的库），席位的 Key 由驱动导入库里并设为当前凭据。
+    默认关闭 opencode 文件监听，避免短生命周期子进程在 inotify 实例耗尽时触发 watcher 死锁。"""
     seat = env.get(SEAT_HOME_ENV)
-    if not seat:
-        return env
-    out = {k: v for k, v in env.items() if k != SEAT_HOME_ENV}
-    if opencode_generation() >= 2:
+    out = {k: v for k, v in env.items() if k != SEAT_HOME_ENV} if seat else dict(env)
+    if "OPENCODE_DISABLE_FILEWATCHER" not in out and "OPENCODE_FILEWATCHER_DISABLE" not in out:
+        out["OPENCODE_DISABLE_FILEWATCHER"] = "1"
+    if not seat or opencode_generation() >= 2:
         return out
     out["OPENCODE_DB"] = str(opencode_data_home(env) / "opencode/opencode.db")
     out["XDG_DATA_HOME"] = seat

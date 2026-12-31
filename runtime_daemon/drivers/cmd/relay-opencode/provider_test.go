@@ -174,13 +174,20 @@ func TestOpencodeUnconfiguredProviderLeavesCliInvocationUnchanged(t *testing.T) 
 	}
 	// Baseline of the pre-provider cleanEnv filter.
 	var want []string
+	hasFilewatcherSetting := false
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") || strings.HasPrefix(e, "OPENCODE_CONFIG_CONTENT=") || strings.HasPrefix(e, "OPENCODE_PERMISSION=") || strings.HasPrefix(e, seatHomeEnv+"=") {
 			continue
 		}
+		if strings.HasPrefix(e, "OPENCODE_DISABLE_FILEWATCHER=") || strings.HasPrefix(e, "OPENCODE_FILEWATCHER_DISABLE=") {
+			hasFilewatcherSetting = true
+		}
 		want = append(want, e)
 	}
 	want = append(want, "OPENCODE_DISABLE_AUTOUPDATE=1")
+	if !hasFilewatcherSetting {
+		want = append(want, "OPENCODE_DISABLE_FILEWATCHER=1")
+	}
 	got := cleanEnv(map[string]string{})
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("unconfigured cleanEnv changed:\ngot:  %v\nwant: %v", got, want)
