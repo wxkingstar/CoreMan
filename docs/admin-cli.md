@@ -835,6 +835,7 @@ coreman tasks list [--view all|needs_me|created|watching] [--status todo] [--ass
 # 默认只列人建的顶层的事；--records 把自动记下的接口任务、求助记录也列出来，--unfinished 只看还没结束的
 coreman tasks show T-12                     # 现在在等什么、待回答的问题、子任务、产出、事件、运行记录、完整汇报
 coreman tasks stats [--days 30]             # 积压、各来源处理时长、交接次数、AI 员工一次验收通过率
+coreman tasks asks [--days 30]             # 提问体检：推荐采纳率、先定了又被改的比例、答复耗时（1-365 天，只读，平台管理员）
 coreman tasks tiers [--days 7]              # 派活时选的模型档位：各档成本与返工、逐件的选择和理由（1-90 天，只读）
 coreman tasks signals [--days 1]            # 叫醒快慢、没人管的事、判断模型新旧问法的差别（1-30 天，只读）
 
@@ -873,6 +874,7 @@ coreman tasks attachments-upload T-12 ./报价.pdf      # 上传一个附件
 
 - 执行人可以是 AI 员工（标识、名称或 id）或成员（登录名、邮箱或姓名）；同一个名字两边都有时写 `bot:sales_bot` 或 `user:bob`。
 - `list` 默认不含调度员旁听（shadow）时的记录，加 `--include-shadow` 或 `--status shadow` 查看；`--view needs_me` 是待我处理（要我回答、我手上的、等我验收的）。
+- `asks` 按 AI 员工和问题类型分，不按答复的人分、不带问题原文；合并、发布、动钱、动正式环境的单独一张表。几条一起问的卡预先选中了推荐项，采纳率偏高；先定了没人改，也可能是没人看。报告末尾写明这些口径，它不改变任何提问规则。
 - `answer` 默认回答任务当前的问题，选项 key 见 `show` 的「选项」行；问题已经变了会报错，重新 `show` 一下再答。
 - 截止时间不带时区时按本机时区。
 - 完成或取消一件任务时，它下面还没结束的子任务（含孙任务）一并取消；正在执行的先叫停。`complete` 遇到正在执行的子任务会先列出来，确认后加 `--yes`；`cancel` 本来就要 `--yes`。取消的子任务可以 `reopen`。
