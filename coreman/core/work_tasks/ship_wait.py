@@ -21,7 +21,7 @@ from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import User, WorkTask
-from coreman.core.work_tasks import delivery, progress
+from coreman.core.work_tasks import delivery, gate, github_person, progress
 from coreman.core.work_tasks.ship_steps import parse_time
 
 
@@ -109,6 +109,10 @@ class Wait:
     text: str
     since: datetime
     url: str = ""
+    # 卡在哪个原因上：同一个人、同一个编号的，处理一次就都接着走。没有编号的是空。
+    cause: str = ""
+    # 这个原因牵涉哪些仓库。
+    repos: tuple[str, ...] = ()
 
 
 async def waits(session: AsyncSession, row: WorkTask) -> list[Wait]:
@@ -119,8 +123,7 @@ async def waits(session: AsyncSession, row: WorkTask) -> list[Wait]:
     memo, approver = waiting.get("memo") or {}, uuid.UUID(str(waiting["user_id"]))
     said = str(waiting.get("human_text") or row.title)
     if waiting.get("state") == "token":
-        since = parse_time(waiting.get("token_since")) or row.updated_at
-        return [Wait(approver, "等你填 GitHub 令牌", said, since)]
+        return await _token(session, row, approver, said)
     if raw := memo.get("confirm_at"):
         since = parse_time(raw) or row.updated_at
         return [Wait(approver, "等你去发布服务确认", said, since)]
@@ -133,6 +136,36 @@ async def waits(session: AsyncSession, row: WorkTask) -> list[Wait]:
             return [Wait(user_id, "等你确认", text, since, url) for user_id in found]
         return [Wait(approver, "请找人确认", text, since, url)]
     return []
+
+
+# 没有能用的 GitHub 令牌：填一次，他名下停在这里的都接着走（`ship._filled` 只看这个人有没有更新的
+# 令牌，不分任务、不分员工）。
+TOKEN = "github_token"
+
+
+async def _token(session: AsyncSession, row: WorkTask, user_id: uuid.UUID, said: str) -> list[Wait]:
+    """等他填令牌的。没存过、存的都失效了的，是同一个原因；存的还有效、只是对这个仓库没有权限的，
+    填好别的仓库的也放行不了它，按仓库单独算。"""
+    waiting = row.waiting_on or {}
+    asked = parse_time(waiting.get("token_since")) or row.updated_at
+    since = parse_time(waiting.get("token_from")) or asked
+    stored = await github_person.newest(session, user_id)
+    if stored is not None and stored > asked:
+        return []  # 他刚填好，平台马上接着做
+    # 现在做的这一步是哪个仓库的；几个仓库一起核对的，说不准是哪一个不行。
+    step = waiting["steps"][0]
+    cards = [step["card"]] if step.get("card") else [s["card"] for s in waiting["steps"]]
+    repos = tuple(
+        dict.fromkeys(
+            repo
+            for card in cards
+            if (repo := gate.normalize(str(card.get("pr_url") or card.get("repo_url") or "")))
+        )
+    )
+    if stored is None or waiting.get("token_expired"):
+        return [Wait(user_id, "等你填 GitHub 令牌", said, since, cause=TOKEN, repos=repos)]
+    cause = f"{TOKEN}:{repos[0]}" if len(repos) == 1 else ""
+    return [Wait(user_id, "等你给 GitHub 令牌补权限", said, since, cause=cause, repos=repos)]
 
 
 async def named(session: AsyncSession, text: str) -> list[uuid.UUID]:

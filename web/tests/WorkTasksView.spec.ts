@@ -102,6 +102,7 @@ function makeRouter() {
     routes: [
       { path: '/work-tasks', name: 'work-tasks', component: WorkTasksView },
       { path: '/work-tasks/:code', name: 'work-task', component: WorkTaskDetailView },
+      { path: '/my-credentials', name: 'my-credentials', component: { template: '<div />' } },
     ],
   })
 }
@@ -130,6 +131,25 @@ describe('WorkTasksView', () => {
     await flushPromises()
     expect(workTasks.answer).toHaveBeenCalledWith('T-8', { ask_id: 'a1', option: 'accept', text: '' })
     expect(workTasks.get).not.toHaveBeenCalled()
+  })
+
+  it('says that several tasks wait for the same GitHub token', async () => {
+    vi.mocked(workTasks.list).mockResolvedValue({
+      items: [task, asked], counts: { todo: 2 }, needs_me: 1,
+      same_cause: [{ kind: 'github_token', repo: '', tasks: [{ code: 'T-7', title: '甲', repos: ['o/a'] }, { code: 'T-8', title: '乙', repos: ['o/a', 'o/b'] }] }],
+    } as never)
+    const router = makeRouter()
+    await router.push('/work-tasks')
+    const wrapper = mount(WorkTasksView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const shared = wrapper.get('[data-test="same-cause"]')
+    expect(shared.text()).toContain(i18n.global.t('workTasks.sameToken.missing', { n: 2 }))
+    expect(shared.text()).toContain('o/a、o/b')
+    expect(shared.findAll('a').map(a => a.attributes('href'))).toEqual(['/work-tasks/T-7', '/work-tasks/T-8', '/my-credentials'])
+    // 换到别的栏不显示。
+    await wrapper.findAll('[data-test="work-task-views"] input')[3].setValue(true)
+    await flushPromises()
+    expect(wrapper.find('[data-test="same-cause"]').exists()).toBe(false)
   })
 
   it('shows what I started under what needs me, and keeps automatic records out unless asked', async () => {

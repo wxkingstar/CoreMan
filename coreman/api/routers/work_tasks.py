@@ -48,10 +48,12 @@ from coreman.core.work_tasks import (
     people,
     progress,
     service,
+    ship_wait,
     signal_report,
     stop,
     tier_report,
     tiers,
+    whose,
 )
 from coreman.core.work_tasks import view as task_view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError
@@ -156,6 +158,19 @@ async def _upcoming(session: AsyncSession, user: User) -> list[dict[str, Any]]:
     return out[:UPCOMING_MAX]
 
 
+def _same_cause(group: list[whose.Held]) -> dict[str, Any]:
+    """卡在同一份 GitHub 令牌上的几件：`repo` 有值的是存的令牌对这个仓库没有权限，空的是还没有
+    能用的令牌。"""
+    return {
+        "kind": ship_wait.TOKEN,
+        "repo": group[0].cause.partition(":")[2],
+        "tasks": [
+            {"code": one.row.code, "title": one.root.title, "repos": list(one.repos)}
+            for one in group
+        ],
+    }
+
+
 @router.get("")
 async def list_work_tasks(
     view: Literal["all", "needs_me", "created", "watching"] = "all",
@@ -186,8 +201,10 @@ async def list_work_tasks(
         conditions.append(WorkTask.origin_ref.is_(None))
     if unfinished:
         conditions.append(WorkTask.status.in_(WORK_TASK_OPEN))
+    # 角标、这一栏和每天的汇总卡是同一个判断；同一份令牌挡住的几件只算一件。
+    mine = whose.matters((await whose.held(session, user.id))[0], lambda one: one.cause)
     if view == "needs_me":
-        conditions.append(service.needs_me(user.id))
+        conditions.append(WorkTask.id.in_({one.row.id for group in mine for one in group}))
     elif view == "created":
         conditions.append(service.created_by(user.id))
     elif view == "watching":
@@ -218,9 +235,6 @@ async def list_work_tasks(
         select(WorkTask.status, func.count()).where(*conditions).group_by(WorkTask.status)
     )
     counts: dict[str, int] = {str(s): int(n) for s, n in grouped.all()}
-    needs_me = await session.scalar(
-        select(func.count()).select_from(WorkTask).where(service.needs_me(user.id))
-    )
     inside = await _inside(session, [r.id for r in rows if r.parent_id is None])
     return {
         "code": 0,
@@ -234,7 +248,10 @@ async def list_work_tasks(
                 for r in rows
             ],
             "counts": counts,
-            "needs_me": int(needs_me or 0),
+            "needs_me": len(mine),
+            "same_cause": [_same_cause(group) for group in mine if len(group) > 1]
+            if view == "needs_me"
+            else [],
             "upcoming": await _upcoming(session, user) if view == "needs_me" else [],
         },
     }
