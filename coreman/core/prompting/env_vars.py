@@ -42,6 +42,8 @@ RESERVED_KEYS = frozenset(
         "COREMAN_SYSTEMS_MCP_TOKEN",
         # 云服务写操作的审批人名单，由平台按机器人重建。
         "COREMAN_APPROVERS",
+        # 开发模式的子任务属于哪个主任务，同一主任务的会话之间沿用代码副本。
+        "COREMAN_WORKTREE_GROUP",
     }
 )
 # 平台按发言者签发的业务系统令牌前缀（见 core/auth/system_access.py）。静态配置里的

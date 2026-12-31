@@ -147,6 +147,13 @@ def code_of(session_key: str) -> str | None:
     return session_key[len(PREFIX) :] if session_key.startswith(PREFIX) else None
 
 
+async def root_code(session: AsyncSession, code: str) -> str:
+    """任务所属主任务的编号；本身就是主任务（或查不到）时是它自己。"""
+    row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
+    root = await session.get(WorkTask, row.root_id) if row and row.root_id else None
+    return root.code if root is not None else code
+
+
 def discussing(ctx: TaskContext) -> bool:
     """任务群里的讨论汇总这一轮（平台排的，见 dispatch.DISCUSSION）。"""
     return ctx.task.payload.get("work_mode") == DISCUSSION

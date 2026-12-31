@@ -804,21 +804,7 @@ class RuntimeAgent(Agent):
         config.json 里 park_worktrees 设为 false 的节点一个都不收。"""
         if self.daemon.config.get("park_worktrees", True) is False:
             return None
-        busy = {str(info.get("session_id")) for info in list(self.daemon.task_info.values())}
-        busy.update(self.daemon.live_table.ids())
-        state = self.daemon.data_dir / "dev-preview" / "state.json"
-        if state.exists():
-            try:
-                previews = json.loads(state.read_text())["previews"]
-                busy.update(
-                    Path(tree).name
-                    for tree, entry in previews.items()
-                    if entry["running"] or time.time() - entry["last_up"] < 24 * 3600
-                )
-            except (OSError, ValueError, KeyError, TypeError):
-                LOG.warning("dev preview state unreadable, worktrees not parked")
-                return None
-        return busy
+        return self.daemon.busy_sessions()
 
     def live_sessions(self) -> list[str]:
         return self.daemon.live_table.ids() if self.provider == "claude" else []
@@ -1328,6 +1314,9 @@ class Daemon:
         # claude 各代驱动手上的后台阶段会话（见 live），以及正在转发的 /live/* 调用（不占槽位）。
         self.live_table = LiveTable()
         self.live_calls: set[str] = set()
+        # 开发模式的一轮从备 worktree 起就记下会话（task_info 要到备好之后才有），见 busy_sessions。
+        self.worktree_sessions: dict[str, str] = {}
+        self.busy_server: asyncio.Server | None = None
         self.capabilities = {p: {"installed": False} for p in PROVIDERS}
         self.operations_lock = threading.Lock()
         # 局域网直连换机：配了 network_zone 与 direct_address 才有，各实例共用一个下载口。
@@ -1382,6 +1371,44 @@ class Daemon:
         # Keep under Unix's 104-byte sockaddr limit, including long macOS home paths.
         gen = self.driver_gen[provider] if gen is None else gen
         return self.socket_dir / (provider + (f"-{gen}" if gen else "") + ".sock")
+
+    def busy_sessions(self) -> set[str] | None:
+        """worktree 眼下不能碰的会话：在跑的轮次、还在后台干活的、开着（或一天内起过）开发环境
+        预览的。看不清楚返回 None。"""
+        busy = {str(info.get("session_id")) for info in list(self.task_info.values())}
+        busy.update(list(self.worktree_sessions.values()))
+        busy.update(self.live_table.ids())
+        state = self.data_dir / "dev-preview" / "state.json"
+        if state.exists():
+            try:
+                previews = json.loads(state.read_text())["previews"]
+                busy.update(
+                    Path(tree).name
+                    for tree, entry in previews.items()
+                    if entry["running"] or time.time() - entry["last_up"] < 24 * 3600
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                LOG.warning("dev preview state unreadable, worktrees left alone")
+                return None
+        return busy
+
+    async def serve_busy(self) -> None:
+        """在本机 socket 上回答 busy_sessions：coreman-worktree 在对话进程里跑，看不到守护进程的
+        状态。连上就回一个 JSON 然后断开。"""
+
+        async def answer(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            with contextlib.suppress(OSError):
+                busy = self.busy_sessions()
+                writer.write(json.dumps(None if busy is None else sorted(busy)).encode())
+                await writer.drain()
+            writer.close()
+
+        path = self.socket_dir / "busy.sock"
+        try:
+            path.unlink(missing_ok=True)
+            self.busy_server = await asyncio.start_unix_server(answer, str(path))
+        except OSError as exc:
+            LOG.warning("Busy session socket unavailable: %s", type(exc).__name__)
 
     def save(self) -> None:
         atomic_write(self.config_path, json.dumps(self.config, indent=2), durable=True)
@@ -2088,10 +2115,15 @@ class Daemon:
                     LOG.warning("scratch directory unavailable: %s", type(exc).__name__)
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
+                self.worktree_sessions[identity] = data.get("session_id", "")
                 try:
                     data["working_dir"] = str(
                         await asyncio.to_thread(
-                            worktree.ensure, Path(data["working_dir"]), data.get("session_id", "")
+                            worktree.ensure,
+                            Path(data["working_dir"]),
+                            data.get("session_id", ""),
+                            str((data.get("env_vars") or {}).get(worktree.GROUP_ENV, "")),
+                            self.busy_sessions,
                         )
                     )
                 except OperationError as exc:
@@ -2101,6 +2133,7 @@ class Daemon:
                     data["env_vars"] = {
                         **(data.get("env_vars") or {}),
                         worktree.SESSION_ENV: data["session_id"],
+                        worktree.BUSY_ENV: str(self.socket_dir / "busy.sock"),
                     }
             env = data.get("env_vars") or {}
             self.task_info[identity] = {
@@ -2236,6 +2269,7 @@ class Daemon:
                     self.state_mirror.finish(mirror_turn)
             self.task_info.pop(identity, None)
             self.live_calls.discard(identity)
+            self.worktree_sessions.pop(identity, None)
             if provider == "claude" and chat_gen is not None:
                 # 这轮可能让会话进入了后台阶段：这代驱动要等下一次读到会话表后才能回收。
                 self.live_table.call_ended[chat_gen] = time.monotonic()
@@ -2838,6 +2872,7 @@ class Daemon:
             await self.enroll()
             await self.discover()
             self.start_assistant()
+            await self.serve_busy()
             if self.dev_preview is not None:
                 self.dev_preview.start()
             next_discovery = time.monotonic() + 60
@@ -2898,6 +2933,9 @@ class Daemon:
                 if self.dev_preview is not None:
                     self.dev_preview.stop()
                 self.log_rotator.stop()
+                if self.busy_server is not None:
+                    self.busy_server.close()
+                (self.socket_dir / "busy.sock").unlink(missing_ok=True)
                 for provider in PROVIDERS:
                     self.socket_path(provider).unlink(missing_ok=True)
                 for provider, gen, _ in self.retired:
