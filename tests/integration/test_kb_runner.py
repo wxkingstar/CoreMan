@@ -1783,3 +1783,76 @@ async def test_weekly_digest_counts_each_run_once(db_engine: AsyncEngine, model)
     first, second = await notices(db_engine)
     assert "运行 1 次" in first and "并入 Wiki 6 条" in first
     assert "运行 1 次" in second and "并入 Wiki 1 条" in second
+
+
+async def test_wiki_past_the_employee_file_limit_is_still_read_in_full(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    files = model.node.files[LEAD_DIR]
+    pages = {f"docs/p/{n:04}.md": f"# 第 {n} 页\n" for n in range(rules_backup.MAX_BOT_FILES + 20)}
+    # 新条目写进排在最后的一页：读不到它，条目会被当成没落页。
+    files.update(pages)
+
+    report = await runner.run(make_session_factory(db_engine), store, NOW)
+
+    assert report["status"] == "ok" and report["compiled"] == 6
+    assert {row.status for row in await items(db_engine) if row.dropped_reason is None} == {
+        "compiled"
+    }
+    async with make_session_factory(db_engine)() as session:
+        lead, relay = (
+            await session.execute(
+                select(Bot, RelayServer)
+                .join(RelayServer, RelayServer.id == Bot.relay_server_id)
+                .where(Bot.bot_key == "lead")
+            )
+        ).one()
+    assert set(await wiki.read_tree(relay, lead)) == set(files)
+
+
+async def test_incomplete_wiki_stops_compiling_and_tells_admins_once_a_day(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    await seed_admins(db_engine)
+    factory = make_session_factory(db_engine)
+    files = model.node.files[LEAD_DIR]
+    files["docs/huge.md"] = "a" * (rules_backup.MAX_FILE_BYTES + 1)
+    # 不是文本的文件本来就不读，不算没读全。
+    files["docs/pic.png"] = "x"
+
+    first = await runner.run(factory, store, NOW)
+    again = await runner.run(factory, store, NOW + timedelta(hours=1))
+
+    assert first["status"] == again["status"] == "failed"
+    assert "docs/huge.md" in first["error"] and "已停止编译" in first["error"]
+    # 条目留着等下次，不记次数、不丢弃；模型没有动过 Wiki。
+    rows = [row for row in await items(db_engine) if row.dropped_reason is None]
+    assert rows and {(row.status, row.attempts) for row in rows} == {("pending", 0)}
+    assert model.of(wiki.SYSTEM_PROMPT) == []
+    (alert,) = await notices(db_engine)
+    assert "Wiki 没有读全（1 处没读到，例如 docs/huge.md）" in alert
+
+    del files["docs/huge.md"]
+    fixed = await runner.run(factory, store, NOW + timedelta(hours=2))
+    assert fixed["status"] == "ok" and fixed["compiled"] == len(rows)
+
+
+async def test_incomplete_wiki_is_not_reported_as_purged(db_engine: AsyncEngine, model) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.run(factory, store, NOW)
+    target = (await items(db_engine))[0]
+    async with factory() as session:
+        await session.execute(
+            update(KnowledgeItem).where(KnowledgeItem.id == target.id).values(status="purged")
+        )
+        await session.commit()
+    await store.set(runner.PURGE_KEY, True)
+    model.node.files[LEAD_DIR]["docs/huge.md"] = "a" * (rules_backup.MAX_FILE_BYTES + 1)
+
+    report = await runner.cleanup(factory, store, NOW + timedelta(hours=1))
+
+    assert report is not None and report["status"] == "failed" and report["purged"] == 0
+    assert await store.get(runner.PURGE_KEY) is True

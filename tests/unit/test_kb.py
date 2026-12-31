@@ -352,17 +352,15 @@ def test_message_text_reads_text_and_voice_transcripts() -> None:
 
 
 def test_lint_finds_oversize_broken_links_and_orphans() -> None:
-    tree = wiki.Tree(
-        {
-            "AGENTS.md": agents(
-                "入口见 [目录](docs/index.md) 和 [没有的页](docs/gone.md)\n" + "长" * 8000
-            ),
-            "docs/index.md": "- [职责](roles.md)\n- [外部](https://example.com/a.md)\n- [锚点](#x)",
-            "docs/roles.md": "见 [系统](systems/orders.md) 和 [丢了](systems/none.md)",
-            "docs/systems/orders.md": "回 [职责](../roles.md)\n" + "字" * wiki.PAGE_CHARS,
-            "docs/alone.md": "没人链接",
-        }
-    )
+    tree = {
+        "AGENTS.md": agents(
+            "入口见 [目录](docs/index.md) 和 [没有的页](docs/gone.md)\n" + "长" * 8000
+        ),
+        "docs/index.md": "- [职责](roles.md)\n- [外部](https://example.com/a.md)\n- [锚点](#x)",
+        "docs/roles.md": "见 [系统](systems/orders.md) 和 [丢了](systems/none.md)",
+        "docs/systems/orders.md": "回 [职责](../roles.md)\n" + "字" * wiki.PAGE_CHARS,
+        "docs/alone.md": "没人链接",
+    }
     assert [(p.kind, p.path) for p in wiki.lint(tree)] == [
         ("routes_too_long", "AGENTS.md"),
         ("page_too_long", "docs/systems/orders.md"),
@@ -370,9 +368,6 @@ def test_lint_finds_oversize_broken_links_and_orphans() -> None:
         ("broken_link", "docs/roles.md"),
         ("orphan", "docs/alone.md"),
     ]
-    # 有文件没读全时不断定断链和孤立页。
-    tree.partial = True
-    assert {p.kind for p in wiki.lint(tree)} == {"routes_too_long", "page_too_long"}
 
 
 def test_cited_by_page_and_round_inputs() -> None:

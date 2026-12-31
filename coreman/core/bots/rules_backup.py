@@ -54,6 +54,9 @@ TEXT_SUFFIXES = frozenset(
 MAX_FILE_BYTES = 512 * 1024
 MAX_BOT_BYTES = 8 * 1024 * 1024
 MAX_BOT_FILES = 500
+# 调度员的 `docs/` 是每晚都在长的知识库，按普通员工的上限会读不全。
+DISPATCHER_BYTES = 32 * 1024 * 1024
+DISPATCHER_FILES = 2000
 MAX_DEPTH = 8
 BOT_TIMEOUT_SECONDS = 300
 INTERVAL = timedelta(hours=24)
@@ -157,11 +160,14 @@ async def collect(
             raise
         is_repo = True
     out, total = Collected(own_repo=is_repo and not own_repo), 0
+    dispatcher = bot.group_role == "dispatcher"
+    max_bytes = DISPATCHER_BYTES if dispatcher else MAX_BOT_BYTES
+    max_files = DISPATCHER_FILES if dispatcher else MAX_BOT_FILES
 
     async def read(path: str, size: int, key: str | None = None) -> None:
         nonlocal total
         key = key or path
-        if size > MAX_FILE_BYTES or total + size > MAX_BOT_BYTES or len(out.files) >= MAX_BOT_FILES:
+        if size > MAX_FILE_BYTES or total + size > max_bytes or len(out.files) >= max_files:
             out.skipped.append(key)
             return
         data = await call("workspace-read", path=path, offset=0, length=max(size, 1))

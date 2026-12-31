@@ -1,6 +1,7 @@
 """知识库运行后给管理员（AI 委员会、平台管理员）的通知。
 
-三种情况会发：这次运行有需要人看的问题（立刻发，不受审阅频率影响）；连续几天没跑成（每天最多
+四种情况会发：这次运行有需要人看的问题（立刻发，不受审阅频率影响）；Wiki 没读全而停下（每天
+最多一条，同样不受影响）；连续几天没跑成（每天最多
 一条）；平常的审阅摘要（每次运行后发，或每周汇总一次，可以关掉）。
 
 走平台的通知应用，默认私聊全部在职的管理员，可限定到一位管理员。承接员工所在平台没有、或有不止一个带通知能力的
@@ -229,6 +230,9 @@ async def review(
     async with factory() as session:
         if status == "needs_review":
             key, text = f"run:{run_id}", run_text(report, day)
+        elif report.get("incomplete"):
+            # 失败的运行一小时重试一次：同一天只发一条，由去重键保证。
+            key, text = f"incomplete:{day}", run_text(report, day)
         elif status in ("failed", "skipped"):
             last = since("stalled")
             if (last is None or now - last >= STALLED_EVERY) and await _stalled(session, bot, now):

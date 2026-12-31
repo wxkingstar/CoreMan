@@ -20,7 +20,7 @@ Claude 员工下一轮就会用上新说明；Codex 线程沿用开始时的 sys
 配置 `RULES_BACKUP_REPO`（`owner/name`）和 `RULES_BACKUP_TOKEN` 后，scheduler 每 24 小时备份一轮（每 10 分钟看一次是否到期，上一轮的时间记在 settings 表的 `rules_backup.last_run`）。
 
 - 仓库结构：每个员工一个目录 `bots/<标识>/`，根目录 `INDEX.md` 列出标识与名称。
-- 备份范围：根目录的 `AGENTS.md`、`CLAUDE.md`（两者是一份正本加一个链接时只备份正本），以及 `docs/` 下扩展名为 `.md`、`.markdown`、`.mdx`、`.txt`、`.rst`、`.yaml`、`.yml`、`.json`、`.toml` 的 UTF-8 文本文件。单个文件不超过 512 KiB，每个员工最多 500 个文件、8 MiB，`docs/` 最多 8 层；超出的文件不备份，记在结果的 `skipped` 里。文件管理里看不到的文件（`.env*`、密钥文件等）也不会读到。
+- 备份范围：根目录的 `AGENTS.md`、`CLAUDE.md`（两者是一份正本加一个链接时只备份正本），以及 `docs/` 下扩展名为 `.md`、`.markdown`、`.mdx`、`.txt`、`.rst`、`.yaml`、`.yml`、`.json`、`.toml` 的 UTF-8 文本文件。单个文件不超过 512 KiB，每个员工最多 500 个文件、8 MiB（调度员的 `docs/` 是[知识库](dispatcher-knowledge-base.md)，放宽到 2,000 个文件、32 MiB），`docs/` 最多 8 层；超出的文件不备份，记在结果的 `skipped` 里。文件管理里看不到的文件（`.env*`、密钥文件等）也不会读到。
 - 每个员工工作目录里的 `.coreman/架构现状.md` 也备份，存为 `bots/<标识>/架构现状.md`，结果里带核对日期和是否过期，见[架构现状文档](architecture-doc.md)。
 - 不备份：根目录自己是带远端的 Git 仓库的员工（结果记为 `own_repo`，只备份它的架构现状）；节点拒绝在根目录的仓库里执行 git（仓库配置了凭证助手、`url` 改写等）时同样算作自有仓库；停用、未分配运行时、工作目录不在「就绪」状态的员工（计入 `inactive`）。
 - 一轮只产生一个提交，内容没变就不提交；员工删掉的文件在仓库里也删掉，历史里还能找到。这一轮没读到的不算删掉：记在 `skipped` 里的文件、条目太多没列全的目录下的文件，保留仓库里上一次的内容。

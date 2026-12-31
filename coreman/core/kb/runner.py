@@ -325,6 +325,8 @@ class _Run:
         # 节点能在抽取之后删掉会话记录。
         self.purge_sessions = False
         self.purge_left: list[int] = []
+        # Wiki 没读全而停下：马上通知管理员，不等连续几天没跑成。
+        self.incomplete = False
         self.lost: list[int] = []
         self.lint: list[wiki.Problem] = []
         self.reasons: Counter[str] = Counter()
@@ -623,7 +625,7 @@ async def _cleanup(
 
 
 async def _stale(
-    factory: async_sessionmaker[AsyncSession], tree: wiki.Tree, now: datetime
+    factory: async_sessionmaker[AsyncSession], tree: Mapping[str, str], now: datetime
 ) -> list[wiki.Problem]:
     """长期没更新的页：它引用的条目里最新的一条也是很久以前编进来的。"""
     pages = {path: ids for path, ids in wiki.cited_by_page(tree).items() if ids}
@@ -890,6 +892,7 @@ async def _finish(
         summary="\n\n".join(state.summaries)[: wiki.SUMMARY_CHARS],
         timings=dict(state.timings),
         rechecked=state.rechecked,
+        incomplete=state.incomplete,
     )
     kept = (
         "timings",
@@ -1073,6 +1076,7 @@ async def run(
                     backend = await _tidy(factory, store, bot, backend, config.quota, state)
     except (rounds.RoundError, AgentError, rules_backup.BackupError) as exc:
         status, error = "failed", _failure(exc)
+        state.incomplete = isinstance(exc, wiki.WikiIncomplete)
         state.more = True
     except Exception as exc:
         # 没料到的错：照样把这次运行收尾（否则它一直是「进行中」，挡住后面的运行），再抛出去。
@@ -1126,6 +1130,7 @@ async def cleanup(
             )
     except (rounds.RoundError, AgentError, rules_backup.BackupError) as exc:
         status, error = "failed", _failure(exc)
+        state.incomplete = isinstance(exc, wiki.WikiIncomplete)
     except Exception as exc:
         status, error, crash = "failed", type(exc).__name__, exc
     await _finish(factory, store, bot, config, run_id, backend, report, state, status, error, now)
