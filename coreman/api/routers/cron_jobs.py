@@ -19,6 +19,7 @@ from coreman.api.security import verify_csrf
 from coreman.api.versioning import require_if_match, set_etag
 from coreman.core.assistants.records import is_assistant, unsupported
 from coreman.core.audit import record_audit
+from coreman.core.cron import quiet
 from coreman.core.cron.access import job_config, require_operator
 from coreman.core.cron.delivery import delivery_summary, enqueue_result, private_destination
 from coreman.core.cron.precheck import PrecheckError, run_precheck, validate_script
@@ -449,6 +450,7 @@ async def update_job(
     ):
         row.next_run_at = upcoming
         row.consumed_at = None
+    was_enabled = row.enabled
     for key, value in _values(body, request, row).items():
         setattr(row, key, value)
     if not row.enabled:
@@ -456,6 +458,10 @@ async def update_job(
         row.force_run_by = None
     row.updated_at = datetime.now(UTC)
     await session.flush()
+    if was_enabled and not row.enabled:
+        await quiet.tell_stopped(
+            session, row, await session.get(Bot, row.bot_id), datetime.now(UTC), by=actor.id
+        )
     await _audit(session, request, actor, "cron.update", row)
     await session.commit()
     set_etag(response, row.version)
@@ -495,10 +501,14 @@ async def disable_job(
 ) -> dict[str, Any]:
     row = await _load(session, job_id, actor, personal=True)
     require_if_match(request, row.version)
-    row.enabled = False
+    was_enabled, row.enabled = row.enabled, False
     row.force_run_at = None
     row.force_run_by = None
     await session.flush()
+    if was_enabled:
+        await quiet.tell_stopped(
+            session, row, await session.get(Bot, row.bot_id), datetime.now(UTC), by=actor.id
+        )
     await _audit(session, request, actor, "cron.disable", row)
     await session.commit()
     return {"code": 0, "data": _out(row, actor, request)}

@@ -114,6 +114,14 @@ describe('CronView run history', () => {
     ])
   })
 
+  it('says why a run was deliberately not sent', async () => {
+    vi.mocked(cron.runs).mockResolvedValue({ total: 1, items: [run(1, 'CRON_NO_PUSH', { delivery: { quiet: 'nothing_to_report' } })] } as never)
+    await open()
+    await click('history-j1')
+    await expand()
+    expect(drawer().get('[data-test="run-quiet"]').text()).toContain(t('notification.status.nothing_to_report'))
+  })
+
   it('pages through older runs and starts from the newest for another task', async () => {
     vi.mocked(cron.runs).mockImplementation(async (id, page = 1) => ({ items: [run(page, `${id} page ${page}`)], total: 120 }) as never)
     await open()

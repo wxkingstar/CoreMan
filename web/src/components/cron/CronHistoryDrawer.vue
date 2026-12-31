@@ -73,7 +73,16 @@ defineExpose({ open })
                 :key="target"
               >{{ formatDeliveryError(error as string, t) }} <small>({{ target }})</small><br></span>
             </p>
-            <el-table :data="row.deliveries">
+            <p
+              v-if="row.delivery.quiet"
+              data-test="run-quiet"
+            >
+              {{ t('cron.deliveryStatus') }}: {{ deliveryStatus(row.delivery.quiet) }}
+            </p>
+            <el-table
+              v-else
+              :data="row.deliveries"
+            >
               <el-table-column
                 min-width="140"
                 prop="platform"

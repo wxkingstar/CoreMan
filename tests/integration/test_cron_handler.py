@@ -171,13 +171,8 @@ async def test_disabled_actor_and_lost_worker_recovery(
     assert sum(counts) == 1
     runs = (await db_session.scalars(select(CronRun).order_by(CronRun.id))).all()
     await db_session.refresh(runs[-1])
-    assert runs[-1].status == "failed" and runs[-1].delivery["outbox_ids"]
-    from coreman.core.i18n.messages import msg
-
-    lost = await db_session.get(OutboxItem, runs[-1].delivery["outbox_ids"][0])
-    assert lost is not None and lost.payload["markdown"] == msg(
-        "cron_failed", name=runs[-1].job_name, bot="销售", reason=msg("cron_worker_lost")
-    )
+    # 上一次失败刚报过，紧接着的这次只记录（提醒的内容见 test_cron_run_outcomes）。
+    assert runs[-1].status == "failed" and runs[-1].delivery == {"quiet": "repeated_failure"}
     assert len((await db_session.scalars(select(ChatLog))).all()) == 2
 
 

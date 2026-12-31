@@ -154,6 +154,7 @@ async def test_recovery_announces_lost_runs_but_not_cancelled_ones(
     assert row.running_task_id is None and row.enabled
     pushed = [item.payload["markdown"] for item in await _all(db_session, OutboxItem)]
     lost = msg("cron_failed", name="日报", bot="销售", reason=msg("cron_worker_lost"))
+    lost += msg("cron_failed_first")
     assert pushed == ([] if status == "cancelled" else [lost])
 
 

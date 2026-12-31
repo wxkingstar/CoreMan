@@ -1664,6 +1664,11 @@ def register_tasks(sub: Any) -> None:
     p = leaf(ops, "signals", "叫醒快慢、没人管的事、判断模型新旧问法的差别", tasks_signals)
     p.add_argument("--days", type=int, default=1, help="看最近几天（1-30）")
 
+    p = leaf(
+        ops, "asks", "提问体检：推荐采纳率、先定了又被改的比例、答复耗时（平台管理员）", tasks_asks
+    )
+    p.add_argument("--days", type=int, default=30, help="看最近几天问的（1-365）")
+
     p = leaf(ops, "tiers", "派活时选的模型档位：各档成本、返工，和逐件的选择与理由", tasks_tiers)
     p.add_argument("--days", type=int, default=7, help="看最近几天派的（1-90）")
 
@@ -2194,6 +2199,51 @@ def run_model(run: dict[str, Any]) -> str:
     used = " ".join(x for x in (run.get("model"), run.get("effort")) if x)
     planned = " ".join(x for x in (run.get("planned_model"), run.get("planned_effort")) if x)
     return f"{used}（{run.get('model_note')}：{planned}）" if planned not in ("", used) else used
+
+
+ASK_KINDS = {
+    "choice": "选一项（没写理由）",
+    "risky": "动正式环境、花钱",
+    "his_call": "他说过要自己定",
+    "only_he": "只有他知道",
+    "unsure": "判断不出推荐哪个",
+    "cleanup": "要不要清理",
+    "settled": "先定了发给他看",
+    "acceptance": "验收",
+    "merge": "合并",
+    "release": "发布",
+    "approval": "请他批准",
+}
+
+
+async def tasks_asks(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{TASKS}/asks", days=args.days)
+    if args.json:
+        output.dump(data)
+        return 0
+    columns: list[Any] = [
+        ("AI 员工", lambda r: r["bot"] or "（合计）"),
+        ("类型", lambda r: ASK_KINDS.get(r["kind"], r["kind"])),
+        ("条数", "asked"),
+        ("已答", "answered"),
+        ("别处答了", "elsewhere"),
+        ("有推荐且已答", "recommended"),
+        ("推荐采纳率", lambda r: _percent(r["adoption_rate"])),
+        ("采纳但写了备注", "adopted_with_note"),
+        ("被改/先定", lambda r: _percent(r["changed_rate"])),
+        ("被改/回应过", lambda r: _percent(r["changed_rate_of_responded"])),
+        ("同意率", lambda r: _percent(r["agreed_rate"])),
+        ("答复中位（小时）", "median_hours"),
+        ("九成在（小时）内", "p90_hours"),
+    ]
+    print(f"最近 {data['days']} 天问的，一条问题算一条：")
+    output.table(data["ordinary"], columns, empty="（没有）")
+    print("\n合并、发布、动钱、动正式环境（采纳率再高也照样要问）：")
+    output.table(data["sensitive"], columns, empty="（没有）")
+    print("\n看数时留意：")
+    for note in data["notes"]:
+        print(f"- {note}")
+    return 0
 
 
 async def tasks_tiers(c: AdminClient, args: argparse.Namespace) -> int:

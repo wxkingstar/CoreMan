@@ -313,6 +313,21 @@ MESSAGES: dict[str, dict[str, str]] = {
         # 业务系统代员工发起的 API 任务：独立会话，结果发在私聊里，尾注同定时任务。
         "api_push_footer": "\n\n---\n🔗 此消息由 API 任务推送，不在当前对话上下文中。",
         "cron_failed": "**定时任务执行失败**\n> 任务：{name}\n> 机器人：{bot}\n> 原因：{reason}",
+        # 接连失败的降噪、没有变化不推送（见 core.cron.quiet）。
+        "cron_failed_first": "\n\n如果接着失败，每天最多提醒一次；恢复后会告诉你。",
+        "cron_failed_again": (
+            "\n\n已经连续失败 {count} 次。没恢复之前每天最多提醒一次，每次的原因见运行记录。"
+        ),
+        "cron_recovered_notice": "> ✅ 已恢复，此前连续失败 {count} 次\n\n",
+        "cron_recovered": (
+            "**定时任务已恢复**\n> 任务：{name}\n> 机器人：{bot}\n> 此前连续失败 {count} 次\n\n"
+            "这次运行正常，没有需要推送的内容。"
+        ),
+        "cron_stopped": (
+            "**定时任务已停用**\n> 任务：{name}\n> 机器人：{bot}\n> 停用前连续失败 {count} 次\n\n"
+            "不会再执行，也不会再提醒。要继续用，请处理好失败原因后重新启用。"
+        ),
+        "cron_nothing_to_report": "这次运行正常，没有需要推送的内容。",
         "cron_worker_lost": "执行进程中断，请查看运行记录",
         # 跑完了但任务要的结果没做成（模型以 CRON_INCOMPLETE 行结尾，见 core.cron.outcome）。
         "cron_incomplete_notice": "> ⚠️ 本次未完成：{reason}\n\n",
@@ -969,6 +984,25 @@ MESSAGES: dict[str, dict[str, str]] = {
             "**定期タスクの実行に失敗しました**\n"
             "> タスク：{name}\n> ボット：{bot}\n> 原因：{reason}"
         ),
+        "cron_failed_first": (
+            "\n\n失敗が続く場合の通知は 1 日 1 回までです。復旧したらお知らせします。"
+        ),
+        "cron_failed_again": (
+            "\n\n{count} 回連続で失敗しています。復旧するまでの通知は 1 日 1 回までです。"
+            "各回の原因は実行履歴をご確認ください。"
+        ),
+        "cron_recovered_notice": "> ✅ 復旧しました（直前まで {count} 回連続で失敗）\n\n",
+        "cron_recovered": (
+            "**定期タスクが復旧しました**\n> タスク：{name}\n> ボット：{bot}\n"
+            "> 直前まで {count} 回連続で失敗\n\n"
+            "今回は正常に実行され、お知らせする内容はありません。"
+        ),
+        "cron_stopped": (
+            "**定期タスクは停止されました**\n> タスク：{name}\n> ボット：{bot}\n"
+            "> 停止前に {count} 回連続で失敗\n\n今後は実行も通知もされません。"
+            "引き続き使う場合は、原因を解消してから有効にしてください。"
+        ),
+        "cron_nothing_to_report": "今回は正常に実行され、お知らせする内容はありません。",
         "cron_worker_lost": "実行プロセスが中断されました。実行履歴を確認してください",
         "cron_incomplete_notice": "> ⚠️ 今回は未完了：{reason}\n\n",
         "cron_incomplete_owner": (

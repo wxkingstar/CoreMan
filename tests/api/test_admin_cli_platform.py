@@ -683,6 +683,41 @@ async def test_tasks_person_to_person_flow(cli, db_session, tmp_path):
     assert code == 0 and json.loads(out)["nobody"]["by_reason"][0]["count"] == 1, err
 
 
+async def test_tasks_asks_is_for_platform_admins(cli, db_session):
+    bot, _, _ = await seed_bot(db_session)
+    await add_user(db_session, "alice")
+    await add_user(db_session, "root", role="platform_admin")
+    row = WorkTask(title="问：口径", status="done", brief="[问题]\n")
+    db_session.add(row)
+    await db_session.flush()
+    options = [{"key": "o1", "label": "按单数（推荐）"}, {"key": "o2", "label": "按金额"}]
+    for kind, actor, detail in (
+        ("asked", str(bot.id), {"question": "退货率怎么算？", "options": options}),
+        ("answer", "root", {"chosen": "o1"}),
+        ("asked", str(bot.id), {"question": "合并？", "merge": {"pr_url": "u"}}),
+    ):
+        db_session.add(
+            WorkTaskEvent(
+                work_task_id=row.id,
+                kind=kind,
+                actor_type="bot",
+                actor_id=actor,
+                agent_detail=detail,
+            )
+        )
+        await db_session.flush()
+    await db_session.commit()
+    code, out, err = await cli("tasks", "asks", "--as", "root")
+    assert code == 0 and "选一项（没写理由）" in out and "100.0%" in out, err
+    # 动正式环境这类单独一张表；不带问题原文；看数要留意的写在最后。
+    assert out.index("采纳率再高也照样要问") < out.index("合并 ") and "采纳率偏高" in out
+    assert "退货率" not in out
+    code, out, err = await cli("tasks", "asks", "--days", "7", "--json", "--as", "root")
+    assert code == 0 and json.loads(out)["ordinary"][0]["adoption_rate"] == 1.0, err
+    code, _, err = await cli("tasks", "asks", "--as", "alice")
+    assert code != 0 and err.strip()
+
+
 async def test_tasks_hand_to_an_agent_and_resolve_assignee(cli, db_session):
     bot, _, _ = await seed_bot(db_session)
     bot.platform = "feishu"

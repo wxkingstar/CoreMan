@@ -57,6 +57,7 @@ from coreman.core.work_tasks import (
     merge_review,
     pr_talk,
     progress,
+    replacing,
     repo_card,
     results,
     retest,
@@ -448,6 +449,10 @@ DESCRIPTIONS = {
         f"options 1～{ITEM_OPTIONS_MAX} 个（每个 ≤{ITEM_OPTION_MAX} 字）、recommended 写推荐的那个"
         "选项原文），不填 options：他在卡片或网页上逐条点选、写备注，一起提交，没改的按推荐；"
         "交回你的是逐条结果。不要把编号的问题塞进 context 让他按编号写。"
+        "问出去之后选项、数据、版本变了，或者要把几张没答的合成一张：不要先 cancel_task 再问，"
+        "直接问新的，带 replaces（旧问题编号的列表）和 replace_note"
+        f"（≤{replacing.NOTE_MAX} 字：和旧卡比改了什么，写给看过旧卡的人）。平台收掉旧卡，"
+        "新卡上写明改了什么、哪几条没变；刚发出去的在原来那张上换，不再打扰他一次。"
         f"你替他定了、但他该知道并能改的事放进 settled"
         f"（每条 question ≤{ITEM_QUESTION_MAX} 字、decision 定成什么 ≤{SETTLED_DECISION_MAX} 字、"
         f"basis 依据 ≤{SETTLED_BASIS_MAX} 字，others 可选：他可能想改成的别的做法，"
@@ -644,7 +649,8 @@ DESCRIPTIONS = {
         "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
         "用于心跳断了、排队太久、方向不对或要换人做；取消后再派给别人或拆排障子任务。"
         "它下面还没结束的子任务会一并取消（在执行的先叫停），结果里的 cascaded 写了取消了哪些。"
-        "没有调度员牵头、任务直接派给你的，只能用它收回你发的合并卡、发布卡（要换一张新的时）。"
+        "没有调度员牵头、任务直接派给你的，只能用它收回你发的合并卡、发布卡。"
+        "问人的卡要换一张新的，不用它：ask_human 带 replaces。"
     ),
     "close_task": (
         "牵头时用：发起人、代表人、验收人或管理员说这件事整个不做了，就关掉它（记成已取消），"
@@ -925,6 +931,13 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                     "additionalProperties": False,
                 },
             },
+            "replaces": {
+                "type": "array",
+                "items": _STR,
+                "maxItems": replacing.REPLACES_MAX,
+                "description": "这张卡代替的旧问题编号（还没答的），和 replace_note 一起写",
+            },
+            "replace_note": {"type": "string", "description": "和旧卡比改了什么"},
             "recheck": {"type": "boolean"},
             "watch": {
                 "type": "object",
@@ -1548,7 +1561,7 @@ async def _waiting_card(
             "url": url,
             "next": f"{row.code} 就是同一张卡，还在等{name_of(to)}点，没有重复发：把这个链接给他"
             f"（{url}），请他点一下就做；然后调用 wait_for 结束这一轮。"
-            "卡上写的已经不对、要换一张的，先用 cancel_task 取消它再问",
+            "卡上写的已经不对、要换一张的，带 replaces 再问",
         }
     return None
 
@@ -1950,6 +1963,35 @@ async def ask_human(
     base_url: str,
     issuance: Issuance | None = None,
 ) -> dict[str, Any]:
+    note = " ".join(str(args.get("replace_note") or "").split())
+    try:
+        swap = await replacing.take(session, row, args.get("replaces"), note)
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
+    made = await _ask(session, row, me, args, base_url, issuance, swap)
+    if swap is None:
+        return made
+    if swap.new is not None:
+        await replacing.finish(session, row, me, swap, base_url)
+        return {**made, "replaced": swap.codes}
+    swap.put_back()
+    then = (
+        "新卡发出时平台自动换掉它"
+        if made.get("skipped") == "checks"
+        else "不用他答了就用 cancel_task 取消"
+    )
+    return {**made, "next": f"{made.get('next') or ''}。{swap.codes} 没有换掉，还留着：{then}"}
+
+
+async def _ask(
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    base_url: str,
+    issuance: Issuance | None,
+    swap: replacing.Swap | None,
+) -> dict[str, Any]:
     question = _text(args, "question", QUESTION_MAX, "问题")
     why = _text(args, "why", WHY_MAX, "为什么问他", required=False)
     context = _long(args, "context", "背景")
@@ -2087,10 +2129,14 @@ async def ask_human(
         checked = await merge_ready.hold(session, row, top, me, card, args)
         if checked.get("skipped"):
             return checked
+        if swap is not None:
+            await swap.aside(session)
         try:
             await repo_card.check_acceptance(session, top, card, person)
         except ValueError as exc:
             raise Invalid(str(exc)) from None
+    if swap is not None:
+        await swap.aside(session)
     # 写进问题里的样子：{"merge": …} 或 {"release": …}。
     asking = {card.action: merge_review.together(card.cards)} if card else {}
     if asking:
@@ -2106,7 +2152,8 @@ async def ask_human(
         if unread := await delivery.waiting_on(session, row, person.id, heads):
             raise Invalid(
                 f"{name_of(person)}手上的 {unread} 问的就是这次的 PR，还没答：先用 cancel_task "
-                "收掉它，把两张要他看的合成一张再发，不要让他同一样东西看两遍"
+                "收掉它，把两张要他看的合成一张再发，不要让他同一样东西看两遍；"
+                "或者带 replaces 直接换掉它"
             )
         if again := await delivery.seen_before(session, row, person.id, heads):
             looking["again"] = again
@@ -2169,6 +2216,8 @@ async def ask_human(
         child.ask["deciders"] = decide
     if cleaning:
         child.ask[trial_env.CLEANUP] = True
+    if swap is not None:
+        swap.onto(child)
     # 都填完再查库：查库会先把它存下来，之后就地改的存不进去。
     child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
     if not notice:
@@ -3926,4 +3975,6 @@ def changes_below(name: str, args: Any) -> bool:
     """这次调用会不会改到下面的子任务：会的，锁这件事之前先锁它们（见 handover.lock_below）。"""
     if name == "update_task":
         return isinstance(args, dict) and any(args.get(key) is not None for key in _RENAMES)
+    if name == "ask_human":
+        return isinstance(args, dict) and bool(args.get("replaces"))
     return name in _BELOW

@@ -162,6 +162,8 @@ export interface WorkTaskAsk {
   other_label?: string
   /** 对方附的话；选「其他」写过、已经收到的话。 */
   said?: string; noted?: string
+  /** 代替了哪几张旧卡、改了什么、第几条和之前一样。 */
+  replaces?: { codes: string[]; note: string; same: number[] } | null
   /** 一次问好几条：每条点一个选项、可写备注，用选项 `items` 一起提交；没有时是空数组。 */
   items?: WorkTaskAskItem[]
   /** 被问的人自己，或代表人、平台管理员代答。 */
