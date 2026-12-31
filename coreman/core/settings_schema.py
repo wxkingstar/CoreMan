@@ -25,6 +25,8 @@ SETTING_DEFAULTS: dict[str, Any] = {
     # 4 档（详细）即模型默认，不加篇幅说明。
     "default_verbosity_level": 4,
     "default_effort_level": None,
+    # 全局上下文压缩阈值（token）：None = 用各运行时默认；设置后由运行时驱动在 Agent 内原生压缩。
+    "max_context_tokens": None,
     "session_ttl_hours": 72,
     "jwt_issuer": "coreman",
     # 全局并发闸门：worker 同时在跑的任务上限，其中 fast 车道独占的名额。
@@ -104,6 +106,18 @@ _UUID = Annotated[
     ),
 ]
 
+MIN_CONTEXT_TOKENS = 150_000
+MAX_CONTEXT_TOKENS = 2_000_000
+
+
+def normalized_context_limit(value: Any) -> int | None:
+    """把设置里的上下文压缩阈值规整成合法的 int；None / 布尔 / 非整数 / 越界一律返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if MIN_CONTEXT_TOKENS <= value <= MAX_CONTEXT_TOKENS:
+        return value
+    return None
+
 
 class AssistantEligibility(BaseModel):
     """个人助理的开通范围。编号存成字符串（settings 表是 JSONB）。"""
@@ -131,6 +145,10 @@ class SettingsPatch(BaseModel):
     wecom_login_enabled: bool | None = None
     default_verbosity_level: int | None = Field(default=None, ge=1, le=4)
     default_effort_level: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    # 严格 int：拒绝布尔、浮点与数字字符串；None 表示关闭（用各运行时默认）。
+    max_context_tokens: Annotated[
+        int, Field(strict=True, ge=MIN_CONTEXT_TOKENS, le=MAX_CONTEXT_TOKENS)
+    ] | None = None
     session_ttl_hours: int | None = Field(default=None, ge=1, le=720)
     jwt_issuer: str | None = Field(default=None, pattern=r"^[a-z0-9._-]{1,50}$")
     max_concurrent_tasks: int | None = Field(default=None, ge=1, le=500)

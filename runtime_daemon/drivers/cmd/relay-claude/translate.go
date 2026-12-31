@@ -161,6 +161,7 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 		log.Printf("Failed to parse claude event: %v", err)
 		return outcomeContinue
 	}
+	noteAssistantContextUsage(t.sessionID, &event)
 	if model := event.observedModel(); model != "" {
 		t.actualModel = model
 	}

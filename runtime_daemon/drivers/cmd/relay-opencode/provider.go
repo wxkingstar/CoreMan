@@ -66,3 +66,22 @@ func opencodeProviderModel(cfg *openai.ProviderConfig) string {
 	}
 	return "coreman_ext/" + modelID
 }
+
+// cloneProviderConfig copies the turn's provider configuration without the
+// runtime loopback route the waiting request registered, so a detached
+// compaction can register a route of its own from the original credentials.
+func cloneProviderConfig(cfg *openai.ProviderConfig) *openai.ProviderConfig {
+	if cfg == nil {
+		return nil
+	}
+	out := *cfg
+	out.ProxyBaseURL, out.ProxyNonce = "", ""
+	out.AllowedModels = append([]string(nil), cfg.AllowedModels...)
+	if cfg.ExtraHeaders != nil {
+		out.ExtraHeaders = make(map[string]string, len(cfg.ExtraHeaders))
+		for k, v := range cfg.ExtraHeaders {
+			out.ExtraHeaders[k] = v
+		}
+	}
+	return &out
+}

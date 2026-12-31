@@ -129,32 +129,14 @@ func harvestResult(lines <-chan string, model, sessionID string, timeout time.Du
 	}
 }
 
-// sseHandshake sends the SSE response headers and the first `: ping` BEFORE
-// claude is ready. ready waits for the CLI's first stdout line (the resume
-// sniff path even runs a whole first process), so a slow-starting or hung CLI
-// used to leave the client with zero bytes — not even response headers — until
-// its read timeout cut the connection (API client: sock_read=120s →
-// "AI 连接出现错误"). Same approach as the V2 channel handler.
-//
-// Returns ok=false after cleaning up when streaming is unsupported. Once this
-// returns ok=true the status code is out: every later failure must close the
-// stream with an in-stream error chunk, not an HTTP error.
-func sseHandshake(w http.ResponseWriter, ready <-chan error, handle *procHandle, lines <-chan string) (http.Flusher, *time.Ticker, bool) {
+// beginSSEHandshake sends the SSE response headers and the first `: ping`.
+// ok=false after writing the standard 500 when the connection cannot stream.
+func beginSSEHandshake(w http.ResponseWriter) (http.Flusher, *time.Ticker, bool) {
 	flusher, isFlusher := w.(http.Flusher)
 	if !isFlusher {
-		// 部署/中间件问题：没有 flusher 做不了 SSE。头还没发，用标准 500，
-		// 后台等进程起来后杀掉排空。
+		// 部署/中间件问题：没有 flusher 做不了 SSE。头还没发，用标准 500。
 		log.Printf("Streaming not supported")
 		openai.WriteError(w, http.StatusInternalServerError, "server_error", "streaming unsupported by this connection")
-		go func() {
-			if err := <-ready; err == nil {
-				if cmd := handle.abort(); cmd != nil {
-					proc.KillGroup(cmd)
-				}
-			}
-			for range lines {
-			}
-		}()
 		return nil, nil, false
 	}
 
@@ -167,6 +149,77 @@ func sseHandshake(w http.ResponseWriter, ready <-chan error, handle *procHandle,
 	flusher.Flush()
 
 	return flusher, time.NewTicker(heartbeatInterval), true
+}
+
+// sseHandshake sends the SSE response headers and the first `: ping` BEFORE
+// claude is ready. ready waits for the CLI's first stdout line (the resume
+// sniff path even runs a whole first process), so a slow-starting or hung CLI
+// used to leave the client with zero bytes — not even response headers — until
+// its read timeout cut the connection (API client: sock_read=120s →
+// "AI 连接出现错误"). Same approach as the V2 channel handler.
+//
+// Returns ok=false after cleaning up when streaming is unsupported. Once this
+// returns ok=true the status code is out: every later failure must close the
+// stream with an in-stream error chunk, not an HTTP error.
+func sseHandshake(w http.ResponseWriter, ready <-chan error, handle *procHandle, lines <-chan string) (http.Flusher, *time.Ticker, bool) {
+	flusher, ticker, ok := beginSSEHandshake(w)
+	if !ok {
+		// 后台等进程起来后杀掉排空。
+		go func() {
+			if err := <-ready; err == nil {
+				if cmd := handle.abort(); cmd != nil {
+					proc.KillGroup(cmd)
+				}
+			}
+			for range lines {
+			}
+		}()
+		return nil, nil, false
+	}
+	return flusher, ticker, true
+}
+
+// streamCompactionNotice tells the user why the turn is slow, then waits for
+// the compaction job to finish while sending keepalive comments. false means
+// the client went away; the compaction keeps running in the background.
+func streamCompactionNotice(w http.ResponseWriter, r *http.Request, flusher http.Flusher, job *compactJob, chatID string, created int64, model string) bool {
+	chunk := openai.ChatCompletionResponse{
+		ID:      chatID,
+		Object:  "chat.completion.chunk",
+		Created: created,
+		Model:   model,
+		Choices: []openai.ChatCompletionChoice{{
+			Index: 0,
+			Delta: openai.NewChatMessage("assistant", compactingNotice),
+		}},
+	}
+	data, _ := json.Marshal(chunk)
+	fmt.Fprintf(w, "data: %s\n\n", data)
+	flusher.Flush()
+	return awaitCompaction(r.Context(), job, func() {
+		fmt.Fprintf(w, ": keepalive\n\n")
+		flusher.Flush()
+	})
+}
+
+// streamCompactionPrelude opens the SSE stream ahead of claude when the resumed
+// session needs compaction, emits the notice and waits the compaction out.
+// opened says the headers are already sent; ok=false means the handler must
+// stop (client gone or streaming unsupported).
+func streamCompactionPrelude(w http.ResponseWriter, r *http.Request, args []string, chatID string, created int64, model, workingDir, sessionID string, maxContextTokens int, envVars map[string]string) (flusher http.Flusher, ticker *time.Ticker, opened, ok bool) {
+	job := compactionJobFor(args, sessionID, workingDir, model, maxContextTokens, envVars)
+	if job == nil {
+		return nil, nil, false, true
+	}
+	flusher, ticker, ok = beginSSEHandshake(w)
+	if !ok {
+		return nil, nil, false, false
+	}
+	if !streamCompactionNotice(w, r, flusher, job, chatID, created, model) {
+		ticker.Stop()
+		return nil, nil, false, false
+	}
+	return flusher, ticker, true, true
 }
 
 // waitClaudeReady blocks until startClaudeStream's ready fires, keeping the
@@ -211,8 +264,8 @@ func waitClaudeReady(w http.ResponseWriter, r *http.Request, flusher http.Flushe
 // OpenAI SSE translation is delegated to sseTranslator (shared with the
 // channel-mode handler); this function owns only the per-request process
 // lifecycle, heartbeats and disconnect handling.
-func handleStreamResponse(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string) {
-	handleStreamResponseLive(w, r, args, prompt, chatID, created, model, includeUsage, workingDir, envVars, sessionID, nil)
+func handleStreamResponse(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string, maxContextTokens int) {
+	handleStreamResponseLive(w, r, args, prompt, chatID, created, model, includeUsage, workingDir, envVars, sessionID, nil, maxContextTokens)
 }
 
 // handleStreamResponseLive is handleStreamResponse with live set: the process
@@ -222,15 +275,21 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, args []string,
 // process to the live registry (see live.go). Without one stdin is closed at
 // the result, and the CLI then waits for such tasks and reports on them as if
 // it had been closed after the first message (verified on 2.1.353).
-func handleStreamResponseLive(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string, live *liveStart) {
+func handleStreamResponseLive(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string, live *liveStart, maxContextTokens int) {
+	flusher, heartbeatTicker, preopened, ok := streamCompactionPrelude(w, r, args, chatID, created, model, workingDir, sessionID, maxContextTokens, envVars)
+	if !ok {
+		return
+	}
 	lines, ready, handle := startClaudeStreamOpts(args, prompt, workingDir, envVars, live != nil)
 	if live != nil {
 		defer registerSteer(sessionID, handle)()
 	}
 
-	flusher, heartbeatTicker, ok := sseHandshake(w, ready, handle, lines)
-	if !ok {
-		return
+	if !preopened {
+		flusher, heartbeatTicker, ok = sseHandshake(w, ready, handle, lines)
+		if !ok {
+			return
+		}
 	}
 	defer heartbeatTicker.Stop()
 
@@ -333,12 +392,18 @@ processLines:
 // handleBufferedStreamResponse streams text deltas in real-time while also
 // collecting full output text to detect tool calls at the end. Used when
 // tools are defined in the request.
-func handleBufferedStreamResponse(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string) {
-	lines, ready, handle := startClaudeStream(args, prompt, workingDir, envVars)
-
-	flusher, heartbeatTicker, ok := sseHandshake(w, ready, handle, lines)
+func handleBufferedStreamResponse(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, includeUsage bool, workingDir string, envVars map[string]string, sessionID string, maxContextTokens int) {
+	flusher, heartbeatTicker, preopened, ok := streamCompactionPrelude(w, r, args, chatID, created, model, workingDir, sessionID, maxContextTokens, envVars)
 	if !ok {
 		return
+	}
+	lines, ready, handle := startClaudeStream(args, prompt, workingDir, envVars)
+
+	if !preopened {
+		flusher, heartbeatTicker, ok = sseHandshake(w, ready, handle, lines)
+		if !ok {
+			return
+		}
 	}
 	defer heartbeatTicker.Stop()
 
@@ -398,6 +463,7 @@ processLines:
 			log.Printf("Failed to parse claude event: %v", err)
 			continue
 		}
+		noteAssistantContextUsage(sessionID, &event)
 		if observed := event.observedModel(); observed != "" {
 			actualModel = observed
 		}
@@ -709,7 +775,12 @@ processLines:
 
 // handleNonStreamResponse runs Claude to completion and returns one JSON
 // response (as opposed to SSE chunks).
-func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, hasTools bool, workingDir string, envVars map[string]string, sessionID string) {
+func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, args []string, prompt, chatID string, created int64, model string, hasTools bool, workingDir string, envVars map[string]string, sessionID string, maxContextTokens int) {
+	if job := compactionJobFor(args, sessionID, workingDir, model, maxContextTokens, envVars); job != nil {
+		if !awaitCompaction(r.Context(), job, nil) {
+			return
+		}
+	}
 	events, lastText, result, usage, rawUsage, costUSD, err := runClaude(args, prompt, workingDir, envVars)
 	if err != nil {
 		sessionStore.LogError(sessionID, err.Error())

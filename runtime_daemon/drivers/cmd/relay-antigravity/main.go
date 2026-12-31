@@ -207,6 +207,15 @@ func actualModelName(model string) string {
 	return "antigravity/" + model
 }
 
+// maxContextTokensOf is the caller's requested context limit, 0 when unset or
+// not positive.
+func maxContextTokensOf(req *openai.ChatCompletionRequest) int {
+	if req != nil && req.MaxContextTokens != nil && *req.MaxContextTokens > 0 {
+		return *req.MaxContextTokens
+	}
+	return 0
+}
+
 func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	openai.SetCORSHeaders(w, r, allowedOrigins)
 	if r.Method == http.MethodOptions {
@@ -268,6 +277,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		SessionID: req.SessionID, WorkingDir: req.WorkingDir, RulesDir: rulesDir,
 		Model: cliModel(model), Effort: req.Effort, Mode: mode, SkipPerms: skip,
 		MCP: turnMCPServers(&req), AddDirs: req.AddDirs, Env: req.EnvVars,
+		MaxContextTokens: maxContextTokensOf(&req),
 	}
 	if spec.WorkingDir == "" {
 		spec.WorkingDir, _ = os.Getwd()
@@ -536,7 +546,7 @@ func listModels() []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, agyBinary, "models")
-	cmd.Env = cleanEnv(nil)
+	cmd.Env = cleanEnv(nil, 0)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	var models []string
@@ -566,7 +576,7 @@ func modelsHandler(w http.ResponseWriter, r *http.Request) {
 
 func healthHandler(w http.ResponseWriter, r *http.Request) {
 	cmd := exec.Command(agyBinary, "--version")
-	cmd.Env = cleanEnv(nil)
+	cmd.Env = cleanEnv(nil, 0)
 	if err := cmd.Run(); err != nil {
 		http.Error(w, fmt.Sprintf("Antigravity CLI not available: %v", err), http.StatusServiceUnavailable)
 		return

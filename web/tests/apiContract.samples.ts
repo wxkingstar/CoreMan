@@ -186,7 +186,7 @@ export const SAMPLES = {
       assistant_eligibility: { mode: 'listed', department_ids: [ITEM], user_ids: [USER] }, assistant_backends: ['claude', 'codex'],
       assistant_node_concurrency: 2, assistant_daily_turn_budget: 200, assistant_web_domains: ['example.com'],
       bootstrap_admin_enabled: true, feishu_login_enabled: true, wecom_login_enabled: true, default_verbosity_level: 3,
-      default_effort_level: 'high', session_ttl_hours: 24, jwt_issuer: 'demo', max_concurrent_tasks: 20, fast_lane_slots: 2,
+      default_effort_level: 'high', max_context_tokens: 400_000, session_ttl_hours: 24, jwt_issuer: 'demo', max_concurrent_tasks: 20, fast_lane_slots: 2,
       card_icon_url: 'https://example.com/i.png', wecom_qr_provisioning_enabled: true, group_observe_threshold: 0.8,
       group_observe_quiet_seconds: 5, group_observe_max_wait_seconds: 30, group_observe_bot_streak_limit: 3, busy_confirm_minutes: 10,
       auto_switch_mode: 'observe', work_task_tier_mode: 'observe', work_task_notifier_bot_id: '',

@@ -47,6 +47,7 @@ TURN: dict[str, Any] = {
     "effort": "high",
     "env_vars": {"COREMAN_BOT_KEY": "demo-bot"},
     "max_turns": 37,
+    "max_context_tokens": 400_000,
     "turn_context": "[SYS_TURN:t]\nAsked by a colleague.\n[/SYS_TURN:t]",
     "worktree": True,
     "resume_fallback": "- Carried over from the group chat.",

@@ -32,6 +32,7 @@ const KEYS = [
   'wecom_login_enabled',
   'default_verbosity_level',
   'default_effort_level',
+  'max_context_tokens',
   'session_ttl_hours',
   'jwt_issuer',
   'max_concurrent_tasks',
@@ -65,6 +66,7 @@ function empty(): SettingsOut {
     default_model: null,
     default_verbosity_level: 4,
     default_effort_level: null,
+    max_context_tokens: null,
     session_ttl_hours: 72,
     jwt_issuer: 'coreman',
     max_concurrent_tasks: 30,
@@ -128,8 +130,10 @@ function fail(e: unknown): void {
 }
 
 function apply(data: SettingsOut): void {
-  Object.assign(form, data)
-  original = { ...data }
+  // 旧版后端可能缺少可选键（如 max_context_tokens）：先合并出厂默认，避免被当成「改过」提交。
+  const merged = { ...empty(), ...data }
+  Object.assign(form, merged)
+  original = { ...merged }
   initialized.value = true
 }
 
@@ -141,6 +145,11 @@ type NumberKey = 'session_ttl_hours' | 'max_concurrent_tasks' | 'fast_lane_slots
 /** el-input-number 清空时发 undefined；这些键后端不接受 null，保持原值不动。 */
 function setNumber(key: NumberKey, v: number | null | undefined): void {
   if (v !== null && v !== undefined) form[key] = v
+}
+
+/** 上下文压缩阈值可清空：清空即 null，表示关闭并沿用各运行时默认。 */
+function setContextLimit(v: number | null | undefined): void {
+  form.max_context_tokens = v ?? null
 }
 
 function changes(): SettingsPatch {
@@ -315,6 +324,25 @@ defineExpose({ form })
             :value="lv"
           />
         </el-select>
+      </el-form-item>
+
+      <el-form-item
+        :label="t('settings.maxContextTokens')"
+        data-test="max-context-tokens"
+      >
+        <el-input-number
+          :model-value="form.max_context_tokens ?? null"
+          :min="150000"
+          :max="2000000"
+          :step="1000"
+          :value-on-clear="null"
+          :placeholder="t('settings.maxContextTokensPlaceholder')"
+          style="width: 220px"
+          @update:model-value="setContextLimit"
+        />
+        <div class="hint">
+          {{ t('settings.maxContextTokensHint') }}
+        </div>
       </el-form-item>
 
       <el-form-item

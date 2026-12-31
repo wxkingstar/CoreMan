@@ -174,7 +174,7 @@ note
 // from answering.
 func TestRequestTheCLIDoesNotAnswerRunsIntoItsTimeLimit(t *testing.T) {
 	_, pidFile := scriptedAgy(t, map[string]string{"session/new": ""})
-	client, err := startACP(nil, "", nil)
+	client, err := startACP(nil, "", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

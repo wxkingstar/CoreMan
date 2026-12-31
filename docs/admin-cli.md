@@ -707,6 +707,13 @@ coreman settings defaults                   # 新建 AI 员工的默认值，所
 
 `set` 按接口的字段类型解析值：文本项原样保存，其余按 JSON 解析（`true`、`24`、`0.5`）；`null` 表示清空。只认管理后台可改的设置项，写错键名会报错并列出可改的键。默认模型由模型目录决定，用 `models set … --default on` 修改。
 
+上下文压缩阈值 `max_context_tokens`（150,000–2,000,000，默认不设）设置后，Claude Code、Codex、OpenCode 2.x 和 Antigravity 的运行时驱动会在上下文接近这个 token 数时，在 Agent 内原生触发压缩；不设时沿用各运行时的默认行为。OpenCode 1.x 不受影响；未升级的旧运行时节点会忽略这个设置，服务端与节点不必同时升级。不需要数据库迁移。
+
+```bash
+coreman settings set max_context_tokens=500000
+coreman settings set max_context_tokens=null   # 清空，使用各运行时默认
+```
+
 告警接收渠道与通知邮箱：
 
 ```bash

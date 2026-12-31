@@ -109,7 +109,7 @@ exit 1
 			someGoroutine("startACP", "sync.(*WaitGroup).Wait")
 	}})
 	defer log.SetOutput(old)
-	client, err := startACP(nil, "", nil)
+	client, err := startACP(nil, "", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

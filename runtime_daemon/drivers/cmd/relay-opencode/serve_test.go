@@ -52,6 +52,11 @@ func fakeOpencodeMain() bool {
 func fakeServer(dir, scenario string) {
 	var mu sync.Mutex
 	inbox, watchers, prompts := []string{}, []chan string{}, 0
+	type fakeCompaction struct {
+		ID, Status string
+		Polls      int
+	}
+	compactions := []*fakeCompaction{}
 	note := func(format string, args ...any) {
 		f, _ := os.OpenFile(filepath.Join(dir, "server.txt"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
 		defer f.Close()
@@ -119,6 +124,75 @@ func fakeServer(dir, scenario string) {
 	mux.HandleFunc("DELETE /api/session/global/form/{form}", func(w http.ResponseWriter, r *http.Request) {
 		note("cancel form %s", r.PathValue("form"))
 	})
+	mux.HandleFunc("POST /api/session/{id}/compact", func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		note("compact %s %s", r.PathValue("id"), strings.TrimSpace(string(raw)))
+		if scenario == "compact-provider" {
+			status := "missing"
+			var cfg struct {
+				Provider map[string]struct {
+					Options struct {
+						BaseURL string `json:"baseURL"`
+					} `json:"options"`
+				} `json:"provider"`
+			}
+			if json.Unmarshal([]byte(os.Getenv("OPENCODE_CONFIG_CONTENT")), &cfg) == nil {
+				if p, ok := cfg.Provider["coreman_ext"]; ok && p.Options.BaseURL != "" {
+					req, _ := http.NewRequest(http.MethodGet, p.Options.BaseURL+"/models", nil)
+					req.Header.Set("Authorization", "Bearer "+os.Getenv("COREMAN_EXT_API_KEY"))
+					if resp, err := http.DefaultClient.Do(req); err == nil {
+						resp.Body.Close()
+						status = fmt.Sprint(resp.StatusCode)
+					} else {
+						status = err.Error()
+					}
+				}
+			}
+			note("provider %s", status)
+		}
+		if scenario == "compact-fail" {
+			http.Error(w, "compaction failed", http.StatusInternalServerError)
+			return
+		}
+		mu.Lock()
+		id := fmt.Sprintf("msg_compact_%d", len(compactions)+1)
+		compactions = append(compactions, &fakeCompaction{ID: id, Status: "running"})
+		mu.Unlock()
+		if scenario == "compact-no-id" {
+			fmt.Fprint(w, `{"data":{"status":"running"}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"data":{"id":%q,"status":"running"}}`, id)
+	})
+	mux.HandleFunc("GET /api/session/{id}/context", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		var messages []map[string]any
+		latest := "none"
+		for _, c := range compactions {
+			if c.Status == "running" {
+				c.Polls++
+				switch {
+				case scenario == "compact-status-fail" && c.Polls >= 2:
+					c.Status = "failed"
+				case c.Polls >= 3:
+					c.Status = "completed"
+				}
+			}
+			latest = c.Status
+			entry := map[string]any{"id": c.ID, "type": "compaction", "status": c.Status}
+			if c.Status == "completed" {
+				// Reports the pre-compaction tokens fed to the summarizer.
+				entry["tokens"] = map[string]any{"input": 5000, "cache": map[string]any{"read": 0}}
+			}
+			messages = append(messages, entry)
+		}
+		mu.Unlock()
+		note("context %s %s", r.PathValue("id"), latest)
+		if messages == nil {
+			messages = []map[string]any{}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"messages": messages}})
+	})
 	listener, _ := net.Listen("tcp", "127.0.0.1:0")
 	password := os.Getenv("OPENCODE_PASSWORD")
 	go http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { //nolint:errcheck
@@ -171,7 +245,23 @@ func fakeRun(scenario string, args []string) {
 	stopped := make(chan os.Signal, 1)
 	signal.Notify(stopped, syscall.SIGINT)
 	delivered("msg_first")
+	noteRun := func(line string) {
+		f, err := os.OpenFile(filepath.Join(os.Getenv("FAKE_OPENCODE_DIR"), "server.txt"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if err == nil {
+			fmt.Fprintln(f, line)
+			f.Close()
+		}
+	}
 	switch scenario {
+	case "compact", "compact-fail":
+		noteRun("run-start")
+		answer, input := "compacted answer", 100
+		if scenario == "compact-fail" {
+			answer, input = "answer after failed compaction", 5000
+		}
+		fmt.Println(`{"type":"step_start","sessionID":"ses_a","part":{"type":"step-start"}}`)
+		fmt.Printf("{\"type\":\"text\",\"sessionID\":\"ses_a\",\"part\":{\"type\":\"text\",\"text\":%q}}\n", answer)
+		fmt.Printf("{\"type\":\"step_finish\",\"sessionID\":\"ses_a\",\"part\":{\"reason\":\"stop\",\"tokens\":{\"input\":%d,\"output\":1,\"cache\":{\"read\":0}}}}\n", input)
 	case "steered":
 		step("one", "tool-calls")
 		waiting(true)

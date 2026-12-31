@@ -2,9 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"clawrelay-api/pkg/openai"
 )
@@ -209,6 +212,145 @@ func TestNewRebuildFreshForgetsAndReplaysFullHistory(t *testing.T) {
 		t.Fatal("missing developer rules on fallback")
 	}
 
+}
+
+func intPtr(n int) *int { return &n }
+
+// A caller-supplied max_context_tokens reaches both the CLI's own
+// auto-compaction limit and the relay's compaction threshold; unset or
+// non-positive values leave both untouched.
+func TestBuildCodexInputMaxContextTokens(t *testing.T) {
+	for name, tc := range map[string]struct {
+		raw  *int
+		want int
+	}{
+		"omitted":  {nil, 0},
+		"zero":     {intPtr(0), 0},
+		"negative": {intPtr(-1), 0},
+		"positive": {intPtr(200000), 200000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := &openai.ChatCompletionRequest{
+				Messages:         []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+				MaxContextTokens: tc.raw,
+			}
+			in := buildCodexInput(req, "codex/gpt-5.4", "", "")
+			if in.MaxContextTokens != tc.want {
+				t.Fatalf("MaxContextTokens=%d, want %d", in.MaxContextTokens, tc.want)
+			}
+			limitArg := ""
+			for i := 0; i+1 < len(in.Args); i++ {
+				if in.Args[i] == "-c" && strings.HasPrefix(in.Args[i+1], "model_auto_compact_token_limit=") {
+					limitArg = in.Args[i+1]
+				}
+			}
+			cfgValue, inConfig := in.App.Config["model_auto_compact_token_limit"]
+			if tc.want == 0 {
+				if limitArg != "" {
+					t.Fatalf("unexpected CLI override: %q", limitArg)
+				}
+				if inConfig {
+					t.Fatalf("unexpected thread config value: %v", cfgValue)
+				}
+				return
+			}
+			want := "model_auto_compact_token_limit=" + strconv.Itoa(tc.want)
+			if limitArg != want {
+				t.Fatalf("CLI arg=%q, want %q", limitArg, want)
+			}
+			if !inConfig || cfgValue != tc.want {
+				t.Fatalf("thread config=%v (present=%v), want %d", cfgValue, inConfig, tc.want)
+			}
+		})
+	}
+}
+
+// The app-server turn receives the limit in its thread config (not argv or
+// environment), and only when the request asks for one.
+func TestAppTurnReceivesMaxContextTokensLimit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		raw  *int
+		want string
+	}{
+		"set":     {intPtr(131072), `"model_auto_compact_token_limit":131072`},
+		"omitted": {nil, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			applog := filepath.Join(t.TempDir(), "app.log")
+			t.Setenv("APPLOG", applog)
+			req := appRequest("s-max-" + name)
+			req.MaxContextTokens = tc.raw
+			runApp(t, appServerStub("", turnBegun+answerOn("fresh-thread", "ok")), req)
+			data, err := os.ReadFile(applog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args, requests, _ := strings.Cut(string(data), "\n")
+			if strings.Contains(args, "model_auto_compact_token_limit") {
+				t.Fatalf("limit must not reach argv: %s", args)
+			}
+			if tc.want == "" {
+				if strings.Contains(requests, "model_auto_compact_token_limit") {
+					t.Fatalf("unexpected limit in requests: %s", requests)
+				}
+				return
+			}
+			if !strings.Contains(requests, tc.want) {
+				t.Fatalf("missing %s in requests:\n%s", tc.want, requests)
+			}
+		})
+	}
+}
+
+// During a compaction cooldown both the exec args and the thread config omit
+// model_auto_compact_token_limit so codex does not immediately re-compact
+// in-turn; once the cooldown expires the full limit is passed again.
+func TestCooldownSuppressesAutoCompactLimit(t *testing.T) {
+	const tid = "thread-cooldown"
+	t.Cleanup(func() {
+		compactMu.Lock()
+		delete(compactFails, tid)
+		compactMu.Unlock()
+	})
+	req := &openai.ChatCompletionRequest{
+		Messages:         []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		MaxContextTokens: intPtr(200000),
+	}
+	assertLimit := func(t *testing.T, present bool) {
+		t.Helper()
+		in := buildCodexInput(req, "codex/gpt-5.4", tid, "")
+		arg := false
+		for i := 0; i+1 < len(in.Args); i++ {
+			if in.Args[i] == "-c" && strings.HasPrefix(in.Args[i+1], "model_auto_compact_token_limit=") {
+				arg = true
+			}
+		}
+		if arg != present {
+			t.Fatalf("CLI arg present=%v, want %v: %v", arg, present, in.Args)
+		}
+		_, cfg := in.App.Config["model_auto_compact_token_limit"]
+		if cfg != present {
+			t.Fatalf("thread config present=%v, want %v: %v", cfg, present, in.App.Config)
+		}
+	}
+
+	assertLimit(t, true)
+
+	compactMu.Lock()
+	compactFails[tid] = time.Now()
+	compactMu.Unlock()
+	if !inCompactionCooldown(tid) {
+		t.Fatal("a recent failure must be in cooldown")
+	}
+	assertLimit(t, false)
+
+	compactMu.Lock()
+	compactFails[tid] = time.Now().Add(-compactRetryAfter - time.Second)
+	compactMu.Unlock()
+	if inCompactionCooldown(tid) {
+		t.Fatal("an expired cooldown must not suppress the limit")
+	}
+	assertLimit(t, true)
 }
 
 func jsonEscape(s string) string {

@@ -21,6 +21,7 @@ def test_patch_partial_and_bounds() -> None:
         "onboarding_completed_at",
         "default_verbosity_level",
         "default_effort_level",
+        "max_context_tokens",
         "session_ttl_hours",
         "jwt_issuer",
         "max_concurrent_tasks",
@@ -159,3 +160,27 @@ def test_session_state_mirror_defaults_to_off_and_accepts_two_values() -> None:
         }
     with pytest.raises(ValidationError):
         SettingsPatch(session_state_mirror="observe")
+
+
+def test_max_context_tokens_allows_none_or_bounded_strict_int() -> None:
+    from coreman.core.settings_schema import (
+        MAX_CONTEXT_TOKENS,
+        MIN_CONTEXT_TOKENS,
+        normalized_context_limit,
+    )
+
+    assert SETTING_DEFAULTS["max_context_tokens"] is None
+    assert MIN_CONTEXT_TOKENS == 150_000 and MAX_CONTEXT_TOKENS == 2_000_000
+    assert SettingsPatch(max_context_tokens=None).changes() == {"max_context_tokens": None}
+    assert SettingsPatch(max_context_tokens=150_000).changes() == {"max_context_tokens": 150_000}
+    assert SettingsPatch(max_context_tokens=2_000_000).changes() == {
+        "max_context_tokens": 2_000_000
+    }
+    for bad in (149_999, 2_000_001, True, False, 150_000.0, 150_000.5, "150000"):
+        with pytest.raises(ValidationError):
+            SettingsPatch(max_context_tokens=bad)  # type: ignore[arg-type]
+    assert normalized_context_limit(None) is None
+    assert normalized_context_limit(150_000) == 150_000
+    assert normalized_context_limit(2_000_000) == 2_000_000
+    for bad in (None, 149_999, 2_000_001, True, False, 150_000.0, 150_000.5, "150000", {"a": 1}):
+        assert normalized_context_limit(bad) is None

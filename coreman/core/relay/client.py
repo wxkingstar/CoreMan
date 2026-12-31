@@ -118,6 +118,8 @@ class ChatRequest:
     effort: str | None = None
     env_vars: dict[str, str] = field(default_factory=dict)
     max_turns: int = 200
+    # 全局上下文压缩阈值（token）：设置后驱动在 Agent 内原生压缩；None / 非正数不下发。
+    max_context_tokens: int | None = None
     # 平台写的本轮块（发言者与本轮状态，见 prompting.build_turn_context）。不经消毒，
     # 发送时才接到 `user_content` 前面：开流后 `user_content` 会被换成下载好媒体的版本。
     turn_context: str = ""
@@ -162,7 +164,7 @@ class ChatRequest:
         """拼出 POST /v1/chat/completions 的请求体。
 
         `max_turns` 仅 claude backend 携带；`effort`、`env_vars`、`resume_fallback`、
-        `fork_session_id` 非空才带，
+        `fork_session_id` 非空才带，`max_context_tokens` 为正整数才带（未配置时完全省略），
         `worktree`、`sandbox` 为真才带（后者连同 `transcript`）；`session_id` 原样透传（cron 与
         体检传空字符串）；`state_mirror` 不为 None 且不是沙箱里的一轮才带。
         """
@@ -185,6 +187,8 @@ class ChatRequest:
             body["fork_session_id"] = self.fork_session_id
         if self.effort:
             body["effort"] = self.effort
+        if self.max_context_tokens is not None and self.max_context_tokens > 0:
+            body["max_context_tokens"] = self.max_context_tokens
         if self.env_vars:
             body["env_vars"] = dict(self.env_vars)
         if self.worktree:

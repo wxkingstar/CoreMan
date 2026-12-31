@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"clawrelay-api/pkg/openai"
 )
 
 // Long threads are compacted here, through `codex app-server`'s
@@ -37,6 +39,12 @@ import (
 // fires in the middle of a turn.
 const compactRatio = 0.8
 
+// customCompactRatio is the share of the caller's max_context_tokens at which
+// the relay compacts before a turn, leaving headroom below the CLI's own
+// in-turn auto-compaction limit (which keeps the full max_context_tokens as a
+// 100% backstop).
+const customCompactRatio = 0.85
+
 const compactTimeout = 15 * time.Minute
 
 // compactRetryAfter keeps a thread whose compaction failed from making every
@@ -57,11 +65,65 @@ var (
 	runCompaction = compactViaAppServer
 )
 
+// maxContextTokensOf is the caller's requested context limit, 0 when unset or
+// not positive.
+func maxContextTokensOf(req *openai.ChatCompletionRequest) int {
+	if req != nil && req.MaxContextTokens != nil && *req.MaxContextTokens > 0 {
+		return *req.MaxContextTokens
+	}
+	return 0
+}
+
+// driverCompactThreshold is the pre-turn compaction threshold for a caller's
+// max_context_tokens: 85% of it, leaving headroom so the CLI's own in-turn
+// auto-compaction (the full limit) rarely fires mid-turn. 0 when unset.
+func driverCompactThreshold(maxContextTokens int) int {
+	if maxContextTokens <= 0 {
+		return 0
+	}
+	return int(customCompactRatio * float64(maxContextTokens))
+}
+
+// inCompactionCooldown reports whether threadID failed to compact (or stayed
+// above its limit after compacting) recently enough that its next turn should
+// skip pre-turn compaction, and drop the CLI's auto-compact limit too so codex
+// does not immediately re-compact in-turn either.
+func inCompactionCooldown(threadID string) bool {
+	if threadID == "" {
+		return false
+	}
+	compactMu.Lock()
+	defer compactMu.Unlock()
+	return time.Since(compactFails[threadID]) < compactRetryAfter
+}
+
+// compactionNeeded reports whether a thread that last used `used` tokens of a
+// `window`-token context has reached its compaction threshold. maxContextTokens
+// is the caller's requested limit; 0 keeps the default compactRatio of the
+// window. A smaller limit compacts earlier (85% of it); a larger one never
+// delays past the default threshold.
+func compactionNeeded(used, window, maxContextTokens int) bool {
+	if maxContextTokens > 0 {
+		limit := driverCompactThreshold(maxContextTokens)
+		if window > 0 {
+			if base := int(compactRatio * float64(window)); base < limit {
+				limit = base
+			}
+		}
+		return used > 0 && used >= limit
+	}
+	if window <= 0 {
+		return false
+	}
+	return float64(used) >= compactRatio*float64(window)
+}
+
 // ensureCompaction returns the compaction running on threadID, first starting
-// one when the thread's latest context use has reached compactRatio of its
-// window. nil means the thread is ready for a turn now. systemPrompt is the
-// current turn's: a compacted thread continues with it.
-func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compactJob {
+// one when the thread's latest context use has reached its compaction
+// threshold (compactRatio of its window, or maxContextTokens when that is
+// lower; 0 keeps the default). nil means the thread is ready for a turn now.
+// systemPrompt is the current turn's: a compacted thread continues with it.
+func ensureCompaction(threadID, workingDir, model, systemPrompt string, maxContextTokens int) *compactJob {
 	if threadID == "" {
 		return nil
 	}
@@ -75,7 +137,7 @@ func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compact
 	}
 	path := rolloutPath(threadID)
 	used, window := rolloutContextUse(path)
-	if window <= 0 || float64(used) < compactRatio*float64(window) {
+	if !compactionNeeded(used, window, maxContextTokens) {
 		return nil
 	}
 	job := &compactJob{done: make(chan struct{})}
@@ -97,7 +159,16 @@ func ensureCompaction(threadID, workingDir, model, systemPrompt string) *compact
 		if err != nil {
 			compactFails[threadID] = time.Now()
 		} else {
-			delete(compactFails, threadID)
+			postUsed, postWindow := rolloutContextUse(path)
+			if maxContextTokens > 0 && compactionNeeded(postUsed, postWindow, maxContextTokens) {
+				// Compaction succeeded but the thread still exceeds the caller's
+				// max_context_tokens (e.g. a tight limit below the summary +
+				// instructions floor). Cool down so we do not re-compact on every turn.
+				compactFails[threadID] = time.Now()
+				log.Printf("[CODEX COMPACT] thread_id=%s post-compact context %d/%d still >= limit %d; cooling down", threadID, postUsed, postWindow, maxContextTokens)
+			} else {
+				delete(compactFails, threadID)
+			}
 		}
 		compactMu.Unlock()
 		close(job.done)

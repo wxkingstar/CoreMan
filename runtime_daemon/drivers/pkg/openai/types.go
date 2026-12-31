@@ -29,6 +29,7 @@ type ChatCompletionRequest struct {
 	WorkingDir       string            `json:"working_dir,omitempty"`
 	EnvVars          map[string]string `json:"env_vars,omitempty"`
 	MaxTurns         *int              `json:"max_turns,omitempty"`
+	MaxContextTokens *int              `json:"max_context_tokens,omitempty"`
 	SessionID        string            `json:"session_id,omitempty"`
 	Effort           string            `json:"effort,omitempty"` // low/medium/high/xhigh/max
 	SystemPromptFile string            `json:"system_prompt_file,omitempty"`

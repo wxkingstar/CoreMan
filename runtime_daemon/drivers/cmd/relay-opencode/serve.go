@@ -137,9 +137,11 @@ func startServer(key, uploads, workingDir string, env []string) (*server, error)
 		s.close()
 		return nil, fmt.Errorf("opencode serve events: %v", err)
 	}
-	servers.Lock()
-	servers.m[key] = s
-	servers.Unlock()
+	if key != "" {
+		servers.Lock()
+		servers.m[key] = s
+		servers.Unlock()
+	}
 	return s, nil
 }
 

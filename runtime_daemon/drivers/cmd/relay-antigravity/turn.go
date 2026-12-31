@@ -32,6 +32,9 @@ type turnSpec struct {
 	MCP          []mcpServer
 	AddDirs      []string
 	Env          map[string]string
+	// MaxContextTokens is the caller's context limit, 0 when unset; > 0
+	// overrides the CLI's auto-compaction limit.
+	MaxContextTokens int
 }
 
 // promptBlock is one ACP content block of the user's message.
@@ -134,7 +137,7 @@ func runTurn(ctx context.Context, spec turnSpec, sink turnSink) turnResult {
 	if spec.SkipPerms {
 		args = append(args, "--dangerously-skip-permissions")
 	}
-	client, err := startACP(args, spec.WorkingDir, spec.Env)
+	client, err := startACP(args, spec.WorkingDir, spec.Env, spec.MaxContextTokens)
 	if err != nil {
 		res.Err = err.Error()
 		return res

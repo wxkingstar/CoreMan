@@ -13,7 +13,7 @@ import (
 // servers with their credentials, and the variables of its commands. It travels
 // in thread/start and thread/resume, never in the process's environment or on
 // its command line, so a kept process holds nothing the next turn cannot replace.
-func threadConfig(req *openai.ChatCompletionRequest, mounts []platformMCP, skills []codexMCP, literals map[string]string) map[string]any {
+func threadConfig(req *openai.ChatCompletionRequest, mounts []platformMCP, skills []codexMCP, literals map[string]string, threadID string) map[string]any {
 	env := turnEnv(req.EnvVars)
 	for key, value := range literals {
 		env[key] = value
@@ -21,6 +21,9 @@ func threadConfig(req *openai.ChatCompletionRequest, mounts []platformMCP, skill
 	config := map[string]any{"shell_environment_policy.set": env}
 	if req.Effort != "" {
 		config["model_reasoning_effort"] = req.Effort
+	}
+	if maxContextTokens := maxContextTokensOf(req); maxContextTokens > 0 && !inCompactionCooldown(threadID) {
+		config["model_auto_compact_token_limit"] = maxContextTokens
 	}
 	var dirs []string
 	for _, dir := range req.AddDirs {
