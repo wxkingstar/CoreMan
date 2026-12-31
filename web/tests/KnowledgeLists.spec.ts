@@ -3,7 +3,7 @@ import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/api/knowledge', () => ({
-  knowledge: { overview: vi.fn(), save: vi.fn(), runs: vi.fn(), chats: vi.fn(), exclude: vi.fn(), include: vi.fn(), items: vi.fn(), purge: vi.fn() },
+  knowledge: { overview: vi.fn(), save: vi.fn(), runs: vi.fn(), chats: vi.fn(), exclude: vi.fn(), include: vi.fn(), items: vi.fn(), purge: vi.fn(), pages: vi.fn(), page: vi.fn(), setHidden: vi.fn() },
 }))
 
 import { knowledge, type KnowledgeChat, type KnowledgeItem, type KnowledgeOverview, type KnowledgeRun } from '@/api/knowledge'
@@ -58,6 +58,7 @@ describe('browsing the knowledge base', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     vi.mocked(knowledge.overview).mockResolvedValue(overview)
+    vi.mocked(knowledge.pages).mockResolvedValue({ items: [], total: 0, page: 1, per_page: 20 })
     vi.mocked(knowledge.runs).mockImplementation(paged(run))
     vi.mocked(knowledge.chats).mockImplementation(paged(chat))
     vi.mocked(knowledge.items).mockImplementation(paged(item))

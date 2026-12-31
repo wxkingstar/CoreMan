@@ -3,7 +3,7 @@ import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/api/knowledge', () => ({
-  knowledge: { overview: vi.fn(), save: vi.fn(), runs: vi.fn(), chats: vi.fn(), exclude: vi.fn(), include: vi.fn(), items: vi.fn(), purge: vi.fn() },
+  knowledge: { overview: vi.fn(), save: vi.fn(), runs: vi.fn(), chats: vi.fn(), exclude: vi.fn(), include: vi.fn(), items: vi.fn(), purge: vi.fn(), pages: vi.fn(), page: vi.fn(), setHidden: vi.fn() },
 }))
 
 import { knowledge, type KnowledgeChat, type KnowledgeItem, type KnowledgeOverview, type KnowledgeRun } from '@/api/knowledge'
@@ -45,6 +45,7 @@ beforeEach(() => {
   vi.restoreAllMocks()
   for (const fn of Object.values(knowledge)) vi.mocked(fn).mockReset()
   vi.mocked(knowledge.overview).mockResolvedValue(overview())
+  vi.mocked(knowledge.pages).mockResolvedValue(page([]))
   vi.mocked(knowledge.runs).mockResolvedValue(page([run()]))
   vi.mocked(knowledge.chats).mockResolvedValue(page([chat(), chat({ chat_id: 'oc_b', name: null, state: 'external' }), chat({ chat_id: 'oc_c', state: 'manual' })]))
   vi.mocked(knowledge.items).mockResolvedValue(page([item(), item({ id: 32, status: 'dropped', text: '', dropped_reason: 'not_compiled' }), item({ id: 33, status: 'purged', text: '' })]))

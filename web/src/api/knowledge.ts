@@ -90,6 +90,25 @@ export interface KnowledgeItem {
   created_at: string
 }
 
+export type PageVisibility = 'visible' | 'held' | 'hidden' | 'released'
+export interface KnowledgePage {
+  id: number
+  /** `systems/orders` 这样的路径；页面之间的链接按它找。 */
+  path: string
+  title: string
+  summary: string
+  topic: string
+  /** held：标题或小节名带敏感词，等管理员看；hidden、released 是管理员定的。 */
+  visibility: PageVisibility
+  held_for: string[]
+  /** 只在正文里提到的敏感词。 */
+  mentions: string[]
+  updated_at: string
+  counts: { current: number; unconfirmed: number; superseded: number }
+}
+export interface KnowledgePageRow extends KnowledgePage { /** 搜索时命中的原文，最多三句。 */ snippets: string[] }
+export interface KnowledgePageDetail extends KnowledgePage { content: string }
+
 type Query = Record<string, string | number>
 const root = '/api/admin/knowledge'
 export const knowledge = {
@@ -101,6 +120,9 @@ export const knowledge = {
   exclude: (platform: string, chatId: string) => call<{ purged_items: number }>(http.post(`${root}/chats/exclude`, { platform, chat_id: chatId })),
   include: (platform: string, chatId: string) => call<null>(http.post(`${root}/chats/include`, { platform, chat_id: chatId })),
   items: (params: Query) => call<Page<KnowledgeItem>>(http.get(`${root}/items`, { params })),
+  pages: (params: Query) => call<Page<KnowledgePageRow>>(http.get(`${root}/pages`, { params })),
+  page: (path: string) => call<KnowledgePageDetail>(http.get(`${root}/page`, { params: { path } })),
+  setHidden: (id: number, hidden: boolean) => call<KnowledgePageDetail>(http.post(`${root}/pages/${id}/visibility`, { hidden })),
   /** 删除不可恢复：调用前必须已经确认。 */
   purge: (ids: number[]) => call<{ purged_items: number }>(http.post(`${root}/items/purge`, { ids })),
 }

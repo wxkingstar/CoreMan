@@ -1,4 +1,5 @@
-"""调度员知识库的管理接口（ai_committee / platform_admin）：设置、运行记录、群与黑名单、条目与清除。
+"""调度员知识库的管理接口（ai_committee / platform_admin）：页面、设置、运行记录、群与黑名单、
+条目与清除。
 
 抽取和编译都在后台跑（scheduler 每天一次，或命令行立即运行），这里不触发运行。清除条目和把群
 加进黑名单只改库：Wiki 里对应的内容由 scheduler 在几分钟内起清除回合去掉。
@@ -10,7 +11,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import client_ip, get_session, get_store
@@ -23,13 +24,18 @@ from coreman.core.db.models import (
     KNOWLEDGE_ITEM_STATUSES,
     KNOWLEDGE_KINDS,
     KNOWLEDGE_SOURCES,
+    KNOWLEDGE_TOPICS,
+    KNOWLEDGE_VISIBILITIES,
     Bot,
     KnowledgeChat,
+    KnowledgeCitation,
     KnowledgeItem,
+    KnowledgePage,
     KnowledgeRun,
+    KnowledgeStatement,
     User,
 )
-from coreman.core.kb import chats, notify, runner
+from coreman.core.kb import chats, notify, pages, runner
 from coreman.core.settings_store import SettingsStore
 
 _require_managers = require_roles("ai_committee", "platform_admin")
@@ -48,6 +54,9 @@ SETTING_FIELDS = (
     "sensitive_keywords",
 )
 PURGE_MAX = 200
+# 搜索结果里每页最多带几句命中的原文，每句最多多长。
+SNIPPETS = 3
+SNIPPET_CHARS = 200
 
 
 class SettingsIn(BaseModel):
@@ -65,6 +74,10 @@ class SettingsIn(BaseModel):
 class ChatIn(BaseModel):
     platform: Literal["feishu", "wecom"]
     chat_id: str = Field(min_length=1, max_length=200)
+
+
+class VisibilityIn(BaseModel):
+    hidden: bool
 
 
 class PurgeIn(BaseModel):
@@ -342,3 +355,159 @@ async def purge_items(
         {"requested": len(ids), "purged_items": purged},
     )
     return {"code": 0, "data": {"purged_items": purged}}
+
+
+def _page_out(row: KnowledgePage, settled: bool) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "path": row.path,
+        "title": row.title,
+        "summary": row.summary if settled else "",
+        "topic": row.topic,
+        "visibility": row.visibility,
+        "held_for": row.held_for,
+        "mentions": row.mentions,
+        "updated_at": row.updated_at,
+    }
+
+
+async def _settled(session: AsyncSession, page_ids: list[int]) -> set[int]:
+    rows = await session.execute(
+        select(KnowledgePage.id).where(KnowledgePage.id.in_(page_ids), pages.settled())
+    )
+    return set(rows.scalars())
+
+
+async def _statement_counts(
+    session: AsyncSession, page_ids: list[int]
+) -> dict[int, dict[str, int]]:
+    counts: dict[int, dict[str, int]] = {
+        page_id: {"current": 0, "unconfirmed": 0, "superseded": 0} for page_id in page_ids
+    }
+    for page_id, status, count in (
+        await session.execute(
+            select(KnowledgeStatement.page_id, KnowledgeStatement.status, func.count())
+            .where(KnowledgeStatement.page_id.in_(page_ids), pages.readable())
+            .group_by(KnowledgeStatement.page_id, KnowledgeStatement.status)
+        )
+    ).all():
+        counts[page_id][status] = count
+    return counts
+
+
+@router.get("/pages")
+async def list_pages(
+    topic: str | None = None,
+    visibility: str | None = None,
+    q: str | None = None,
+    params: PageParams = Depends(),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """知识库的页面。`q` 找标题、说明和正文，也可以是条目编号。"""
+    for value, allowed in ((topic, KNOWLEDGE_TOPICS), (visibility, KNOWLEDGE_VISIBILITIES)):
+        if value is not None and value not in allowed:
+            raise ApiError(422, 422, "筛选条件无效")
+    stmt = select(KnowledgePage).order_by(KnowledgePage.topic, KnowledgePage.path)
+    if topic:
+        stmt = stmt.where(KnowledgePage.topic == topic)
+    if visibility:
+        stmt = stmt.where(KnowledgePage.visibility == visibility)
+    hit: ColumnElement[bool] | None = None
+    if q and (needle := q.strip()):
+        number = needle.upper().removeprefix("K-")
+        if number.isdigit() and int(number) < 2**63:
+            hit = KnowledgeStatement.id.in_(
+                select(KnowledgeCitation.statement_id).where(
+                    KnowledgeCitation.item_id == int(number)
+                )
+            )
+        else:
+            hit = KnowledgeStatement.text.icontains(needle, autoescape=True)
+        within = KnowledgePage.id.in_(
+            select(KnowledgeStatement.page_id).where(hit, pages.readable())
+        )
+        stmt = stmt.where(
+            within
+            | KnowledgePage.title.icontains(needle, autoescape=True)
+            | (KnowledgePage.summary.icontains(needle, autoescape=True) & pages.settled())
+        )
+    page = await paginate(session, stmt, params)
+    ids = [row.id for row in page["items"]]
+    counts = await _statement_counts(session, ids)
+    settled = await _settled(session, ids)
+    snippets: dict[int, list[str]] = {page_id: [] for page_id in ids}
+    if hit is not None:
+        rows = await session.execute(
+            select(KnowledgeStatement.page_id, KnowledgeStatement.text)
+            .where(KnowledgeStatement.page_id.in_(ids), hit, pages.readable())
+            .order_by(KnowledgeStatement.page_id, KnowledgeStatement.position)
+        )
+        for page_id, text in rows.all():
+            if len(snippets[page_id]) < SNIPPETS:
+                snippets[page_id].append(pages.plain(text)[:SNIPPET_CHARS])
+    items = [
+        {
+            **_page_out(row, row.id in settled),
+            "counts": counts[row.id],
+            "snippets": snippets[row.id],
+        }
+        for row in page["items"]
+    ]
+    return {"code": 0, "data": {**page, "items": items}}
+
+
+async def _page_detail(session: AsyncSession, row: KnowledgePage) -> dict[str, Any]:
+    statements = (
+        await session.execute(
+            select(KnowledgeStatement.section, KnowledgeStatement.text)
+            .where(KnowledgeStatement.page_id == row.id, pages.readable())
+            .order_by(KnowledgeStatement.position)
+        )
+    ).all()
+    return {
+        **_page_out(row, row.id in await _settled(session, [row.id])),
+        "counts": (await _statement_counts(session, [row.id]))[row.id],
+        "content": pages.render([(section, text) for section, text in statements]),
+    }
+
+
+# 页面之间用路径互相链接，所以按路径取，不用编号。
+@router.get("/page")
+async def get_page(path: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    row = (
+        await session.execute(select(KnowledgePage).where(KnowledgePage.path == path))
+    ).scalar_one_or_none()
+    if row is None:
+        raise ApiError(404, 404, "知识库里没有这一页")
+    return {"code": 0, "data": await _page_detail(session, row)}
+
+
+@router.post("/pages/{page_id}/visibility")
+async def set_page_visibility(
+    page_id: int,
+    body: VisibilityIn,
+    request: Request,
+    user: User = Depends(_require_managers),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """隐藏一页，或看过之后放开。只记在库里，不改 Wiki，之后的同步也不会改回去。"""
+    row = (
+        await session.execute(
+            select(KnowledgePage).where(KnowledgePage.id == page_id).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise ApiError(404, 404, "知识库里没有这一页")
+    before = row.visibility
+    row.visibility = "hidden" if body.hidden else "released"
+    data = await _page_detail(session, row)
+    await _audit(
+        request,
+        session,
+        user,
+        "knowledge.page.visibility",
+        row.path,
+        {"visibility": before},
+        {"visibility": row.visibility},
+    )
+    return {"code": 0, "data": data}
