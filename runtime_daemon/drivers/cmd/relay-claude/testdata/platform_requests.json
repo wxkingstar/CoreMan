@@ -17,6 +17,7 @@
     "working_dir": "/node/projects/demo-bot",
     "session_id": "topic-session",
     "max_turns": 37,
+    "max_context_tokens": 400000,
     "resume_fallback": "- Carried over from the group chat.",
     "fork_session_id": "group-session",
     "effort": "high",
