@@ -76,6 +76,8 @@ class Hub:
         self.inline: dict[int, list[dict[str, Any]]] = {}
         self.comments: dict[int, list[dict[str, Any]]] = {number: [] for number in self.prs}
         self.events: list[dict[str, Any]] = []
+        self.annotations: dict[str, list[dict[str, Any]]] = {}
+        monkeypatch.setattr(github_hooks, "_reasons", {})
         self.down = False
         # 令牌没有权限看的：接口路径的结尾。
         self.denied: tuple[str, ...] = ()
@@ -97,6 +99,8 @@ class Hub:
         body: Any = None
         if path.endswith("/check-runs"):
             body = {"check_runs": page_of(self.checks.get(parts[1], []), request.url.params)}
+        elif path.endswith("/annotations"):
+            body = self.annotations.get(parts[1], [])
         elif path.endswith("/status"):
             rows = [] if parts[1] == BASE_HEAD else self.statuses
             body = {"statuses": page_of(rows, request.url.params)}
@@ -198,6 +202,69 @@ async def test_a_red_ci_nobody_waits_for_goes_to_the_one_who_made_the_pr(db_sess
     await ci(s, run=3, head=NEW_HEAD)
     assert await tick(s, hub) == 2
     assert len(await notes(s, child)) == 1
+
+
+def wrong(message: str, path: str = ".github", line: int = 1, level: str = "failure") -> dict:
+    return {"annotation_level": level, "path": path, "start_line": line, "message": message}
+
+
+async def test_what_the_failed_checks_complained_about_goes_along(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    other = {"html_url": f"https://github.com/{REPO}/runs/8"}
+    hub.checks[HEAD] = [
+        check("web", "failure", 5),
+        check("unit", "failure", 6),
+        check("lint", "success", 7),
+        check("scan", "failure", 8, **other),
+    ]
+    hub.annotations = {
+        "5": [
+            wrong("Process completed with exit code 2."),
+            wrong("Type 'a' is not\n  assignable", "web/src/a.ts", 21),
+            wrong("Node.js 20 is deprecated", level="warning"),
+        ],
+        "6": [wrong("Process completed with exit code 1.")],
+        "7": [wrong("not looked at")],
+        "8": [wrong(f"finding {n} " + "x" * 300) for n in range(5)],
+    }
+    await ci(s)
+    assert await tick(s, hub) == 2
+    (note,) = await notes(s, child)
+    assert "报错：web/src/a.ts:21 Type 'a' is not assignable" in note
+    assert "exit code" not in note and "deprecated" not in note and "not looked at" not in note
+    assert note.count("报错：") == 2 and "finding 0" in note and "（另有 2 条）" in note
+    assert "x" * 250 not in note
+
+
+@pytest.mark.parametrize("how", ["denied", "down"])
+async def test_a_failure_is_told_without_what_it_complained_about(db_session, monkeypatch, how):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    hub.checks[HEAD] = [check("unit", "failure", 5)]
+    if how == "denied":
+        hub.denied = ("/annotations",)
+    else:
+        reply = hub._reply
+
+        def flaky(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503) if "/annotations" in request.url.path else reply(request)
+
+        hub.http = httpx.AsyncClient(transport=httpx.MockTransport(flaky))
+    await ci(s)
+    assert await tick(s, hub) == 2
+    (note,) = await notes(s, child)
+    assert "unit" in note and "报错" not in note
+
+
+async def test_a_finished_check_is_read_once(monkeypatch):
+    hub = Hub(monkeypatch)
+    hub.annotations = {"5": [wrong("runner lost")]}
+    failed = [("unit", check(run=5)["html_url"]), ("ext", "https://ci.example.com/1"), ("st", "")]
+    for _ in range(2):
+        found = await github_hooks.reasons(hub.http, "t0ken", REPO, failed)
+        assert found == {failed[0][1]: "runner lost"}
+    assert hub.asked == ["/check-runs/5/annotations"]
 
 
 @pytest.mark.parametrize("listed", ["checks", "statuses", "workflows", "jobs"])
