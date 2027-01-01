@@ -348,13 +348,14 @@ async def test_starting_follow_ups_leaves_the_delivered_task_alone(cli, db_sessi
     ]
     await aftercare.route(db_session, row, items, bot=bot, result="已上线", base_url="")
     await db_session.commit()
-    planned = [task.code for task in await aftercare.offered(db_session, row)]
-    assert len(planned) == 2
+    assert len(await aftercare.offered(db_session, row)) == 2
 
     code, out, err = await cli("tasks", "start-follow-ups", row.code, "--as", "alice")
     assert code == 0 and out.startswith(f"{row.code}  done"), err
     turns = list(await db_session.scalars(select(Task).order_by(Task.id)))
-    assert sorted(t.session_key for t in turns) == sorted(f"work:{c}" for c in planned)
+    await db_session.refresh(row)
+    assert len(turns) == len(row.related_codes) == 2
+    assert sorted(t.session_key for t in turns) == sorted(f"work:{c}" for c in row.related_codes)
     assert {t.user_id for t in turns} == {alice.id}
     await db_session.refresh(row)
     assert row.status == "done"

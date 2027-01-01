@@ -474,6 +474,7 @@ class SchedulerService(Service):
         """
         from coreman.core.chat import decider as decider_mod
         from coreman.core.work_tasks import (
+            aftercare,
             attachments,
             due,
             github_hooks,
@@ -484,6 +485,7 @@ class SchedulerService(Service):
             pr_watch,
             reach,
             review_pass,
+            stalled,
             unanswered,
             waiting_digest,
             watch,
@@ -516,6 +518,8 @@ class SchedulerService(Service):
             ("due_asks", lambda session, now: due.remind_asks(session, now, self._cipher)),
             # 验收快到期的提醒、到期自动通过（要读 GitHub）。
             ("auto_pass", lambda session, now: review_pass.tick(session, now, base_url)),
+            # 交付时安排的：约好的时间到了开工，清单太久没选的归档。
+            ("aftercare", lambda session, now: aftercare.tick(session, now, base_url)),
             # 派给人的一个工作日没响应告诉提出人；说「不用做」没人回应的自动关闭。
             ("unanswered", lambda session, now: unanswered.tick(session, now, base_url)),
             # 任务卡对方收不到（发卡的员工对他不可见）：换调度员补发，再不行就说出来。
@@ -526,6 +530,8 @@ class SchedulerService(Service):
             # 等你处理的消息流卡片、每天 10 点发给被等的人的汇总卡：都不用模型。
             ("nudges", lambda session, now: nudges.pending_tick(session, now)),
             ("digest", lambda session, now: waiting_digest.tick(session, now, base_url)),
+            # 卡在别人手里满一个工作日：11 点私聊告诉提需求的人。
+            ("stalled", lambda session, now: stalled.tick(session, now, base_url)),
             ("pr_watch", watched),
             ("attachments", swept),
             # 没人管的事：只记下来、写告警日志，不补叫。

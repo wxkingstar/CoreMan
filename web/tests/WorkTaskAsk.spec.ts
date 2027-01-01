@@ -92,19 +92,25 @@ describe('WorkTaskAsk', () => {
     }
   })
 
-  it('验收：列出点通过会一起开工的事和自动通过的日子；旧数据没有就不显示', async () => {
+  it('验收：后续清单逐条选做不做，和自动通过的日子；旧数据没有就不显示', async () => {
     const review = {
       kind: 'review', needs_text: ['reject'],
-      options: [{ key: 'pass', label: '通过，后续一起开工' }, { key: 'pass_only', label: '通过，后续先不做' }, { key: 'reject', label: '退回' }],
-      follow: [{ code: 'T-9', to_name: '数据助手', text: '补测试' }], auto_pass_at: '2026-01-05T02:00:00Z', held: '',
+      options: [{ key: 'pass', label: '通过，后续按选的办' }, { key: 'pass_only', label: '通过，后续先不做' }, { key: 'reject', label: '退回' }],
+      follow: [{ code: 'T-9', to_name: '数据助手', text: '补测试' }, { key: 'k2', code: '', to_name: '数据助手', text: '整理文档' }], auto_pass_at: '2026-01-05T02:00:00Z', held: '',
     }
     const wrapper = mountIt({ ask: ask(review) })
     expect(wrapper.get('[data-test="ask-follow"]').text()).toContain('数据助手：补测试（T-9）')
     expect(wrapper.get('[data-test="ask-auto-pass"]').text()).toContain('还没人验收就自动通过')
-    // 默认的主按钮是一起开工，点了直接提交。
+    // 没动过的都算做，直接提交；改成不做的跟着通过一起带上。
     vi.mocked(workTasks.answer).mockClear()
     await wrapper.get('[data-test="ask-option-pass"]').trigger('click')
     expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', expect.objectContaining({ option: 'pass' }))
+    expect(vi.mocked(workTasks.answer).mock.calls[0][1]).not.toHaveProperty('picks')
+    const chosen = mountIt({ ask: ask(review) })
+    const second = chosen.findAll('[data-test="follow-pick"]')[1]
+    await second.findAll('input[type="radio"]')[1].setValue(true)
+    await chosen.get('[data-test="ask-option-pass"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenLastCalledWith('T-1-Q1', expect.objectContaining({ option: 'pass', picks: { k2: 'skip' } }))
     const held = mountIt({ ask: ask({ ...review, held: 'PR #7 还没合并或关闭' }) })
     expect(held.get('[data-test="ask-auto-pass"]').text()).toBe('先不自动通过：PR #7 还没合并或关闭')
     const old = mountIt()

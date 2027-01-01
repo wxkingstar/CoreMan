@@ -1239,7 +1239,7 @@ async def test_a_step_a_person_took_over_waits_on_that_person(db_session):
 
 
 async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_session):
-    """交付后的安排不再是没人勾的清单：待办、AI 接着做、拍板建成任务，知会 @ 人，重交不重复。"""
+    """交付后的安排：待办、拍板建成任务，AI 接着做列成清单，知会 @ 人，重交不重复。"""
     from coreman.core.db.models import Task
 
     lead, helper, alice, root = await _setup(db_session)
@@ -1284,7 +1284,7 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
             select(WorkTask).where(WorkTask.related_codes.any(root.code))
         )
     }
-    assert len(made) == 3
+    assert len(made) == 2
     todo = made["配好告警群"]
     # 待办：派给 bob，卡留到他点「已完成」，有截止（到期照常提醒），进他的「待我处理」。
     assert todo.assignee_user_id == bob.id and todo.ask["kind"] == "accept"
@@ -1292,12 +1292,9 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
     assert todo.principal_user_id == alice.id
     mine = [t.code for t in await needs(db_session, bob)]
     assert todo.code in set(mine)
-    # AI 接着做：派给那位员工，等代表人叫它开工。
-    ai = made["补一个重试上限的自动化测试"]
-    assert ai.assignee_bot_id == helper.id and ai.start_mode == "manual"
-    assert ai.status == "todo" and ai.claimed_at is None
-    mine = [t.code for t in await needs(db_session, alice)]
-    assert ai.code in set(mine)
+    # AI 接着做：只列在清单上，人选了做才建成任务。
+    (ai,) = await aftercare.unstarted(db_session, root)
+    assert ai.item["text"] == "补一个重试上限的自动化测试" and ai.task is None
     # 拍板：交回交付的员工另起一件事，回到原来的群，马上排一轮去问他。
     decide = next(t for title, t in made.items() if title.startswith("定："))
     assert decide.assignee_bot_id == lead.id and decide.chat_id == GROUP
@@ -1318,11 +1315,11 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
     seen = (await view.detail(db_session, root, alice))["overview"]["aftercare"]
     assert [(x["kind"], x["status"]) for x in seen] == [
         ("todo", "todo"),
-        ("ai", "todo"),
+        ("ai", ""),
         ("decide", "waiting"),  # 排队等它去问
         ("notice", ""),
     ]
-    assert all(code in root.related_codes for code in (todo.code, ai.code, decide.code))
+    assert all(code in root.related_codes for code in (todo.code, decide.code))
 
 
 async def test_aftercare_is_checked_before_delivery_is_recorded(db_session):

@@ -167,6 +167,10 @@ async def _planned(db_session, row: WorkTask, lead, staff) -> WorkTask:
     """调度员交付时安排给员工接着做的事，已经叫开工。"""
     item = {"kind": "ai", "to_id": str(staff.id), "to_name": staff.name, "text": "修翻页顺序"}
     await aftercare.route(db_session, row, [item], bot=lead, result="已上线", base_url=BASE)
+    for one in await aftercare.unstarted(db_session, row):
+        made = await aftercare._ai(db_session, row, one.item, "已上线")
+        aftercare._relate(row, made.code)
+        aftercare._mark(one, code=made.code)
     task = await db_session.scalar(
         select(WorkTask).where(WorkTask.related_codes.any(row.code)).order_by(WorkTask.id.desc())
     )

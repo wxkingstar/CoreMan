@@ -16,7 +16,7 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import agent_tools, execute, results, service
+from coreman.core.work_tasks import aftercare, agent_tools, execute, results, service
 from coreman.runtime.worker.chat.handler import ChatTaskHandler
 from tests.fakes import fake_relay
 from tests.fakes.fake_relay import FakeRelay
@@ -267,10 +267,10 @@ async def test_what_comes_after_a_delivery_is_arranged_when_the_turn_ends(
             select(WorkTask).where(WorkTask.related_codes.any(row.code))
         )
     }
-    todo, follow = made["给正式库开读取授权"], made["补一个重试上限的测试"]
-    assert len(made) == 2
-    assert todo.assignee_user_id == bob.id and follow.assignee_bot_id == helper.id
-    assert "价格页已改好" in follow.brief
+    (todo,) = made.values()
+    assert todo.title == "给正式库开读取授权" and todo.assignee_user_id == bob.id
+    (follow,) = await aftercare.unstarted(db_session, row)
+    assert follow.item["to_id"] == str(helper.id) and follow.item["result"] == "价格页已改好"
     asked = await db_session.scalar(
         select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{todo.id}:ask:%"))
     )

@@ -253,8 +253,8 @@ async def _due(session: AsyncSession, row: WorkTask, now: datetime, base_url: st
     before_ask, before_status = row.ask, row.status
     finish(row, "")
     text = f"验收 {service.AUTO_PASS_AFTER.days} 天没人回，自动通过：{MEANING}"
-    if left := [x["code"] for x in (before_ask or {}).get("follow") or []]:
-        text += f"。后面安排给 AI 员工的没有开工：{'、'.join(left)}"
+    if left := [x["code"] or x["text"] for x in (before_ask or {}).get("follow") or []]:
+        text += f"。后面安排给 AI 员工的没有开工，任务页上还能选：{'、'.join(left)}"
     _event(session, row, "review_auto_pass", text)
     await session.flush()
     await flow.settle(

@@ -30,6 +30,8 @@ from coreman.core.work_tasks.service import (
 
 HOURS = range(10, 19)
 BATCH = 100
+# 告诉过提出人「一直没回应」的，记在问题的这个键里。
+TOLD = "unanswered"
 
 
 async def _paused(session: AsyncSession, row: WorkTask) -> bool:

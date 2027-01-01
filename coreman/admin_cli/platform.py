@@ -1583,7 +1583,7 @@ def register_tasks(sub: Any) -> None:
     leaf(
         ops,
         "start-follow-ups",
-        "交付后安排给 AI 员工、还没开工的一起开工（同结果卡上的「全部开工」）",
+        "交付后安排给 AI 员工、还没开工的一起开工（清单上的都算选「做」）",
         tasks_start_follow_ups,
     ).add_argument("code", help="交付了的那件任务的编号")
 
@@ -2138,10 +2138,20 @@ AFTERCARE_KINDS = {
 }
 
 
+AFTERCARE_CHOICES = {
+    "open": "还没选",
+    "skip": "不做",
+    "later": "以后再说",
+    "archived": "没人选，已归档",
+}
+
+
 def aftercare_line(item: dict[str, Any]) -> str:
     line = f"- {AFTERCARE_KINDS.get(item['kind'], item['kind'])}：{item['to_name']} {item['text']}"
     if item["code"]:
         line += f"（{item['code']} {item['status'] or '-'}）"
+    elif choice := item.get("choice"):
+        line += f"（{AFTERCARE_CHOICES.get(choice, choice)}）"
     return line
 
 

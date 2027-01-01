@@ -445,6 +445,8 @@ SOURCES: dict[str, Values] = {
     "task.overview_state": lambda: _assigned("state", view.overview) | _one_of(view.overview),
     "task.stalled": lambda: _assigned("kind", view.stalled_of) - {""},
     "task.aftercare": lambda: set(aftercare.KINDS),
+    "task.follow_pick": lambda: set(aftercare.CHOICES),
+    "task.follow_choice": lambda: set(aftercare.CHOICE_TEXT),
     "task.tier": lambda: set(tiers.TIERS),
     "task.model_note": lambda: {
         tiers.OBSERVED,

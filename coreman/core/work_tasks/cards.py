@@ -541,10 +541,6 @@ def ask_elements(
         elements += release_elements(ask["release"])
     if not brief and (seen := _watch(ask)):
         elements.append({"tag": "markdown", "content": "\n".join(seen)})
-    if ask.get("follow"):
-        from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
-
-        elements += aftercare.follow_elements(ask)
     if auto := review_pass.note(ask) or _receipt(ask):
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{auto}</font>"})
     if ask.get("said"):
@@ -636,6 +632,10 @@ def ask_elements(
         body.insert(0, entry)
     else:
         body.append(entry)
+    if ask.get("follow"):
+        from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
+
+        body = [*aftercare.choose_elements(row, ask["follow"]), *body]
     elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
     if links:
         elements.append(_side_by_side(links))

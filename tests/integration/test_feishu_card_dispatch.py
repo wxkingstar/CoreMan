@@ -324,7 +324,7 @@ async def test_starting_what_follows_from_the_result_card(
     items = follow_cards._items(helper, "补重试测试")
     await follow_cards._deliver(db_session, root, lead, items)
     card = (await progress_cards._progress_items(db_session, root))[-1]
-    out = await _press(db_engine, db_session, card, "全部开工（1 件）", "ou_alice")
+    out = await _press(db_engine, db_session, card, "按选的办（1 件）", "ou_alice")
     assert out == "started"
     (task,) = await follow_cards._planned(db_session, root)
     assert task.claimed_at is not None and len(await follow_cards._queued(db_session, task)) == 1

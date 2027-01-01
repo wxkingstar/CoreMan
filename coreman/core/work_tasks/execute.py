@@ -365,7 +365,7 @@ async def start(
         "subtask": f"{bot.name}接手",
         "resume": f"等的事有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
-        "watch": f"到了约好的时间，{bot.name}再看一次线上",
+        "watch": f"到了约好的时间，{bot.name}再看一次",
         "approved": f"{who}同意了，{bot.name}正在以{who}的身份做",
         # 没有写名字的：平台说子任务上的卡没送到人手里（见 reach）。
         "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下"
@@ -768,7 +768,7 @@ async def answer(
             "claimed_at",
         )
     }
-    follow = [x["code"] for x in (row.ask or {}).get("follow") or []]
+    follow = [str(x.get("key") or x["code"]) for x in (row.ask or {}).get("follow") or []]
     result = await service.answer(
         session,
         row,
@@ -781,10 +781,12 @@ async def answer(
         notes=notes,
         assignee=assignee,
     )
-    if follow and option == "pass" and row.status == "done":
+    if follow and option in ("pass", service.PASS_ONLY["key"]) and row.status == "done":
         from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
 
-        await aftercare.start_all(session, row, user, follow)
+        if option != "pass":
+            picks = dict.fromkeys(follow, aftercare.LATER)
+        await aftercare.start_all(session, row, user, follow, picks)
     if result.changed_note is not None:
         from coreman.core.work_tasks import flow  # flow 引用本模块
 

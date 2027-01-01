@@ -14,12 +14,13 @@ import WorkTaskAttachments from './WorkTaskAttachments.vue'
 import WorkTaskCode from './WorkTaskCode.vue'
 import WorkTaskStatusIcon from './WorkTaskStatusIcon.vue'
 import WorkTaskText from './WorkTaskText.vue'
-import type { WorkTaskDetail, WorkTaskStalled, WorkTaskStep } from '@/api/workTasks'
+import FollowUpPicks from './FollowUpPicks.vue'
+import type { FollowUpPick, WorkTaskDetail, WorkTaskStalled, WorkTaskStep } from '@/api/workTasks'
 import { formatClock } from '@/utils/format'
 
 const props = defineProps<{ detail: WorkTaskDetail }>()
 const emit = defineEmits<{
-  answered: [code: string, detail: WorkTaskDetail]; start: []; follow: []
+  answered: [code: string, detail: WorkTaskDetail]; start: []; follow: [picks: Record<string, FollowUpPick>]
 }>()
 const { t } = useI18n()
 const router = useRouter()
@@ -30,6 +31,8 @@ const timer = window.setInterval(() => { now.value = Date.now() }, 30_000)
 onBeforeUnmount(() => window.clearInterval(timer))
 
 const view = computed(() => props.detail.overview)
+// 交付后的清单：没动过的按「做」算。
+const followPicks = ref<Record<string, FollowUpPick>>({})
 const closed = computed(() => ['done', 'cancelled', 'shadow'].includes(props.detail.status))
 const stateType = computed(() => {
   const state = view.value.state
@@ -374,6 +377,10 @@ async function copyDrive(): Promise<void> {
             <div class="c-main">
               <span class="aftercare-kind">{{ t(`workTasks.overview.aftercareKinds.${item.kind}`) }}</span>
               <span>{{ item.to_name }}：{{ item.text }}</span>
+              <span
+                v-if="item.choice"
+                class="aftercare-choice"
+              >{{ t(`workTasks.overview.followChoices.${item.choice}`) }}</span>
             </div>
           </li>
         </ul>
@@ -381,11 +388,15 @@ async function copyDrive(): Promise<void> {
           v-if="view.follow?.length && detail.can_manage"
           class="follow"
         >
+          <FollowUpPicks
+            v-model="followPicks"
+            :items="view.follow"
+          />
           <el-button
             type="primary"
             size="small"
             data-test="start-follow-ups"
-            @click="emit('follow')"
+            @click="emit('follow', followPicks)"
           >
             {{ t('workTasks.startFollowUps', { n: view.follow.length }) }}
           </el-button>
@@ -684,6 +695,7 @@ async function copyDrive(): Promise<void> {
   border: solid var(--el-bg-color); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
 .aftercare-kind { margin-right: 6px; color: var(--el-text-color-secondary); }
+.aftercare-choice { margin-left: 6px; color: var(--el-text-color-secondary); }
 .narrow-only { display: none; }
 
 @media (max-width: 640px) {
