@@ -355,6 +355,10 @@ GROUPS: dict[str, Group] = {
         lambda: assigned("core/work_tasks/view.py", "kind", "stalled_of"),
     ),
     "交付后的安排": Group(("workTasks.overview.aftercareKinds.{}",), lambda: aftercare.KINDS),
+    "后续清单怎么选": Group(("workTasks.followPicks.{}",), lambda: aftercare.CHOICES),
+    "后续清单选了什么": Group(
+        ("workTasks.overview.followChoices.{}",), lambda: aftercare.CHOICE_TEXT
+    ),
     "任务里的写操作确认": Group(
         ("workTasks.writes.statuses.{}",), lambda: allowed("interaction_states", "status")
     ),

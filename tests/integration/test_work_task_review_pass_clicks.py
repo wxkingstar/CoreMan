@@ -90,12 +90,11 @@ async def test_auto_pass_says_which_follow_ups_were_not_started(
         base_url=BASE,
     )
     await db_session.commit()
-    ((later, _),) = await aftercare.unstarted(db_session, root)
     at = datetime.fromisoformat(root.ask[service.PASS_AT])
     await _tick(db_session, at - DAY)
     assert await _tick(db_session, at + timedelta(minutes=1)) == 1
     assert root.status == "done"
     [text] = await _events(db_session, root, "review_auto_pass")
-    assert text.endswith(f"。后面安排给 AI 员工的没有开工：{later.code}")
-    await db_session.refresh(later)
-    assert (later.status, later.claimed_at) == ("todo", None)
+    assert text.endswith("。后面安排给 AI 员工的没有开工，任务页上还能选：补上对账说明")
+    (later,) = await aftercare.unstarted(db_session, root)
+    assert later.task is None and not later.choice

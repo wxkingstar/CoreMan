@@ -22,7 +22,7 @@ import WorkTaskText from '@/components/workTasks/WorkTaskText.vue'
 import { confirmClose } from '@/components/workTasks/confirmClose'
 import WorkTaskWrites from '@/components/workTasks/WorkTaskWrites.vue'
 import { eventTag, splitLead, type EventTagType } from '@/components/workTasks/eventTag'
-import { workTasks, type AssigneeIn, type HandoverIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent, type WorkTaskRun } from '@/api/workTasks'
+import { workTasks, type AssigneeIn, type FollowUpPick, type HandoverIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent, type WorkTaskRun } from '@/api/workTasks'
 import { usePageMemory } from '@/composables/usePageMemory'
 import { useAuthStore } from '@/stores/auth'
 import { errorMessage } from '@/utils/errors'
@@ -233,11 +233,13 @@ async function startTask(): Promise<void> {
   const d = detail.value
   if (d) await act(() => workTasks.start(d.code), t('workTasks.started'))
 }
-/** 交付后安排给 AI 员工的一起开工，以点的人的身份做；没开成的写在经过里。 */
-async function startFollowUps(): Promise<void> {
+/** 交付后安排给 AI 员工的按选的办，以点的人的身份做；没开成的写在经过里。 */
+async function startFollowUps(picks: Record<string, FollowUpPick>): Promise<void> {
   const d = detail.value
-  if (d && await act(() => workTasks.startFollowUps(d.code)) && detail.value?.overview.follow?.length) {
-    ElMessage.warning(t('workTasks.followUpsLeft', { n: detail.value.overview.follow.length }))
+  if (d && await act(() => workTasks.startFollowUps(d.code, picks))) {
+    // 选了「以后再说」的也还在清单上，不是没开成。
+    const failed = (detail.value?.overview.follow ?? []).filter(item => !item.choice)
+    if (failed.length) ElMessage.warning(t('workTasks.followUpsLeft', { n: failed.length }))
   }
 }
 

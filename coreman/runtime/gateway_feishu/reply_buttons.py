@@ -124,7 +124,7 @@ Outcome = Literal[
     # 任务提问卡：已收下；这张卡已经认不出来（换成了新卡、记录对不上），点了不会生效。
     "work_task_answer",
     "card_stale",
-    # 交付结果卡上的「全部开工」：点的人管不了这件事。
+    # 交付结果卡上的「按选的办」：点的人管不了这件事。
     "follow_denied",
     # 批量写操作结果卡上的「重试失败的 N 项」。
     "batch_retry",
@@ -306,7 +306,7 @@ async def _card_known(session: AsyncSession, bot_id: uuid.UUID, message: Inbound
 
 
 async def _follow_denied(session: AsyncSession, message: InboundMessage) -> bool:
-    """「全部开工」（见 aftercare.start_button）点的人管不了这件事；认不出的交给 worker。"""
+    """「按选的办」（见 aftercare.choose_form）点的人管不了这件事；认不出的交给 worker。"""
     from coreman.core.work_tasks import aftercare, service
 
     action = message.card_action or {}

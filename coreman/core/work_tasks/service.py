@@ -265,9 +265,11 @@ APPROVE_OPTIONS = [
 REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label": "退回"}]
 # 线上验收（见 watch）记在任务 `delivery` 的这个键里。
 WATCH = "watch"
-# 后面有安排给 AI 员工的事时（见 aftercare.offer）：「通过」会带着一起开工，另给这一项。只记在
+# 后面有安排给 AI 员工的事时（见 aftercare.offer）：「通过」按清单上选的办，另给这一项。只记在
 # `follow` 里、不存进选项（见 `options_of`）：旧版不认识它，会当成退回。
 PASS_ONLY = {"key": "pass_only", "label": "通过，后续先不做"}
+# 交付时安排给 AI 员工、约了时间或写了条件的事（见 aftercare）：记在任务 `delivery` 的这个键里。
+FOLLOW = "follow"
 # AI 员工交付的事请人验收，多久没人回就自动通过（见 review_pass）。
 AUTO_PASS_AFTER = timedelta(days=3)
 # 问题卡上的「该问别人」：被问的人觉得不该由他定，点一下交回提问的员工按群公告改问别人。
@@ -693,7 +695,7 @@ def options_of(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, str]]:
         return [*options, _NOT_MINE, _NOT_NEEDED]
     if ask.get("kind") == "review" and ask.get("follow"):
         passed, *rest = REVIEW_OPTIONS
-        return [{**passed, "label": "通过，后续一起开工"}, PASS_ONLY, *rest]
+        return [{**passed, "label": "通过，后续按选的办"}, PASS_ONLY, *rest]
     if ask.get("kind") != ACCEPT:
         return options
     if ask.get("proposal"):
@@ -1970,6 +1972,14 @@ def needs_drive(row: WorkTask) -> bool:
     return unclaimed or restartable(row)
 
 
+def scheduled_at(row: WorkTask) -> datetime | None:
+    """还没开工、约好到什么时候自动开工（见 aftercare）；没约的返回 None。"""
+    raw = ((row.delivery or {}).get(FOLLOW) or {}).get("at")
+    if not raw or row.status != "todo" or row.claimed_at is not None:
+        return None
+    return datetime.fromisoformat(raw)
+
+
 def drive_hint(row: WorkTask, bot_name: str) -> str:
     """人派给 AI 员工、还没被领取：告诉人怎么叫它开工（spec §5.1）。"""
     return (
@@ -2019,6 +2029,9 @@ def current_line(row: WorkTask, names: dict[str, str]) -> str:
             text += f"。处理好后点「接着做」，或在飞书里对{who}说「做 {row.code}」让它接着做"
         return text
     if row.status == "todo":
+        if (at := scheduled_at(row)) is not None:
+            when = f"{at.astimezone(ZONE):%m-%d %H:%M}（北京时间）"
+            return f"{who}到 {when}自动开工，也可以现在点「开工」"
         if row.assignee_bot_id and row.start_mode == "manual" and row.claimed_at is None:
             return drive_hint(row, who)
         return f"待{who}开始" if who else "待指派"

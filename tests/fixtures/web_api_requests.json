@@ -5880,8 +5880,16 @@
    {
     "method": "POST",
     "route": "/api/admin/work-tasks/{}/start-follow-ups",
-    "path": "/api/admin/work-tasks/T-71/start-follow-ups"
+    "path": "/api/admin/work-tasks/T-71/start-follow-ups",
+    "body": {
+     "picks": {
+      "k1": "skip"
+     }
+    }
    }
+  ],
+  "optional": [
+   "picks"
   ]
  },
  "workTasks.workTasks.stats": {

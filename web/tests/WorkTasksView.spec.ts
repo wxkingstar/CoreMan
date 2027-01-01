@@ -360,7 +360,8 @@ describe('WorkTasksView', () => {
     const left = (follow: string[]) => ({
       ...full, status: 'done', needs_drive: false, can_manage: true,
       overview: {
-        ...full.overview, state: 'done', asks: [], doing: [], plan: [], latest: null, follow,
+        ...full.overview, state: 'done', asks: [], doing: [], plan: [], latest: null,
+        follow: follow.map(code => ({ key: code, code, to_name: '数据助手', text: '补测试' })),
         aftercare: [{ kind: 'ai', to_name: '数据助手', text: '补测试', code: 'T-21', status: 'todo' }],
       },
     })
@@ -371,10 +372,10 @@ describe('WorkTasksView', () => {
     const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
     await flushPromises()
     const button = wrapper.find('[data-test="start-follow-ups"]')
-    expect(button.text()).toBe('全部开工（1 件）')
+    expect(button.text()).toBe('按选的办（1 件）')
     await button.trigger('click')
     await flushPromises()
-    expect(workTasks.startFollowUps).toHaveBeenCalledWith('T-7')
+    expect(workTasks.startFollowUps).toHaveBeenCalledWith('T-7', {})
     expect(wrapper.find('[data-test="start-follow-ups"]').exists()).toBe(false)
     wrapper.unmount()
   })

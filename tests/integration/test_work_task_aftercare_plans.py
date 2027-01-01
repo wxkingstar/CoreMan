@@ -13,7 +13,7 @@ from coreman.core.db.models import OutboxItem, Setting, Task, User, WorkTask, Wo
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import aftercare, agent_tools, cards, due, service
 from coreman.runtime.worker.chat import work
-from tests.integration.test_work_task_follow_up import _answer, _items, _planned, _queued
+from tests.integration.test_work_task_follow_up import _answer, _items, _left, _planned, _queued
 from tests.integration.test_work_task_follow_up import _deliver as _hand_in
 from tests.integration.test_work_task_progress import BASE, PLAN, _person, _setup
 
@@ -93,7 +93,11 @@ async def test_deadlines_in_the_plan_reach_the_new_tasks(db_session):
     ]
     items = [{**plan, "due_at": at.isoformat()} for plan, at in zip(plans, dates, strict=True)]
     await _deliver(db_session, root, lead, items)
-    assert [task.due_at for task in await _planned(db_session, root)] == dates
+    alice = await db_session.get(User, root.principal_user_id)
+    assert await aftercare.start_all(db_session, root, alice)
+    await db_session.commit()
+    todo, decide, ai = await _planned(db_session, root)
+    assert [todo.due_at, ai.due_at, decide.due_at] == dates
 
 
 @pytest.mark.parametrize(
@@ -108,6 +112,25 @@ async def test_a_deadline_that_cannot_be_read_is_sent_back(db_session, written: 
     bad = {"kind": "decide", "to_id": str(alice.id), "text": "要不要修照片同步", "due_at": written}
     said = await _refused(db_session, root, lead, [good, bad])
     assert "第 2 条的 due_at" in said and why in said
+
+
+@pytest.mark.parametrize(
+    ("extra", "why"),
+    [
+        ({"when": "满 100 单"}, "readonly=true、start_at"),
+        ({"start_at": "2020-01-01T00:00:00+08:00"}, "要在将来"),
+        ({"start_at": "下周一"}, "ISO 8601"),
+        ({"readonly": "yes"}, "true 或 false"),
+        ({"kind": "decide", "readonly": True}, "只给 kind=ai 用"),
+    ],
+)
+async def test_when_to_start_must_make_sense(db_session, extra: dict[str, Any], why: str):
+    lead, helper, alice, root = await _setup(db_session)
+    helper.enabled = True
+    await db_session.commit()
+    to = alice.id if "kind" in extra else helper.id
+    item = {"kind": "ai", "to_id": str(to), "text": "核对退款", **extra}
+    assert why in await _refused(db_session, root, lead, [item])
 
 
 # ---- 安排给谁 --------------------------------------------------------------------------------
@@ -189,25 +212,28 @@ async def test_a_notice_is_only_sent_where_there_is_a_group(db_session):
 
 
 async def test_passing_starts_only_what_the_card_listed(db_session):
-    """重新交付时有一件已经取消，验收卡上没列它；之后又有人把它重开：点通过不带着它开工。"""
+    """重新交付时有一件已经开过工、又取消了，验收卡上没列它；之后有人把它重开：点通过不带着它开工。"""
     lead, helper, alice, root = await _setup(db_session)
     helper.enabled = True
     plan = _items(helper, "补重试测试", "整理文档")
     await _hand_in(db_session, root, lead, plan, review=alice)
-    kept, dropped = await _planned(db_session, root)
+    keys = await _left(db_session, root)
+    await aftercare.start_all(db_session, root, alice, [keys["整理文档"]])
+    (dropped,) = await _planned(db_session, root)
     await _answer(db_session, root, alice, "reject", "文案不对")
     await service.cancel(db_session, dropped, alice, "先不整理")
     await db_session.commit()
     await _hand_in(db_session, root, lead, plan, review=alice)
-    assert [x["code"] for x in root.ask["follow"]] == [kept.code]
+    assert [x["text"] for x in root.ask["follow"]] == ["补重试测试"]
     await service.reopen(db_session, dropped, alice, "还是要整理")
     await db_session.commit()
+    turns = len(await _queued(db_session, dropped))
 
     await _answer(db_session, root, alice, "pass")
-    kept, dropped = await _planned(db_session, root)
+    dropped, kept = await _planned(db_session, root)
     assert kept.claimed_at is not None and len(await _queued(db_session, kept)) == 1
-    assert dropped.status == "todo" and dropped.claimed_at is None
-    assert await _queued(db_session, dropped) == []
+    assert dropped.status == "todo"
+    assert len(await _queued(db_session, dropped)) == turns
 
 
 # ---- 没开工的到期照常催 ----------------------------------------------------------------------

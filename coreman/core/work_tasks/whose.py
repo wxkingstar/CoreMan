@@ -27,6 +27,7 @@ from coreman.core.work_tasks.service import (
     not_started,
     parent_open,
     question_of,
+    scheduled_at,
 )
 
 VERBS = {
@@ -98,6 +99,7 @@ def _one(row: WorkTask, root: WorkTask) -> Held | None:
         row.assignee_bot_id is not None
         and row.start_mode == "manual"
         and not_started(row)
+        and scheduled_at(row) is None  # 约了时间自动开工的不用他叫
         and row.principal_user_id is not None
     ):
         return Held(row.principal_user_id, row, root, "等你叫开工", row.title, push=False)

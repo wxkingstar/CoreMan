@@ -7,11 +7,12 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { workTasks, type AssigneeIn, type WorkTaskAsk, type WorkTaskAskMerge, type WorkTaskDetail } from '@/api/workTasks'
+import { workTasks, type AssigneeIn, type FollowUpPick, type WorkTaskAsk, type WorkTaskAskMerge, type WorkTaskDetail } from '@/api/workTasks'
 import { errorMessage } from '@/utils/errors'
 import { formatClock } from '@/utils/format'
 import MarkdownContent from '@/components/MarkdownContent.vue'
 import AssigneePicker from './AssigneePicker.vue'
+import FollowUpPicks from './FollowUpPicks.vue'
 import WorkTaskAskWarnings from './WorkTaskAskWarnings.vue'
 import WorkTaskReleasePlan from './WorkTaskReleasePlan.vue'
 import { confirmClose } from './confirmClose'
@@ -29,6 +30,8 @@ const picks = ref<Record<string, string>>(
   Object.fromEntries(items.value.map(item => [item.key, item.recommended])),
 )
 const notes = ref<Record<string, string>>({})
+// 验收卡上的后续清单：没动过的按「做」算。
+const follow = ref<Record<string, FollowUpPick>>({})
 const options = computed(() => [
   // 逐条作答的提交按钮单独放在条目下面。
   ...props.ask.options.filter(o => o.key !== 'items'),
@@ -179,6 +182,7 @@ async function submit(option: string): Promise<void> {
       ask_id: props.ask.id,
       option,
       text: text.value.trim(),
+      ...(option === 'pass' && Object.keys(follow.value).length ? { picks: follow.value } : {}),
       ...(assignee.value && needsAssignee.value ? { assignee: assignee.value } : {}),
     })
     picked.value = ''
@@ -260,12 +264,11 @@ async function submit(option: string): Promise<void> {
       data-test="ask-follow"
     >
       <strong>{{ t('workTasks.askFollow') }}</strong>
-      <div
-        v-for="item in ask.follow"
-        :key="item.code"
-      >
-        {{ item.to_name }}：{{ item.text }}（{{ item.code }}）
-      </div>
+      <FollowUpPicks
+        v-model="follow"
+        :items="ask.follow"
+        :disabled="busy"
+      />
       <span class="muted">{{ t('workTasks.askFollowNote') }}</span>
     </div>
     <div

@@ -227,6 +227,7 @@ async def test_detail_lists_where_the_after_delivery_items_went(
             "text": "配好告警群",
             "code": other["data"]["code"],
             "status": "todo",
+            "choice": "",
         }
     ]
     gone = await client.post(f"/api/admin/work-tasks/{code}/followups/0", json={"done": True})
@@ -250,12 +251,17 @@ async def test_starting_everything_handed_to_agents_after_delivery(
     await aftercare.route(db_session, row, [item], bot=bot, result="已上线", base_url="")
     await db_session.commit()
     page = f"/api/admin/work-tasks/{row.code}"
-    (code,) = (await client.get(page)).json()["data"]["overview"]["follow"]
+    (left,) = (await client.get(page)).json()["data"]["overview"]["follow"]
+    assert (left["text"], left["code"], left["choice"]) == ("补测试", "", "")
+    later = {"picks": {left["key"]: "later"}}
+    put_off = (await client.post(f"{page}/start-follow-ups", json=later)).json()["data"]
+    assert [x["choice"] for x in put_off["overview"]["follow"]] == ["later"]
+    wrong = {"picks": {left["key"]: "maybe"}}
+    assert (await client.post(f"{page}/start-follow-ups", json=wrong)).status_code == 422
 
     started = await client.post(f"{page}/start-follow-ups")
     assert started.json()["data"]["overview"]["follow"] == []
-    task = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
-    await db_session.refresh(task)
+    task = await db_session.scalar(select(WorkTask).where(WorkTask.title == "补测试"))
     assert task.claimed_at is not None and task.principal_user_id == alice.id
     assert (await client.post(f"{page}/start-follow-ups")).status_code == 409
     await login_as(client, db_session, display_name="bob")
