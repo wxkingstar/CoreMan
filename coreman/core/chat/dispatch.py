@@ -1581,6 +1581,7 @@ async def hand_off(
     from coreman.core.work_tasks import flow, github_hooks, turns
 
     plain = discussion is None and not readonly
+    words = plain and act_as is not None and row.principal_pinned
     stored, by, said = "", dict[str, Any](), list[dict[str, Any]]()
     if plain:
         # 汇总讨论、只读排查的那种不接着推进这件事，不带。
@@ -1596,6 +1597,7 @@ async def hand_off(
         silent=silent,
         plain=plain,
         spoken=True,
+        words=words,
     )
     others = turns.join(kept, stored)
     note, told = turns.with_left_over(turns.join(note + kept, stored), left, others=others)
@@ -1642,6 +1644,7 @@ async def hand_off(
                     else {}
                 ),
                 **({"work_triggered_by": act} if act else {}),
+                **({turns.WORDS_KEY: True} if words else {}),
                 **({"work_readonly": True} if readonly and act_as is not None else {}),
             },
         ),

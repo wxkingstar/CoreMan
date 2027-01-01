@@ -498,6 +498,12 @@ async def _asked(s) -> list[str]:
     return [str(item.target["recipient_user_id"]) for item in sent]
 
 
+async def _reminder(s) -> str:
+    """请他再说一次的那条写了什么。"""
+    item = await s.db.scalar(select(OutboxItem).where(OutboxItem.dedupe_key.like("%:say_again")))
+    return item.payload["markdown"]
+
+
 async def _reached(s, person) -> None:
     s.db.add(
         UserReached(bot_id=s.lead.id, user_id=person.id, platform_chat_id=f"oc_{person.login_name}")
@@ -522,10 +528,12 @@ async def test_words_stopped_by_a_pause_are_asked_for_again(db_session, monkeypa
     assert await _asked(s) == []
     his = await _continue(s, child)
     assert SAID not in his.payload["work_note"]
-    assert await _asked(s) == [str(s.carol.id)] and "say_again" not in child.delivery
+    # 他那一轮正在做，这时她说话任务还接不了：做完再请。
+    assert await _asked(s) == []
     await _ends(s, his, f"{child.code} 完成：两步")
     assert (child.status, child.summary) == ("done", "两步")
-    assert await _asked(s) == [str(s.carol.id)]
+    assert await _asked(s) == [str(s.carol.id)] and "say_again" not in child.delivery
+    assert "已经交付" in await _reminder(s)
 
 
 async def test_a_discussion_stopped_by_a_pause_is_asked_for_again(db_session, monkeypatch):
@@ -535,7 +543,9 @@ async def test_a_discussion_stopped_by_a_pause_is_asked_for_again(db_session, mo
     await _pause(s, s.row)
     his = await _continue(s, s.row)
     assert SAID not in his.payload["work_note"] and "work_mode" not in his.payload
+    await _ends(s, his, "接着推。")
     assert await _asked(s) == [str(s.carol.id)]
+    assert "再说一次" in await _reminder(s)
 
 
 async def test_the_principals_own_words_still_join_the_continued_turn(db_session, monkeypatch):
@@ -556,7 +566,7 @@ async def test_withdrawn_words_are_not_asked_for_again(db_session, monkeypatch):
         return True
 
     monkeypatch.setattr(turns, "_withdrawn", withdrawn)
-    await _continue(s, s.row)
+    await _ends(s, await _continue(s, s.row), "接着推。")
     assert await _asked(s) == []
 
 
@@ -603,3 +613,117 @@ async def test_an_answer_stopped_by_a_pause_comes_back_as_hers(db_session, monke
     await _ends(s, his, "接着推。")
     (again,) = [t for t in await _left(s, s.row) if t.id != his.id]
     assert again.user_id == s.carol.id and child.code in again.payload["work_note"]
+
+
+async def _comment_on(s, person, **how) -> tuple[WorkTask, Task]:
+    """他补的话带起来的一轮，还排着。"""
+    child = await _child(s)
+    await _stopped(s, child)
+    await execute._hand_back(s.db, child, person, SAID, **how)
+    await s.db.commit()
+    (turn,) = await _turns(s.db, child)
+    return child, turn
+
+
+async def test_the_reminder_waits_until_the_task_can_take_her_words(db_session, monkeypatch):
+    """bob 那一轮停在等人批准，她补话接不了：先不请，能接了再请。"""
+    s = await _ready(db_session, monkeypatch)
+    await _reached(s, s.carol)
+    child, _ = await _comment_on(s, s.carol)
+    await _pause(s, child)
+    await _continue(s, child)
+    child.status, child.ask = "waiting", {"id": "a", "kind": "approve", "holds": True}
+    await turns.ask_again(s.db, child, "")
+    assert await _asked(s) == [] and child.delivery["say_again"]
+    child.ask, child.waiting_on = None, {"kind": "human", "human_text": "要人定"}
+    await turns.ask_again(s.db, child, "")
+    assert await _asked(s) == [str(s.carol.id)] and "say_again" not in child.delivery
+
+
+async def test_a_discussion_with_the_principal_asks_everyone_again(db_session, monkeypatch):
+    """讨论里也有代表人自己的话：一起没留下，一起请。"""
+    s = await _ready(db_session, monkeypatch)
+    for person in (s.carol, s.bob):
+        await _reached(s, person)
+    await _says(s, SAID, s.carol)
+    (turn,) = await _turns(s.db, s.row)
+    turn.payload = {**turn.payload, "work_speakers": [str(s.carol.id), str(s.bob.id)]}
+    await s.db.commit()
+    await _pause(s, s.row)
+    await _ends(s, await _continue(s, s.row), "接着推。")
+    assert sorted(await _asked(s)) == sorted([str(s.carol.id), str(s.bob.id)])
+
+
+async def test_what_was_already_written_reaches_the_continued_turn(db_session, monkeypatch):
+    """她点了确认卡、平台已经执行：结果交给继续推进那一轮，不请她重说，免得再写一遍。"""
+    s = await _ready(db_session, monkeypatch)
+    await _reached(s, s.carol)
+    child, hers = await _comment_on(s, s.carol)
+    key = next(iter(turns.RESULTS))
+    gone = (turns.WORDS_KEY, "work_trigger", "work_note", "work_task_id")
+    kept = {k: v for k, v in hers.payload.items() if k not in gone}
+    hers.payload = {**kept, key: "已写入 3 条"}
+    await s.db.commit()
+    await _pause(s, child)
+    his = await _continue(s, child)
+    assert "已写入 3 条" in his.payload["work_note"]
+    await _ends(s, his, f"{child.code} 完成：两步")
+    assert await _asked(s) == []
+
+
+@pytest.mark.parametrize("how", ["answered", "approved", "trying"])
+async def test_a_clicked_answer_is_not_casual_words(db_session, monkeypatch, how):
+    """她答了任务自己的卡：卡已经收走，答复交给继续推进那一轮。"""
+    s = await _ready(db_session, monkeypatch)
+    await _reached(s, s.carol)
+    child, _ = await _comment_on(s, s.carol, **{how: True})
+    await _pause(s, child)
+    his = await _continue(s, child)
+    assert SAID in his.payload["work_note"]
+    await _ends(s, his, f"{child.code} 完成：两步")
+    assert await _asked(s) == []
+
+
+async def test_changed_requirements_reach_the_continued_turn(db_session, monkeypatch):
+    """需求负责人在任务页改了要求：要求已经改了，继续推进那一轮要看得到。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    child.requester_user_id = s.alice.id
+    await people._tell(s.db, child, s.alice, "alice改了要求：只做第一步")
+    await s.db.commit()
+    await _pause(s, child)
+    his = await _continue(s, child)
+    assert "只做第一步" in his.payload["work_note"]
+
+
+async def test_casual_words_do_not_join_an_answer(db_session, monkeypatch):
+    """她答了卡，又随口补了一句：各排各的，暂停时只有补的那句要重说。"""
+    s = await _ready(db_session, monkeypatch)
+    await _reached(s, s.carol)
+    child, _ = await _comment_on(s, s.carol, answered=True)
+    child.requester_user_id = s.carol.id
+    await execute._hand_back(s.db, child, s.carol, "再看看日志")
+    await s.db.commit()
+    first, second = await _turns(s.db, child)
+    assert turns.WORDS_KEY not in first.payload and second.payload[turns.WORDS_KEY]
+    await _pause(s, child)
+    his = await _continue(s, child)
+    assert SAID in his.payload["work_note"] and "再看看日志" not in his.payload["work_note"]
+
+
+async def test_casual_words_redone_after_a_break_are_still_casual(db_session, monkeypatch):
+    """她补的那一轮断了重来、这时暂停：仍是她随口说的，不并进代表人那一轮。"""
+    s = await _ready(db_session, monkeypatch)
+    child, hers = await _comment_on(s, s.carol)
+    await _ran(s, child, hers)
+    hers.status = "failed"
+    child.status = "waiting"
+    child.waiting_on = {"kind": "retry", "turns": [hers.id], "human_text": "等重来"}
+    await s.db.commit()
+    assert await wakeups._redo_lost(s.db, child, trigger="retry", head="断了", detail={})
+    await s.db.commit()
+    again = (await _turns(s.db, child))[-1]
+    assert again.id != hers.id and again.user_id == s.carol.id and again.payload[turns.WORDS_KEY]
+    await _pause(s, child)
+    assert SAID not in (await _continue(s, child)).payload["work_note"]

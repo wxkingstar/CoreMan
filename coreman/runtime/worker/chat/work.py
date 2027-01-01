@@ -1128,8 +1128,6 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
     paused = progress.is_paused(row)
     if paused:
         await _keep_words(session, ctx, intake, row)
-    else:
-        await turns.ask_again(session, row, ctx.public_base_url)
     if (
         not paused
         and (not flow.waiting_for_children(row) or waits.only_events(row))
@@ -1585,6 +1583,8 @@ async def settle_turn(
         and (not _given_back(turn, log_status) or await flow.all_in(session, handed))
     ):
         await flow.hand_over(session, handed, base_url=base_url)
+    if handed is not None and handed.assignee_bot_id == bot_id:
+        await turns.ask_again(session, handed, base_url)
     if code and turn is not None and (turn.payload or {}).get(execute.QUIET_KEY):
         row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
         if row is not None and row.assignee_bot_id == bot_id:

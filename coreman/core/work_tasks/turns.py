@@ -21,7 +21,7 @@ from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
 from coreman.core.assistants.approvals import batch as assistant_writes
 from coreman.core.bus import tasks
 from coreman.core.chat.background_runs import OWNER_KINDS
-from coreman.core.chat.dispatch import DISCUSSION, work_session_key
+from coreman.core.chat.dispatch import DISCUSSION, is_lead, work_session_key
 from coreman.core.cloud_proxy import confirm as cloud_confirm
 from coreman.core.cloud_proxy.resume import RESUME_KIND as APPROVAL_KIND
 from coreman.core.cloud_proxy.resume import resume_text
@@ -40,7 +40,15 @@ from coreman.core.feishu_docs import resume as feishu_resume
 from coreman.core.personal_credentials.cards import delivered_resume_text
 from coreman.core.personal_credentials.service import RESUME_KIND as CREDENTIAL_KIND
 from coreman.core.systems_catalog import confirm as systems_confirm
-from coreman.core.work_tasks.service import BORROWED, add_event, name_of, now
+from coreman.core.work_tasks.service import (
+    BORROWED,
+    add_event,
+    can_manage,
+    holds,
+    name_of,
+    now,
+    wakeable,
+)
 
 # 重来的一轮，说明开头固定是这句：做过的写操作可能已经生效，先核对再动手。
 INTERRUPTED = "上一轮中断了，先核对上次做到哪，再接着做。"
@@ -84,6 +92,8 @@ SAID_KEY = "work_said"
 TAKEN_KEY = "work_note_taken"
 # 任务的 `delivery` 上：停下时哪几轮是别人说的话、没有留给代表人那一轮（见 `ask_again`）。
 SAY_AGAIN = "say_again"
+# 代表人锁定时，这一轮只是别人随口说的话（不是答卡、批准、改要求）；不和别的并成一轮。
+WORDS_KEY = "work_words"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
 _CARRIED = (
@@ -95,6 +105,7 @@ _CARRIED = (
     "work_mode",
     "work_speakers",
     "work_readonly",
+    WORDS_KEY,
     OTHERS_KEY,
     SAID_KEY,
     "bot_key",
@@ -122,6 +133,12 @@ def limited(turn: Task) -> bool:
     """讨论汇总、只读排查：不以谁的身份动手，重来时也只能照这个方式。"""
     payload = turn.payload or {}
     return payload.get("work_mode") == DISCUSSION or bool(payload.get("work_readonly"))
+
+
+def is_words(turn: Task) -> bool:
+    """这一轮只是随口说的话（见 `WORDS_KEY`），或讨论汇总。"""
+    payload = turn.payload or {}
+    return bool(payload.get(WORDS_KEY)) or payload.get("work_mode") == DISCUSSION
 
 
 # ---- 这一轮要办的事 ---------------------
@@ -333,7 +350,13 @@ def said_with(*payloads: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _folds(
-    session: AsyncSession, turn: Task, *, platform_user_id: str, plain: bool, silent: bool
+    session: AsyncSession,
+    turn: Task,
+    *,
+    platform_user_id: str,
+    plain: bool,
+    silent: bool,
+    words: bool,
 ) -> bool:
     """断掉的这一轮能不能并进以 `platform_user_id` 的身份做的另一轮（`plain`：那一轮照常动手，
     不是讨论汇总、只读排查；`silent`：那一轮不出声）。
@@ -352,6 +375,7 @@ async def _folds(
         # 他自己补的、没有权限写业务系统的（见 service.borrows），不并进他答了问他的那一轮。
         and not ("act_as" in by and BORROWED in by)
         and not limited(turn)
+        and is_words(turn) == words
         and not (silent and not (turn.payload or {}).get("work_silent"))
         and not (event is not None and _attached(event))
     )
@@ -365,6 +389,7 @@ async def _folds_into(session: AsyncSession, turn: Task, later: Task) -> bool:
         platform_user_id=str(payload.get("platform_user_id") or ""),
         plain=not limited(later),
         silent=bool(payload.get("work_silent")),
+        words=is_words(later),
     )
 
 
@@ -497,8 +522,8 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
     依据的消息撤回了的那一轮，它自己要办的不留，只留跟着它一起交的别人的话、别的动静；之前留过
     的也按这个改（先暂停、后撤回）。
 
-    代表人锁定时，别人说的话带起来的那一轮不留：继续推进那一轮以代表人的身份做，并进去就成了借他的
-    身份。它带着的结果、动静放回任务上，接着推进时请说话的人再说一次（见 `ask_again`）。
+    代表人锁定时，别人随口说的话带起来的那一轮不留：继续推进那一轮以代表人的身份做，并进去就成了借他的
+    身份。它带着的结果、动静放回任务上，接着推进后请说话的人再说一次（见 `ask_again`）。
     """
     data = dict(row.delivery or {})
     kept = list(data.get("github_wake") or [])
@@ -508,14 +533,17 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
 
         results.put_back(row, turn, own=True)
         return
+    if _answer_of_another(row, turn):
+        from coreman.core.work_tasks import results
+
+        # 他答了问他的：结果放回任务上，仍以他的身份再交一次。
+        results.put_back(row, turn, own=True)
+        return
     if said_by := _others(row, turn):
         from coreman.core.work_tasks import results
 
         if not taken(turn):
-            answered = (turn.payload or {}).get("work_trigger") == "resume"
-            results.put_back(row, turn, own=answered)
-            if answered:
-                return  # 他答了问他的：结果放回任务上，仍以他的身份再交一次，不用他重说
+            results.put_back(row, turn)
             item = {"turn": turn.id, "users": said_by}
             again = [*((row.delivery or {}).get(SAY_AGAIN) or []), item]
             row.delivery = {**(row.delivery or {}), SAY_AGAIN: again}
@@ -538,35 +566,72 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
     row.delivery = {**data, "github_wake": kept}
 
 
-def _others(row: WorkTask, turn: Task) -> list[str]:
-    """代表人锁定时，这一轮是哪几个别人说的话带起来的；是代表人自己的返回空。"""
+def _answer_of_another(row: WorkTask, turn: Task) -> bool:
+    """代表人锁定时，只是把别人的答复交回来的一轮（见 flow.resume_parent）；并进过别的事的不算。"""
     payload = turn.payload or {}
-    if not row.principal_pinned or not turn.user_id:
+    return (
+        row.principal_pinned
+        and payload.get("work_trigger") == "resume"
+        and turn.user_id not in (None, row.principal_user_id)
+        and not (payload.get("work_triggered_by") or {}).get("joined")
+    )
+
+
+def _others(row: WorkTask, turn: Task) -> list[str]:
+    """代表人锁定时，别人随口说的话带起来的一轮，要请哪几个人再说一次；不是的返回空。讨论里有别人
+    的，代表人自己说的也没留下，一起请。"""
+    if not row.principal_pinned or not is_words(turn) or not turn.user_id:
         return []
-    said = [str(u) for u in payload.get("work_speakers") or []] or [str(turn.user_id)]
-    return [u for u in said if u != str(row.principal_user_id)]
+    said = [str(u) for u in (turn.payload or {}).get("work_speakers") or []] or [str(turn.user_id)]
+    return said if any(u != str(row.principal_user_id) for u in said) else []
+
+
+def _hears(row: WorkTask, user: User) -> bool:
+    """他现在说话，任务接得了：牵头的在群里说就行，别的看能不能叫起来（见 `execute.resume`）。"""
+    from coreman.core.work_tasks import execute  # 它引用本模块
+
+    return (
+        is_lead(row) or wakeable(row, user) or (execute.busy(row) and can_manage(row, user))
+    ) and not holds(row)
 
 
 async def ask_again(session: AsyncSession, row: WorkTask, base_url: str) -> None:
-    """接着推进了：停下时别人说的、没处理完的话没有并进来，私聊请他再说一次，之后以他自己的身份做。
-    调用方已锁住这一行。"""
-    from coreman.core.work_tasks import execute  # 它引用本模块
+    """停下时别人说的、没处理完的话没有并进继续推进那一轮：一轮做完、任务接得了他的话时，私聊请他
+    再说一次，之后以他自己的身份做；还接不了的留到下一轮做完。调用方已锁住这一行。"""
+    from coreman.core.work_tasks import execute, progress  # 它们引用本模块
 
     data = dict(row.delivery or {})
-    if not (left := data.pop(SAY_AGAIN, None)):
+    if not (left := data.pop(SAY_AGAIN, None)) or progress.is_paused(row):
         return
-    row.delivery = data
-    people: dict[str, int] = {}
+    over = row.status in ("done", "review")
+    people: dict[str, User] = {}
+    turn_ids: dict[str, int] = {}
+    waiting: list[dict[str, Any]] = []
     for item in left:
         turn = await session.get(Task, item["turn"])
-        if turn is not None and not await _withdrawn(session, row, turn):
-            people |= {user_id: turn.id for user_id in item["users"]}
+        if turn is None or await _withdrawn(session, row, turn):
+            continue
+        later = []
+        for raw in item["users"]:
+            user = await session.get(User, uuid.UUID(raw))
+            if user is None:
+                continue
+            if over or _hears(row, user):
+                people[raw], turn_ids[raw] = user, turn.id
+            else:
+                later.append(raw)
+        if later:
+            waiting.append({**item, "users": later})
+    row.delivery = {**data, **({SAY_AGAIN: waiting} if waiting else {})}
     root = await session.get(WorkTask, row.root_id) if row.root_id else None
     bots = [row.assignee_bot_id, root.dispatcher_bot_id if root is not None else None]
-    for raw, turn_id in people.items():
-        user = await session.get(User, uuid.UUID(raw))
-        if user is None:
-            continue
+    line = (
+        "这件事已经交付。停下前你说的没有处理；还要做的话，请在任务里说明或重开。"
+        if over
+        else "这件事已经接着推进。停下前你说的还没处理完，没有并进去；还要做的话，"
+        "请在任务里再说一次。"
+    )
+    for raw, user in people.items():
         add_event(
             session,
             row,
@@ -584,9 +649,8 @@ async def ask_again(session: AsyncSession, row: WorkTask, base_url: str) -> None
                     bot_id=bot_id,
                     user_id=user.id,
                     head="提醒你",
-                    line="这件事已经接着推进。停下前你说的还没处理完，没有并进去；还要做的话，"
-                    "请在任务里再说一次。",
-                    dedupe=f"{turn_id}:{user.id}:say_again",
+                    line=line,
+                    dedupe=f"{turn_ids[raw]}:{user.id}:say_again",
                     base_url=base_url,
                 )
                 break
@@ -699,6 +763,7 @@ async def left_over(
     silent: bool,
     plain: bool = True,
     spoken: bool = False,
+    words: bool = False,
 ) -> tuple[str, list[dict[str, Any]]]:
     """要新排一轮：任务上记着的、断了还没重来的几轮，说明并进新的这一轮，返回并进来的
     （没有返回空串）和它们的 `said_in`。并不进去的（见 `_folds`）照原样另排一轮，排在新的这一轮
@@ -706,12 +771,19 @@ async def left_over(
 
     `spoken`：这一轮是人说了话才排的：插进来断了、排在以后重来的那些也一起（见 `wakeups.redo`），
     不能让他后说的话先办、之前说的反而放到以后。平台自己叫的不管它们，到时间照样重来。
+
+    `words`：新的这一轮只是随口说的话（见 `WORDS_KEY`）。
     """
     told: list[str] = []
     said: list[dict[str, Any]] = []
     for turn in await parked_turns(session, row):
         if await _folds(
-            session, turn, platform_user_id=platform_user_id, plain=plain, silent=silent
+            session,
+            turn,
+            platform_user_id=platform_user_id,
+            plain=plain,
+            silent=silent,
+            words=words,
         ):
             told.append(await original_note(session, turn))
             said += said_in(turn)
@@ -719,7 +791,12 @@ async def left_over(
             await again(session, row, turn, head=INTERRUPTED)
     for turn in await _postponed(session, row) if spoken else []:
         if await _folds(
-            session, turn, platform_user_id=platform_user_id, plain=plain, silent=silent
+            session,
+            turn,
+            platform_user_id=platform_user_id,
+            plain=plain,
+            silent=silent,
+            words=words,
         ):
             told.append(await original_note(session, turn))
             said += said_in(turn)

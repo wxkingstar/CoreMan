@@ -148,6 +148,7 @@ async def start(
     quiet: bool = False,
     as_user: User | None = None,
     words_of: User | None = None,
+    words: bool = False,
     wake: bool = False,
     said: list[dict[str, Any]] | None = None,
     run_after: datetime | None = None,
@@ -171,6 +172,8 @@ async def start(
 
     `words_of`：说明里是他补的话。代表人锁定时不借代表人的身份办：牵头任务上只进讨论（见
     `only_discusses`），其余以他自己的身份做。
+
+    `words`：断掉重来的是他随口说的话（见 `turns.WORDS_KEY`）；给了 `words_of` 的自己会认。
 
     `original`：说明里除了平台写的开头，这一轮真正要办的事（见 `turns.ORIGINAL_KEY`）；不传
     表示说明本身就是。
@@ -228,6 +231,13 @@ async def start(
         pid = await feishu_user_id(session, principal.id)  # 只用来排这一轮，不以谁的身份做
     if not pid:
         raise WorkTaskError(409, f"{name_of(actor)}没有飞书身份，没法以他的身份去做")
+    # 改要求、传附件不是随口说的话；没写内容的只是叫它接着做。
+    words = (
+        (words or (words_of is not None and trigger != "edited" and bool(note.strip())))
+        and not discussion
+        and row.principal_pinned
+        and actor.id != principal.id
+    )
     if as_user is not None:
         triggered_by = {**triggered_by, "act_as": str(as_user.id), "act_as_name": name_of(as_user)}
     if (
@@ -257,6 +267,7 @@ async def start(
             silent=silent or quiet,
             plain=not discussion,
             spoken="user_id" in triggered_by,
+            words=words,
         )
         said = [*lost, *(said or [])]
     said = list(said or [])
@@ -308,6 +319,7 @@ async def start(
             quiet=quiet,
             run_after=run_after,
             discussion=discussion,
+            words=words,
         )
     )
     event_id = (
@@ -424,6 +436,7 @@ async def start(
                 "work_trigger": trigger,
                 "work_silent": silent,
                 **({QUIET_KEY: True} if quiet else {}),
+                **({turns.WORDS_KEY: True} if words else {}),
                 **({steering.STEER_KEY: steer} if steer else {}),
                 "work_triggered_by": triggered_by,
                 **(

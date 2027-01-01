@@ -124,10 +124,12 @@ async def fold(
     priority: int = 0,
     run_after: datetime | None = None,
     discussion: bool = False,
+    words: bool = False,
 ) -> Task | None:
     """把新来的一轮并进排着的，返回并进了哪一轮，没并返回空。`told`：`turns.with_left_over`
     给的载荷键；`said`：里面有谁在子任务上说的话（见 `turns.SAID_KEY`）；`run_after`：还等着他把话
-    说全，到这时才开始；`discussion`：新来的只是讨论，只并进同样的一轮。
+    说全，到这时才开始；`discussion`：新来的只是讨论，`words`：只是随口说的话
+    （见 `turns.WORDS_KEY`），都只并进同样的一轮。
     """
     if run_after is None:
         await hurry(session, row)
@@ -141,6 +143,7 @@ async def fold(
             payload.get("platform_user_id") != platform_user_id
             or payload.get("work_trigger") in ("approved", "approval")
             or turns.limited(turn) != discussion
+            or turns.is_words(turn) != (discussion or words)
             or payload.get("work_readonly")
             or _asked_turn(payload, triggered_by)
             or payload.get(_QUIET)
