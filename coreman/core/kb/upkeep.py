@@ -432,13 +432,16 @@ def keep_details(
     book: Book, ops: Sequence[changes.Op], pairs: dict[int, tuple[int, int]], same: set[int]
 ) -> list[changes.Op]:
     """合了会丢信息的，改成挪到那一句旁边，两句都留着。"""
+    times = Counter(drop for _, drop in pairs.values())
+    # 同一句要并进两句里：核对结果分不清说的是哪一句，不合。
+    sure = {value for value, (_, drop) in pairs.items() if drop in same and times[drop] == 1}
     out: list[changes.Op] = []
     for op in ops:
         if op.kind != "merge":
             out.append(op)
             continue
         near = book.statements[op.s[0]]
-        apart = [value for value in op.s[1:] if value in pairs and pairs[value][1] not in same]
+        apart = [value for value in op.s[1:] if value in pairs and value not in sure]
         if rest := tuple(value for value in op.s[1:] if value not in apart):
             out.append(changes.Op("merge", s=(near.id, *rest)))
         if apart:
