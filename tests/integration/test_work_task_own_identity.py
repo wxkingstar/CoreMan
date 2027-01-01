@@ -22,6 +22,7 @@ from coreman.core.systems_catalog import work_writes
 from coreman.core.work_tasks import (
     agent_tools,
     control,
+    delivery,
     execute,
     flow,
     folding,
@@ -193,7 +194,7 @@ async def test_a_question_closed_for_someone_lends_only_who_spoke(db_session, mo
     assert made["ok"], made
     await s.db.refresh(child)
     assert child.status == "done"
-    assert await flow._answered_by(s.db, child) == (s.carol.id if spoke else None)
+    assert await flow.said_by(s.db, child) == (s.carol.id if spoke else None)
     user = await flow._answerer(s.db, s.row, [child])
     assert (user.id if user else None) == (s.carol.id if spoke else None)
 
@@ -208,7 +209,7 @@ async def test_done_clicked_for_someone_counts_as_the_one_who_clicked(db_session
     )
     child.status = "done"
     await s.db.commit()
-    assert await flow._answered_by(s.db, child) == s.alice.id
+    assert await flow.said_by(s.db, child) == s.alice.id
 
 
 async def test_old_records_without_a_speaker_lend_nobody(db_session, monkeypatch):
@@ -226,7 +227,7 @@ async def test_old_records_without_a_speaker_lend_nobody(db_session, monkeypatch
         )
     )
     await s.db.commit()
-    assert await flow._answered_by(s.db, child) is None
+    assert await flow.said_by(s.db, child) is None
     assert agent_tools._spoke(None, child) == {}
 
 
@@ -438,7 +439,7 @@ async def test_his_own_words_on_a_card_come_back_as_him(db_session, monkeypatch)
     await _finish_runs(s.db, s.row)
     s.row.status, s.row.waiting_on = "in_progress", None
     await s.db.commit()
-    assert await flow._answered_by(s.db, child) is None
+    assert await flow.said_by(s.db, child) is None
     before = child.ask, child.status
     await execute.answer(
         s.db,
@@ -458,7 +459,7 @@ async def test_his_own_words_on_a_card_come_back_as_him(db_session, monkeypatch)
         base_url="https://example.com",
     )
     await s.db.commit()
-    assert child.status == "waiting" and await flow._answered_by(s.db, child) == s.carol.id
+    assert child.status == "waiting" and await flow.said_by(s.db, child) == s.carol.id
     (turn,) = await _turns(s.db, s.row)
     assert turn.user_id == s.carol.id and SAID in turn.payload["work_note"]
     assert turn.payload["work_triggered_by"]["act_as"] == str(s.carol.id)
@@ -474,7 +475,7 @@ async def test_the_last_to_answer_the_card_is_the_one_who_spoke(db_session, monk
     for person, kind in ((s.carol, "answer"), (s.alice, f"accept_{option}")):
         service.human_event(s.db, child, person, kind, "x", {"text": SAID})
         await s.db.flush()
-    assert await flow._answered_by(s.db, child) == s.alice.id
+    assert await flow.said_by(s.db, child) == s.alice.id
 
 
 async def _continue(s, row: WorkTask) -> Task:
@@ -885,3 +886,25 @@ async def test_an_answer_half_done_says_so(db_session, monkeypatch, status):
     assert ("做到一半" in str(s.row.delivery)) is (status != "queued") and "T-9" in str(
         s.row.delivery
     )
+
+
+@pytest.mark.parametrize("by", ["carol", "carol_in_chat", "alice_for_her", "closed_by_lead"])
+async def test_work_is_handed_out_as_her_only_if_she_answered(db_session, monkeypatch, by):
+    """问过 carol 的卡：她自己答的才能以她的身份派活；别人代答、调度员记成完成的不行。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _asks(s, s.carol)
+    if by == "carol_in_chat":
+        await _stopped(s, s.row)
+        await _says(s, "按天", s.carol)
+        (s.turn,) = await _turns(s.db, s.row)
+    if by.startswith("c") and by != "carol":
+        made = await _call(s, "resolve_task", code=child.code, result="按天")
+        assert made["ok"], made
+    else:
+        who = s.carol if by == "carol" else s.alice
+        child.status, child.ask = "done", None
+        service.human_event(s.db, child, who, "answer", "按天", {"by": str(who.id)})
+    await s.db.commit()
+    found = await delivery.approver(s.db, s.row, str(s.carol.id))
+    hers = by in ("carol", "carol_in_chat")
+    assert (found.id if found else None) == (s.carol.id if hers else None)

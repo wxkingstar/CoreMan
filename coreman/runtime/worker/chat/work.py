@@ -20,6 +20,7 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
+from coreman.core.chat import sessions
 from coreman.core.chat.dispatch import (
     DISCUSSION,
     DISCUSSION_NOTE,
@@ -146,6 +147,48 @@ SIDE_NOTE = (
 
 def code_of(session_key: str) -> str | None:
     return session_key[len(PREFIX) :] if session_key.startswith(PREFIX) else None
+
+
+async def own_session(
+    session: AsyncSession,
+    intake: Intake,
+    info: sessions.SessionInfo,
+    *,
+    backend: str,
+    ttl_hours: int,
+) -> sessions.SessionInfo:
+    """换人了：不在群里的任务，原本没有权限推进它的人补了话、叫它接着做时，不接着别人的会话做，
+    只带任务说明和经过，不然能问出前一个人查到的内容。他用的会话别人也不接着用：能推进这件事的人
+    回来时，接回他们原来的会话。群里的任务不另开：说的话本来就都看得到。"""
+    code = code_of(intake.session_key)
+    row = await session.scalar(select(WorkTask).where(WorkTask.code == code)) if code else None
+    now_by, before = intake.speaker.user_id, info.previous_speaker_user_id
+    if row is None or now_by is None or before is None:
+        return info
+    root = await session.get(WorkTask, row.root_id) if row.root_id else row
+    if progress.group_root(root):
+        return info
+    here = await work_writes.outsider(session, row, now_by)
+    there = await work_writes.outsider(session, row, before)
+    if not here and not there:
+        return info
+    bot_id, key = intake.bot.id, intake.session_key
+    if not here:
+        kept = await sessions.take_back(
+            session,
+            bot_id=bot_id,
+            session_key=key,
+            backend=backend,
+            ttl_hours=ttl_hours,
+            speaker_user_id=now_by,
+        )
+        if kept is not None:
+            return kept
+    elif not there:
+        await sessions.set_aside(session, bot_id=bot_id, session_key=key, info=info)
+    return await sessions.renew(
+        session, bot_id=bot_id, session_key=key, backend=backend, speaker_user_id=now_by
+    )
 
 
 async def root_code(session: AsyncSession, code: str) -> str:

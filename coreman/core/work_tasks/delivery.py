@@ -79,15 +79,17 @@ def under(root: WorkTask) -> ColumnElement[bool]:
 
 
 async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | None:
-    """这件事里回答过问题的同事：拍板人只能是他们。"""
+    """这件事里回答过问题的同事：拍板人只能是他们。别人替他答的、调度员替他记成完成的不算
+    （见 `flow.said_by`）。"""
     try:
         user_id = uuid.UUID(str(raw))
     except ValueError:
         return None
+    from coreman.core.work_tasks import flow  # 它引用本模块
     from coreman.core.work_tasks.progress import ASK_PREFIX
 
-    answered = await session.scalar(
-        select(WorkTask.id)
+    cards = await session.scalars(
+        select(WorkTask)
         .where(
             under(root),
             WorkTask.assignee_user_id == user_id,
@@ -96,12 +98,13 @@ async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | No
             # 先定下、只是发给他看的（见 service.is_notice）：他还没回过话。
             WorkTask.ask["notice"].astext.is_distinct_from("true"),
         )
-        .limit(1)
+        .order_by(WorkTask.id.desc())
     )
-    if answered is None:
-        return None
-    user = await session.get(User, user_id)
-    return user if user is not None and user.status == "active" else None
+    for card in cards:
+        if await flow.said_by(session, card) == user_id:
+            user = await session.get(User, user_id)
+            return user if user is not None and user.status == "active" else None
+    return None
 
 
 @dataclass(frozen=True)

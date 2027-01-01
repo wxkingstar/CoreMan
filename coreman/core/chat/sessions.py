@@ -165,6 +165,69 @@ async def renew(
     return SessionInfo(sid, True, False)
 
 
+# 先放到一边的会话存在哪个会话键下：换运行时、到期清理都照常管它。
+ASIDE = ":aside"
+
+
+async def set_aside(
+    session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, info: SessionInfo
+) -> None:
+    """换新会话之前，把上一个人用的会话（`info` 是刚取到的）放到一边，等他回来接着用
+    （见 `take_back`）。还没续上、记录还在别处的不留。"""
+    await clear(session, bot_id, session_key + ASIDE)
+    if info.inherited_from or info.forked_from or info.rebound_from:
+        return
+    row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
+    if row is None:
+        return
+    session.add(
+        ChatSession(
+            bot_id=bot_id,
+            session_key=session_key + ASIDE,
+            relay_session_id=row.relay_session_id,
+            backend=row.backend,
+            last_speaker_user_id=info.previous_speaker_user_id,
+            last_active_at=row.last_active_at,
+        )
+    )
+    await session.flush()
+
+
+async def take_back(
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    session_key: str,
+    backend: str,
+    ttl_hours: int,
+    speaker_user_id: uuid.UUID | None,
+) -> SessionInfo | None:
+    """接回放到一边的会话；没有、过期了或换运行时没带过去的返回 None。"""
+    row = await session.get(ChatSession, (bot_id, session_key + ASIDE), populate_existing=True)
+    if row is None:
+        return None
+    sid, before = row.relay_session_id, row.last_speaker_user_id
+    usable = (
+        row.backend == backend
+        and row.last_active_at >= datetime.now(UTC) - timedelta(hours=ttl_hours)
+        and row.inherited_from is None
+        and rebound_of(row) is None
+    )
+    await clear(session, bot_id, session_key + ASIDE)
+    if not usable:
+        return None
+    await switch_to(
+        session,
+        bot_id=bot_id,
+        session_key=session_key,
+        relay_session_id=sid,
+        backend=backend,
+        speaker_user_id=speaker_user_id,
+    )
+    changed = None not in (before, speaker_user_id) and before != speaker_user_id
+    return SessionInfo(sid, False, changed, before if changed else None)
+
+
 async def settle_carry(
     session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, relay_session_id: uuid.UUID
 ) -> None:

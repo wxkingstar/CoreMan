@@ -11,8 +11,8 @@
   再回一遍：飞书在发出后一两秒内自己标的「已更新」（带图的富文本发出约 0.1 秒就被标上，人并没有
   编辑）；读回的文字和记下的只差 @、图片文件占位、空白（读回的版本 @ 是名字、不带图片占位）。
 
-代表人锁定的事（开发类任务固定技术负责人）：别人改过的、重发的话和他在群里说的一样，以他自己的身份
-做或只进讨论，不借代表人的身份（见 `_pass_on`）。
+改的、重发的人不是现在的代表人时，和他在群里说的一样：以他自己的身份做，代表人锁定的（开发类任务
+固定技术负责人）可能只进讨论，不借代表人的身份（见 `_pass_on`）。
 
 飞书不给撤回时间：重发只认晚于「上一次看到原消息还在」的新消息，撤回之前就发出的不算。
 """
@@ -50,7 +50,7 @@ from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import mention_names, render
 from coreman.core.prompting.system_prompt import Speaker
 from coreman.core.work_tasks import one_by_one, waits
-from coreman.core.work_tasks.service import add_event, clip, name_of
+from coreman.core.work_tasks.service import add_event, borrows, clip, drive, name_of
 
 log = get_logger(__name__)
 
@@ -348,13 +348,14 @@ async def hand_back(
 async def _someone_else(
     session: AsyncSession, root: WorkTask, row: WorkTaskMessage
 ) -> Speaker | None:
-    """代表人锁定时，发这条消息的不是代表人：返回他是谁（认不出的没有 `user_id`）；别的返回空。"""
-    if not root.principal_pinned or root.principal_user_id is None:
+    """发这条消息的不是代表人：返回他是谁（认不出的没有 `user_id`）；是代表人的返回空。"""
+    principal = root.principal_user_id or root.requester_user_id
+    if principal is None:
         return None
     sender = await resolve_speaker(
         session, platform="feishu", platform_user_id=row.sender_pid or ""
     )
-    return sender if sender.user_id != root.principal_user_id else None
+    return sender if sender.user_id != principal else None
 
 
 async def _pass_on(
@@ -365,8 +366,10 @@ async def _pass_on(
     event_id: int,
     note: str,
 ) -> None:
-    """代表人锁定时别人改过、重发的话，和他在群里说的一样交（见 `dispatch.record`）：需求负责人以
-    他自己的身份做，其他人的只进讨论。"""
+    """别人改过、重发的话，和他在群里说的一样交（见 `dispatch.record`）：以他自己的身份做，他成为
+    代表人。代表人锁定的不换：需求负责人以他自己的身份做，其他人的只进讨论。
+
+    没锁定、又认不出他或他用不了这位员工的：不交，经过里记着改后的内容。"""
     from coreman.core.api_tasks.service import allowed_to_use
     from coreman.core.chat.dispatch import hand_off, speaks_directly
 
@@ -374,12 +377,33 @@ async def _pass_on(
     if bot is None:
         return
     user = await session.get(User, sender.user_id) if sender.user_id else None
-    direct = (
-        user is not None
-        and user.status == "active"
-        and speaks_directly(root, user.id)
-        and await allowed_to_use(session, bot, user.id)
+    able = (
+        user is not None and user.status == "active" and await allowed_to_use(session, bot, user.id)
     )
+    if not root.principal_pinned:
+        if user is None or not able:
+            return
+        borrowed = await borrows(session, root, user)
+        drive(root, user.id)
+        add_event(
+            session,
+            root,
+            kind="comment",
+            actor_type="system",
+            actor_id=None,
+            human_text=f"{name_of(user)}改了自己说的话，之后以{name_of(user)}的身份做",
+            detail=borrowed,
+        )
+        await hand_off(
+            session,
+            root,
+            event_id=event_id,
+            requester_pid=row.sender_pid or "",
+            note=note,
+            dedupe=uuid.uuid4().hex,
+        )
+        return
+    direct = able and user is not None and speaks_directly(root, user.id)
     await hand_off(
         session,
         root,
@@ -405,7 +429,7 @@ async def _go_on(session: AsyncSession, root: WorkTask, who: str) -> None:
     root.waiting_on = waits.keep(root, {"kind": "queue", "human_text": "排队等下一轮开始"})
     kept = github_hooks.take_wakes(root)
     note = (
-        f"{who}撤回了一条消息，又重发了，这件事接着做。撤回的那条不再作数，重发的内容另外交给你，"
+        f"{who}撤回了一条消息，又重发了，这件事接着做。撤回的那条不再作数，重发的内容平台另外处理，"
         "这一轮只接着做停下前没做完的。"
     )
     try:
@@ -573,7 +597,7 @@ async def edited(
         detail={"edited": row.message_id},
     )
     if progress.is_paused(root) and sender is not None and sender.user_id is not None:
-        # 代表人锁定：继续推进那一轮不按别人改后的做，请他继续后再说一次。
+        # 继续推进那一轮不按别人改后的做，请他继续后再说一次。
         turns.say_later(root, f"edited:{row.id}:{uuid.uuid4().hex[:8]}", [str(sender.user_id)])
     if progress.is_paused(root) or row.event_id is None:
         return

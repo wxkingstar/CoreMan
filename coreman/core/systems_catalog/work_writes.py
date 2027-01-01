@@ -82,11 +82,14 @@ async def refused(
     """他是靠一句补充成为代表人的、原本没有权限推进这件事：不能借它写业务系统。
 
     查整件事（连同子任务）的经过：他成了代表人之后派出去的子任务、自动接着做的轮次也算。"""
+    return not _asked_himself(payload, user_id) and await outsider(session, row, user_id)
+
+
+async def outsider(session: AsyncSession, row: WorkTask, user_id: uuid.UUID) -> bool:
+    """他原本没有权限推进这件事，只是补了话、叫它接着做过（经过里记着 `BORROWED`）。"""
     from coreman.core.work_tasks import delivery
     from coreman.core.work_tasks.service import MANAGER_ROLES
 
-    if _asked_himself(payload, user_id):
-        return False
     root = await _root(session, row)
     # 前面各批也算：接着开下一批，他还是靠那句补充当上的代表人。
     ids = delivery.batches(root)
