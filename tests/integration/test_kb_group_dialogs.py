@@ -395,7 +395,7 @@ async def heard(engine: AsyncEngine, words: str) -> InboundEvent:
         return found
 
 
-@pytest.mark.parametrize("noticed", ["private_turn", "dispatcher"])
+@pytest.mark.parametrize("noticed", ["private_turn", "judged", "dispatched"])
 async def test_what_was_said_while_alone_again_is_never_read(
     db_engine: AsyncEngine,
     model,  # noqa: F811
@@ -419,16 +419,26 @@ async def test_what_was_said_while_alone_again_is_never_read(
         # 续接的一轮到大家都在时才开始：不能连累后面公开说的。
         await turn(db_engine, asked, begin + 4.5 * hour, "私下续的", private=True)
     else:
-        async with factory() as session:
-            session.add(
-                GroupObserveDecision(
-                    bot_id=asked.bot_id,
-                    chat_id="oc_group",
-                    event_id=asked.id,
-                    mode="on",
-                    outcome="solo",
-                )
+        # 调度员判断过群里只有一个人：判断结果收尾时已经改写，标记还在。
+        mark = (
+            GroupObserveDecision(
+                bot_id=asked.bot_id,
+                chat_id="oc_group",
+                event_id=asked.id,
+                mode="on",
+                outcome="dispatch_reply",
+                state={"solo": True},
             )
+            if noticed == "judged"
+            else Task(
+                bot_id=asked.bot_id,
+                kind="chat",
+                payload={"origin": "dispatch", "solo": True},
+                inbound_event_id=asked.id,
+            )
+        )
+        async with factory() as session:
+            session.add(mark)
             await session.commit()
     # 排在后面、进了人才开始答的一轮：答的仍是私下说的那句。
     await turn(db_engine, await heard(db_engine, "私下又说一句"), begin + 3.5 * hour, "排队后答的")

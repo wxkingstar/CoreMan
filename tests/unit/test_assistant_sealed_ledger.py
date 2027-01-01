@@ -242,7 +242,8 @@ COLUMN_REFERENCES = {
     "coreman/core/feishu_docs/access.py": 2,  # 明文键 doc_links（取回的封装顶层就有）
     "coreman/core/feishu_docs/consent.py": 1,  # 下划线开头的明文键
     # 知识库读群对话：入站消息和对话记录都只取普通机器人的行（没有封存），个人助理的一概不读
-    "coreman/core/kb/chats.py": 3,
+    # 任务载荷只看明文键 solo（调度员的一轮）
+    "coreman/core/kb/chats.py": 4,
     # 「给我的建议」读本人对话：只取普通员工（Bot.kind == standard）的行，个人助理的不读
     "coreman/core/usage_advice.py": 4,
     "coreman/core/knowledge/installation.py": 1,  # 明文键 skill_id

@@ -127,6 +127,8 @@ async def _dispatch_turn(
     stream = await db_session.scalar(select(TaskStream).where(TaskStream.task_id == turn.id))
     decision = await db_session.scalar(select(GroupObserveDecision))
     await db_session.refresh(decision)
+    # 判断时群里只有一个人：收尾改写了 `outcome`，这个标记还在（知识库靠它认）。
+    assert decision.state.get("solo", False) is (humans == 1)
     return bot, relay.requests[0], stream, decision, configured, staff
 
 
@@ -1465,12 +1467,15 @@ async def test_someone_else_adding_to_a_task_in_the_group_drives_it_from_then_on
     assert "李四补充，之后以李四的身份做" in texts
 
 
-async def test_messages_in_a_task_group_go_straight_to_its_lead(db_engine, db_session, monkeypatch):
+@pytest.mark.parametrize("humans", [5, 1])
+async def test_messages_in_a_task_group_go_straight_to_its_lead(
+    db_engine, db_session, monkeypatch, humans
+):
     """调度员自己建的任务群：一个群一件事，人说的话直接补充给它，不跑分诊、不问判断模型。"""
     from coreman.core.db.models import WorkTaskEvent
 
     async def human_count(bot, chat_id, cipher):
-        return 5
+        return humans
 
     monkeypatch.setattr(dispatch, "human_count", human_count)
     bot = await dispatcher_bot(db_session, "on")
@@ -1494,12 +1499,14 @@ async def test_messages_in_a_task_group_go_straight_to_its_lead(db_engine, db_se
     await run_observe(db_engine, db_session, observe, decider)
     decision = await db_session.scalar(select(GroupObserveDecision))
     assert decision.outcome == "task_group" and decider.instructions == []
+    assert decision.state.get("solo", False) is (humans == 1)
     chats = await tasks_of(db_session, bot, "chat")
     # 没有分诊回合，只有它牵头那件事的一轮，补充的原话带进去。
     assert [c.session_key for c in chats] == [f"work:{goal.code}"]
     assert "先把人拉进群" in chats[0].payload["work_note"]
-    # 没人 @ 它：只听不说，这一轮照样交给它安排，但回复不发到群里。
-    assert chats[0].payload["work_silent"] is True and decision.dispatch["silent"] is True
+    # 没人 @ 它：只听不说，这一轮照样交给它安排，但回复不发到群里；只有一个人的群照常回。
+    assert chats[0].payload.get("work_silent", False) is (humans != 1)
+    assert decision.dispatch.get("silent", False) is (humans != 1)
 
 
 async def _own_task_group(db_session, bot):

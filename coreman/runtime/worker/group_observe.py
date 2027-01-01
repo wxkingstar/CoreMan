@@ -154,7 +154,7 @@ class GroupObserveHandler:
                     await session.commit()
                     return
                 state.pending_since = None
-                await self._record(session, bot, chat_id, event_id, mode, "busy")
+                await self._record(session, bot, chat_id, event_id, mode, "busy", solo=solo)
                 await self._finish(session, ctx, "succeeded", None, {"skipped": "busy"})
                 return
             # 这一批由本任务判断：之后来的消息重新开始攒。
@@ -164,7 +164,7 @@ class GroupObserveHandler:
             streak = state.bot_streak
             if (muted or streak >= streak_limit) and not mentioned and not awaited:
                 outcome = "muted" if muted else "bot_streak"
-                await self._record(session, bot, chat_id, event_id, mode, outcome)
+                await self._record(session, bot, chat_id, event_id, mode, outcome, solo=solo)
                 await self._finish(session, ctx, "succeeded", None, {"skipped": outcome})
                 return
             if dispatcher and (mode == "on" or mentioned or solo):
@@ -188,7 +188,15 @@ class GroupObserveHandler:
             # 没人 @ 它的话只听不说：照样记进任务、交给它安排，但不在群里回话（单人群除外）。
             async with ctx.session_factory() as session:
                 if await self._to_task_group(
-                    session, ctx, bot, chat_id, event_id, mode, lines, speak=mentioned or solo
+                    session,
+                    ctx,
+                    bot,
+                    chat_id,
+                    event_id,
+                    mode,
+                    lines,
+                    speak=mentioned or solo,
+                    solo=solo,
                 ):
                     return
         payload: dict[str, Any] = {
@@ -223,7 +231,15 @@ class GroupObserveHandler:
         anchor = next((line for line in reversed(lines) if line.event_id is not None), None)
         async with ctx.session_factory() as session:
             row = await self._record(
-                session, bot, chat_id, event_id, mode, outcome, decision=decision, state=payload
+                session,
+                bot,
+                chat_id,
+                event_id,
+                mode,
+                outcome,
+                decision=decision,
+                state=payload,
+                solo=solo,
             )
             turn: Task | None = None
             if (
@@ -511,6 +527,7 @@ class GroupObserveHandler:
         lines: list[group_observe.Line],
         *,
         speak: bool,
+        solo: bool,
     ) -> bool:
         heard = [
             line
@@ -535,7 +552,7 @@ class GroupObserveHandler:
             else None
         )
         note = "\n".join(f"{line.sender}：{line.text}" for line in heard)
-        row = await self._record(session, bot, chat_id, event_id, mode, "task_group")
+        row = await self._record(session, bot, chat_id, event_id, mode, "task_group", solo=solo)
         codes, _ = await dispatch.record(
             session,
             plan=dispatch.Plan(action="append", task_code=lead.code, note=note),
@@ -573,6 +590,7 @@ class GroupObserveHandler:
         *,
         decision: decider_mod.Decision | None = None,
         state: dict[str, Any] | None = None,
+        solo: bool = False,
     ) -> GroupObserveDecision:
         row = GroupObserveDecision(
             bot_id=bot.id,
@@ -584,7 +602,8 @@ class GroupObserveHandler:
             model=decision.model if decision else None,
             latency_ms=decision.latency_ms if decision else None,
             input_tokens=decision.input_tokens if decision else None,
-            state=state or {},
+            # 判断时群里只有一个人：`outcome` 收尾时会改写，知识库靠这个认出哪些话不能读。
+            state={**(state or {}), **({"solo": True} if solo else {})},
         )
         session.add(row)
         await session.flush()

@@ -369,21 +369,23 @@ class _Alone:
 
 
 def alone_windows(
-    said: Sequence[tuple[datetime, str]], alone: Sequence[tuple[datetime, str]]
+    said: Sequence[tuple[datetime, str]], alone: Sequence[tuple[datetime, str | None]]
 ) -> tuple[tuple[datetime, datetime | None], ...]:
     """群里只有一个人的那些时段。
 
-    `said` 是按时间排好的（时刻, 发言人），`alone` 是其中当时认出「群里只有他一个人」的。把连着由
-    同一个人说的话算一段，中间没有别人开过口：第一段（第二个人还没开口）一律算，其余的段里有一句
-    当时认出来的才算——多人群里的人退到只剩一个，后来又进了人。
+    `said` 是按时间排好的（时刻, 发言人），`alone` 是当时认出「群里只有他一个人」的时刻（说不准是谁
+    的留空）。把连着由同一个人说的话算一段，中间没有别人开过口：第一段（第二个人还没开口）一律算，
+    其余的段里有一句当时认出来的才算——多人群里的人退到只剩一个，后来又进了人。
     """
     runs: list[tuple[datetime, str]] = []
     for at, who in said:
         if not runs or runs[-1][1] != who:
             runs.append((at, who))
     hidden = {0} if runs else set()
-    for at, who in alone:
-        mine = [i for i, (start, speaker) in enumerate(runs) if speaker == who and start <= at]
+    for at, whose in alone:
+        mine = [
+            i for i, (start, speaker) in enumerate(runs) if whose in (None, speaker) and start <= at
+        ]
         if mine:
             hidden.add(mine[-1])
     return tuple(
@@ -418,23 +420,29 @@ async def _alone(session: AsyncSession, platform: str, chat_id: str) -> _Alone:
         if msg_id not in first:
             first[msg_id] = at
             said.append((at, who))
-    asked = select(InboundEvent.platform_msg_id, InboundEvent.sender_platform_user_id)
-    found = {
-        (msg_id, who)
-        for stmt in (
-            # 按私聊处理的一轮：看它答的是哪句话。续接的轮次开始得晚，同样认当初那句。
-            asked.join(Task, Task.inbound_event_id == InboundEvent.id)
-            .join(ChatLog, ChatLog.task_id == Task.id)
-            .where(*here, ChatLog.private.is_(True)),
-            # 调度员的一轮不按私聊处理，但它判断过群里是不是只有一个人。
-            asked.join(
-                GroupObserveDecision, GroupObserveDecision.event_id == InboundEvent.id
-            ).where(*here, GroupObserveDecision.outcome == "solo"),
-        )
-        for msg_id, who in await session.execute(stmt)
+    # 按私聊处理的一轮：看它答的是哪句话。续接的轮次开始得晚，同样认当初那句。
+    private = await session.execute(
+        select(InboundEvent.platform_msg_id, InboundEvent.sender_platform_user_id)
+        .join(Task, Task.inbound_event_id == InboundEvent.id)
+        .join(ChatLog, ChatLog.task_id == Task.id)
+        .where(*here, ChatLog.private.is_(True))
+    )
+    alone: set[tuple[datetime, str | None]] = {
+        (first[msg_id], who) for msg_id, who in private if msg_id in first
     }
-    alone = [(first[msg_id], who) for msg_id, who in found if msg_id in first]
-    return _Alone(alone_windows(said, alone), first)
+    # 调度员的一轮不按私聊处理，但它判断过群里是不是只有一个人：记在判断上和它排的那一轮上。
+    # 触发判断的可能是机器人的消息，按时刻归到那时在说话的人。
+    group = (InboundEvent.platform == platform, InboundEvent.chat_id == chat_id)
+    for stmt in (
+        select(InboundEvent.received_at)
+        .join(GroupObserveDecision, GroupObserveDecision.event_id == InboundEvent.id)
+        .where(*group, GroupObserveDecision.state["solo"].as_boolean().is_(True)),
+        select(InboundEvent.received_at)
+        .join(Task, Task.inbound_event_id == InboundEvent.id)
+        .where(*group, Task.payload["solo"].as_boolean().is_(True)),
+    ):
+        alone.update((at, None) for at in await session.scalars(stmt))
+    return _Alone(alone_windows(said, list(alone)), first)
 
 
 async def _render(
