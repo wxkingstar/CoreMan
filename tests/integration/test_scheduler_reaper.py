@@ -875,3 +875,13 @@ async def test_each_round_settles_member_writes_whose_worker_died(
     monkeypatch.setattr(member_tower, "recover_stuck", _polled)
     [reaped] = [e for e in await _one_round(monkeypatch) if e["event"] == "scheduler_reaped"]
     assert reaped["member_writes_recovered"] == 1
+
+
+@pytest.mark.parametrize("mark", ["solo_group", "private_log", None])
+def test_a_lost_turn_keeps_the_privacy_it_had(mark: str | None) -> None:
+    now = datetime.now(UTC)
+    payload: dict[str, object] = {"message": {"chat_id": "oc_group", "chat_type": "group"}}
+    if mark:
+        payload[mark] = True
+    task = Task(kind="chat", payload=payload, session_key="oc_group", run_after=now)
+    assert reaper._lost_entry(task, None, None, now, "oc_group").private is (mark is not None)

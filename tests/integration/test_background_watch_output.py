@@ -95,6 +95,31 @@ async def test_credentials_in_background_output_are_hidden_everywhere(
     assert [item["description"].startswith("用 ") for item in run.tasks] == [True, True]
 
 
+@pytest.mark.parametrize("private", [False, True])
+async def test_background_output_is_as_private_as_the_turn_that_started_it(
+    db_engine: AsyncEngine, db_session: AsyncSession, private: bool
+) -> None:
+    run, task = await running(db_session)
+    origin = Task(
+        bot_id=run.bot_id,
+        kind="chat",
+        session_key="oc_chat",
+        status="succeeded",
+        payload={"solo_group": True} if private else {},
+    )
+    db_session.add(origin)
+    await db_session.flush()
+    run.origin_task_id = origin.id
+    await db_session.commit()
+    relay = LiveRelay(
+        attaches=[[_text("已处理 3 单"), runtime({"turn_end": {"merged": False}}), ended(), DONE]]
+    )
+    await watch(db_engine, db_session, task, relay)
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == task.id))
+    assert log is not None and "已处理 3 单" in (log.response_content or "")
+    assert log.private is private
+
+
 # ---- 最后一段、过长 ----------------------------------------------------------------
 
 

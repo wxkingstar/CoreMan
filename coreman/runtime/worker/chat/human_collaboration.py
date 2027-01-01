@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
 from coreman.core.chat import human_collaboration as service
+from coreman.core.chat import solo_group
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import (
     Bot,
@@ -126,6 +127,8 @@ async def resolve(
         await service.close(session, row, "failed", "AI 员工运行时不可用", cipher=ctx.cipher)
         await tasks.finish(session, ctx.task.id, status="failed", error_code="relay_unavailable")
         return None
+    if await solo_group.source_private(session, row.source_task_id):
+        await solo_group.keep_private(session, ctx.task)
     reply = await session.get(InboundEvent, row.reply_event_id) if row.reply_event_id else None
     helper = await session.get(User, row.helper_user_id)
     media = _attachments(list((reply.payload if reply else {}).get("parts") or []))

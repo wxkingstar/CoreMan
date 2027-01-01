@@ -8,6 +8,7 @@ from typing import Any
 
 from coreman.core.api_tasks import SYNTHETIC_PREFIX, WORK_SYNTHETIC_PREFIX
 from coreman.core.assistants.records import is_assistant
+from coreman.core.chat import solo_group
 from coreman.core.chat.card_replies import is_click
 from coreman.core.chat.chat_logs import ChatLogEntry
 from coreman.core.chat.content import BuiltContent
@@ -64,7 +65,7 @@ def log_entry(
         model=getattr(intake, "model", None) or intake.bot.model,
         stream_id=ctx.stream_id,
         task_id=ctx.task.id,
-        private=ctx.private_turn,
+        private=ctx.private_turn or solo_group.kept_private(ctx.task),
         # 没落库的替身（个人助理里平台自己发起的一轮）不是这个人发来的私聊消息，不算触达。
         # 任务平台开工、API 发起的合成消息不算本人私聊过（静默的一轮会话甚至是假的）。
         reach=intake.inbound.id is not None

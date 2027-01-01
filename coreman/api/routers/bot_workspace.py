@@ -27,6 +27,28 @@ router = APIRouter(
 )
 
 
+# 驱动把聊天里发来的附件存在工作目录的这个文件夹里（按会话分），私聊发的也在：管理员不能看。
+_UPLOADS_DIR = ".relay_uploads"
+
+
+def _chat_upload(path: str) -> bool:
+    # 不区分大小写的文件系统上，换个大小写指向同一个目录。
+    return any(part.casefold() == _UPLOADS_DIR for part in path.split("/"))
+
+
+def _refuse_chat_upload(path: str) -> None:
+    if _chat_upload(path):
+        raise ApiError(403, 403, "聊天里发来的附件不能在工作文件里查看")
+
+
+def _without_chat_uploads(data: dict[str, Any]) -> dict[str, Any]:
+    shown = dict(data)
+    for key in ("entries", "files"):  # 目录列表；Git 里有变化的文件
+        if isinstance(shown.get(key), list):
+            shown[key] = [e for e in shown[key] if not _chat_upload(str(e.get("path") or ""))]
+    return shown
+
+
 class FileWriteIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=4096)
@@ -145,8 +167,9 @@ async def list_files(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     bot = await require_admin(session, bot_id, user)
+    _refuse_chat_upload(path)
     data = await invoke(session, bot, request.app.state.cipher, "workspace-list", {"path": path})
-    return {"code": 0, "data": data}
+    return {"code": 0, "data": _without_chat_uploads(data)}
 
 
 @router.get("/file")
@@ -160,6 +183,7 @@ async def read_file(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     bot = await require_admin(session, bot_id, user)
+    _refuse_chat_upload(path)
     data = await invoke(
         session,
         bot,
@@ -179,6 +203,7 @@ async def write_file(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     bot = await require_admin(session, bot_id, user, write=True, allow_failed=True)
+    _refuse_chat_upload(body.path)
     data = await invoke(
         session, bot, request.app.state.cipher, "workspace-write", body.model_dump()
     )
@@ -196,7 +221,7 @@ async def git_status(
 ) -> dict[str, Any]:
     bot = await require_admin(session, bot_id, user)
     data = await invoke(session, bot, request.app.state.cipher, "workspace-git-status")
-    return {"code": 0, "data": data}
+    return {"code": 0, "data": _without_chat_uploads(data)}
 
 
 @router.get("/git/diff")
@@ -208,6 +233,7 @@ async def git_diff(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     bot = await require_admin(session, bot_id, user)
+    _refuse_chat_upload(path)
     data = await invoke(
         session, bot, request.app.state.cipher, "workspace-git-diff", {"path": path}
     )

@@ -292,11 +292,15 @@ async def test_failed_turn_never_disturbs_colleague(db_session, db_engine):
     assert not await db_session.scalar(select(OutboxItem.id).limit(1))
 
 
-async def test_colleague_reply_resumes_origin_turn(db_session, db_engine):
+@pytest.mark.parametrize("private", [False, True])
+async def test_colleague_reply_resumes_origin_turn(db_session, db_engine, private):
+    from coreman.core.chat import solo_group
     from coreman.runtime.worker.chat.collaboration import configure
     from coreman.runtime.worker.chat.human_collaboration import final_transition, resolve
 
     bot, origin, helper, partner, task = await setup(db_session)
+    if private:
+        task.payload = {**task.payload, solo_group.PAYLOAD_KEY: True}
     row = await register(db_session, task, origin, helper)
     await handoff(db_session, db_engine, task, row)
     await tasks.finish(db_session, task.id, status="succeeded")
@@ -328,6 +332,8 @@ async def test_colleague_reply_resumes_origin_turn(db_session, db_engine):
     intake, relay, content = await resolve(db_session, ctx)
     data = json.loads(intake.text)
     assert data["colleague_reply"] == "口径=在库-锁定" and data["colleague"] == "库存专家"
+    # 单人群里问的：接着做的这一轮，对话记录同样只给本人看；它不算私聊，不挂个人工具。
+    assert solo_group.kept_private(ctx.task) is private and not intake.private
     assert data["colleague_attachments"] == 1 and content[1]["type"] == "image"
     assert intake.inbound.id == task.inbound_event_id and intake.speaker.user_id == origin.id
     info = SimpleNamespace(relay_session_id=uuid.uuid4())
