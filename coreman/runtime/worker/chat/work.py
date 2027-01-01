@@ -1152,6 +1152,11 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
             row.waiting_on = waits.keep(row, {}) or None
             row.ask = row.ask if waits.card(row) else None
             row.status = "in_progress"
+            if await turns.apart(session, row):
+                # 暂停时停下的、别人说的那几轮，排在这一轮后面：和正在做时有人补了话一样。
+                waits.queue(row, intake.bot.name)
+    elif not paused and flow.waiting_for_children(row):
+        await turns.apart(session, row)
     if row.claimed_at is None:
         row.claimed_at = row.updated_at
         await aftercare.due_from_start(session, row)
@@ -2054,7 +2059,7 @@ async def _settle_turn(
                 kind="comment",
                 actor_type="system",
                 actor_id=None,
-                human_text="这次先不算交付：后面还有一轮没做，做完再交付",
+                human_text="这次先不算交付：之前断掉的一轮还没重来，做完再交付",
             )
         if run is not None:
             run.status, run.outcome, run.ended_at = "waiting", text, now

@@ -1582,8 +1582,6 @@ async def hand_off(
 
     plain = discussion is None and not readonly
     stored, by, said = "", dict[str, Any](), list[dict[str, Any]]()
-    # 暂停时停下的、别人说的那几轮先各自排上，这一轮排在它们后面收尾。
-    after = plain and await turns.apart(session, row)
     if plain:
         # 汇总讨论、只读排查的那种不接着推进这件事，不带。
         kept = await github_hooks.with_missed(session, row, kept)
@@ -1638,7 +1636,6 @@ async def hand_off(
                 # 同一个任务的补充排在上一轮之后，不替代正在做的那一轮。
                 "serialize_session": True,
                 **({"work_silent": True} if silent else {}),
-                **({turns.GOES_ON: True} if after else {}),
                 **(
                     {"work_mode": DISCUSSION, "work_speakers": discussion}
                     if discussion is not None

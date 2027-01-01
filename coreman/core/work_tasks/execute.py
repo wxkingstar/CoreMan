@@ -240,8 +240,6 @@ async def start(
         # 之前存的 chat_id 是代表人的私聊，不是任务群，清掉。
         row.dispatcher_bot_id, row.platform, row.chat_id = bot.id, "feishu", None
     given = original is not None
-    # 暂停时停下的、别人说的那几轮先各自排上，这一轮排在它们后面收尾。
-    after = not discussion and await turns.apart(session, row)
     if trigger != "github" and not discussion:
         # GitHub 的动静之前没能叫起它、一直留着的，和这一轮一起交；这一轮又断了也不能丢。
         missed = await github_hooks.with_missed(session, row, "")
@@ -425,7 +423,6 @@ async def start(
                 **turns.said_with({turns.SAID_KEY: said}),
                 "work_trigger": trigger,
                 "work_silent": silent,
-                **({turns.GOES_ON: True} if after else {}),
                 **({QUIET_KEY: True} if quiet else {}),
                 **({steering.STEER_KEY: steer} if steer else {}),
                 "work_triggered_by": triggered_by,
