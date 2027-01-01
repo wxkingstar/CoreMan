@@ -331,6 +331,15 @@ async def _regroup(job: Job, book: editions.Book, task: upkeep.Job) -> None:
             break
     if errors:
         log.warning("kb_regroup_incomplete", page=task.path, errors=errors[:10])
+    if pairs := upkeep.merging(book, ops):
+        # 话题相近不等于说了同一件事：要删的逐句再核对一遍，会丢信息的改成挪过去。
+        output = await job.ask(upkeep.SAME_PROMPT, upkeep.same_content(book, pairs.values()))
+        try:
+            same = upkeep.parse_same(output)
+        except extract.ParseError:
+            log.warning("kb_same_unparsed", page=task.path)
+            same = set()
+        ops = upkeep.keep_details(book, ops, pairs, same)
     try:
         async with job.factory() as session:
             editor = await job.editor(session, [mine, near])

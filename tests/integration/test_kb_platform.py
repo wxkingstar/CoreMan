@@ -556,6 +556,7 @@ async def test_decision_logs_are_folded_into_their_subjects(desk: Desk, db_engin
             {"op": "retire", "s": [ids["开了一次讨论会"]], "reason": "过程"},
             {"op": "merge", "keep": ids["对账由订单助手负责"], "drop": [ids["对账交给订单助手"]]},
         ],
+        [{"op": "same", "s": ids["对账交给订单助手"]}],
     ]
     if not upkeep.similar(await _book(desk), set()):
         desk.replies.pop(0)
@@ -744,6 +745,46 @@ async def hide(desk: Desk, path: str, *editions_: str) -> None:
             .values(visibility="hidden")
         )
         await session.commit()
+
+
+@pytest.mark.parametrize("checked", [[], "看不懂的回复"])
+async def test_a_reason_is_moved_when_the_other_page_does_not_say_it(
+    desk: Desk, db_engine, checked: Any
+) -> None:
+    a, b, c, d = await add_items(db_engine, {}, {}, {}, {})
+    await start(
+        desk,
+        {
+            "decisions/2026-11": "# 十一月\n"
+            f"- 授权应用保持正式发布，因为测试状态的令牌七天失效（来源，K-{a}）\n"
+            f"- 只申请只读权限（来源，K-{b}）\n",
+            "systems/视频同步": f"# 视频同步\n## 授权\n- 同步只申请只读权限（来源，K-{c}）\n"
+            f"- 二（来源，K-{d}）\n- 三\n",
+        },
+    )
+    rows = await desk.rows()
+    near = rows["同步只申请只读权限"]
+    reason = rows["授权应用保持正式发布，因为测试状态的令牌七天失效"]
+    plain = rows["只申请只读权限"]
+    merge = {"op": "merge", "keep": f"S-{near.id}", "drop": [f"S-{reason.id}", f"S-{plain.id}"]}
+    same = checked if isinstance(checked, str) else [{"op": "same", "s": f"S-{plain.id}"}]
+    desk.replies = [[merge], same]
+    if upkeep.similar(await _book(desk), set()):
+        desk.replies.insert(0, [])
+
+    await compiler.tidy(desk.job())
+
+    asked = [content for system, content in desk.asked if system == upkeep.SAME_PROMPT]
+    assert len(asked) == 1 and "七天失效" in asked[0]
+    rows = await desk.rows()
+    moved = rows["授权应用保持正式发布，因为测试状态的令牌七天失效"]
+    assert moved.status == "current"
+    assert (moved.page_id, moved.section) == (near.page_id, "## 授权")
+    # 没核对出结果时，一句也不并掉。
+    dropped = rows["只申请只读权限"]
+    assert dropped.status == ("current" if isinstance(checked, str) else "superseded")
+    book = await _book(desk)
+    assert book.merged == {"decisions/2026-11": "systems/视频同步"}
 
 
 async def test_hidden_pages_are_left_out_of_the_nightly_tidy(desk: Desk, db_engine) -> None:
