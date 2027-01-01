@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from coreman.core.kb import chats, extract, filters, rounds, runner, sources, wiki
+from coreman.core.kb import chats, extract, filters, pages, rounds, runner, sources, wiki
 
 TODAY = date(2026, 11, 28)
 
@@ -485,3 +485,50 @@ async def test_command_line_opens_the_knowledge_base_and_handles_feedback(
         {"hidden": False},
     )
     assert knowledge.readers_text({"mode": "off"}) == "没有开放"
+
+
+@pytest.mark.parametrize(
+    ("name", "skipped"),
+    [
+        ("Chrome 插件开发", False),
+        ("Three.js 前端", False),
+        ("Christmas 大促", False),
+        ("HR 周会", True),
+        ("集团hr", True),
+        ("HRBP 沟通", True),
+        ("HR2026", True),
+        ("GlobalHR", True),
+        ("APACHR", True),
+        # 前一处夹在单词里，后一处是真的。
+        ("ChromeHR", True),
+        ("GlobalhrTeam", True),
+        # 长的词照旧：出现就算。
+        ("Recruitment 2026", True),
+        ("薪酬讨论", True),
+        ("订单对接", False),
+    ],
+)
+def test_short_english_words_inside_a_word_do_not_hide_a_group(name: str, skipped: bool) -> None:
+    assert chats.sensitive(name, chats.DEFAULT_KEYWORDS) is skipped
+
+
+def test_a_claim_marked_as_waiting_is_kept_apart_from_the_current_one() -> None:
+    """编译提示词要求弱来源的说法这样写：入库时另成一句、待确认，原来那句照旧是现行的。"""
+    parsed = pages.parse(
+        "systems/orders",
+        "# 订单系统\n\n- 退款由财务审核（规则文档 甲，K-12）\n"
+        "- （待确认）退款由客服审核（群聊 2027-01-01，K-98）\n",
+    )
+    assert [(line.status, line.cites) for line in parsed.statements] == [
+        ("current", {12}),
+        ("unconfirmed", {98}),
+    ]
+
+
+def test_a_claim_never_confirmed_does_not_become_history() -> None:
+    parsed = pages.parse(
+        "systems/orders",
+        "# 订单系统\n\n## 已变更\n- 退款由仓储审核（规则文档 甲，K-1）\n"
+        "- （待确认）退款由客服审核（群聊 2027-01-01，K-98）\n",
+    )
+    assert [line.status for line in parsed.statements] == ["superseded", "unconfirmed"]

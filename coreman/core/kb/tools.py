@@ -51,7 +51,8 @@ class Search(_Arguments):
     query: str = Field(
         min_length=1,
         max_length=QUERY_CHARS,
-        description="要查的事，用关键词或短句，如「退货谁审核」；不要带客户姓名、电话、单号",
+        description="要查的事，用两三个关键词，词之间空格隔开，如「退货 审核」；"
+        "不要带客户姓名、电话、单号",
     )
     topic: (
         Literal["company", "systems", "roles", "bots", "decisions", "playbooks", "other"] | None
@@ -220,7 +221,8 @@ async def _search(
     if not results:
         return {
             "results": [],
-            "message": "知识库里没有。换个说法再查一次；还是没有就问"
+            "message": "没有查到。只留两三个关键词、用空格隔开，或换成业务里常用的说法再查一次；"
+            "还是没有就问"
             + ("、".join(_owners(listed, asker.bot)) or "相关系统的负责人")
             + "，不要猜。",
         }

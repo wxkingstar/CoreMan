@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from coreman.core.db.models import Bot, ChatLog, InboundEvent, KnowledgeChat
+from coreman.core.db.models import Bot, ChatLog, InboundEvent, KnowledgeChat, KnowledgeQuery
 from coreman.core.db.session import make_session_factory
 from coreman.core.kb import chats, extract, runner
 from coreman.core.settings_store import SettingsStore
@@ -382,3 +382,55 @@ async def test_what_the_dispatcher_says_is_not_evidence(
         assert "alpha 的回答" in text and "lead 的回答" not in text
     # 人问调度员的话照样读：那是人说的。
     assert "王小明：问 lead" in old
+
+
+async def test_a_reply_that_drew_on_the_knowledge_base_is_not_evidence(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+) -> None:
+    store = await caught_up(db_engine, model)
+    factory = make_session_factory(db_engine)
+    await say(db_engine, "oc_group", YESTERDAY, who=("u1", "u2"))
+    turns: list[tuple[str, list[str], list[str] | None]] = [
+        ("没查过", [], None),
+        ("搜到了", ["knowledge_search"], ["systems/orders"]),
+        ("没搜到", ["knowledge_search"], []),
+        ("直接读页", ["mcp__coreman_systems__knowledge_read"], None),
+        ("读页的另一种叫法", ["coreman_systems_knowledge_read"], None),
+        ("只报了错", ["knowledge_report"], None),
+    ]
+    async with factory() as session:
+        alpha = (await session.execute(select(Bot).where(Bot.bot_key == "alpha"))).scalar_one()
+        for number, (name, tools, found) in enumerate(turns, start=1):
+            at = YESTERDAY + timedelta(minutes=number)
+            session.add(
+                ChatLog(
+                    bot_id=alpha.id,
+                    bot_key="alpha",
+                    platform="feishu",
+                    user_name="王小明",
+                    chat_type="group",
+                    chat_id="oc_group",
+                    task_id=number,
+                    message_type="text",
+                    message_content="问",
+                    response_content=f"回答：{name}。",
+                    tools_used=tools,
+                    status="success",
+                    request_at=at,
+                    response_at=at,
+                )
+            )
+            if found is not None:
+                session.add(
+                    KnowledgeQuery(bot_id=alpha.id, task_id=number, query="退货", pages=found)
+                )
+        await session.commit()
+
+    await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    (text,) = group_calls(model)
+    kept = [name for name, _, _ in turns if f"回答：{name}。" in text]
+    assert kept == ["没查过", "没搜到", "只报了错"]
+    assert TALK in text
