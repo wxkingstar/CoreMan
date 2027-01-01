@@ -1,4 +1,4 @@
-"""代表人锁定时，别人编辑自己的群消息、撤回后重发：和他在群里说的一样，不借代表人的身份。"""
+"""别人编辑自己的群消息、撤回后重发：和他在群里说的一样，不借代表人的身份。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from coreman.core.db.models import InboundEvent, UserIdentity, WorkTaskEvent, WorkTaskMessage
+from coreman.core.systems_catalog import work_writes
 from coreman.core.work_tasks import sources, turns
 from coreman.core.work_tasks.service import now
 from tests.integration.test_work_task_events_together import _says
@@ -181,3 +182,85 @@ async def test_his_own_resend_stays_one_turn(db_session, monkeypatch):
     (his,) = await _left(s, s.row)
     assert his.user_id == s.bob.id
     assert NEW in his.payload["work_note"] and "接着做第二步" in his.payload["work_note"]
+
+
+async def _loose(db_session, monkeypatch):
+    """代表人没锁定的群任务，现在的代表人是 bob。"""
+    s = await _ready(db_session, monkeypatch)
+    s.row.principal_pinned = False
+    await s.db.commit()
+    return s
+
+
+@pytest.mark.parametrize("who", ["alice", "carol"])
+async def test_an_edit_runs_as_whoever_edited(db_session, monkeypatch, who):
+    """代表人没锁定：谁改的就以谁的身份做；原本推进不了这件事的，仍然不能借它写业务系统。"""
+    s = await _loose(db_session, monkeypatch)
+    person = getattr(s, who)
+    await _edit(s, await _message(s, await _pid(s, person)))
+    (turn,) = await _turns(s.db, s.row)
+    assert turn.user_id == person.id and NEW in turn.payload["work_note"]
+    assert s.row.principal_user_id == person.id and "work_mode" not in turn.payload
+    refused = await work_writes.refused(s.db, s.row, person.id, turn.payload)
+    assert refused is (who == "carol")
+
+
+@pytest.mark.parametrize("who", ["not_allowed", "stranger"])
+async def test_an_edit_by_someone_it_cannot_work_for_is_only_noted(db_session, monkeypatch, who):
+    s = await _loose(db_session, monkeypatch)
+    if who == "not_allowed":
+        await _only(s, s.bob)
+    pid = await _pid(s, s.carol) if who == "not_allowed" else "ou_stranger"
+    await _edit(s, await _message(s, pid))
+    assert await _turns(s.db, s.row) == [] and s.row.principal_user_id == s.bob.id
+    told = await s.db.scalars(
+        select(WorkTaskEvent.human_text).where(WorkTaskEvent.human_text.contains(NEW))
+    )
+    assert len(list(told)) == 1
+
+
+async def test_a_loose_edit_while_paused_is_asked_for_again(db_session, monkeypatch):
+    s = await _loose(db_session, monkeypatch)
+    await _reached(s, s.carol)
+    mark = await _message(s, await _pid(s, s.carol))
+    await _pause(s, s.row)
+    await _edit(s, mark)
+    his = await _continue(s, s.row)
+    assert his.user_id == s.bob.id and NEW not in his.payload["work_note"]
+    await _ends(s, his, "接着推。")
+    assert await _asked(s) == [str(s.carol.id)]
+
+
+async def test_a_loose_resend_leaves_his_unfinished_work_to_him(db_session, monkeypatch):
+    s = await _loose(db_session, monkeypatch)
+    await _says(s, "接着做第二步", s.bob)
+    pid = await _pid(s, s.carol)
+    await _resend(s, await _message(s, pid), pid)
+    his, hers = await _left(s, s.row)
+    assert his.user_id == s.bob.id and "接着做第二步" in his.payload["work_note"]
+    assert NEW not in his.payload["work_note"]
+    assert hers.user_id == s.carol.id and NEW in hers.payload["work_note"]
+    assert "接着做第二步" not in hers.payload["work_note"]
+
+
+async def test_what_he_left_is_not_done_as_whoever_resent(db_session, monkeypatch):
+    """代表人这时用不了这位员工：他没做完的不并进重发的人那一轮，记一条请他再说。"""
+    s = await _loose(db_session, monkeypatch)
+    await _says(s, "接着做第二步", s.bob)
+    await _only(s, s.alice)
+    pid = await _pid(s, s.alice)
+    await _resend(s, await _message(s, pid), pid)
+    (hers,) = await _left(s, s.row)
+    assert hers.user_id == s.alice.id and NEW in hers.payload["work_note"]
+    assert "接着做第二步" not in hers.payload["work_note"]
+
+
+async def test_what_he_left_stays_when_nobody_can_go_on(db_session, monkeypatch):
+    """代表人、重发的人都用不了这位员工：没做完的留着，继续时还在。"""
+    s = await _loose(db_session, monkeypatch)
+    await _says(s, "接着做第二步", s.bob)
+    await _only(s, s.alice)
+    pid = await _pid(s, s.carol)
+    await _resend(s, await _message(s, pid), pid)
+    assert await _left(s, s.row) == []
+    assert "接着做第二步" in str(s.row.delivery["github_wake"])

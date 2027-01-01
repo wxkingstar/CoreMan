@@ -35,6 +35,7 @@ async def _ask_and_answer(db_session, row, lead, turn, person):
     assert asked.get("code"), asked
     question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
     question.status, question.ask = "done", None
+    service.human_event(db_session, question, person, "answer", "对", {"by": str(person.id)})
     await db_session.flush()
     return question
 

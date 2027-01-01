@@ -270,7 +270,7 @@ async def doable(
     `_answerer`）。"""
     if not row.principal_pinned:
         return children
-    return [c for c in children if await _answered_by(session, c) in (None, user_id)]
+    return [c for c in children if await said_by(session, c) in (None, user_id)]
 
 
 async def show(session: AsyncSession, children: list[WorkTask]) -> str:
@@ -372,7 +372,7 @@ async def _held_note(session: AsyncSession, rows: list[WorkTask]) -> str:
 ANSWERED = ("answer", "done", "delivered", "accept_try_ai", "accept_decline", "accept_unneeded")
 
 
-async def _answered_by(session: AsyncSession, child: WorkTask) -> uuid.UUID | None:
+async def said_by(session: AsyncSession, child: WorkTask) -> uuid.UUID | None:
     """这件事是谁答的；不是人答的（AI 员工做的、取消的）返回空。
 
     只认真的开口的人：在卡片、任务页上点的人（代答的是代答的人），或调度员记成完成的那一轮里说了话
@@ -406,13 +406,13 @@ async def _answerer(
 ) -> User | None:
     """代表人锁定的事（开发类任务群）：问的人答复后，以答复人的身份交回调度员推进。
 
-    答复人见 `_answered_by`：点的人（含代答的人），或调度员按他说的话记成完成的那位。
+    答复人见 `said_by`：点的人（含代答的人），或调度员按他说的话记成完成的那位。
     这一批里只有一位不是代表人的答复人时以他的身份做；没有、或有好几位时仍以代表人的身份做
     （别人的话要动手，由调度员请技术负责人确认）。
     """
     if not parent.principal_pinned:
         return None
-    found = {await _answered_by(session, child) for child in children}
+    found = {await said_by(session, child) for child in children}
     others = found - {parent.principal_user_id, None}
     if len(others) != 1:
         return None

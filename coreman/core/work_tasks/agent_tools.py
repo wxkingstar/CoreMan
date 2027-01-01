@@ -1625,11 +1625,11 @@ async def create_task(
         root = await delivery.root_of(session, row)
         approved = await by_hand.offered(session, root, args["on_behalf_of"])
         if approved is None:
-            approved = await delivery.approver(session, root, args["on_behalf_of"])
+            approved = await delivery.approver(session, root, args["on_behalf_of"], himself=True)
             lent = approved is not None
         if approved is None:
             raise Invalid(
-                "on_behalf_of 要是在这件事里用 ask_human 问过、而且回答了的同事，"
+                "on_behalf_of 要是在这件事里用 ask_human 问过、而且本人回答了的同事，"
                 "或点过「交给 AI 试试」的同事"
             )
         # 谁拍板就以谁的身份做（例如同意合并、发布的技术负责人）。
@@ -3384,8 +3384,9 @@ async def close_task(
 def _spoke(turn: Task | None, child: WorkTask) -> dict[str, str]:
     """在等的那位这一轮里真的说了话：这一轮是他说的话带起的，或讨论里有他。没有的不记（他答了别的
     一件、平台以他的身份交回的那一轮也不算），结果照样交回，但不以他的身份做（见
-    `flow._answered_by`）。"""
+    `flow.said_by`）。"""
     from coreman.core.work_tasks.flow import SPOKE
+    from coreman.core.work_tasks.turns import HEARD_KEY
 
     if turn is None:
         return {}
@@ -3396,7 +3397,7 @@ def _spoke(turn: Task | None, child: WorkTask) -> dict[str, str]:
         # 直接找它说的、群里说了转给它的，是这一轮的人；其余看是谁说的话带起来的。
         direct = "work_task_id" not in payload or payload.get("work_trigger") == "dispatch"
         by = (payload.get("work_triggered_by") or {}).get("user_id")
-        speakers = [str(turn.user_id) if direct else str(by)]
+        speakers = [str(turn.user_id) if direct else str(by), *(payload.get(HEARD_KEY) or [])]
     return {SPOKE: who} if who in speakers else {}
 
 

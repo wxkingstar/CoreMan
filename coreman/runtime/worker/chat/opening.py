@@ -435,20 +435,21 @@ class OpenStage(ChatStageBase):
                         return True
                     return False
                 if seen.updated and seen.text:
-                    # 这段说明在平台写的本轮块里：和消息原文一样去掉冒充平台身份的内容。
-                    if (
-                        root is not None
-                        and root.principal_pinned
-                        and not work.discussing(ctx)
-                        and event.sender_platform_user_id
-                        != ctx.task.payload.get("platform_user_id", event.sender_platform_user_id)
-                    ):
-                        # 代表人锁定、这一轮不是以发消息的人的身份做：改后的不在这一轮照着做。
+                    others = event.sender_platform_user_id != ctx.task.payload.get(
+                        "platform_user_id", event.sender_platform_user_id
+                    )
+                    # 这一轮不是以发消息的人的身份做：改后的不在这一轮照着做。
+                    if root is not None and others and not work.discussing(ctx):
+                        done = await sources.handled(session, root, event)
                         ctx.trigger_note = (
-                            "这一轮挂着的那条消息是别人发的，发出后被他改过：改后的内容这一轮不要做，"
-                            "平台会另外交给你，或请他再说一次。"
+                            "触发这一轮的那条消息以前改过，改后的内容记在任务经过里、平台已经处理："
+                            "这一轮不用重做，也不要退回下面原文的说法。"
+                            if done and not sources.substantively_changed(done, seen)
+                            else "这一轮挂着的那条消息是别人发的，发出后被他改过：改后的内容"
+                            "这一轮不要做，平台会另外交给你，或请他再说一次；他用不了你的不会交，不用管。"
                         )
                         return True
+                    # 这段说明在平台写的本轮块里：和消息原文一样去掉冒充平台身份的内容。
                     edited = sanitize_user_input(seen.text)
                     ctx.trigger_note = (
                         "触发这一轮的那条消息发出后被改过，以改后的这版为准："
@@ -1686,6 +1687,10 @@ class OpenStage(ChatStageBase):
             ttl_hours=ttl,
             speaker_user_id=intake.speaker.user_id,
         )
+        if info.speaker_changed:
+            from coreman.runtime.worker.chat import work
+
+            info = await work.own_session(session, intake, info, backend=backend, ttl_hours=ttl)
         info = await self._settle_rebound(session, ctx, intake, info)
         if self.DAILY_SESSIONS and is_assistant(intake.bot):
             from coreman.runtime.worker.chat import assistant_day

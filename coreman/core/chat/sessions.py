@@ -165,6 +165,63 @@ async def renew(
     return SessionInfo(sid, True, False)
 
 
+# 先放到一边的会话存在哪个会话键下：换运行时、到期清理都照常管它。
+ASIDE = ":aside"
+# 连同会话一起放到一边的：换运行时之后还没续上的，回来时照常续。
+_KEPT = (
+    "relay_session_id",
+    "backend",
+    "last_active_at",
+    "inherited_from",
+    "forked_from",
+    "lineage",
+    "mirrored_session_id",
+    "handoff_summary",
+    "handoff_summary_for",
+)
+
+
+async def set_aside(
+    session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, info: SessionInfo
+) -> None:
+    """换新会话之前，把上一个人用的会话（`info` 是刚取到的）放到一边，等他回来接着用
+    （见 `take_back`）。"""
+    await clear(session, bot_id, session_key + ASIDE)
+    row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
+    if row is None:
+        return
+    note = None
+    if info.rebound_from is not None:
+        # 取这个会话时活跃时间刷新过，记号跟着改，仍然有效（见 rebound_of）。
+        note = {**(row.rebound_from or {}), "at": row.last_active_at.isoformat()}
+    session.add(
+        ChatSession(
+            bot_id=bot_id,
+            session_key=session_key + ASIDE,
+            last_speaker_user_id=info.previous_speaker_user_id,
+            rebound_from=note,
+            **{name: getattr(row, name) for name in _KEPT},
+        )
+    )
+    await session.flush()
+
+
+async def aside(session: AsyncSession, bot_id: uuid.UUID, session_key: str) -> ChatSession | None:
+    """放到一边的会话。"""
+    return await session.get(ChatSession, (bot_id, session_key + ASIDE), populate_existing=True)
+
+
+async def take_back(session: AsyncSession, *, bot_id: uuid.UUID, session_key: str) -> None:
+    """放到一边的会话换回来，代替这个会话键现在的；之后照常 `get_or_create`。"""
+    await clear(session, bot_id, session_key)
+    await session.execute(
+        update(ChatSession)
+        .where(ChatSession.bot_id == bot_id, ChatSession.session_key == session_key + ASIDE)
+        .values(session_key=session_key)
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def settle_carry(
     session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, relay_session_id: uuid.UUID
 ) -> None:
