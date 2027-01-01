@@ -496,8 +496,8 @@ async def _extract(
                     KnowledgeItem(
                         bot_id=bot.id,
                         kind=draft.kind,
-                        topic=draft.topic,
-                        # 命中规则的条目不留正文：留着就等于把该丢的东西存了下来。
+                        # 命中规则的条目不留正文：留着就等于把该丢的东西存了下来；主题里有也一样。
+                        topic="" if filters.hit(draft.topic) else draft.topic,
                         text="" if rule else draft.text,
                         occurred_on=draft.occurred_on,
                         confidence=draft.confidence,
