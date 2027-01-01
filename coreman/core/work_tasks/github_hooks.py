@@ -522,7 +522,6 @@ async def with_missed(session: AsyncSession, row: WorkTask, note: str) -> str:
     一起交，不再另叫一轮。只剩本该叫醒它、留到他答复后再交的（见 `keep_wakes`）时不动。"""
     from coreman.core.work_tasks import pr_news  # 它引用本模块
 
-    await turns.apart(session, row)
     if told := await pr_news.carried(session, row):
         note += f"\n\n{turns.MISSED_LEAD}（按先后，可能又变了，先看现在的状态）：\n\n{told}"
     wakes = (row.delivery or {}).get("github_wake") or []
@@ -2142,9 +2141,13 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
         row = await one_by_one.lock(session, row_id, queued)
         if row is None or not _wakeable(row, now):
             return 0
-        await turns.apart(session, row)
-        wakes = (row.delivery or {}).get("github_wake")
-        since = signals.told_since(wakes or [])
+        wakes = [
+            wake for wake in (row.delivery or {}).get("github_wake") or [] if not wake.get("apart")
+        ]
+        if not wakes and row.assignee_bot_id and row.status in ("in_progress", "waiting"):
+            await turns.apart(session, row)  # 只剩别人说的话：各自另排，不叫代表人那一轮
+            return 1
+        since = signals.told_since(wakes)
         reason = await _wake(session, row, _told(wakes), "github", since) if wakes else "empty"
         if reason == "running":
             return 0

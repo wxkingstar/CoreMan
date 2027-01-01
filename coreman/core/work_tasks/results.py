@@ -89,9 +89,10 @@ def say(row: WorkTask, child: WorkTask, user: User, text: str) -> None:
     _write(row, WORDS, [*_said(row), said])
 
 
-def say_on(row: WorkTask, user: User, text: str) -> None:
-    """他对这件事本身说的、改的，它此刻接不了：同样按人分开存着。"""
-    _write(row, WORDS, [*_said(row), {"user_id": str(user.id), "code": row.code, "text": text}])
+def say_on(row: WorkTask, user: User, text: str, *, edited: bool = False) -> None:
+    """他对这件事本身说的，它此刻接不了：同样按人分开存着。`edited`：改了要求、传了附件。"""
+    item = {"user_id": str(user.id), "code": row.code, "text": text, "on": "itself"}
+    _write(row, WORDS, [*_said(row), {**item, **({"edited": True} if edited else {})}])
 
 
 def _said(row: WorkTask) -> list[dict[str, Any]]:
@@ -110,7 +111,12 @@ def spoken_on(row: WorkTask) -> list[str]:
 
 def on_itself(row: WorkTask, user_id: uuid.UUID) -> bool:
     """他存着的话都是对这件事本身说的（见 `say_on`），没有说在子任务上的。"""
-    return all(said["code"] == row.code for said in _said(row) if said["user_id"] == str(user_id))
+    return all(said.get("on") for said in _said(row) if said["user_id"] == str(user_id))
+
+
+def edits(row: WorkTask, user_id: uuid.UUID) -> bool:
+    """他存着的都是改了要求、传了附件，没有别的话。"""
+    return all(said.get("edited") for said in _said(row) if said["user_id"] == str(user_id))
 
 
 def words(row: WorkTask, user_id: uuid.UUID) -> str:

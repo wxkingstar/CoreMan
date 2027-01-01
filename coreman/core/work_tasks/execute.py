@@ -400,6 +400,8 @@ async def start(
     woke = partial(signals.woke, trigger=trigger, triggered_by=triggered_by, note=note)
     if folded:
         await woke(session, row, folded, happened_at=happened_at)
+        if not discussion:
+            await turns.apart(session, row)
         return
     if chat_type == "single" and not silent:
         # 说在代表人的私聊里：以别人的身份做的一轮，收的人也是代表人。
@@ -438,6 +440,8 @@ async def start(
         ),
     )
     await woke(session, row, turn, happened_at=happened_at)
+    if not discussion:
+        await turns.apart(session, row)
 
 
 async def _opening(
@@ -1019,14 +1023,30 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
     itself = results.on_itself(parent, user_id)
     where = "" if itself else "在子任务上"
     borrowed = await service.borrows(session, parent, user) if pinned else {}
+    # 能管这件事的人改了要求、传了附件：和没停着时一样，以他自己的身份做（见 people._tell）。
+    edited = pinned and not borrowed and results.edits(parent, user_id)
     instead = ""
     if pinned:
-        if not await only_discusses(session, parent, bot, user):
+        if edited or not await only_discusses(session, parent, bot, user):
             instead = await stand_in.needed(session, parent, bot, user)
     elif service.can_manage(parent, user):
         instead = await stand_in.needed(session, parent, bot, user)
         if not instead:
             service.drive(parent, user.id)
+    if itself and borrowed and instead:
+        # 旁人对这件事说的，他又用不了这位员工：叫不起来，也不借代表人的身份，话留在经过里。
+        text = clip(results.words(parent, user_id), 400)
+        results.told(parent, user_id)
+        add_event(
+            session,
+            parent,
+            kind="resume_failed",
+            actor_type="system",
+            actor_id=None,
+            human_text=f"没能以{name_of(user)}的身份交给{bot.name}：{text}",
+            detail={"reason": instead.strip()},
+        )
+        return False
     note += instead
     try:
         async with session.begin_nested():
@@ -1038,7 +1058,8 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
                 trigger="edited" if itself else "child_comment",
                 triggered_by={"user_id": str(user.id), "name": name_of(user), **borrowed},
                 note=note,
-                words_of=user if pinned and not instead else None,
+                as_user=own_name(parent, user) if edited and not instead else None,
+                words_of=user if pinned and not edited and not instead else None,
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
                 said=said,

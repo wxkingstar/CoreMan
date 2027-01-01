@@ -368,20 +368,29 @@ async def _held_note(session: AsyncSession, rows: list[WorkTask]) -> str:
     )
 
 
+# 人（或调度员按他说的）给了答复的经过，最后一条是谁的就算谁答的。
+ANSWERED = ("answer", "done", "delivered", "accept_try_ai", "accept_decline", "accept_unneeded")
+
+
 async def _answered_by(session: AsyncSession, child: WorkTask) -> uuid.UUID | None:
     """这件事是谁答的；不是人答的（AI 员工做的、取消的）返回空。
 
     只认真的开口的人：在卡片、任务页上点的人（代答的是代答的人），或调度员记成完成的那一轮里说了话
     的（见 `agent_tools.resolve_task` 的 `SPOKE`）。在等谁、派给谁，不等于他答了。
 
-    派给他的事他在卡上写了自己的话（「其他」）：还没记完成、停在等人，话已经交回，也算他答的。"""
-    if child.status not in ("done", "waiting") or child.assignee_user_id is None:
+    派给他的事还没记完成、停在等人的，是他在卡上写了话（「其他」）、点了不该他做、不用做或交给 AI
+    试试：已经交回，也算他答的。"""
+    if child.status == "waiting":
+        # 他说不该他做、不用做的，这时已经没有执行人。
+        if child.assignee_bot_id is not None:
+            return None
+    elif child.status != "done" or child.assignee_user_id is None:
         return None
     last = await session.scalar(
         select(WorkTaskEvent)
         .where(
             WorkTaskEvent.work_task_id == child.id,
-            WorkTaskEvent.kind.in_(("answer", "done", "delivered")),
+            WorkTaskEvent.kind.in_(ANSWERED),
         )
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)

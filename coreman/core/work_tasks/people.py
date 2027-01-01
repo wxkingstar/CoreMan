@@ -277,7 +277,7 @@ async def _tell(
 def _keep(row: WorkTask, user: User, said: str) -> None:
     """现在交不了，先存着。代表人锁定时别人说的不和代表人那一轮一起交，另排一轮。"""
     if execute.own_name(row, user) is not None:
-        results.say_on(row, user, said)
+        results.say_on(row, user, said, edited=True)
     else:
         later.keep(row, f"{TRIGGER}:{uuid.uuid4().hex}", said)
 

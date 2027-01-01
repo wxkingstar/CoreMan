@@ -40,6 +40,7 @@ from coreman.core.work_tasks import (
     folding,
     github_hooks,
     people,
+    results,
     service,
     stop,
     turns,
@@ -281,8 +282,11 @@ async def test_edits_while_paused_are_only_kept_for_later(db_session, monkeypatc
     await _attach(s)
     assert await _turns(s.db, s.row) == [] and s.row.waiting_on == before
     assert await _click(s.db, s.lead, s.cipher, s.row, "alice", "resume") == "work_task_resumed"
+    # 继续的那一轮以代表人 bob 的身份做：alice 改的、传的不混进去，按人存着，那一轮之后另排。
     (turn,) = await _turns(s.db, s.row)
-    assert NEW in turn.payload["work_note"] and "价目表.xlsx" in turn.payload["work_note"]
+    assert NEW not in turn.payload["work_note"]
+    kept = results.words(s.row, s.alice.id)
+    assert NEW in kept and "价目表.xlsx" in kept
 
 
 async def test_an_edit_while_waiting_for_quota_goes_with_the_next_turn(db_session, monkeypatch):

@@ -1646,3 +1646,6 @@ async def hand_off(
             },
         ),
     )
+    if plain:
+        # 暂停时停下的、别人说的那几轮，排在这一轮后面。
+        await turns.apart(session, row)
