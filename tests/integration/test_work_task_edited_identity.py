@@ -128,6 +128,32 @@ async def test_an_edit_while_paused_is_asked_for_again(db_session, monkeypatch):
     assert await _asked(s) == [str(s.carol.id)] * 2
 
 
+async def test_an_edit_withdrawn_while_paused_is_not_asked_for(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    await _reached(s, s.carol)
+    mark = await _message(s, await _pid(s, s.carol))
+    await _pause(s, s.row)
+    await _edit(s, mark)
+    await sources.recalled(s.db, s.row, mark, now(), "")
+    await _ends(s, await _continue(s, s.row), "接着推。")
+    assert await _asked(s) == []
+
+
+async def test_a_strangers_words_beside_the_principals_are_not_kept(db_session, monkeypatch):
+    """代表人和认不出的人在同一批里说话：名单上只有代表人，暂停后也不并进代表人那一轮。"""
+    s = await _ready(db_session, monkeypatch)
+    await _reached(s, s.bob)
+    await _says(s, NEW, s.carol)
+    (turn,) = await _turns(s.db, s.row)
+    turn.payload = {**turn.payload, "work_speakers": [str(s.bob.id)]}
+    await s.db.commit()
+    await _pause(s, s.row)
+    his = await _continue(s, s.row)
+    assert NEW not in his.payload["work_note"]
+    await _ends(s, his, "接着推。")
+    assert await _asked(s) == [str(s.bob.id)]
+
+
 @pytest.mark.parametrize("who", ["alice", "carol"])
 async def test_a_resend_leaves_his_unfinished_work_to_him(db_session, monkeypatch, who):
     """别人撤回后重发：代表人停下前没做完的仍以代表人的身份接着做，重发的内容另排。"""

@@ -251,6 +251,7 @@ async def recalled(
         await session.delete(item)
     if not _root_open(root):
         return
+    turns.unsay(root, f"edited:{row.id}:")
     who = await _sender_name(session, row)
     # 停下的几轮留到继续之后，只去掉撤回的这一条自己的话（见 `turns.keep`）；已经暂停着的，之前
     # 留过的也去掉。

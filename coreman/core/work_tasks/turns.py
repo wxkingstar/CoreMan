@@ -592,6 +592,14 @@ def say_later(row: WorkTask, source: int | str, users: list[str]) -> None:
     row.delivery = {**(row.delivery or {}), SAY_AGAIN: again}
 
 
+def unsay(row: WorkTask, source: str) -> None:
+    """停下后改过的那条消息又撤回了：不用请他再说。`source`：记的来源的开头。"""
+    left = (row.delivery or {}).get(SAY_AGAIN) or []
+    kept = [item for item in left if not str(item["turn"]).startswith(source)]
+    if kept != left:
+        row.delivery = {**(row.delivery or {}), SAY_AGAIN: kept}
+
+
 def _answer_of_another(row: WorkTask, turn: Task) -> bool:
     """代表人锁定时，只是把别人的答复交回牵头的一轮（见 flow.resume_parent）。并进过别的事的、写操作
     已经执行过的不算；不牵头的任务放回去就没人再叫，也不算。"""
@@ -609,12 +617,11 @@ def _answer_of_another(row: WorkTask, turn: Task) -> bool:
 
 
 def _others(row: WorkTask, turn: Task) -> list[str] | None:
-    """代表人锁定时，别人随口说的话带起来的一轮，要请哪几个人再说一次；不是的返回 None。讨论里有
-    别人的，代表人自己说的也没留下，一起请；说话的人都认不出时没有人可请。"""
+    """代表人锁定时，别人随口说的话带起来的一轮，要请哪几个人再说一次；不是的返回 None。讨论汇总
+    里总有别人的话（见 `dispatch.record`）：代表人自己说的也没留下，一起请；认不出的人请不到。"""
     if not row.principal_pinned or not is_words(turn):
         return None
-    said = words_by(turn) or [str(u) for u in (turn.payload or {}).get("work_speakers") or []]
-    return said if any(u != str(row.principal_user_id) for u in said) or not said else None
+    return words_by(turn) or [str(u) for u in (turn.payload or {}).get("work_speakers") or []]
 
 
 def _hears(row: WorkTask, user: User) -> bool:
