@@ -1769,7 +1769,8 @@ async def tasks_list(c: AdminClient, args: argparse.Namespace) -> int:
         target = {"type": "bot", "id": str((await c.bot(args.bot))["id"])}
     data = await c.get(
         TASKS,
-        view=args.view,
+        view=None if args.view == "local" else args.view,
+        local=True if args.view == "local" else None,
         status=args.status,
         assignee_bot_id=target["id"] if target and target["type"] == "bot" else None,
         assignee_user_id=target["id"] if target and target["type"] == "human" else None,

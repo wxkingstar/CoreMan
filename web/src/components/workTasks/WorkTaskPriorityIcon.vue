@@ -10,14 +10,13 @@ const label = computed(() => `${t('workTasks.priority')} ${t(`workTasks.prioriti
 </script>
 
 <template>
-  <svg
+  <span
     :class="['priority-icon', priority]"
-    viewBox="0 0 16 16"
     role="img"
+    :title="label"
     :aria-label="label"
     :data-priority="priority"
-  >
-    <title>{{ label }}</title>
+  ><svg viewBox="0 0 16 16">
     <template v-if="priority === 'urgent'">
       <rect
         x="1"
@@ -56,11 +55,12 @@ const label = computed(() => `${t('workTasks.priority')} ${t(`workTasks.prioriti
         rx="1"
       />
     </template>
-  </svg>
+  </svg></span>
 </template>
 
 <style scoped>
-.priority-icon { flex-shrink: 0; width: 16px; height: 16px; vertical-align: -3px; fill: currentcolor; }
+.priority-icon { display: inline-flex; flex-shrink: 0; vertical-align: -3px; }
+svg { width: 16px; height: 16px; fill: currentcolor; }
 .urgent { color: var(--el-color-danger); }
 .high { color: var(--el-color-warning); }
 .normal { color: var(--el-text-color-placeholder); }

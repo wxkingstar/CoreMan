@@ -117,7 +117,7 @@ async function submit(): Promise<void> {
               :value="p"
               :label="t(`workTasks.priorities.${p}`)"
             >
-              <WorkTaskPriorityIcon :priority="p" /> {{ t(`workTasks.priorities.${p}`) }}
+              <span class="priority-option"><WorkTaskPriorityIcon :priority="p" /><span>{{ t(`workTasks.priorities.${p}`) }}</span></span>
             </el-option>
           </el-select>
         </el-form-item>
@@ -154,6 +154,7 @@ async function submit(): Promise<void> {
 </template>
 
 <style scoped>
+.priority-option { display: inline-flex; align-items: center; gap: 8px; }
 .create-row { display: flex; flex-wrap: wrap; gap: 16px; }
 .create-start { margin: -6px 0 14px; }
 .create-hint { margin: 2px 0 0; color: var(--el-text-color-secondary); font-size: 13px; line-height: 1.6; }
