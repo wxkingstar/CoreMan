@@ -17,6 +17,13 @@ AFTERCARE_LABELS = {
     "ai": "AI 接着做",
     "notice": "知会",
 }
+# 与 aftercare.CHOICE_TEXT 一致。
+CHOICE_LABELS = {
+    "open": "还没选",
+    "skip": "不做",
+    "later": "以后再说",
+    "archived": "没人选，已归档",
+}
 STATUS_LABELS = {
     "shadow": "旁听",
     "todo": "待开始",
@@ -102,6 +109,8 @@ def render(d: dict[str, Any]) -> str:
             line += _one_line(i["text"])
             if i["code"]:
                 line += f"（{i['code']} {STATUS_LABELS.get(i['status'], i['status'])}）"
+            elif i.get("choice"):
+                line += f"（{CHOICE_LABELS.get(i['choice'], i['choice'])}）"
             out.append(line)
 
     children = d.get("children") or []

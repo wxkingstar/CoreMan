@@ -80,7 +80,8 @@ async def handle(
     if action.get("event_key") == due.EVENT_KEY:
         return await _postpone(session, ctx, bot, inbound, row, user, option)
     if action.get("event_key") == aftercare.START_EVENT:
-        return await _start_all(session, ctx, bot, inbound, row, user)
+        picks = aftercare.picked(row, action.get("selected")) if row is not None else {}
+        return await _start_all(session, ctx, bot, inbound, row, user, picks)
     # 按问题编号找到被问的那一件。进展卡是整件事共用的，出错（答过了、没权限）时不能像单独的
     # 提问卡那样整张换成一句结果，只把卡重画一遍。
     if shared and row is not None:
@@ -105,6 +106,7 @@ async def handle(
         ask_id, option = str((row.ask or {}).get("id") or ask_id), service.TRY_AI
     text = cards.typed_text(action.get("selected"))
     picks, notes = cards.item_values(row, action.get("selected"))
+    picks |= aftercare.picked(row, action.get("selected"))
     before_ask, before_status = row.ask, row.status
     try:
         await execute.answer(
@@ -162,13 +164,16 @@ async def _start_all(
     inbound: InboundEvent,
     row: WorkTask | None,
     user: User | None,
+    picks: dict[str, str],
 ) -> str:
-    """交付结果卡上的「全部开工」：能管这件事的人点了，后面安排给 AI 员工的一起开工。"""
+    """交付结果卡上的清单：能管这件事的人点了，后面安排给 AI 员工的按选的办。"""
     if row is None or user is None:
         return "ignored"
     if not can_manage(row, user):
         return "not_allowed"
-    line = await aftercare.start_all(session, row, user) if row.status == "done" else ""
+    line = (
+        await aftercare.start_all(session, row, user, picks=picks) if row.status == "done" else ""
+    )
     await session.flush()
     if progress.group_root(row) and row.chat_id == inbound.chat_id:
         await progress.refresh(session, row, base_url=ctx.public_base_url)

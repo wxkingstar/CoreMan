@@ -1102,6 +1102,7 @@ async def _restart(
     detail: dict[str, Any] | None = None,
     quiet: bool = False,
     said: list[dict[str, Any]] | None = None,
+    words: list[str] | None = None,
     happened_at: datetime | None = None,
 ) -> bool:
     """叫执行员工接着做。`quiet`：复查审批这样多半没进展的一轮，不出声；`said`：说明里带着的别人的
@@ -1141,6 +1142,7 @@ async def _restart(
                 silent=unheard,
                 quiet=quiet and not unheard,
                 as_user=as_user,
+                words=words,
                 said=said,
                 happened_at=happened_at or signals.promised(waiting),
             )
@@ -1176,10 +1178,11 @@ async def _redo_lost(
     groups = await turns.regroup(session, await turns.parked_turns(session, row))
     original, replay = "", bool(groups) and await turns.replays(session, groups[-1][0])
     said: list[dict[str, Any]] = []
+    words: list[str] = []
     if groups and not replay:
         last, before, told = groups.pop()
         original = turns.join(before, await turns.original_note(session, last))
-        said = [*told, *turns.said_in(last)]
+        said, words = [*told, *turns.said_in(last)], turns.words_by(last)
     for turn, before, told in groups:
         await turns.again(session, row, turn, head=head, before=before, said=told)
     if replay:
@@ -1194,6 +1197,7 @@ async def _redo_lost(
         detail=detail,
         quiet=await _interrupted_quietly(session, row),
         said=said,
+        words=words,
     )
 
 

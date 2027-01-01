@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from coreman.core.work_tasks import (
+    aftercare,
     attachments,
     due,
     expiry,
@@ -21,6 +22,7 @@ from coreman.core.work_tasks import (
     reach,
     review_pass,
     sources,
+    stalled,
     unanswered,
     waiting_digest,
     wakeups,
@@ -36,12 +38,14 @@ STEPS = [
     (due, "tick"),
     (due, "remind_asks"),
     (review_pass, "tick"),
+    (aftercare, "tick"),
     (unanswered, "tick"),
     (reach, "tick"),
     (patrol, "tick"),
     (watch, "tick"),
     (nudges, "pending_tick"),
     (waiting_digest, "tick"),
+    (stalled, "tick"),
     (pr_watch, "tick"),
     (attachments, "sweep"),
     (nobody, "tick"),

@@ -1583,6 +1583,8 @@ async def settle_turn(
         and (not _given_back(turn, log_status) or await flow.all_in(session, handed))
     ):
         await flow.hand_over(session, handed, base_url=base_url)
+    if handed is not None and handed.assignee_bot_id == bot_id:
+        await turns.ask_again(session, handed, base_url)
     if code and turn is not None and (turn.payload or {}).get(execute.QUIET_KEY):
         row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
         if row is not None and row.assignee_bot_id == bot_id:
@@ -2068,7 +2070,9 @@ async def _settle_turn(
     ):
         return await state_line(session, row)
     if outcome == "done" and (prs := _delivered_prs(row, submitted, body)):
-        origin = row if row.dispatcher_bot_id else await aftercare.led_origin(session, row)
+        origin = row if row.dispatcher_bot_id else None
+        if origin is None and not aftercare.readonly(row):  # 只读核对里提到的 PR 不是它改的
+            origin = await aftercare.led_origin(session, row)
         if origin is None:
             if note := await _unmerged_note(prs):
                 result = service.clip(result, SUMMARY_LIMIT - len(note)) + note

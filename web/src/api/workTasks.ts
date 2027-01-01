@@ -140,7 +140,7 @@ export interface WorkTaskAsk {
   merge?: WorkTaskAskMerge | null
   release?: WorkTaskAskRelease | null
   /** 点「通过」会一起开工的事；AI 员工交付的到什么时候自动通过，`held` 是为什么先不自动通过。 */
-  follow?: { code: string; to_name: string; text: string }[]
+  follow?: WorkTaskFollowUp[]
   auto_pass_at?: string | null; held?: string
   /** 他什么时候点的「收到」；说「不用做」的到什么时候没回应就自动关闭。 */
   received_at?: string | null; auto_close_at?: string | null
@@ -222,6 +222,10 @@ export interface WorkTaskStep {
 }
 export interface WorkTaskStalled { kind: 'queued' | 'idle' | 'lost'; since: string }
 /** 任务页首屏的全貌，和群里的进展卡同一套分块。 */
+/** 交付后安排给 AI 员工、等人选做不做的一条；code 是已经建成的任务（没开成的才有）。 */
+export interface WorkTaskFollowUp { key?: string; code: string; to_name: string; text: string; start_at?: string; choice?: string }
+export type FollowUpPick = 'do' | 'skip' | 'later'
+
 export interface WorkTaskOverview {
   state: 'need_human' | 'running' | 'todo' | 'done' | 'cancelled' | 'shadow'
   /** 这件事自己（没拆步骤时）是不是没在动。 */
@@ -231,9 +235,9 @@ export interface WorkTaskOverview {
   asks: (WorkTaskAsk & { code: string; title: string })[]
   doing: WorkTaskStep[]; plan: string[]; done: WorkTaskStep[]
   /** 办完后还要人处理的事：每件带上办没办、谁勾的，或者建成了哪个任务。 */
-  aftercare: { kind: 'check' | 'decide' | 'todo' | 'ai' | 'notice'; to_name: string; text: string; code: string; status: string }[]
-  /** 其中安排给 AI 员工、还没开工的，能一起开工。 */
-  follow?: string[]
+  aftercare: { kind: 'check' | 'decide' | 'todo' | 'ai' | 'notice'; to_name: string; text: string; code: string; status: string; choice?: 'open' | 'skip' | 'later' | 'archived' | '' }[]
+  /** 其中安排给 AI 员工、还没开工的清单，逐条选做不做。 */
+  follow?: WorkTaskFollowUp[]
   /** 这件事上上下下定过的事：谁、什么时候、答了什么；`notice` 是调度员先定下、没人改的。 */
   decisions: { code: string; question: string; by: string; at: string | null; answer: string; notice?: boolean }[]
   latest: { text: string; at: string; actor_name: string } | null
@@ -351,8 +355,9 @@ export const workTasks = {
   /** 交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。 */
   /** 叫任务上的 AI 员工开工或接着做：以点的人的身份做。 */
   start: (code: string) => call<WorkTaskDetail>(http.post(`${one(code)}/start`)),
-  /** 交付后安排给 AI 员工、还没开工的一起开工。 */
-  startFollowUps: (code: string) => call<WorkTaskDetail>(http.post(`${one(code)}/start-follow-ups`)),
+  /** 交付后安排给 AI 员工、还没开工的按选的办；没选的算做。 */
+  startFollowUps: (code: string, picks: Record<string, FollowUpPick> = {}) =>
+    call<WorkTaskDetail>(http.post(`${one(code)}/start-follow-ups`, { picks })),
   answer: (
     code: string,
     body: {

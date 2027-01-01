@@ -148,6 +148,7 @@ async def start(
     quiet: bool = False,
     as_user: User | None = None,
     words_of: User | None = None,
+    words: list[str] | None = None,
     wake: bool = False,
     said: list[dict[str, Any]] | None = None,
     run_after: datetime | None = None,
@@ -171,6 +172,8 @@ async def start(
 
     `words_of`：说明里是他补的话。代表人锁定时不借代表人的身份办：牵头任务上只进讨论（见
     `only_discusses`），其余以他自己的身份做。
+
+    `words`：断掉重来的是谁随口说的话（见 `turns.WORDS_KEY`）；给了 `words_of` 的自己会认。
 
     `original`：说明里除了平台写的开头，这一轮真正要办的事（见 `turns.ORIGINAL_KEY`）；不传
     表示说明本身就是。
@@ -228,6 +231,11 @@ async def start(
         pid = await feishu_user_id(session, principal.id)  # 只用来排这一轮，不以谁的身份做
     if not pid:
         raise WorkTaskError(409, f"{name_of(actor)}没有飞书身份，没法以他的身份去做")
+    # 改要求、传附件不是随口说的话；没写内容的只是叫它接着做。
+    if words_of is not None and trigger != "edited" and note.strip():
+        words = [str(words_of.id)]
+    if discussion or not row.principal_pinned or actor.id == principal.id:
+        words = None
     if as_user is not None:
         triggered_by = {**triggered_by, "act_as": str(as_user.id), "act_as_name": name_of(as_user)}
     if (
@@ -257,6 +265,7 @@ async def start(
             silent=silent or quiet,
             plain=not discussion,
             spoken="user_id" in triggered_by,
+            words=bool(words),
         )
         said = [*lost, *(said or [])]
     said = list(said or [])
@@ -308,6 +317,7 @@ async def start(
             quiet=quiet,
             run_after=run_after,
             discussion=discussion,
+            words=bool(words),
         )
     )
     event_id = (
@@ -355,7 +365,7 @@ async def start(
         "subtask": f"{bot.name}接手",
         "resume": f"等的事有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
-        "watch": f"到了约好的时间，{bot.name}再看一次线上",
+        "watch": f"到了约好的时间，{bot.name}再看一次",
         "approved": f"{who}同意了，{bot.name}正在以{who}的身份做",
         # 没有写名字的：平台说子任务上的卡没送到人手里（见 reach）。
         "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下"
@@ -424,6 +434,7 @@ async def start(
                 "work_trigger": trigger,
                 "work_silent": silent,
                 **({QUIET_KEY: True} if quiet else {}),
+                **({turns.WORDS_KEY: words} if words else {}),
                 **({steering.STEER_KEY: steer} if steer else {}),
                 "work_triggered_by": triggered_by,
                 **(
@@ -757,7 +768,7 @@ async def answer(
             "claimed_at",
         )
     }
-    follow = [x["code"] for x in (row.ask or {}).get("follow") or []]
+    follow = [str(x.get("key") or x["code"]) for x in (row.ask or {}).get("follow") or []]
     result = await service.answer(
         session,
         row,
@@ -770,10 +781,12 @@ async def answer(
         notes=notes,
         assignee=assignee,
     )
-    if follow and option == "pass" and row.status == "done":
+    if follow and option in ("pass", service.PASS_ONLY["key"]) and row.status == "done":
         from coreman.core.work_tasks import aftercare  # aftercare 引用本模块
 
-        await aftercare.start_all(session, row, user, follow)
+        if option != "pass":
+            picks = dict.fromkeys(follow, aftercare.LATER)
+        await aftercare.start_all(session, row, user, follow, picks)
     if result.changed_note is not None:
         from coreman.core.work_tasks import flow  # flow 引用本模块
 

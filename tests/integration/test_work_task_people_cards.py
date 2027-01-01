@@ -295,14 +295,12 @@ async def test_what_waits_for_the_pass_is_not_chased_one_by_one(db_session, date
     if dated:
         items[0]["due_at"] = (utcnow() + timedelta(days=5)).isoformat()
     await _deliver(db_session, root, lead, items, review=alice)
-    (task,) = await _planned(db_session, root)
-    assert (task.due_at is not None) is dated
+    # 还没选：没有任务，谈不上催。
+    assert await _planned(db_session, root) == []
     later = utcnow() + timedelta(days=6)
-    await due.tick(db_session, later, BASE)
-    assert await _reminded(db_session, task) == 0 and task.overdue_notified_at is None
     # 通过、开工以后照常：没写截止的从开工那天起算 3 天。
     await _answer(db_session, root, alice, "pass")
-    await db_session.refresh(task)
+    (task,) = await _planned(db_session, root)
     assert task.claimed_at is not None and task.due_at is not None
     if not dated:
         assert timedelta(days=2) < task.due_at - utcnow() <= aftercare.DEFAULT_DUE
@@ -317,13 +315,12 @@ async def test_what_he_put_off_is_not_chased(db_session):
     items[0]["due_at"] = (utcnow() + timedelta(days=5)).isoformat()
     await _deliver(db_session, root, lead, items, review=alice)
     await _answer(db_session, root, alice, "pass_only")
-    (task,) = await _planned(db_session, root)
     for days in (4.5, 6, 7):
-        await due.tick(db_session, utcnow() + timedelta(days=days), BASE)
-    assert await _reminded(db_session, task) == 0
+        assert await due.tick(db_session, utcnow() + timedelta(days=days), BASE) == 0
+    assert await _planned(db_session, root) == []
 
 
-# ---- 群里的「全部开工」 --------------------------------------------------------------------------
+# ---- 群里的「按选的办」 --------------------------------------------------------------------------
 
 
 async def test_the_gateway_says_who_may_start_the_rest(db_session, monkeypatch):

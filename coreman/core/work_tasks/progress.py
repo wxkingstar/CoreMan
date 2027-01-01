@@ -516,7 +516,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         and (root.assignee_bot_id is None or _led(root))
         and not root.ask  # 问的人在群里时不另发私聊卡，不画在这里他就看不到
         and not await _posted(session, root)
-        and not await aftercare.offered(session, root)  # 「全部开工」要有地方点
+        and not await aftercare.offered(session, root)  # 后续清单要有地方选
     ):
         return None
     bot_id = sender_id(root)
@@ -674,10 +674,14 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
                 {"tag": "markdown", "content": f"没做完的和后来报的，接着在 {link} 里做。"}
             )
         # 交付后的安排：都已分流成任务、验收或知会，这里列出去向。完整汇报留在任务页。
-        if lines := aftercare.lines(await aftercare.view(session, root), base_url):
+        left = await aftercare.offered(session, root)
+        plans = [
+            x for x in await aftercare.view(session, root) if not left or x["choice"] != "open"
+        ]
+        if lines := aftercare.lines(plans, base_url):
             elements.append({"tag": "markdown", "content": "\n".join(["**交付后的安排**", *lines])})
-        if left := await aftercare.offered(session, root):
-            elements.append(aftercare.start_button(root, len(left)))
+        if left:
+            elements.append(aftercare.choose_form(root, left))
             attn.append("follow")
     goal = f"**目标**：{root.summary}" if root.summary and root.status != "done" else ""
     # 有要人定的事：先画它，目标和其他进展收在下面；没有的照原来的顺序全部展开。

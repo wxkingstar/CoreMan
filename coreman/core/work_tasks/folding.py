@@ -124,23 +124,35 @@ async def fold(
     priority: int = 0,
     run_after: datetime | None = None,
     discussion: bool = False,
+    words: bool = False,
 ) -> Task | None:
     """把新来的一轮并进排着的，返回并进了哪一轮，没并返回空。`told`：`turns.with_left_over`
     给的载荷键；`said`：里面有谁在子任务上说的话（见 `turns.SAID_KEY`）；`run_after`：还等着他把话
-    说全，到这时才开始；`discussion`：新来的只是讨论，只并进同样的一轮。
+    说全，到这时才开始；`discussion`：新来的只是讨论，`words`：只是随口说的话
+    （见 `turns.WORDS_KEY`），都只并进同样的一轮。
     """
     if run_after is None:
         await hurry(session, row)
     speaker = str(triggered_by.get("user_id") or "") or None
     if trigger in _ALONE or quiet or not note:
         return None
-    for turn in await session.scalars(_queued(row)):
+    waiting = list(await session.scalars(_queued(row)))
+    # 他随口说的话和他答卡、改要求的各排各的：后说的不并到先说的前面去。
+    apart = [
+        turn.id
+        for turn in waiting
+        if (turn.payload or {}).get("platform_user_id") == platform_user_id
+        and bool(turns.words_by(turn)) != words
+    ]
+    for turn in waiting:
         payload = turn.payload or {}
         earlier = _speaker(payload)
         if (
             payload.get("platform_user_id") != platform_user_id
+            or turn.id < max(apart, default=0)
             or payload.get("work_trigger") in ("approved", "approval")
             or turns.limited(turn) != discussion
+            or turns.is_words(turn) != (discussion or words)
             or payload.get("work_readonly")
             or _asked_turn(payload, triggered_by)
             or payload.get(_QUIET)
@@ -199,4 +211,7 @@ def head(turn: Task, text: str) -> None:
     if turns.ORIGINAL_KEY in payload or payload.get("work_trigger") in turns.RESUMED:
         own = str(payload.get(turns.ORIGINAL_KEY) or "")
         out[turns.ORIGINAL_KEY] = turns.fit(turns.join(text, own), turns.NOTE_LIMIT)
+    if turns.is_words(turn):
+        # 暂停时他的话不留，平台交代的这一段要留下（见 `turns.keep`）。
+        out |= turns.said_with(payload, {turns.SAID_KEY: turns.news(text)})
     turn.payload = {**payload, **out}

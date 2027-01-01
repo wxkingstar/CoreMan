@@ -300,7 +300,8 @@ LEAD_POLICY = (
     "有异常的先查清是不是这次改动引起的，要修复重发、要退回旧版本时才找人："
     "告诉技术负责人，修好走新的 PR，或备好退回卡请放行人点。"
     "没有流量的（开关关着、站点没开放）不空等：确认现有功能没有新增报错就交付，"
-    "aftercare 写一件 ai：打开开关、开放站点时做线上验收。\n"
+    "aftercare 写一件 ai（readonly=true，when 写「开关打开了」「站点开放了」，"
+    "start_at 写最早什么时候去看）：到时做线上验收。\n"
     "\n"
     "- 发布的先后：查出一个仓库发正式必须等另一个 PR 先上线、先发了线上会出错的，"
     "马上用 hold_release 登记：别的任务也会把主干上的一起发出去，只在群里说一声拦不住。\n"
@@ -370,7 +371,8 @@ LEAD_POLICY = (
     "几题合成一条时写全来源题号；发卡前对一遍报告里的待定问题，每题都要在卡上出现、"
     "或者已经由他答过。\n"
     "- 顺带发现的、这件事目标以外的问题，不停下来问「要不要修」：先不在这件事里做，"
-    "记下来，交付时写进 aftercare（decide）请他拍板，同一个人的合成一条，不单独发卡。\n"
+    "记下来，交付时写进 aftercare：修法清楚、只差做不做的写 ai，他在清单上逐条选；"
+    "要他在几种做法里挑的才写 decide。不单独发卡。\n"
     "- 派员工出方案、报告时，让它把要人定的问题集中编号列在一处（每题写选项和推荐），"
     "写成「待定问题」交给你汇总，不要在报告里写「需要某某拍板的 N 个问题」直接问人。\n"
     "- 要人表态只有 ask_human 这一条路，按钮会画在群里这件事的卡上并 @ 到他。不要在回复、"
@@ -1149,6 +1151,7 @@ async def record(
                     note=note,
                     discussion=discussion,
                     act_as=(str(requester_id), requester_name) if direct else None,
+                    spoke=list(dict.fromkeys(str(uid) for uid in heard if uid)),
                     silent=silent,
                 )
                 if opened:
@@ -1549,6 +1552,7 @@ async def hand_off(
     dedupe: str = "",
     discussion: list[str] | None = None,
     act_as: tuple[str, str] | None = None,
+    spoke: list[str] | None = None,
     silent: bool = False,
     readonly: bool = False,
     kept: str = "",
@@ -1557,6 +1561,8 @@ async def hand_off(
 
     `act_as`：（用户 id，名字）代表人锁定的任务群里需求负责人说的话，这一轮以他的身份做，
     代表人不变（和答复人身份交回的那种一样，见 `execute.start` 的 as_user）。
+
+    `spoke`：和 `act_as` 一起用：这一批里说了话的每个人（见 `turns.WORDS_KEY`）；不传就是他一个。
 
     `silent`：这一轮的回复不发到群里（见 `record`）。
 
@@ -1581,6 +1587,9 @@ async def hand_off(
     from coreman.core.work_tasks import flow, github_hooks, turns
 
     plain = discussion is None and not readonly
+    words: list[str] = []
+    if plain and act_as and row.principal_pinned and act_as[0] != str(row.principal_user_id):
+        words = spoke or [act_as[0]]
     stored, by, said = "", dict[str, Any](), list[dict[str, Any]]()
     if plain:
         # 汇总讨论、只读排查的那种不接着推进这件事，不带。
@@ -1596,6 +1605,7 @@ async def hand_off(
         silent=silent,
         plain=plain,
         spoken=True,
+        words=bool(words),
     )
     others = turns.join(kept, stored)
     note, told = turns.with_left_over(turns.join(note + kept, stored), left, others=others)
@@ -1642,6 +1652,7 @@ async def hand_off(
                     else {}
                 ),
                 **({"work_triggered_by": act} if act else {}),
+                **({turns.WORDS_KEY: words} if words else {}),
                 **({"work_readonly": True} if readonly and act_as is not None else {}),
             },
         ),

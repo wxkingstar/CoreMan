@@ -307,6 +307,14 @@
    "labels": ["workTasks.overview.aftercareKinds.{}"],
    "values": ["ai", "check", "decide", "notice", "todo"]
   },
+  "task.follow_pick": {
+   "labels": ["workTasks.followPicks.{}"],
+   "values": ["do", "later", "skip"]
+  },
+  "task.follow_choice": {
+   "labels": ["workTasks.overview.followChoices.{}"],
+   "values": ["archived", "later", "open", "skip"]
+  },
   "task.tier": {
    "labels": ["workTasks.tiers.{}"],
    "values": ["deep", "fast", "standard"]
