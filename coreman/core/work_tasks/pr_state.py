@@ -45,6 +45,8 @@ class State:
     conflict: bool = False
     # 没过的（名字、链接）、还在跑的、跑了太久不再等的、目标分支上也没过因而不算的。
     failed: list[tuple[str, str]] = field(default_factory=list)
+    # 没过的检查标出来的报错，按链接（见 `github_hooks.reasons`）。
+    why: dict[str, str] = field(default_factory=dict)
     running: list[str] = field(default_factory=list)
     hung: list[str] = field(default_factory=list)
     known: list[str] = field(default_factory=list)
@@ -201,10 +203,12 @@ async def read(
     if failed and not waiting:
         base = str((pr.get("base") or {}).get("ref") or "")
         known = await _failing_on(client, cfg, repo, base) if base else set()
+    broken = [(c.name, c.url) for c in failed if c.name not in known]
     return State(
         url,
         head,
-        failed=[(c.name, c.url) for c in failed if c.name not in known],
+        failed=broken,
+        why={} if waiting else await github_hooks.reasons(client, cfg.token, repo, broken),
         running=waiting,
         hung=[c.name for c in hung],
         known=sorted({c.name for c in failed if c.name in known}),

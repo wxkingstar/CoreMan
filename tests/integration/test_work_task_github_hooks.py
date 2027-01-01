@@ -142,11 +142,15 @@ async def test_ci_from_check_runs_when_a_token_is_set(db_session, monkeypatch: p
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     seen: list[str] = []
     finished = {"e2e": False}
+    monkeypatch.setattr(github_hooks, "_reasons", {})
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.url.path)
         if request.url.path.endswith("/pulls/7"):
             return httpx.Response(200, json={"head": {"sha": HEAD}, "state": "open"})
+        if request.url.path == f"/repos/{REPO}/check-runs/5/annotations":
+            lost = "The self-hosted runner lost communication with the server."
+            return httpx.Response(200, json=[{"annotation_level": "failure", "message": lost}])
         assert request.url.path == f"/repos/{REPO}/commits/{HEAD}/check-runs"
         e2e = {"name": "e2e", "status": "in_progress", "conclusion": None}
         if finished["e2e"]:
@@ -196,6 +200,7 @@ async def test_ci_from_check_runs_when_a_token_is_set(db_session, monkeypatch: p
     assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 1
     note = (await _latest_turn(db_session, row)).payload["work_note"]
     assert "e2e" in note and "runs/5" in note and "unit" not in note
+    assert "报错：The self-hosted runner lost communication" in note and "不要改代码" in note
 
 
 async def test_ci_from_actions_jobs_when_check_runs_are_refused(
@@ -204,12 +209,13 @@ async def test_ci_from_actions_jobs_when_check_runs_are_refused(
     """细粒度令牌没有 Checks 权限：check-runs 被拒时用 Actions 接口查 job，发布 workflow 不算。"""
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     lint = {"status": "in_progress", "conclusion": None}
+    monkeypatch.setattr(github_hooks, "_reasons", {})
 
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.endswith("/pulls/7"):
             return httpx.Response(200, json={"head": {"sha": HEAD}, "state": "open"})
-        if path.endswith("/check-runs") or path.endswith("/runs/12/jobs"):
+        if path.endswith(("/check-runs", "/runs/12/jobs", "/annotations")):
             return httpx.Response(403, headers={"X-Accepted-GitHub-Permissions": "checks=read"})
         if path == f"/repos/{REPO}/actions/runs":
             assert request.url.params["head_sha"] == HEAD

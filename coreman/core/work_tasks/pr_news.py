@@ -199,9 +199,7 @@ def _marks(what: str, url: str, head: str, quiet: bool) -> dict[str, Any]:
 
 
 def failures(state: pr_state.State) -> str:
-    return "\n".join(
-        f"- {name}" + (f"：{link}" if link else "") for name, link in state.failed[:FAILED_SHOWN]
-    )
+    return "\n".join(github_hooks.failed_lines(state.failed[:FAILED_SHOWN], state.why))
 
 
 def names(state: pr_state.State) -> str:
