@@ -175,7 +175,7 @@ def _same_cause(group: list[whose.Held]) -> dict[str, Any]:
 
 @router.get("")
 async def list_work_tasks(
-    view: Literal["all", "needs_me", "created", "watching"] = "all",
+    view: Literal["all", "needs_me", "created", "watching", "local"] = "all",
     chat_id: str | None = None,
     status: str | None = None,
     assignee_bot_id: uuid.UUID | None = None,
@@ -211,6 +211,9 @@ async def list_work_tasks(
         conditions.append(service.created_by(user.id))
     elif view == "watching":
         conditions.append(service.watched_by(user.id))
+    elif view == "local":
+        # 我接到自己电脑上做的（含说改好了、还没结束的）：本机的 Agent 靠它找任务编号。
+        conditions += takeover.held_by(user.id)
     if chat_id:
         conditions.append(WorkTask.chat_id == chat_id)
     if assignee_bot_id:

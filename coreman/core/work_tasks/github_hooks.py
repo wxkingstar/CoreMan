@@ -227,6 +227,7 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
             "draft": bool(pr.get("draft")),
             # 按任务编号自动关联用（见 takeover.link）；标题本身不存。
             "codes": local_dev.codes_in(pr.get("title"), (pr.get("head") or {}).get("ref")),
+            "branch": str((pr.get("head") or {}).get("ref") or ""),
             "author": _login(pr.get("user")),
             "merged_by": _login(pr.get("merged_by")),
         }
@@ -1367,13 +1368,21 @@ async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: d
     if merged or (ev.action in LINK_ACTIONS and p.get("state") != "closed"):
         from coreman.core.work_tasks import takeover  # 它引用本模块
 
+        author = str(p.get("author") or "")
+        link = str(p.get("html_url") or pr_link(ev.repo, number))
+        codes, how = list(p.get("codes") or []), {}
+        if not codes and ev.action == "opened":
+            codes = await takeover.guess(session, author, link)
+            how = {"how": "没写任务编号，他正在本地开发的只有这一件、仓库也对得上"}
         linked = await takeover.link(
             session,
-            list(p.get("codes") or []),
-            str(p.get("author") or ""),
-            str(p.get("html_url") or pr_link(ev.repo, number)),
+            codes,
+            author,
+            link,
             ev.head_sha,
+            branch=str(p.get("branch") or ""),
             merged=merged,
+            **how,
         )
         await session.flush()
     roots = await _roots(session, ev.repo, number)
@@ -1382,6 +1391,10 @@ async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: d
     if not p.get("merged") and await _superseded(session, ev, number):
         return "ignored: newer event"
     url = str(p.get("html_url") or pr_link(ev.repo, number))
+    for root in roots:
+        if await _lock_open(session, root):
+            delivery.set_branch(root, url, str(p.get("branch") or ""))
+    await session.flush()  # 下面会重读这几行
     if ev.action == "closed" or (merged and linked):  # 合并之后才在标题里补上编号的，当场记已合并
         done = 0
         for root in roots:
@@ -1417,6 +1430,23 @@ async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: d
                 )
         return f"head: {len(roots)} task(s)"
     return "ignored: action"
+
+
+async def note_branch(session: AsyncSession, root: WorkTask, url: str) -> None:
+    """刚登记的 PR：开 PR 的事件多半已经收到过，从里面找分支名；没收到的等轮询补（见 pr_watch）。"""
+    repo, number = parse_pr(url) or ("", 0)
+    branch = await session.scalar(
+        select(GithubWebhookEvent.payload["branch"].astext)
+        .where(
+            GithubWebhookEvent.event == "pull_request",
+            GithubWebhookEvent.repo == repo,
+            GithubWebhookEvent.pr_numbers.contains([number]),
+            GithubWebhookEvent.payload.has_key("branch"),
+        )
+        .order_by(GithubWebhookEvent.id.desc())
+        .limit(1)
+    )
+    delivery.set_branch(root, url, branch or "")
 
 
 async def _user_for(session: AsyncSession, login: str) -> User | None:

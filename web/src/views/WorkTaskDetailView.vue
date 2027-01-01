@@ -16,6 +16,8 @@ import AssigneePicker from '@/components/workTasks/AssigneePicker.vue'
 import WorkTaskActor from '@/components/workTasks/WorkTaskActor.vue'
 import WorkTaskCode from '@/components/workTasks/WorkTaskCode.vue'
 import WorkTaskOverview from '@/components/workTasks/WorkTaskOverview.vue'
+import WorkTaskPriorityIcon from '@/components/workTasks/WorkTaskPriorityIcon.vue'
+import WorkTaskPrs from '@/components/workTasks/WorkTaskPrs.vue'
 import WorkTaskTerm from '@/components/workTasks/WorkTaskTerm.vue'
 import WorkTaskStatusIcon from '@/components/workTasks/WorkTaskStatusIcon.vue'
 import WorkTaskText from '@/components/workTasks/WorkTaskText.vue'
@@ -455,15 +457,10 @@ function commentKey(e: KeyboardEvent): void {
               class="pair"
               data-test="local-dev"
             ><span>{{ t('workTasks.localDev.label') }}</span><span class="value">{{ t(`workTasks.localDev.${detail.local_dev.state}`, { name: detail.local_dev.name, at: formatDateTime(detail.local_dev.at) }) }}</span></span>
-            <el-tag
-              v-if="detail.priority !== 'normal'"
-              size="small"
-              :type="detail.priority === 'urgent' ? 'danger' : 'warning'"
-              effect="plain"
-              disable-transitions
-            >
-              {{ t('workTasks.priority') }} {{ t(`workTasks.priorities.${detail.priority}`) }}
-            </el-tag>
+            <span
+              class="pair"
+              data-test="priority"
+            ><WorkTaskPriorityIcon :priority="detail.priority" /><span>{{ t('workTasks.priority') }} {{ t(`workTasks.priorities.${detail.priority}`) }}</span></span>
             <span
               v-if="detail.due_at"
               class="pair"
@@ -476,6 +473,11 @@ function commentKey(e: KeyboardEvent): void {
               :title="detail.parent.title"
             />
           </p>
+          <WorkTaskPrs
+            v-if="detail?.prs?.length"
+            :key="detail.code"
+            :prs="detail.prs"
+          />
         </div>
         <!-- 操作按钮：够宽时在标题右边；一栏时挪到全貌下面，不占手机的第一屏。 -->
         <Teleport

@@ -13,6 +13,7 @@ from sqlalchemy import select
 from coreman.core.db.models import GithubWebhookEvent, OutboxItem, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
+    delivery,
     github_hooks,
     local_dev,
     merge_review,
@@ -33,7 +34,7 @@ from tests.integration.test_work_task_github_hooks import (
     _run,
 )
 from tests.integration.test_work_task_group_create import BASE, _person
-from tests.integration.test_work_task_patrol import _finish_runs
+from tests.integration.test_work_task_patrol import _finish_runs, _use
 from tests.integration.test_work_task_waits import _call, _child, _ends, _lead, _opens
 
 CFG = github_hooks.Config(base_url=BASE, deploy={"*": {"sand": "ship"}})
@@ -130,6 +131,11 @@ async def test_a_pr_with_the_code_is_linked_and_its_merge_is_recorded(s):
     await _pr(s, "opened", f"修复返回（{s.row.code}）")
     assert _stages(s.row)[-1] == ("pr_open", PR8)
     assert s.row.delivery["pr_url"] == PR8 and s.row.delivery["head_sha"] == HEAD
+    # 任务页列出来：新的在前，带分支名。
+    assert delivery.prs(s.row) == [
+        {"name": "shop#8", "url": PR8, "branch": "fix-back", "state": "open"},
+        {"name": "shop#7", "url": PR, "branch": "", "state": "open"},
+    ]
     # 同一个 PR 再来事件不重复记。
     await _pr(s, "edited", f"修复返回 {s.row.code}")
     assert _stages(s.row).count(("pr_open", PR8)) == 1
@@ -180,7 +186,7 @@ async def test_who_may_link(s):
     eve.github_login = "eve-gh"
     await s.db.commit()
     await _pr(s, "opened", s.row.code, user={"login": "eve-gh"})
-    await _pr(s, "opened", "修复返回", body=s.row.code)
+    await _pr(s, "edited", "修复返回", body=s.row.code)
     # 关掉没合并的，之后改标题也不关联。
     await _pr(s, "edited", s.row.code, state="closed")
     assert ("pr_open", PR8) not in _stages(s.row)
@@ -208,6 +214,63 @@ async def test_a_code_added_after_the_merge_counts_at_once(s):
     await _take(s)
     await _pr(s, "edited", s.row.code, **MERGED)
     assert _stages(s.row)[-2:] == [("pr_open", PR8), ("merged", PR8)]
+
+
+async def test_a_pr_without_a_code_goes_to_the_only_task_he_holds(s):
+    """没写编号的：手上只接着一件、仓库也对得上才关联；别的都不猜。"""
+    url = PR8.replace("/8", "/{}")
+    await _pr(s, "opened", "修复返回")  # 还没接手
+    await _take(s)
+    await _pr(s, "synchronize", "修复返回")  # 不是刚开的
+    other_repo = {"html_url": "https://github.com/acme/other/pull/9"}
+    await _pr(s, "opened", "别的仓库", number=9, **other_repo)
+    assert len(delivery.prs(s.row)) == 1
+    await _pr(s, "opened", "修复返回", number=10)
+    assert ("pr_open", url.format(10)) in _stages(s.row)
+    said = await s.db.scalar(
+        select(WorkTaskEvent.human_text)
+        .where(WorkTaskEvent.work_task_id == s.row.id, WorkTaskEvent.kind == "stage")
+        .order_by(WorkTaskEvent.id.desc())
+    )
+    assert "没写任务编号" in said
+    # 说明里写了仓库名的，还没有 PR 也认。
+    assert not await takeover._about(s.db, s.row, "acme/other")
+    s.row.brief = "改 acme/other 的列表"
+    await s.db.flush()
+    assert await takeover._about(s.db, s.row, "acme/other")
+    assert not await takeover._about(s.db, s.row, "acme/othe")
+    # 又接了一件：分不清是哪件。
+    second = WorkTask(title="另一件", status="in_progress", brief="改 shop")
+    s.db.add(second)
+    await s.db.flush()
+    second.root_id = second.id
+    local_dev.put(second, local_dev.of(s.row))
+    await s.db.commit()
+    await _pr(s, "opened", "再修", number=11)
+    assert ("pr_open", url.format(11)) not in _stages(s.row)
+
+
+async def test_the_branch_of_a_pr_an_agent_registers(s):
+    """员工登记 PR 时从先收到的事件里找分支名；子任务的页面只列它自己开的。"""
+    child = await _child(s)
+    await _pr(s, "opened", "改页面", branch="feat/page")
+    assert ("pr_open", PR8) not in _stages(s.row)
+    made = await _use(
+        s.db, child, s.staff, s.turn, "record_stage", {"stage": "pr_open", "url": PR8}
+    )
+    assert made["ok"], made
+    await s.db.refresh(s.row)
+    mine = [{"name": "shop#8", "url": PR8, "branch": "feat/page", "state": "open"}]
+    assert (await view.detail(s.db, child, s.bob))["prs"] == mine
+    assert len((await view.detail(s.db, s.row, s.bob))["prs"]) == 2
+    # 之前登记、没记分支的，下次有动静时补上；合并了的排到后面。
+    await _pr(s, "synchronize", "返回", number=7, branch="old-branch")
+    await _pr(s, "closed", "改页面", branch="feat/page", **MERGED)
+    prs = delivery.prs(s.row)
+    assert [(p["branch"], p["state"]) for p in prs] == [
+        ("old-branch", "open"),
+        ("feat/page", "merged"),
+    ]
 
 
 # ---- 接手 ----
@@ -380,6 +443,7 @@ async def test_ready_wakes_the_lead_with_what_the_platform_saw(s):
         merge_commit=MERGE_SHA,
         merged_at=None,
         merged_by="bob-gh",
+        branch="feat/back",
     )
     await _ready(s, "返回改好了，在 sand 测", [(PR8, pull)])
     # 没写编号的 PR 补上了，合并也记了。

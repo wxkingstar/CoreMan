@@ -837,7 +837,7 @@ coreman chats stats [与 list 相同的筛选]
 
 ```bash
 # 查看
-coreman tasks list [--view all|needs_me|created|watching] [--status todo] [--assignee 执行人] [--all] \
+coreman tasks list [--view all|needs_me|created|watching|local] [--status todo] [--assignee 执行人] [--all] \
   [--chat-id 群] [--keyword 词] [--include-shadow] [--records] [--unfinished] [--limit 50] [--before-id 100]
 # 默认只列人建的顶层的事；--records 把自动记下的接口任务、求助记录也列出来，--unfinished 只看还没结束的
 coreman tasks show T-12                     # 现在在等什么、待回答的问题、子任务、产出、事件、运行记录、完整汇报
@@ -858,6 +858,7 @@ coreman tasks start-follow-ups T-12                 # 交付后安排给 AI 员�
 # 在自己电脑上做开发，AI 员工继续管验收、复测（见下）
 coreman tasks take T-12 [T-15 …]                    # 接手：停掉正在改代码的子任务，打印背景和分支名建议
 coreman tasks ready T-12 [T-15 …] -m "改了什么、在哪测" [--pr 链接]   # 这一轮改好了；--pr 补没写编号的 PR
+coreman tasks list --view local                     # 我接到本地做、还没结束的，本机的 Agent 靠它找编号
 coreman tasks return T-12 -m "还剩什么"                # 不在本地做了，交回 AI 员工
 
 # --start：交给 AI 员工时马上开工。开不了（例如你还没私聊过它，结果没处回报）时任务照样建好、派好，原因写到标准错误。
@@ -898,9 +899,29 @@ coreman tasks attachments-upload T-12 ./报价.pdf      # 上传一个附件
   平台正在合并、发布时要等它做完。PR 标题或分支名写上任务编号，开 PR、合并、部署自动记到任务上，
   见 [GitHub webhook](github-webhook.md#本地开发的-pr-自动关联)。部署成功 2 小时还没说 `ready` 的，白天私聊问一次。
   测出问题要再改的，再 `take` 一次；任务页上也能点「改好了」「交回 AI 员工」。
+  想让本机的 Agent 自己写编号，把下面这段放进代码仓库的 `AGENTS.md`（见「代码仓库里的规则」）。
 - 指派给 AI 员工的任务不会自动开工：在飞书里对它说「做 T-12」叫它开工（`show` 的「现在」一行会提示），或用 `coreman tasks start T-12`；指派时加 `--start` 可以当场开工。
 - AI 员工已经开工的任务：`update` 改了标题、一句话说明、背景与要求、截止时间，`attachments-upload` 传了附件，`comment` 补了话，员工都会接着做（接连改的合成一轮）；`reopen` 当场重新开工。改派、取消时，原来那位员工正在跑的一轮会停掉。员工正有一轮以你的身份在跑时，从命令行改的当作它自己改的，不当场叫它：改的内容跟下一轮一起交，评论和附件只记在经过里；要它马上知道，在任务页上写。平台已经动手合并、触发了发布的那一刻，这件任务和它的上级不能取消；还在等构建、复测的可以。
 - 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和管理员（AI 委员会、平台管理员）。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。
+
+### 代码仓库里的规则
+
+写在仓库的 `AGENTS.md` 里（`CLAUDE.md` 指向它），Claude Code、Codex 打开仓库就会读到，研发不用记：
+
+```markdown
+## CoreMan 任务编号
+
+只管属于 CoreMan 任务（编号形如 `T-123`）的开发；不是的照常开发，不提编号，也不问用户。
+
+- 建分支、开 PR 前先看有没有编号：用户或上文提到这次改的是哪件就用它；没提到、本机有 `coreman` 命令时，跑一次
+  `coreman tasks list --view local`（用户接到本地做的任务），只有内容对得上的才用。没装、没登录、报错、没有对得上的，都当作
+  不是 CoreMan 任务。
+- 有编号的写进分支名（`t123-简短说明`）和 PR 标题末尾（`（T-123）`），平台据此把 PR、合并和部署记到任务上。分支已经建好的不用改名。
+- 用户明确说要自己在本机做某件（「我来接 T-123」「T-123 我本地改」）：先跑 `coreman tasks take T-123` 再动手，它会停掉正在改
+  这件事的 AI 员工；用户说改好了，跑 `coreman tasks ready T-123 -m "改了什么、在哪测、怎么验收"`。只是提到编号、问进度、查原因
+  的不跑。
+- 你是 CoreMan 平台上的 AI 员工时只写编号，不跑 `take`、`ready`，PR 照平台的要求登记。
+```
 
 ## 仓库放行
 

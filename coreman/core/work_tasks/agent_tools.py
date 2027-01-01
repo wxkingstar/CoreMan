@@ -3971,7 +3971,9 @@ async def invoke(
                     raise
                 root = await delivery.root_of(session, row)
                 if args.get("stage") == "pr_open":
-                    await pr_talk.earlier(session, root, str(args.get("url") or "").strip())
+                    opened = str(args.get("url") or "").strip()
+                    await github_hooks.note_branch(session, root, opened)
+                    await pr_talk.earlier(session, root, opened)
                 await progress.refresh(session, row, base_url=base_url)
                 await group_manage.sync_name(session, root, cipher)
                 return staged

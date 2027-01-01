@@ -1,5 +1,5 @@
 """本地开发的三个动作：接手（`take`）、这一轮改好了（`ready`）、交回 AI 员工（`give_back`），
-和按任务编号自动关联他开的 PR（`link`）。
+和按任务编号自动关联他开的 PR（`link`；没写编号的见 `guess`）。
 
 webhook 报的是事实（开了 PR、合并了、部署到哪），接手和改好了只有他自己知道，由命令行说。
 接手后平台停掉正在改这件事代码的子任务，收回还没点的合并卡、发布卡；别的子任务照旧，由牵头的员工看
@@ -8,10 +8,12 @@ webhook 报的是事实（开了 PR、合并了、部署到哪），接手和改
 
 from __future__ import annotations
 
+import re
+import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
@@ -185,6 +187,7 @@ async def ready(
         if merge_review.pr_key(url) not in _known(row):
             _open(session, row, url, user, pr.head if pr else "", "他说改好了时报的")
         if pr is not None:
+            delivery.set_branch(row, url, pr.branch)
             seen = {
                 "merged": pr.merged,
                 "state": pr.state,
@@ -304,8 +307,50 @@ async def _ai_at_work(session: AsyncSession, root: WorkTask) -> bool:
     return found is not None or (not is_lead(root) and root.assignee_bot_id is not None)
 
 
+def held_by(user_id: uuid.UUID) -> tuple[ColumnElement[bool], ...]:
+    """他接到本地做、还没结束的事。"""
+    return (
+        WorkTask.parent_id.is_(None),
+        WorkTask.status.in_(WORK_TASK_OPEN),
+        WorkTask.delivery[local_dev.KEY]["user_id"].astext == str(user_id),
+    )
+
+
+async def _about(session: AsyncSession, root: WorkTask, repo: str) -> bool:
+    """这件事是不是在这个仓库里做：有它的 PR，或者任务、子任务的说明里写了这个仓库。"""
+    if any(key.startswith(f"{repo}#") for key in _known(root)):
+        return True
+    rows = await session.execute(
+        select(WorkTask.title, WorkTask.summary, WorkTask.brief).where(WorkTask.root_id == root.id)
+    )
+    name = re.compile(rf"(?<![\w.-]){re.escape(repo.partition('/')[2])}(?![\w-])", re.IGNORECASE)
+    return any(name.search(text or "") for row in rows for text in row)
+
+
+async def guess(session: AsyncSession, author: str, url: str) -> list[str]:
+    """刚开的 PR 没写编号：作者手上正好只接着一件事、也是这个仓库的，就是那件的编号；拿不准的
+    不猜，返回空。"""
+    user = await github_hooks._user_for(session, author)
+    repo = merge_review.pr_key(url).partition("#")[0]
+    if user is None or not repo:
+        return []
+    rows = list(await session.scalars(select(WorkTask).where(*held_by(user.id))))
+    doing = [row for row in rows if local_dev.working(row)]
+    if len(doing) != 1 or not await _about(session, doing[0], repo):
+        return []
+    return [str(doing[0].code)]
+
+
 async def link(
-    session: AsyncSession, codes: list[str], author: str, url: str, head: str, *, merged: bool
+    session: AsyncSession,
+    codes: list[str],
+    author: str,
+    url: str,
+    head: str,
+    *,
+    branch: str = "",
+    merged: bool,
+    how: str = "标题或分支写了任务编号",
 ) -> list[WorkTask]:
     """PR 的标题或分支名写了任务编号（子任务的算它所属的那件）：关联到这些还没结束的事上，返回新
     关联的。作者要能对应到平台成员，而且本来就能推进那件事。
@@ -345,12 +390,13 @@ async def link(
             )
         ):
             continue
-        _open(session, root, url, user, head, "标题或分支写了任务编号")
+        _open(session, root, url, user, head, how)
+        delivery.set_branch(root, url, branch)
         if not merged:
             github_hooks._queue(
                 root,
                 now(),
-                f"{name_of(user)}的 PR {url} 写了这件事的编号，平台已经关联并记了「已开 PR」。",
+                f"{name_of(user)}的 PR {url} 已经关联到这件事（{how}），平台记了「已开 PR」。",
                 quiet=True,
             )
         linked.append(root)

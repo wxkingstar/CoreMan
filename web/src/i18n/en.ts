@@ -513,6 +513,7 @@ const en = {
     handoff: 'Hand off', assign: 'Assign', toAi: 'Give to an AI employee', deliver: 'Done', cancel: 'Cancel task', reopen: 'Reopen',
     watch: 'Watch', unwatch: 'Unwatch', handoffNote: 'Handoff note: what is done, what is left, what to watch out for (be thorough when handing to an AI employee)',
     handCard: 'Only change who answers this card', handCardHint: 'The AI employee keeps leading; this card just asks them instead.', handNow: ' (now asking {name})', handNotAllowed: 'Merge and release cards can only go to people on the approval list.',
+    prStates: { open: 'Open', merged: 'Merged', closed: 'Closed' }, branch: 'Branch', prsMore: '{n} more PRs', prsLess: 'Show fewer',
     localDev: { label: 'Local development', working: '{name} is working on it (since {at})', ready: '{name} finished a round ({at}); testing and acceptance are next', readyButton: 'Ready to test', returnButton: 'Give back to the AI', readyPrompt: 'What changed, where to test it and how to accept it? (optional)', returnPrompt: 'What is done and what is left? (optional)' },
     handWhole: 'They own the whole task and the AI stops', handWholeHint: 'The AI employee stops its current work. They get a card with "Done" and can hand it back to the AI at any time.', handStop: 'Stop everything still open', handKeep: 'Let it continue and tell them when there is a result',
     confirmAssign: 'Confirm', principal: 'Acting for', reviewer: 'Reviewer', noReview: 'No review', parent: 'Parent', children: 'Subtasks',

@@ -562,6 +562,7 @@ const ja = {
     handoff: '引き継ぐ', assign: '割り当て', toAi: 'AI 社員に任せる', deliver: '完了', cancel: 'タスクをキャンセル', reopen: '再開',
     watch: 'ウォッチ', unwatch: 'ウォッチ解除', handoffNote: '引き継ぎメモ：どこまで済んだか、残り、注意点（AI 社員に渡すときは詳しく）',
     handCard: 'このカードに答える人だけ変える', handCardHint: 'AI 社員が引き続き主導し、このカードの相手だけが変わります。', handNow: '（現在の相手：{name}）', handNotAllowed: 'マージ・リリースのカードは、承認者リストの人にしか渡せません。',
+    prStates: { open: 'オープン', merged: 'マージ済み', closed: 'クローズ' }, branch: 'ブランチ', prsMore: '他 {n} 件の PR', prsLess: '折りたたむ',
     localDev: { label: 'ローカル開発', working: '{name}が対応中（{at} から）', ready: '{name}が一通り修正済み（{at}）、テストと検収待ち', readyButton: '修正できた', returnButton: 'AI 社員に戻す', readyPrompt: '変更点、テスト環境、検収方法は？（任意）', returnPrompt: 'どこまで終わり、何が残っている？（任意）' },
     handWhole: '全体をこの人が担当し、AI は止まる', handWholeHint: 'AI 社員は作業を止めます。相手には「完了」付きのカードが届き、いつでも AI に続きを任せられます。', handStop: '終わっていないものをすべて止める', handKeep: '続けさせ、結果が出たら個別に知らせる',
     confirmAssign: '確定', principal: '代理元', reviewer: '検収者', noReview: '検収なし', parent: '親タスク', children: 'サブタスク',

@@ -107,6 +107,7 @@ async def tick(
         if not isinstance(pr, dict):
             return 0
         link = str(pr.get("html_url") or url)
+        delivery.set_branch(row, url, str((pr.get("head") or {}).get("ref") or ""))
         return int(await github_hooks.on_closed(session, row, pr, link, now))
 
     try:

@@ -25,6 +25,7 @@ from coreman.core.db.models import (
 from coreman.core.work_tasks import (
     aftercare,
     approval,
+    delivery,
     local_dev,
     progress,
     review_pass,
@@ -646,11 +647,14 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
     from coreman.core.work_tasks import batches, handover
 
     current = await batches.latest(session, row)
+    root = row if row.parent_id is None else await session.get(WorkTask, row.root_id)
     if current is not row:
         linked[current.code] = {"title": current.title, "status": current.status}
     return {
         **out,
         "linked": linked,
+        # 这件事的 PR 和分支；子任务只列它自己开的。
+        "prs": delivery.prs(root, "" if root is row else row.code) if root else [],
         # 按批交付的：没做完的和后来报的接着在哪件里做（最新的那一批），没有是 None。
         "continued_in": current.code if current is not row else None,
         "watching": user is not None and user.id in watcher_ids,

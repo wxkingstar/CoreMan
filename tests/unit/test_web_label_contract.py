@@ -67,6 +67,7 @@ from coreman.core.cloud_proxy import resume as cloud_resume
 from coreman.core.contacts.sync import SyncStats
 from coreman.core.cron import delivery as cron_delivery
 from coreman.core.db import models as m
+from coreman.core.db.models import WorkTask
 from coreman.core.db.models.bus import TASK_KINDS
 from coreman.core.db.models.platform import CAPABILITIES
 from coreman.core.feishu_apps import management, registration
@@ -303,6 +304,14 @@ def _range(model: Any, name: str) -> set[str]:
     return {str(value) for value in range(schema["minimum"], schema["maximum"] + 1)}
 
 
+def _pr_states() -> set[str]:
+    url = "https://github.com/acme/shop/pull/{}"
+    history = [{"stage": "pr_open", "url": url.format(n)} for n in (1, 2, 3)]
+    history.append({"stage": "merged", "url": url.format(1)})
+    root = WorkTask(delivery={"history": history, "closed": ["acme/shop#2"]})
+    return {pr["state"] for pr in delivery.prs(root)}
+
+
 SCHEDULES = (cron_scheduler, cloud_resume, human_collaboration)
 STARTERS = (
     aftercare,
@@ -447,6 +456,7 @@ SOURCES: dict[str, Values] = {
     "task.overview_state": lambda: _assigned("state", view.overview) | _one_of(view.overview),
     "task.stalled": lambda: _assigned("kind", view.stalled_of) - {""},
     "task.aftercare": lambda: set(aftercare.KINDS),
+    "task.pr_states": lambda: _pr_states(),
     "task.local_dev": lambda: {local_dev.WORKING, local_dev.READY},
     "task.follow_pick": lambda: set(aftercare.CHOICES),
     "task.follow_choice": lambda: set(aftercare.CHOICE_TEXT),

@@ -4,6 +4,7 @@ import { computed, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import AssigneePicker from './AssigneePicker.vue'
+import WorkTaskPriorityIcon from './WorkTaskPriorityIcon.vue'
 import { workTasks, type AssigneeIn, type WorkTaskDetail } from '@/api/workTasks'
 import { errorMessage } from '@/utils/errors'
 
@@ -111,11 +112,13 @@ async function submit(): Promise<void> {
             style="width: 140px"
           >
             <el-option
-              v-for="p in ['normal', 'high', 'urgent']"
+              v-for="p in (['normal', 'high', 'urgent'] as const)"
               :key="p"
               :value="p"
               :label="t(`workTasks.priorities.${p}`)"
-            />
+            >
+              <WorkTaskPriorityIcon :priority="p" /> {{ t(`workTasks.priorities.${p}`) }}
+            </el-option>
           </el-select>
         </el-form-item>
         <el-form-item :label="t('workTasks.due')">

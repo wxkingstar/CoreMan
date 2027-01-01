@@ -55,6 +55,7 @@ ORDER = list(STAGES)
 AFTER_MERGE = ("merged", "release_approved", "released")
 APPROVALS = {"merge_approved": "merged", "release_approved": "released"}
 URL_MAX = 2000
+BRANCH_MAX = 200
 NOTE_MAX = 200
 # 发布记录最多留最近这么多条。
 DEPLOYS_MAX = 20
@@ -1140,6 +1141,48 @@ def unmerged_prs(root: WorkTask) -> dict[str, dict[str, Any]]:
                 found.setdefault(key, opened)
     done = merged_prs(root)
     return {key: entry for key, entry in found.items() if key and key not in done}
+
+
+def set_branch(root: WorkTask, pr_url: str, branch: str) -> None:
+    """记下这个 PR 是从哪个分支开的，写在「已开 PR」那条里，换批时一起带走。记过的不改。"""
+    key, data = merge_review.pr_key(pr_url), root.delivery or {}
+    history = list(data.get("history") or [])
+    for i, entry in enumerate(history):
+        if (
+            branch
+            and entry.get("stage") == "pr_open"
+            and not entry.get("branch")
+            and merge_review.pr_key(str(entry.get("url") or "")) == key
+        ):
+            history[i] = {**entry, "branch": branch[:BRANCH_MAX]}
+            root.delivery = {**data, "history": history}
+
+
+def prs(root: WorkTask, task: str = "") -> list[dict[str, Any]]:
+    """任务页列的 PR，开着的在前、新的在前；`task`：只要这件子任务开的。"""
+    found: dict[str, dict[str, Any]] = {}
+    for entry in (root.delivery or {}).get("history") or []:
+        url = str(entry.get("url") or "")
+        if entry.get("stage") not in ("pr_open", "merged") or not (key := merge_review.pr_key(url)):
+            continue
+        seen = found.pop(key, {})
+        found[key] = {
+            "url": url,
+            "branch": entry.get("branch") or seen.get("branch", ""),
+            "task": entry.get("task") or seen.get("task", ""),
+        }
+    merged, gone = merged_prs(root), closed(root)
+    out = [
+        {
+            "name": key.partition("/")[2],
+            "url": pr["url"],
+            "branch": pr["branch"],
+            "state": "merged" if key in merged else "closed" if key in gone else "open",
+        }
+        for key, pr in reversed(found.items())
+        if not task or pr["task"] == task
+    ]
+    return sorted(out, key=lambda pr: pr["state"] != "open")
 
 
 def open_prs(root: WorkTask) -> dict[str, dict[str, Any]]:

@@ -269,6 +269,10 @@ async def test_developing_locally_from_take_to_return(cli, db_session, monkeypat
     assert "返回不该回到第一页" in out and f"{branch}-<简短说明>" in out
     code, out, _ = await cli("tasks", "show", root.code, "--as", "alice")
     assert "alice在本地开发" in out
+    code, out, _ = await cli("tasks", "list", "--view", "local", "--as", "alice")
+    assert code == 0 and root.code in out
+    code, out, _ = await cli("tasks", "list", "--view", "local", "--as", "bob")
+    assert code == 0 and root.code not in out
     code, _, err = await cli("tasks", "take", root.code, "--as", "bob")
     assert code == 1 and "只有能管这件事的人" in err
 

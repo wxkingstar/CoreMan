@@ -1513,9 +1513,10 @@ def register_tasks(sub: Any) -> None:
     p = leaf(ops, "list", "列出任务，最新的在前", tasks_list)
     p.add_argument(
         "--view",
-        choices=("all", "needs_me", "created", "watching"),
+        choices=("all", "needs_me", "created", "watching", "local"),
         default="all",
-        help="all 全部（默认）、needs_me 待我处理、created 我发起的、watching 我关注的",
+        help="all 全部（默认）、needs_me 待我处理、created 我发起的、watching 我关注的、"
+        "local 我接到本地开发的",
     )
     p.add_argument("--status", choices=WORK_TASK_STATUSES)
     p.add_argument("--assignee", metavar="执行人", help=ASSIGNEE_HELP)

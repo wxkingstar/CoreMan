@@ -307,6 +307,10 @@
    "labels": ["workTasks.overview.aftercareKinds.{}"],
    "values": ["ai", "check", "decide", "notice", "todo"]
   },
+  "task.pr_states": {
+   "labels": ["workTasks.prStates.{}"],
+   "values": ["closed", "merged", "open"]
+  },
   "task.local_dev": {
    "labels": ["workTasks.localDev.{}"],
    "values": ["ready", "working"]

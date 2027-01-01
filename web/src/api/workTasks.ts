@@ -192,6 +192,8 @@ export interface WorkTask {
   /** 列表里才有：这件事下面拆了几步、做完几步，几个要人定的决策点、还有几个没定。 */
   steps?: number; steps_done?: number; decisions?: number; decisions_open?: number
 }
+/** 这件事的一个 PR；`name` 是「仓库#编号」，`branch` 看不到时是空的。 */
+export interface WorkTaskPr { name: string; url: string; branch: string; state: 'open' | 'merged' | 'closed' }
 export interface WorkTaskEvent {
   id: number; kind: string; actor_type: 'human' | 'bot' | 'system'; actor_name: string
   human_text: string; agent_detail: Record<string, unknown>; created_at: string
@@ -259,6 +261,8 @@ export interface WorkTaskDetail extends WorkTask {
   running_descendants?: { code: string; title: string }[]
   handover?: WorkTaskHandover | null
   local_dev?: WorkTaskLocalDev | null
+  /** 这件事的 PR 和分支，开着的在前；子任务只有它自己开的。 */
+  prs?: WorkTaskPr[]
   overview: WorkTaskOverview
   /** 新建或指派时选了现在开工但没开成的原因（只在那一次的返回里有）。 */
   start_error?: string
