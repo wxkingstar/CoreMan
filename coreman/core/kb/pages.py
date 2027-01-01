@@ -140,10 +140,13 @@ def parse(path: str, text: str) -> Page:
     trail: list[str] = []  # 当前小节的各级标题行
 
     def add(body: str) -> None:
-        if changed_page or any(CHANGED in heading for heading in trail):
+        if UNCONFIRMED.match(body):
+            # 放在「已变更」里也一样：没确认过的说法不能当成曾经生效的历史给出去。
+            status = "unconfirmed"
+        elif changed_page or any(CHANGED in heading for heading in trail):
             status = "superseded"
         else:
-            status = "unconfirmed" if UNCONFIRMED.match(body) else "current"
+            status = "current"
         page.statements.append(
             Statement("\n".join(trail), body, status, frozenset(wiki.cited({path: body})))
         )

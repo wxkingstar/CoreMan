@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -34,7 +35,7 @@ from coreman.core.db.models import (
     User,
     UserIdentity,
 )
-from coreman.core.kb.sources import BATCH_CHARS, Batch, Collected, Unit, clip, pack
+from coreman.core.kb.sources import BATCH_CHARS, Batch, Collected, Unit, clip, consulted, pack
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient
 from coreman.core.platforms.feishu_content import mention_names, render
@@ -109,8 +110,21 @@ def keywords_of(value: object) -> tuple[str, ...]:
 
 
 def sensitive(name: str, keywords: Sequence[str]) -> bool:
-    lowered = name.lower()
-    return any(word in lowered for word in keywords)
+    return any(_named(name, word) for word in keywords)
+
+
+def _named(name: str, word: str) -> bool:
+    """群名里有没有这个词。`hr` 这样的短词夹在英文单词中间时不算，如 Chrome、Three。"""
+    if not re.fullmatch(r"[a-z]{1,3}", word):
+        return word in name.lower()
+    return any(
+        not (
+            found.group().islower()
+            and re.search(r"[A-Za-z]$", name[: found.start()])
+            and re.match(r"[a-z]", name[found.end() :])
+        )
+        for found in re.finditer(word, name, re.IGNORECASE)
+    )
 
 
 def verdict(info: Info | None, keywords: Sequence[str]) -> str | None:
@@ -367,6 +381,7 @@ async def _render(session: AsyncSession, item: _Day, zone: ZoneInfo) -> list[str
                 ChatLog.user_name,
                 ChatLog.message_content,
                 ChatLog.response_content,
+                ChatLog.task_id,
                 Bot.name,
                 Bot.group_role,
             )
@@ -420,12 +435,13 @@ async def _render(session: AsyncSession, item: _Day, zone: ZoneInfo) -> list[str
     for at, who, text in said:
         label = names.get(who) or aliases.setdefault(who, f"同事 {len(aliases) + 1}")
         lines.append((at, f"{label}：{text}"))
-    for request_at, response_at, user_name, question, answer, bot_name, role in logs:
+    informed = await consulted(session, {row.task_id for row in logs if row.task_id is not None})
+    for request_at, response_at, user_name, question, answer, task_id, bot_name, role in logs:
         # 入站事件已经过了保留期的日子，人的话只剩对话记录里的这一问。
         if not events and question:
             lines.append((request_at, f"{user_name or '同事'}：{clip(question, LINE_CHARS)}"))
-        # 调度员按 Wiki 说话：再抽它的回复，Wiki 就成了自己的依据。
-        if answer and role != "dispatcher":
+        # 调度员按 Wiki 说话，别的员工查过知识库的那一轮也是：再抽这些回复，Wiki 就成了自己的依据。
+        if answer and role != "dispatcher" and task_id not in informed:
             reply = clip(answer, REPLY_CHARS)
             lines.append((response_at or request_at, f"AI 员工「{bot_name}」：{reply}"))
     lines.sort(key=lambda row: row[0])

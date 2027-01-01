@@ -105,6 +105,8 @@ def run_text(report: Mapping[str, Any], day: str) -> str:
             else ""
         )
         lines.append(f"规则过滤丢弃 {dropped} 条{detail}。")
+    if failed := int(report.get("failed_batches") or 0):
+        lines.append(f"有 {failed} 批材料没能解析出条目。")
     if report.get("purged"):
         lines.append(f"从 Wiki 里清除了 {report['purged']} 条。")
     if report.get("error"):
@@ -149,6 +151,8 @@ async def _week_text(
         f"新抽取 {sum(row.extracted for row in rows)} 条，"
         f"规则过滤丢弃 {sum(row.dropped for row in rows)} 条。",
     ]
+    if failed := sum(row.failed_batches for row in rows):
+        lines.append(f"有 {failed} 批材料没能解析出条目。")
     if any(row.status == "needs_review" for row in rows):
         lines.append("其中有运行留下了需要处理的问题。")
     lines.append(FOOTER)
@@ -301,7 +305,8 @@ async def review(
             # 冷启动分几晚跑，全部跑完再发一次总的。
             pass
         elif mode == "daily":
-            changed = sum(int(report.get(name) or 0) for name in ("compiled", "dropped", "purged"))
+            counted = ("compiled", "dropped", "purged", "failed_batches")
+            changed = sum(int(report.get(name) or 0) for name in counted)
             if changed:
                 key, text = f"run:{run_id}", run_text(report, day)
         elif mode == "weekly":

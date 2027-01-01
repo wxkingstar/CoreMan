@@ -25,6 +25,7 @@ from coreman.core.db.models import (
     InboundEvent,
     KnowledgeChat,
     KnowledgeItem,
+    KnowledgeQuery,
     KnowledgeRun,
     OutboxItem,
     PlatformApp,
@@ -36,6 +37,7 @@ from coreman.core.db.models import (
     UserIdentity,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskRun,
 )
 from coreman.core.db.session import make_session_factory
 from coreman.core.kb import chats, extract, notify, rounds, runner, wiki
@@ -1857,3 +1859,94 @@ async def test_incomplete_wiki_is_not_reported_as_purged(db_engine: AsyncEngine,
 
     assert report is not None and report["status"] == "failed" and report["purged"] == 0
     assert await store.get(runner.PURGE_KEY) is True
+
+
+async def test_a_dropped_item_keeps_its_topic_only_when_the_topic_is_clean(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    shared = {"kind": "role", "confidence": "stated"}
+    model.extract_extra = [
+        {**shared, "topic": "找 a@example.com", "text": "退款找他。"},
+        {**shared, "topic": "联系人", "text": "退款找 a@example.com。"},
+    ]
+
+    report = await runner.run(make_session_factory(db_engine), store, NOW)
+
+    dropped = [row for row in await items(db_engine) if row.status == "dropped"]
+    assert [(row.topic, row.text) for row in dropped] == [("", ""), ("联系人", "")]
+    assert report["dropped_reasons"] == {"邮箱": 2}
+
+
+async def test_tasks_that_drew_on_the_knowledge_base_say_so(db_engine: AsyncEngine, model) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    async with factory() as session:
+        alpha = (await session.execute(select(Bot).where(Bot.bot_key == "alpha"))).scalar_one()
+        ids = {row.code: row.id for row in (await session.execute(select(WorkTask))).scalars()}
+        # T-1 跑了两轮，第二轮才查到；T-2 查了没查到；T-7 没搜，直接读了页。
+        rounds_of = {"T-1": (101, 102), "T-2": (103,), "T-7": (104,)}
+        session.add_all(
+            WorkTaskRun(
+                work_task_id=ids[code],
+                bot_id=alpha.id,
+                chat_task_id=number,
+                session_key="s",
+                trigger="dispatch",
+            )
+            for code, numbers in rounds_of.items()
+            for number in numbers
+        )
+        session.add_all(
+            [
+                KnowledgeQuery(bot_id=alpha.id, task_id=102, query="甲", pages=["systems/orders"]),
+                KnowledgeQuery(bot_id=alpha.id, task_id=103, query="乙", pages=[]),
+                ChatLog(
+                    bot_id=alpha.id,
+                    bot_key="alpha",
+                    platform="feishu",
+                    chat_type="group",
+                    chat_id="oc_group",
+                    task_id=104,
+                    message_type="text",
+                    tools_used=["mcp__coreman_systems__knowledge_read"],
+                    status="success",
+                    request_at=NOW,
+                ),
+            ]
+        )
+        await session.commit()
+
+    await runner.run(factory, store, NOW)
+
+    (sent,) = [c["content"] for c in model.of(extract.SYSTEM_PROMPT) if "## T-1 " in c["content"]]
+    parts = {part.split(" ")[0]: part for part in sent.split("## T-")[1:]}
+    assert {code for code, part in parts.items() if "执行中查过知识库" in part} == {"1", "7"}
+    # 只加标注，内容照样交给抽取。
+    assert all("把订单同步接上" in part for part in parts.values())
+
+
+@pytest.mark.parametrize(("review", "told"), [("daily", True), ("weekly", True), ("off", False)])
+async def test_batches_that_could_not_be_parsed_show_up_in_the_regular_digest(
+    db_engine: AsyncEngine, model, monkeypatch: pytest.MonkeyPatch, review: str, told: bool
+) -> None:
+    store = await seed(db_engine)
+    await seed_admins(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.configure(factory, store, review="off")
+    start = datetime.now(UTC)
+    await runner.run(factory, store, start)
+    await runner.configure(factory, store, review=review)
+    model.node.files[ALPHA_DIR]["docs/refund.md"] = "# 退款\n原路退回。\n\n## 时限\n七天内。\n"
+
+    async def unreadable(*_: Any, **__: Any) -> list[extract.Draft]:
+        raise extract.ParseError("不是 JSON")
+
+    monkeypatch.setattr(runner, "extract_batch", unreadable)
+    report = await runner.run(factory, store, start + timedelta(days=1))
+
+    # 个别批次没解析出来不算「需要看」，只随平常的摘要说一声。
+    assert report["status"] == "ok" and report["failed_batches"] == 1
+    sent = await notices(db_engine)
+    assert len(sent) == int(told)
+    assert all("有 1 批材料没能解析出条目" in text for text in sent)
