@@ -1625,7 +1625,7 @@ async def create_task(
         root = await delivery.root_of(session, row)
         approved = await by_hand.offered(session, root, args["on_behalf_of"])
         if approved is None:
-            approved = await delivery.approver(session, root, args["on_behalf_of"])
+            approved = await delivery.approver(session, root, args["on_behalf_of"], himself=True)
             lent = approved is not None
         if approved is None:
             raise Invalid(
@@ -3386,6 +3386,7 @@ def _spoke(turn: Task | None, child: WorkTask) -> dict[str, str]:
     一件、平台以他的身份交回的那一轮也不算），结果照样交回，但不以他的身份做（见
     `flow.said_by`）。"""
     from coreman.core.work_tasks.flow import SPOKE
+    from coreman.core.work_tasks.turns import HEARD_KEY
 
     if turn is None:
         return {}
@@ -3396,7 +3397,7 @@ def _spoke(turn: Task | None, child: WorkTask) -> dict[str, str]:
         # 直接找它说的、群里说了转给它的，是这一轮的人；其余看是谁说的话带起来的。
         direct = "work_task_id" not in payload or payload.get("work_trigger") == "dispatch"
         by = (payload.get("work_triggered_by") or {}).get("user_id")
-        speakers = [str(turn.user_id) if direct else str(by)]
+        speakers = [str(turn.user_id) if direct else str(by), *(payload.get(HEARD_KEY) or [])]
     return {SPOKE: who} if who in speakers else {}
 
 

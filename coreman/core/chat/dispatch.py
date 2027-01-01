@@ -1563,6 +1563,7 @@ async def hand_off(
     代表人不变（和答复人身份交回的那种一样，见 `execute.start` 的 as_user）。
 
     `spoke`：和 `act_as` 一起用：这一批里说了话的每个人（见 `turns.WORDS_KEY`）；不传就是他一个。
+    谁真的开过口也按它认（见 `turns.HEARD_KEY`）。
 
     `silent`：这一轮的回复不发到群里（见 `record`）。
 
@@ -1653,6 +1654,7 @@ async def hand_off(
                 ),
                 **({"work_triggered_by": act} if act else {}),
                 **({turns.WORDS_KEY: words} if words else {}),
+                **({turns.HEARD_KEY: spoke} if spoke and plain else {}),
                 **({"work_readonly": True} if readonly and act_as is not None else {}),
             },
         ),

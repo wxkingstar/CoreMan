@@ -241,3 +241,15 @@ async def test_a_loose_resend_leaves_his_unfinished_work_to_him(db_session, monk
     assert NEW not in his.payload["work_note"]
     assert hers.user_id == s.carol.id and NEW in hers.payload["work_note"]
     assert "接着做第二步" not in hers.payload["work_note"]
+
+
+async def test_what_he_left_is_not_done_as_whoever_resent(db_session, monkeypatch):
+    """代表人这时用不了这位员工：他没做完的不并进重发的人那一轮，记一条请他再说。"""
+    s = await _loose(db_session, monkeypatch)
+    await _says(s, "接着做第二步", s.bob)
+    await _only(s, s.alice)
+    pid = await _pid(s, s.alice)
+    await _resend(s, await _message(s, pid), pid)
+    (hers,) = await _left(s, s.row)
+    assert hers.user_id == s.alice.id and NEW in hers.payload["work_note"]
+    assert "接着做第二步" not in hers.payload["work_note"]

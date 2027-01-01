@@ -78,8 +78,12 @@ def under(root: WorkTask) -> ColumnElement[bool]:
     return or_(WorkTask.root_id.in_(ids), WorkTask.parent_id.in_(ids))
 
 
-async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | None:
-    """这件事里回答过问题的同事：拍板人只能是他们。别人替他答的、调度员替他记成完成的不算
+async def approver(
+    session: AsyncSession, root: WorkTask, raw: Any, *, himself: bool = False
+) -> User | None:
+    """这件事里回答过问题的同事：拍板人只能是他们。
+
+    `himself`：要以他的身份做事的，只认他本人答的；别人替他答的、调度员替他记成完成的不算
     （见 `flow.said_by`）。"""
     try:
         user_id = uuid.UUID(str(raw))
@@ -101,7 +105,7 @@ async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | No
         .order_by(WorkTask.id.desc())
     )
     for card in cards:
-        if await flow.said_by(session, card) == user_id:
+        if not himself or await flow.said_by(session, card) == user_id:
             user = await session.get(User, user_id)
             return user if user is not None and user.status == "active" else None
     return None

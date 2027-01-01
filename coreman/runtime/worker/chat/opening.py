@@ -435,6 +435,14 @@ class OpenStage(ChatStageBase):
                         return True
                     return False
                 if seen.updated and seen.text:
+                    if root is not None and (done := await sources.handled(session, root, event)):
+                        if not sources.substantively_changed(done, seen):
+                            # 之前就改过，改后的平台已经处理了：不再当成刚改的。
+                            ctx.trigger_note = (
+                                "触发这一轮的那条消息以前改过，改后的内容记在任务经过里、平台已经处理："
+                                "这一轮不用重做，也不要退回下面原文的说法。"
+                            )
+                            return True
                     # 这段说明在平台写的本轮块里：和消息原文一样去掉冒充平台身份的内容。
                     if (
                         root is not None
@@ -445,7 +453,7 @@ class OpenStage(ChatStageBase):
                         # 这一轮不是以发消息的人的身份做：改后的不在这一轮照着做。
                         ctx.trigger_note = (
                             "这一轮挂着的那条消息是别人发的，发出后被他改过：改后的内容这一轮不要做，"
-                            "平台会另外交给你，或请他再说一次。"
+                            "平台会另外交给你，或请他再说一次；他用不了你的不会交，不用管。"
                         )
                         return True
                     edited = sanitize_user_input(seen.text)

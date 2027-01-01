@@ -166,25 +166,27 @@ async def own_session(
     if row is None or now_by is None or before is None:
         return info
     root = await session.get(WorkTask, row.root_id) if row.root_id else row
-    if progress.group_root(root):
-        return info
+    if root is None or (root.dispatcher_bot_id and root.platform == "feishu" and root.chat_id):
+        return info  # 群里的，不跟进的小事（没有进展卡）也算
     here = await work_writes.outsider(session, row, now_by)
     there = await work_writes.outsider(session, row, before)
     if not here and not there:
         return info
     bot_id, key = intake.bot.id, intake.session_key
-    if not here:
-        kept = await sessions.take_back(
-            session,
-            bot_id=bot_id,
-            session_key=key,
-            backend=backend,
-            ttl_hours=ttl_hours,
-            speaker_user_id=now_by,
-        )
-        if kept is not None:
-            return kept
-    elif not there:
+    if there:
+        kept = await sessions.aside(session, bot_id, key)
+        # 放到一边的本来就是他自己在用的，也还给他。
+        if kept is not None and (not here or kept.last_speaker_user_id == now_by):
+            await sessions.take_back(session, bot_id=bot_id, session_key=key)
+            return await sessions.get_or_create(
+                session,
+                bot_id=bot_id,
+                session_key=key,
+                backend=backend,
+                ttl_hours=ttl_hours,
+                speaker_user_id=now_by,
+            )
+    else:
         await sessions.set_aside(session, bot_id=bot_id, session_key=key, info=info)
     return await sessions.renew(
         session, bot_id=bot_id, session_key=key, backend=backend, speaker_user_id=now_by

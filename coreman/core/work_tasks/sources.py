@@ -203,6 +203,17 @@ def _edited_by_someone(item: dict[str, Any]) -> bool:
         return True
 
 
+async def handled(session: AsyncSession, root: WorkTask, event: InboundEvent) -> str | None:
+    """这条消息改过、已经处理过的那一版；没改过的返回 None。"""
+    kept = await session.scalar(
+        select(WorkTaskMessage.content).where(
+            WorkTaskMessage.work_task_id == root.id,
+            WorkTaskMessage.message_id == event.platform_msg_id,
+        )
+    )
+    return kept if kept != _plain((event.payload or {}).get("parts") or []) else None
+
+
 def _root_open(root: WorkTask | None) -> bool:
     return root is not None and root.status in WORK_TASK_OPEN
 
@@ -417,7 +428,9 @@ async def _pass_on(
 
 
 async def _go_on(session: AsyncSession, root: WorkTask, who: str) -> None:
-    """别人撤回后重发了：停下前代表人没做完的先接着做，仍以代表人的身份；重发的内容另外交。"""
+    """别人撤回后重发了：停下前代表人没做完的先接着做，仍以代表人的身份；重发的内容另外交。
+
+    代表人这时起不来：锁定的照旧留着；没锁定的接下来换成重发的人，留着的话不能并进他那一轮。"""
     from coreman.core.chat.dispatch import is_lead
     from coreman.core.work_tasks import execute, github_hooks, progress, turns
     from coreman.core.work_tasks.service import WorkTaskError
@@ -429,8 +442,8 @@ async def _go_on(session: AsyncSession, root: WorkTask, who: str) -> None:
     root.waiting_on = waits.keep(root, {"kind": "queue", "human_text": "排队等下一轮开始"})
     kept = github_hooks.take_wakes(root)
     note = (
-        f"{who}撤回了一条消息，又重发了，这件事接着做。撤回的那条不再作数，重发的内容平台另外处理，"
-        "这一轮只接着做停下前没做完的。"
+        f"{who}撤回了一条消息，又重发了，这件事接着做。撤回的那条不再作数，"
+        "这一轮只接着做停下前没做完的；重发的内容平台另外交给你，没有交的就是用不了你，不用管。"
     )
     try:
         async with session.begin_nested():
@@ -450,6 +463,18 @@ async def _go_on(session: AsyncSession, root: WorkTask, who: str) -> None:
         await session.refresh(root)
         root.waiting_on, root.delivery = paused, before
         log.warning("work_task_resend_resume_failed", code=root.code, reason=exc.message)
+        held = (root.delivery or {}).get("github_wake") or []
+        if not root.principal_pinned and any(item.get("turn") for item in held):
+            left = [item for item in held if not item.get("turn")]
+            root.delivery = {**(root.delivery or {}), "github_wake": left}
+            add_event(
+                session,
+                root,
+                kind="comment",
+                actor_type="system",
+                actor_id=None,
+                human_text=clip(f"停下前没做完的没能接着做：{exc.message}；要做请再说一次", 200),
+            )
 
 
 async def review(

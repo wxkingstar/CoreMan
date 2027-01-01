@@ -92,9 +92,51 @@ async def test_a_group_task_keeps_one_session(db_session, monkeypatch):
     assert (await _round(s, s.carol)).relay_session_id == hers.relay_session_id
 
 
-@pytest.mark.parametrize("why", ["expired", "backend", "moved"])
+async def test_a_small_group_task_keeps_one_session(db_session, monkeypatch):
+    """群里不跟进的小事也是群里的。"""
+    s = await _private(db_session, monkeypatch, group=True)
+    s.row.tracked = False
+    await s.db.commit()
+    hers = await _round(s, s.alice)
+    await _says(s, "查到了什么", s.carol)
+    assert (await _round(s, s.carol)).relay_session_id == hers.relay_session_id
+    assert (await _round(s, s.alice)).relay_session_id == hers.relay_session_id
+
+
+@pytest.mark.parametrize("when", ["before", "while_aside"])
+async def test_a_session_set_aside_still_carries_over_a_switch(db_session, monkeypatch, when):
+    """换过运行时：发起人回来时照常续上，外人那几轮不带上。"""
+    s = await _private(db_session, monkeypatch)
+    hers = await _round(s, s.alice)
+    await _says(s, "查到了什么", s.carol)
+    if when == "before":
+        await sessions.carry_over(s.db, s.lead.id, backend="codex", keep=set())
+        his = await _round(s, s.carol, "codex")
+    else:
+        await _round(s, s.carol)
+        await sessions.carry_over(s.db, s.lead.id, backend="codex", keep=set())
+        his = await _round(s, s.carol, "codex")
+    back = await _round(s, s.alice, "codex")
+    assert back.inherited_from == hers.relay_session_id
+    assert back.relay_session_id != his.relay_session_id
+
+
+async def test_his_own_session_is_given_back(db_session, monkeypatch):
+    """原来就是他在用的会话：之后他也被记成补话的人，仍然接回来。"""
+    s = await _private(db_session, monkeypatch)
+    dave = await _person(s.db, "dave")
+    first = await _round(s, dave)
+    await _says(s, "查到了什么", s.carol)
+    await _round(s, s.carol)
+    s.row.status, s.row.waiting_on = "waiting", {"kind": "human", "human_text": "要人定"}
+    await s.db.commit()
+    await _says(s, "接着做", dave)
+    assert (await _round(s, dave)).relay_session_id == first.relay_session_id
+
+
+@pytest.mark.parametrize("why", ["expired", "backend"])
 async def test_a_session_that_cannot_go_on_is_not_taken_back(db_session, monkeypatch, why):
-    """放到一边的会话过期了、换了底座、换运行时没带过去：发起人回来时另开，也不接外人的。"""
+    """放到一边的会话过期了、换了底座：发起人回来时另开，也不接外人的。"""
     s = await _private(db_session, monkeypatch)
     hers = await _round(s, s.alice)
     await _says(s, "查到了什么", s.carol)
@@ -103,10 +145,8 @@ async def test_a_session_that_cannot_go_on_is_not_taken_back(db_session, monkeyp
     assert kept is not None and kept.relay_session_id == hers.relay_session_id
     if why == "expired":
         kept.last_active_at = now() - timedelta(days=30)
-    elif why == "backend":
-        kept.backend = "codex"
     else:
-        kept.inherited_from = kept.relay_session_id
+        kept.backend = "codex"
     await s.db.commit()
     back = await _round(s, s.alice)
     assert back.is_new

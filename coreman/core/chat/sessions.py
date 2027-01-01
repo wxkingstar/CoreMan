@@ -167,65 +167,59 @@ async def renew(
 
 # 先放到一边的会话存在哪个会话键下：换运行时、到期清理都照常管它。
 ASIDE = ":aside"
+# 连同会话一起放到一边的：换运行时之后还没续上的，回来时照常续。
+_KEPT = (
+    "relay_session_id",
+    "backend",
+    "last_active_at",
+    "inherited_from",
+    "forked_from",
+    "lineage",
+    "mirrored_session_id",
+    "handoff_summary",
+    "handoff_summary_for",
+)
 
 
 async def set_aside(
     session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, info: SessionInfo
 ) -> None:
     """换新会话之前，把上一个人用的会话（`info` 是刚取到的）放到一边，等他回来接着用
-    （见 `take_back`）。还没续上、记录还在别处的不留。"""
+    （见 `take_back`）。"""
     await clear(session, bot_id, session_key + ASIDE)
-    if info.inherited_from or info.forked_from or info.rebound_from:
-        return
     row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
     if row is None:
         return
+    note = None
+    if info.rebound_from is not None:
+        # 取这个会话时活跃时间刷新过，记号跟着改，仍然有效（见 rebound_of）。
+        note = {**(row.rebound_from or {}), "at": row.last_active_at.isoformat()}
     session.add(
         ChatSession(
             bot_id=bot_id,
             session_key=session_key + ASIDE,
-            relay_session_id=row.relay_session_id,
-            backend=row.backend,
             last_speaker_user_id=info.previous_speaker_user_id,
-            last_active_at=row.last_active_at,
+            rebound_from=note,
+            **{name: getattr(row, name) for name in _KEPT},
         )
     )
     await session.flush()
 
 
-async def take_back(
-    session: AsyncSession,
-    *,
-    bot_id: uuid.UUID,
-    session_key: str,
-    backend: str,
-    ttl_hours: int,
-    speaker_user_id: uuid.UUID | None,
-) -> SessionInfo | None:
-    """接回放到一边的会话；没有、过期了或换运行时没带过去的返回 None。"""
-    row = await session.get(ChatSession, (bot_id, session_key + ASIDE), populate_existing=True)
-    if row is None:
-        return None
-    sid, before = row.relay_session_id, row.last_speaker_user_id
-    usable = (
-        row.backend == backend
-        and row.last_active_at >= datetime.now(UTC) - timedelta(hours=ttl_hours)
-        and row.inherited_from is None
-        and rebound_of(row) is None
+async def aside(session: AsyncSession, bot_id: uuid.UUID, session_key: str) -> ChatSession | None:
+    """放到一边的会话。"""
+    return await session.get(ChatSession, (bot_id, session_key + ASIDE), populate_existing=True)
+
+
+async def take_back(session: AsyncSession, *, bot_id: uuid.UUID, session_key: str) -> None:
+    """放到一边的会话换回来，代替这个会话键现在的；之后照常 `get_or_create`。"""
+    await clear(session, bot_id, session_key)
+    await session.execute(
+        update(ChatSession)
+        .where(ChatSession.bot_id == bot_id, ChatSession.session_key == session_key + ASIDE)
+        .values(session_key=session_key)
+        .execution_options(synchronize_session=False)
     )
-    await clear(session, bot_id, session_key + ASIDE)
-    if not usable:
-        return None
-    await switch_to(
-        session,
-        bot_id=bot_id,
-        session_key=session_key,
-        relay_session_id=sid,
-        backend=backend,
-        speaker_user_id=speaker_user_id,
-    )
-    changed = None not in (before, speaker_user_id) and before != speaker_user_id
-    return SessionInfo(sid, False, changed, before if changed else None)
 
 
 async def settle_carry(

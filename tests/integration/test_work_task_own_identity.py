@@ -888,11 +888,16 @@ async def test_an_answer_half_done_says_so(db_session, monkeypatch, status):
     )
 
 
-@pytest.mark.parametrize("by", ["carol", "carol_in_chat", "alice_for_her", "closed_by_lead"])
+@pytest.mark.parametrize(
+    "by", ["carol", "carol_in_chat", "carol_in_batch", "for_her", "closed_by_lead"]
+)
 async def test_work_is_handed_out_as_her_only_if_she_answered(db_session, monkeypatch, by):
     """问过 carol 的卡：她自己答的才能以她的身份派活；别人代答、调度员记成完成的不行。"""
     s = await _ready(db_session, monkeypatch)
     child = await _asks(s, s.carol)
+    if by == "carol_in_batch":
+        # 和代表人同一批说的，那一轮以代表人的身份做。
+        s.turn.payload = {**s.turn.payload, turns.HEARD_KEY: [str(s.bob.id), str(s.carol.id)]}
     if by == "carol_in_chat":
         await _stopped(s, s.row)
         await _says(s, "按天", s.carol)
@@ -905,6 +910,6 @@ async def test_work_is_handed_out_as_her_only_if_she_answered(db_session, monkey
         child.status, child.ask = "done", None
         service.human_event(s.db, child, who, "answer", "按天", {"by": str(who.id)})
     await s.db.commit()
-    found = await delivery.approver(s.db, s.row, str(s.carol.id))
-    hers = by in ("carol", "carol_in_chat")
+    found = await delivery.approver(s.db, s.row, str(s.carol.id), himself=True)
+    hers = by.startswith("carol")
     assert (found.id if found else None) == (s.carol.id if hers else None)
