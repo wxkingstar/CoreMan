@@ -611,7 +611,7 @@ def _answer_of_another(row: WorkTask, turn: Task) -> bool:
 def _others(row: WorkTask, turn: Task) -> list[str] | None:
     """代表人锁定时，别人随口说的话带起来的一轮，要请哪几个人再说一次；不是的返回 None。讨论里有
     别人的，代表人自己说的也没留下，一起请；说话的人都认不出时没有人可请。"""
-    if not row.principal_pinned or not is_words(turn) or not turn.user_id:
+    if not row.principal_pinned or not is_words(turn):
         return None
     said = words_by(turn) or [str(u) for u in (turn.payload or {}).get("work_speakers") or []]
     return said if any(u != str(row.principal_user_id) for u in said) or not said else None

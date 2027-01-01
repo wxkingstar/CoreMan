@@ -84,6 +84,8 @@ async def test_an_edit_by_the_requirement_owner_runs_as_her(db_session, monkeypa
 @pytest.mark.parametrize("who", ["carol", "owner_not_allowed", "stranger"])
 async def test_an_edit_by_anyone_else_is_only_discussed(db_session, monkeypatch, who):
     s = await _ready(db_session, monkeypatch)
+    if who == "stranger":
+        s.row.requester_user_id = None  # 发起人也认不出：这一轮记不到谁名下
     person = {"carol": s.carol, "owner_not_allowed": s.alice}.get(who)
     if who == "owner_not_allowed":
         await _only(s, s.bob)
@@ -119,6 +121,11 @@ async def test_an_edit_while_paused_is_asked_for_again(db_session, monkeypatch):
         select(WorkTaskEvent.human_text).where(WorkTaskEvent.human_text.contains(NEW))
     )
     assert all("以这版为准" not in text for text in told)
+    # 之后又停一次、又改一次：再请一次。
+    await _pause(s, s.row)
+    await _edit(s, mark)
+    await _ends(s, await _continue(s, s.row), "接着推。")
+    assert await _asked(s) == [str(s.carol.id)] * 2
 
 
 @pytest.mark.parametrize("who", ["alice", "carol"])

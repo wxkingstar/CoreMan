@@ -734,9 +734,12 @@ async def test_a_resend_replaces_the_recalled_words(db_session, monkeypatch):
     await s.db.commit()
     await sources.review(s.db, s.row, mark, BASE)
     await s.db.commit()
-    (resent,) = await _turns(s.db, s.row)
-    note = resent.payload["work_note"]
-    assert "查上个月的退货率" in note and turns.KEPT_HEAD.strip() not in note
+    # 重发的是别人：代表人的一轮接着做没做完的，重发的内容另排一轮。
+    his, resent = await _turns(s.db, s.row)
+    assert "查上个月的退货率" in resent.payload["work_note"]
+    assert "查上个月的退货率" not in his.payload["work_note"]
+    for each in (his, resent):
+        assert turns.KEPT_HEAD.strip() not in each.payload["work_note"]
 
 
 async def test_what_was_kept_survives_a_recall_after_continuing(db_session, monkeypatch):

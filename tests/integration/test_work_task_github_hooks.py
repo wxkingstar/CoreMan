@@ -1057,9 +1057,11 @@ async def test_github_news_waits_while_paused_by_a_recalled_message(
         mark.state = "asked"
         keep = await _click(db_session, lead, cipher, row, "alice", sources.CHOICE_KEEP)
         assert keep == "work_task_resumed"
-    (woke,) = await _turns(db_session, row)
+    woke, *hers = await _turns(db_session, row)
     note = woke.payload["work_note"]
     assert ("重发了" if resent else "继续做") in note and "冲突了" in note
+    # 重发的是别人（不是代表人）：重发的内容另排一轮，以她的身份做。
+    assert [turn.user_id for turn in hers] == ([alice.id] if resent else [])
     await _no_more_turns(db_session, row)
 
 

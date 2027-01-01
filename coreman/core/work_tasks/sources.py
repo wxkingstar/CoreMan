@@ -421,7 +421,7 @@ async def _go_on(session: AsyncSession, root: WorkTask, who: str) -> None:
                 said=turns.news(kept),
             )
     except WorkTaskError as exc:
-        # 代表人这时用不了它：留着的照旧留着，重发的内容仍然交。
+        # 代表人这时用不了它：留着的不丢，重发的内容仍然交。
         await session.refresh(root)
         root.waiting_on, root.delivery = paused, before
         log.warning("work_task_resend_resume_failed", code=root.code, reason=exc.message)
@@ -573,7 +573,7 @@ async def edited(
     )
     if progress.is_paused(root) and sender is not None and sender.user_id is not None:
         # 代表人锁定：继续推进那一轮不按别人改后的做，请他继续后再说一次。
-        turns.say_later(root, f"edited:{row.id}", [str(sender.user_id)])
+        turns.say_later(root, f"edited:{row.id}:{uuid.uuid4().hex[:8]}", [str(sender.user_id)])
     if progress.is_paused(root) or row.event_id is None:
         return
     note = clip(

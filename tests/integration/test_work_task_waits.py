@@ -692,7 +692,9 @@ async def test_editing_the_request_keeps_the_waits(db_session, monkeypatch, card
     if not card:
         await _wait_ci(s)
     event = await _message(s.db, s.row, s.lead, timedelta(minutes=1))
-    source = SimpleNamespace(content="导出加一列", event_id=event.id, message_id="om_x")
+    source = SimpleNamespace(
+        content="导出加一列", event_id=event.id, message_id="om_x", sender_pid="ou_bob"
+    )
     await sources.edited(s.db, s.row, source, "导出加两列", BASE)
     await s.db.commit()
     await _runs_a_turn(s, "按两列改。")
