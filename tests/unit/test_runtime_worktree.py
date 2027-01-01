@@ -753,3 +753,20 @@ def test_parking_and_stale_cleanup_go_on_after_an_unreadable_directory(
     agent.park_worktrees(["alpha", "gamma"])
     agent.clean_stale_worktrees([])
     assert seen == {"parked": ["gamma"], "cleaned": ["gamma"]}
+
+
+def test_tool_caches_missing_from_gitignore_are_not_uncommitted_changes(repo):
+    """仓库的 .gitignore 漏写了 pnpm 的缓存：不能拦着收起，也不能随换机存进 .git。"""
+    tree = worktree.ensure(repo, "s1")
+    # 升级前建的 worktree 没有这几行排除，定期刷新时补上。
+    (repo / ".git/info/exclude").write_text("/.coreman-worktrees/\n")
+    store = tree / "web/.pnpm-store/v11"
+    store.mkdir(parents=True)
+    (store / "blob").write_text("x")
+    (tree / "build").mkdir()
+    (tree / "build/result.txt").write_text("x")
+    worktree.refresh(repo)
+    assert git(tree, "status", "--porcelain") == "?? build/"
+    assert worktree.save_uncommitted(repo, tree)
+    saved = git(repo, "ls-tree", "-r", "--name-only", f"{worktree.UNCOMMITTED_REF}/s1")
+    assert "build/result.txt" in saved and ".pnpm-store" not in saved

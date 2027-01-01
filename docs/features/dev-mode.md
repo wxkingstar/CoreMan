@@ -11,7 +11,7 @@ AI 员工编辑页 →「更多设置」→ 体验 →「开发模式」，默�
 ## 会话 worktree
 
 - 位置：`<工作目录>/.coreman-worktrees/<会话 id>`，分支 `coreman/session-<会话 id>`。建 worktree 时先 `git fetch origin`，从远端默认分支的最新提交切出；拉取失败时从本地已有的远端分支或 `HEAD` 切出。
-- 同一会话始终用同一个目录，Claude 的续聊记录按目录保存。群聊里所有人共用群的会话，也就共用一个 worktree。定时任务每次运行是新会话，各用一个 worktree。
+- 同一会话始终用同一个目录，Claude 的续聊记录按目录保存。群聊里所有人共用群的会话，也就共用一个 worktree。定时任务不预先建 worktree，见下面「定时任务」。
 - 同一主任务拆出的子任务先后进行时沿用同一份 worktree，见下一节。
 - 主检出里没有提交进仓库的 `.mcp.json`、`.agents/skills`、`.claude/skills`，会以符号链接放进 worktree，并写进 `.git/info/exclude`，免得被误提交。`CLAUDE.md`、`AGENTS.md` 要提交进仓库，worktree 里才看得到。
 - `.coreman-worktrees` 不出现在主检出的 `git status` 和文件管理里，换机复制工作目录时也不会带上。
@@ -31,6 +31,15 @@ AI 员工编辑页 →「更多设置」→ 体验 →「开发模式」，默�
 业务系统派来、跑在自己独立会话里的 API 任务（见 [api-tasks.md](api-tasks.md)）不建 worktree，直接在工作目录的主检出里跑。提示词把开发模式那一段换成「只读」：可以读、可以运行现有代码，不改仓库里的文件、不提交、不开 PR；不改代码就做不了的，在回答里说明要改什么。这条只管代码仓库，任务允许的业务系统写操作照常。
 
 接着飞书会话跑的 API 任务（个人令牌发起的，以及群承接没有要独立会话的）和那个会话共用 worktree，仍按开发模式跑。
+
+## 定时任务
+
+定时任务每次运行都是新会话，多数只查数据、写报告，不改代码。每次都建 worktree 的话，任务多的员工盘上总压着一天的副本，所以改为用到时再建：
+
+- 会话直接在工作目录里跑。工作目录本身是仓库时就是主检出，提示词要求只读：不改 Git 跟踪的文件、不在里面留新文件、不切分支、不提交。
+- 任务本身要改仓库时，AI 先执行 `coreman-worktree .`，建好本次运行的 worktree 并输出路径，改动、检查、提交和开 PR 都在里面做，规则和开发模式一样。多仓库工作区本来就是这样用的，没有变化。
+- 主检出由定期拉取快进，最多比远端晚 30 分钟；主检出没停在默认分支、或已跟踪文件有改动时不会快进，任务读到的就是旧代码。
+- 平台和节点都要升级。节点没升级时照旧每次预先建一个。不涉及数据库迁移。
 
 ## 多仓库工作区
 
@@ -73,6 +82,8 @@ AI 员工编辑页 →「更多设置」→ 体验 →「开发模式」，默�
   - 检出不成（如磁盘满）时这一轮报错，下一轮再来，不让 AI 在没有文件的目录里干活。换机时收起的照原样只带 `.git`。
   - 先看看会收哪些、能省多少：在节点上 `python -m runtime_daemon.parking <工作目录>…`，只读，不改任何东西。
   - 出问题要停：节点 `config.json` 里加 `"park_worktrees": false`、重启守护进程，这台就不再收；已经收起的照样在下次用到时检出。
+- 仓库的 `.gitignore` 漏写了工具的缓存目录时，平台把它们列进 `.git/info/exclude`：`.pnpm-store`、`.next`、`.nuxt`、`.turbo`、`.svelte-kit`、`.parcel-cache`、`.vite`、`.gradle`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache`。否则 Git 把它们当成没提交的改动，worktree 收不起来，换机时还会整个存进 `.git`。建 worktree 和定期检查时补上；仓库 `.gitignore` 里用 `!` 明确要的不受影响。`build`、`dist`、`out` 这类名字可能是成果，不列。
+- worktree 根下 `tmp/` 里没被 Git 跟踪的顶层条目，7 天没有修改就挪进 `.coreman-expired/`，再过 30 天删掉，和工作目录根下的 `tmp/` 一样。
 - 没合并的 worktree 本身不清理，推没推送都一样，由人定期审查要不要保留。闲置 14 天以上的会列在管理台员工工作目录的「占用」页签里（见 [workspace-cleanup.md](workspace-cleanup.md)）。在节点上执行 `git -C <工作目录> worktree list` 可以看到全部 worktree；确认不要了，用 `git worktree remove` 删掉。
 
 worktree 之外 AI 自己克隆的仓库、虚拟环境和 `tmp/` 的清理见 [workspace-cleanup.md](workspace-cleanup.md)。

@@ -7,9 +7,11 @@ import httpx
 import pytest
 
 import runtime_daemon.daemon as daemon_module
-from runtime_daemon import worktree
+from runtime_daemon import parking, worktree
+from runtime_daemon.agent import Agent
 from runtime_daemon.daemon import Daemon
 from tests.unit import test_runtime_worktree as repositories
+from tests.unit.runtime_daemon_support import make_daemon
 from tests.unit.test_runtime_worktree import (
     commit_in,
     git,
@@ -195,3 +197,62 @@ def test_trunk_is_found_without_a_recorded_default_branch(repo, remote, trunk):
     # 主检出也认得主干，照样快进。
     worktree.refresh(repo)
     assert (repo / "README.md").read_text() == "two\n"
+
+
+def test_on_demand_turn_stays_in_the_main_checkout_until_a_worktree_is_made(
+    repo, monkeypatch, capsys
+):
+    """定时任务：不预先建；Agent 用 `coreman-worktree .` 建过之后，下一轮照样备好。"""
+    assert worktree.ensure(repo, "s1", on_demand=True) == repo
+    tree = repo / worktree.DIRECTORY / "s1"
+    assert not tree.exists()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv(worktree.SESSION_ENV, "s1")
+    assert worktree.main(["."]) == 0
+    assert capsys.readouterr().out.strip() == str(tree)
+    worktree.mark_used(tree, 1_000_000)
+    assert parking.park(repo, tree) is not None
+    assert worktree.ensure(repo, "s1", on_demand=True) == repo
+    assert (tree / "README.md").exists() and worktree.last_used(tree) > 1_000_000
+
+
+async def test_daemon_runs_an_on_demand_turn_in_the_working_directory(tmp_path, repo, monkeypatch):
+    node = make_daemon(tmp_path / "node")
+    node.socket_dir = tmp_path
+    agent = Agent(
+        root=repo.parent, home=tmp_path, api_url="http://localhost", token="x" * 32, relay_id="r"
+    )
+    node.agents["claude"] = agent
+    received = []
+
+    def handler(request):
+        received.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    async def send_frames(identity, frames):
+        pass
+
+    monkeypatch.setattr(
+        daemon_module.httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(handler)
+    )
+    node.send_frames = send_frames
+    body = {
+        "working_dir": str(repo),
+        "session_id": "s1",
+        "worktree": True,
+        "worktree_on_demand": True,
+    }
+    await node.execute(
+        {
+            "id": "t1",
+            "provider": "claude",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "body": base64.b64encode(json.dumps(body).encode()).decode(),
+        }
+    )
+    [sent] = received
+    assert sent["working_dir"] == str(repo)
+    assert sent["env_vars"][worktree.SESSION_ENV] == "s1"
+    assert "worktree" not in sent and "worktree_on_demand" not in sent
+    assert not (repo / worktree.DIRECTORY / "s1").exists()

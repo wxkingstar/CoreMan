@@ -125,6 +125,8 @@ class ChatRequest:
     turn_context: str = ""
     # 开发模式：节点把 Git 工作目录换成本会话的 worktree。
     worktree: bool = False
+    # 定时任务：不预先建 worktree，留在工作目录里跑，要改代码时再建。没升级的节点照旧预先建。
+    worktree_on_demand: bool = False
     # 换运行时后原生续聊的首轮：驱动续不上原会话、改开新会话时，把这段放进本轮块。
     resume_fallback: str = ""
     # 飞书话题继承群主会话的首轮：本会话还不存在时，驱动从这个会话分叉出来；分叉不了时
@@ -165,8 +167,9 @@ class ChatRequest:
 
         `max_turns` 仅 claude backend 携带；`effort`、`env_vars`、`resume_fallback`、
         `fork_session_id` 非空才带，`max_context_tokens` 为正整数才带（未配置时完全省略），
-        `worktree`、`sandbox` 为真才带（后者连同 `transcript`）；`session_id` 原样透传（cron 与
-        体检传空字符串）；`state_mirror` 不为 None 且不是沙箱里的一轮才带。
+        `worktree`（连同 `worktree_on_demand`）、`sandbox`（连同 `transcript`）为真才带；
+        `session_id` 原样透传（cron 与体检传空字符串）；`state_mirror` 不为 None 且不是沙箱里的
+        一轮才带。
         """
         body: dict[str, Any] = {
             "model": self.model,
@@ -193,6 +196,8 @@ class ChatRequest:
             body["env_vars"] = dict(self.env_vars)
         if self.worktree:
             body["worktree"] = True
+            if self.worktree_on_demand:
+                body["worktree_on_demand"] = True
         if self.sandbox:
             body["sandbox"] = True
             body["transcript"] = dict(self.transcript or {})

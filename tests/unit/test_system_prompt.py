@@ -312,6 +312,17 @@ def test_dev_mode_section_only_when_enabled_and_before_custom_prompt() -> None:
     assert "Never push to or rebase the default branch" in out
 
 
+def test_scheduled_checkout_rule_only_for_development_mode_runs() -> None:
+    def build(**flags: bool) -> str:
+        return build_system_prompt(
+            segments=SEG, backend="claude", verbosity_level=4, bot_prompt="", tag=TAG, **flags
+        )
+
+    title = "# Code in Scheduled Runs"
+    assert title in build(dev_mode=True, scheduled=True)
+    assert title not in build(dev_mode=True) and title not in build(scheduled=True)
+
+
 def test_read_only_checkout_replaces_development_and_rule_documents() -> None:
     out = build_system_prompt(
         segments=SEG,

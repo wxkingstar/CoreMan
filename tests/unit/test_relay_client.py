@@ -122,7 +122,7 @@ def test_to_body_sends_worktree_only_in_dev_mode() -> None:
         ).to_body()
 
     assert "worktree" not in body(False)
-    assert body(True)["worktree"] is True
+    assert body(True)["worktree"] is True and "worktree_on_demand" not in body(True)
 
 
 def test_to_body_sends_max_context_tokens_only_when_positive() -> None:

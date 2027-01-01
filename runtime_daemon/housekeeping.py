@@ -32,6 +32,9 @@
    合计不超过 TRASH_LIMIT 就挪进 `.coreman-expired/`，然后整个删掉。超过的、里面还有仓库的留着。
 8. 工作目录（或多仓库工作区里各仓库）的 `.git/objects/pack` 里对象完全相同的包只留一个，多出来的
    挪进 `.coreman-expired/`；有多包索引的先让索引不再管要挪走的包（见 dedupe_packs）。
+9. 会话 worktree 根下的 `tmp/`：没被 Git 跟踪的顶层条目和第 4 条一样处理。
+10. `.git` 里大半是没有引用够得着的旧对象（换机快照用完后留下的）时用 `git gc` 收，够不着满
+   GARBAGE_SECONDS 的才真删（见 collect_garbage）。
 
 不碰：工作目录本身（员工的主检出）、用过开发模式的仓库（有 `.coreman-worktrees`，由 worktree 管）、
 平台目录（workspace.platform_name；员工自己起的 `.coreman-` 开头的名字照常看）、Agent 配置目录
@@ -53,7 +56,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .agent import OperationError
-from .workspace import BUILD_CACHE_NAMES, platform_name, same_dir
+from .workspace import BUILD_CACHE_NAMES, platform_name, replace_file, same_dir
 from .worktree import (
     CLEAN_KEEP,
     DIRECTORY,
@@ -96,6 +99,14 @@ PACK_PARTS = (".pack", ".idx", ".rev", ".bitmap")
 # 包的索引文件（版本 2）开头：魔数、版本号，后面是 256 项的扇出表。
 IDX_HEADER = b"\xfftOc\x00\x00\x00\x02"
 MIDX = "multi-pack-index"
+# 没有引用够得着的对象留这么久再删，和 Git 自己的默认一致。
+GARBAGE_SECONDS = 14 * 24 * 3600
+# 够不着的对象合计这么大、又占对象库一半以上才值得整理：重新打包要读写整个对象库，下次换机也要把
+# 新包整个重传，正常的仓库不动。
+GARBAGE_BYTES = 500 * 10**6
+# 上次查看对象库的时间，记在 `.git` 里。隔得比 GARBAGE_SECONDS 长一点，下一次来时上次的都到期了。
+GARBAGE_MARK = "coreman-gc"
+GARBAGE_INTERVAL = GARBAGE_SECONDS + 24 * 3600
 TMP = "tmp"
 EXPIRED = ".coreman-expired"
 # Claude Code 子代理的 worktree 相对检出的位置。
@@ -342,7 +353,7 @@ def tidy(
     """清理一个员工工作目录，返回各类处理了几个。closed 是平台查到的已关闭任务（任务号 → 关闭
     时间）：关闭满 TASK_SECONDS 的任务目录按已结束的收；没给、没查到的按普通临时位置处理。"""
     now = time.time() if now is None else now
-    counts = {"cache": 0, "clone": 0, "venv": 0, "tmp": 0, "bulk": 0, "pack": 0}
+    counts = {"cache": 0, "clone": 0, "venv": 0, "tmp": 0, "bulk": 0, "pack": 0, "gc": 0}
     keep = {root}
     for repo in nested_repos(root):
         if (repo / DIRECTORY).is_dir():
@@ -353,6 +364,7 @@ def tidy(
         if now - (closed or {}).get(number, now) > TASK_SECONDS
     }
     budget = Budget()
+    borrowers: list[Path] = []
 
     def bulky(entry: Path, relative: tuple[str, ...]) -> bool:
         """已结束任务的隐藏目录里不含仓库的大块头：闲置够了就挪进过期区。"""
@@ -407,6 +419,8 @@ def tidy(
             if name in CACHE_DIRS or name == DIRECTORY:
                 continue
             inside = over or entry in ended
+            if os.path.lexists(entry / ".git" / "objects" / "info" / "alternates"):
+                borrowers.append(entry)
             if os.path.lexists(entry / ".git") and entry not in keep:
 
                 def aside(extra: list[str], checkout: Path = entry) -> bool:
@@ -427,7 +441,8 @@ def tidy(
                 return False
         return True
 
-    if walk(root, ()):
+    complete = walk(root, ())
+    if complete:
         # 遍历不进 `.git`；里面已结束任务的任务目录单独看。
         walk(root / ".git", (".git",), only=sorted(p for p in ended if p.parent == root / ".git"))
     for tree in agent_trees(root):
@@ -444,7 +459,14 @@ def tidy(
             counts["pack"] += dedupe_packs(root, repo, now)
         except OSError as exc:
             LOG.warning("duplicate pack cleanup failed: %s", type(exc).__name__)
-    counts["tmp"] = expire_tmp(root, now)
+        # 有克隆借用别处的对象库（`git clone --shared`）、或没看全时不整理：借用方还要的对象，
+        # 这边的引用可能已经够不着了。
+        if complete and not borrowers:
+            try:
+                counts["gc"] += collect_garbage(repo, now)
+            except (OperationError, OSError, ValueError) as exc:
+                LOG.warning("git garbage collection failed: %s", str(exc)[:200])
+    counts["tmp"] = expire_tmp(root, now) + expire_tree_tmp(root, now)
     purge_expired(root / EXPIRED, now)
     if any(counts.values()):
         LOG.info("workspace cleanup: %s", ", ".join(f"{k}={v}" for k, v in counts.items()))
@@ -747,6 +769,46 @@ def dedupe_packs(root: Path, repo: Path, now: float) -> int:
     return len(drop)
 
 
+def collect_garbage(repo: Path, now: float) -> bool:
+    """对象库大半是没有引用够得着的旧对象时整理一次，返回整理了没有。
+
+    换机时每个 worktree 没提交的内容存成一个提交，放回后只删引用，对象一直留着：Git 自带的整理按
+    松散对象数和包数触发，换机落位的是整包，够不着那个数。
+
+    `git gc` 认所有引用、各 worktree 的 HEAD 与暂存区、reflog 和 stash，够不着满 GARBAGE_SECONDS 的
+    才删，不满的先集中到一个包里，下次来再删。reflog 不过期，失联的 worktree 登记也不清。Git 早于
+    2.37 会把够不着的对象拆成海量小文件，不做。"""
+    folder = repo / ".git"
+    if any(os.path.lexists(folder / n) for n in ("gc.pid", "objects/maintenance.lock")):
+        return False
+    size = sum(p.stat().st_size for p in (folder / "objects" / "pack").glob("pack-*.pack"))
+    if size < GARBAGE_BYTES:
+        return False
+    mark = folder / GARBAGE_MARK
+    if mark.is_symlink():
+        return False
+    if mark.is_file() and now - float(mark.read_text()[:32]) < GARBAGE_INTERVAL:
+        return False
+    version = re.search(r"(\d+)\.(\d+)", git(repo, "version"))
+    if version is None or (int(version[1]), int(version[2])) < (2, 37):
+        return False
+    replace_file(mark, f"{int(now)}\n".encode())
+    used = int(
+        git(
+            repo,
+            *("rev-list", "--objects", "--all", "--reflog", "--indexed-objects", "--disk-usage"),
+            timeout=300,
+        )
+    )
+    if size - used < max(GARBAGE_BYTES, size // 2):
+        return False
+    keep = ("gc.reflogExpire", "gc.reflogExpireUnreachable", "gc.worktreePruneExpire")
+    options = [part for name in keep for part in ("-c", f"{name}=never")]
+    expiry = f"--prune=@{int(now - GARBAGE_SECONDS)}"
+    git(repo, *options, "-c", "gc.cruftPacks=true", "gc", "--quiet", expiry, timeout=1200)
+    return True
+
+
 def newest(path: Path, budget: Budget) -> float | None:
     """path 下最新的修改时间；看不完（太多）时返回 None，当作还在用。"""
     latest = mtime(path)
@@ -789,6 +851,27 @@ def expire_tmp(root: Path, now: float) -> int:
             moved += 1
         except OSError:
             continue
+    return moved
+
+
+def expire_tree_tmp(root: Path, now: float) -> int:
+    """会话 worktree 根下 tmp/ 里的顶层条目，和 expire_tmp 同样处理；Git 跟踪的不动。"""
+    budget, moved = Budget(), 0
+    for repo in [root] if is_repo(root) else nested_repos(root):
+        for tree in sorted((repo / DIRECTORY).glob("[!.]*")):
+            folder = tree / TMP
+            if tree.is_symlink() or folder.is_symlink() or not folder.is_dir():
+                continue
+            try:
+                listing = git(tree, "ls-files", "-z", TMP).split("\0")
+                tracked = {Path(name).parts[1] for name in listing if name}
+                for entry in sorted(folder.iterdir()):
+                    latest = None if entry.name in tracked else newest(entry, budget)
+                    if latest is not None and now - latest > TMP_SECONDS:
+                        expire(root, entry, now)
+                        moved += 1
+            except (OperationError, OSError) as exc:
+                LOG.warning("worktree tmp cleanup failed: %s", type(exc).__name__)
     return moved
 
 
