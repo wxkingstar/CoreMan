@@ -95,6 +95,7 @@ SAY_AGAIN = "say_again"
 # 代表人锁定时，这一轮只是别人随口说的话（不是答卡、批准、改要求），写是哪几个人说的；
 # 不和别的并成一轮。
 WORDS_KEY = "work_words"
+HALF_DONE = "{} 的结果交回过一次，那一轮做到一半停下了：再交回时先核对做到哪，做过的不要重做。"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
 _CARRIED = (
@@ -382,6 +383,8 @@ async def _folds(
         and not ("act_as" in by and BORROWED in by)
         and not limited(turn)
         and is_words(turn) == words
+        # 几个人的话合在一起的一轮不并：并进去就记不清是谁说的。
+        and len(words_by(turn)) < 2
         and not (silent and not (turn.payload or {}).get("work_silent"))
         and not (event is not None and _attached(event))
     )
@@ -542,10 +545,12 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
         results.put_back(row, turn, own=True)
         return
     if _answer_of_another(row, turn):
-        from coreman.core.work_tasks import results
+        from coreman.core.work_tasks import later, results
 
         # 他答了问他的：结果放回任务上，仍以他的身份再交一次。
-        results.put_back(row, turn, own=True)
+        if results.put_back(row, turn, own=True) and turn.status in tasks.ACTIVE:
+            codes = "、".join(results_in(str((turn.payload or {}).get("work_note") or "")))
+            later.keep(row, f"answer:{turn.id}", HALF_DONE.format(codes))
         return
     if said_by := _others(row, turn):
         from coreman.core.work_tasks import results
@@ -614,6 +619,8 @@ async def ask_again(session: AsyncSession, row: WorkTask, base_url: str) -> None
     from coreman.core.work_tasks import execute, progress  # 它们引用本模块
 
     data = dict(row.delivery or {})
+    if row.status == "cancelled":
+        return
     if not (left := data.pop(SAY_AGAIN, None)) or progress.is_paused(row):
         return
     over = row.status in ("done", "review")

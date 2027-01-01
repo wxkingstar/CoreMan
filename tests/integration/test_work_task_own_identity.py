@@ -836,3 +836,40 @@ async def test_casual_words_redone_after_a_break_are_still_casual(db_session, mo
     assert again.id != hers.id and again.user_id == s.carol.id and again.payload[turns.WORDS_KEY]
     await _pause(s, child)
     assert SAID not in (await _continue(s, child)).payload["work_note"]
+
+
+async def test_a_cancelled_task_asks_nobody(db_session, monkeypatch):
+    """继续后又取消了：不再请人重说。"""
+    s = await _ready(db_session, monkeypatch)
+    await _reached(s, s.carol)
+    await _says(s, SAID, s.carol)
+    await _pause(s, s.row)
+    his = await _continue(s, s.row)
+    await service.cancel(s.db, s.row, s.bob, "不做了")
+    await s.db.commit()
+    await _ends(s, his, "停了", "stopped")
+    assert s.row.status == "cancelled" and await _asked(s) == []
+
+
+async def test_words_of_several_people_are_not_folded_into_one_speaker(db_session, monkeypatch):
+    """几个人的话那一轮断了，后面排着其中一人的一轮：不并，免得漏请别人。"""
+    s = await _ready(db_session, monkeypatch)
+    child, hers = await _comment_on(s, s.carol)
+    assert await turns._folds_into(s.db, hers, hers)
+    hers.payload = {**hers.payload, turns.WORDS_KEY: [str(s.bob.id), str(s.carol.id)]}
+    assert not await turns._folds_into(s.db, hers, hers)
+
+
+@pytest.mark.parametrize("running", [True, False])
+async def test_an_answer_half_done_says_so(db_session, monkeypatch, running):
+    """答复那一轮已经在做时暂停：继续后告诉员工先核对，不重复做。"""
+    s = await _ready(db_session, monkeypatch)
+    await _says(s, SAID, s.alice)
+    (hers,) = await _turns(s.db, s.row)
+    note = "### T-9 查一下\n好\n" + turns.RESULT_END.format("T-9")
+    drop = (turns.WORDS_KEY, turns.OTHERS_KEY, turns.ORIGINAL_KEY)
+    kept = {k: v for k, v in hers.payload.items() if k not in drop}
+    hers.payload = {**kept, "work_trigger": "resume", "work_note": note}
+    hers.status = "running" if running else "queued"
+    await turns.keep(s.db, s.row, hers)
+    assert ("做到一半" in str(s.row.delivery)) is running and "T-9" in str(s.row.delivery)
