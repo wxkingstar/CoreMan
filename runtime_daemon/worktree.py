@@ -101,6 +101,8 @@ SESSION_ENV = "COREMAN_WORKTREE_SESSION"
 # 主任务编号，平台放进这一轮的环境变量；同组的会话可以移交 worktree。记在元数据目录的 GROUP_MARK。
 GROUP_ENV = "COREMAN_WORKTREE_GROUP"
 GROUP_MARK = "coreman-group"
+# 定时任务的会话就在这个 worktree 里跑（见 ensure 的 on_demand），不是 Agent 自己另建的。
+HOME_MARK = "coreman-home"
 # 守护进程回答「哪些会话眼下不能碰」的本机 socket（daemon.serve_busy），coreman-worktree 靠它。
 BUSY_ENV = "COREMAN_WORKTREE_BUSY"
 # worktree 移交出去的会话停在哪：`<前缀>/<会话>/<移交时间>/<分支>`，没有分支时最后一段是 HEAD。
@@ -198,8 +200,9 @@ def ensure(
 ) -> Path:
     """返回这个会话的 worktree；不是 Git 仓库（或会话 id 为空）时原样返回工作目录。
 
-    on_demand（定时任务）：多数只读代码，不预先建，也留在工作目录里跑；要改代码时 Agent 自己用
-    `coreman-worktree .` 建，和多仓库工作区一样。
+    on_demand（定时任务）：多数只读代码，主检出干净又是最新时不预先建，留在工作目录里跑；要改代码
+    时 Agent 自己用 `coreman-worktree .` 建，和多仓库工作区一样。主检出停在旧代码上、有改动时照旧
+    预先建，不能拿旧代码干活；这样开始的会话以后一直在那个 worktree 里（续聊按目录）。
 
     多仓库工作区里，这个会话早先建过的 worktree 每轮都备好：Agent 记得路径，续聊时不一定再叫
     `coreman-worktree`，收起了的（见 parking）、换机过来还没检出的不能让它看到空目录；移交给了
@@ -207,6 +210,10 @@ def ensure(
 
     group 是主任务编号，busy 返回眼下不能碰的会话（问不出来返回 None）；都给了才会接手同组的
     worktree。"""
+    home = on_demand and is_repo(repo) and bool(SESSION.fullmatch(session_id or ""))
+    if home:
+        admin = admin_dir(repo / DIRECTORY / session_id)
+        on_demand = not (admin and (admin / HOME_MARK).is_file()) and current(repo)
     if on_demand or not session_id or not is_repo(repo):
         if SESSION.fullmatch(session_id or ""):
             for nested in [repo] if is_repo(repo) else nested_repos(repo):
@@ -226,7 +233,35 @@ def ensure(
     link_shared(repo, tree)
     # 记下最近一次使用，定期清理按它判断闲置。
     mark_used(tree)
+    admin = admin_dir(tree)
+    if home and admin is not None:
+        replace_file(admin / HOME_MARK, b"")
     return tree
+
+
+def fast_forward(repo: Path, base: str | None) -> bool:
+    """主检出停在默认分支、已跟踪的文件没有改动时快进到远端最新（已经拉取过）；返回快进之后是不是
+    干净又最新。没有远端默认分支时没有更新的可比，只看干不干净。在仓库锁里调用。"""
+    restore_dropped(repo)
+    if base and git(repo, "branch", "--show-current") != base:
+        return False
+    # 只看已跟踪的文件：主检出里常有没进仓库的临时文件，不能因此一直停在旧代码上。
+    # 新提交要写的位置正好有未跟踪文件时 git 自己会拒绝，什么都不动。
+    if git(repo, "status", "--porcelain", "--untracked-files=no"):
+        return False
+    if base:
+        try:
+            git(repo, "merge", "--ff-only", f"origin/{base}")
+        except OperationError as exc:
+            LOG.warning("main checkout fast-forward failed: %s", str(exc)[:200])
+            return False
+    return True
+
+
+def current(repo: Path) -> bool:
+    """拉取远端，看主检出能不能直接拿来读：干净，而且是默认分支的最新提交。"""
+    with locked(repo):
+        return fast_forward(repo, fetch(repo))
 
 
 def prepare(
@@ -536,14 +571,8 @@ def refresh(repo: Path, now: float | None = None) -> None:
     with locked(repo):
         exclude(repo, CACHE_EXCLUDES)
         base = fetch(repo)
-        if base and git(repo, "branch", "--show-current") == base:
-            # 只看已跟踪的文件：主检出里常有没进仓库的临时文件，不能因此一直停在旧代码上。
-            # 新提交要写的位置正好有未跟踪文件时 git 自己会拒绝，什么都不动。
-            if not git(repo, "status", "--porcelain", "--untracked-files=no"):
-                try:
-                    git(repo, "merge", "--ff-only", f"origin/{base}")
-                except OperationError as exc:
-                    LOG.warning("main checkout fast-forward failed: %s", str(exc)[:200])
+        if base:
+            fast_forward(repo, base)
         for tree in sorted((repo / DIRECTORY).iterdir()):
             if tree.is_symlink() or not (tree / ".git").is_file():
                 continue
@@ -784,7 +813,8 @@ def restore_uncommitted(repo: Path, tree: Path) -> None:
 
 def restore_dropped(tree: Path) -> None:
     """早先的换机不带凭据名的文件，连被 Git 跟踪的（`.env.example` 等）也落下了：worktree 里从此
-    一直有一条「已删除」的改动，合并了也删不掉，每次换机还因为不干净而整个带走。工作树里缺的、
+    一直有一条「已删除」的改动，合并了也删不掉，每次换机还因为不干净而整个带走；主检出里有这样
+    一条就一直不快进。工作树里缺的、
     凭据名的已跟踪文件按暂存区放回来；别的改动不碰。"""
     deleted = git(tree, "ls-files", "-z", "--deleted")
     names = [name for name in deleted.split("\0") if name and secret_name(name)]

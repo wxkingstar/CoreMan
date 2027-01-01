@@ -777,9 +777,12 @@ def collect_garbage(repo: Path, now: float) -> bool:
 
     `git gc` 认所有引用、各 worktree 的 HEAD 与暂存区、reflog 和 stash，够不着满 GARBAGE_SECONDS 的
     才删，不满的先集中到一个包里，下次来再删。reflog 不过期，失联的 worktree 登记也不清。Git 早于
-    2.37 会把够不着的对象拆成海量小文件，不做。"""
+    2.37 会把够不着的对象拆成海量小文件，不做。部分克隆（`--filter=blob:none`）也不做：数对象会把
+    本机没有的内容逐个从远端拉下来，而按需拉来的对象 Git 本来就不回收。"""
     folder = repo / ".git"
     if any(os.path.lexists(folder / n) for n in ("gc.pid", "objects/maintenance.lock")):
+        return False
+    if any((folder / "objects" / "pack").glob("*.promisor")):
         return False
     size = sum(p.stat().st_size for p in (folder / "objects" / "pack").glob("pack-*.pack"))
     if size < GARBAGE_BYTES:
@@ -822,6 +825,12 @@ def newest(path: Path, budget: Budget) -> float | None:
     return latest
 
 
+def tracked_tmp(checkout: Path) -> set[str]:
+    """checkout 的 tmp/ 里有 Git 跟踪的顶层条目：挪走就成了没提交的改动，主检出从此不再快进。"""
+    listing = git(checkout, "ls-files", "-z", TMP).split("\0")
+    return {Path(name).parts[1] for name in listing if name}
+
+
 def expire_tmp(root: Path, now: float) -> int:
     """工作目录根下 tmp/ 里超过 TMP_SECONDS 没动过的顶层条目挪进 .coreman-expired/<时间>/。"""
     folder = root / TMP
@@ -830,8 +839,9 @@ def expire_tmp(root: Path, now: float) -> int:
     budget = Budget()
     stale = []
     try:
-        entries = sorted(folder.iterdir())
-    except OSError:
+        tracked = tracked_tmp(root) if is_repo(root) else set()
+        entries = sorted(e for e in folder.iterdir() if e.name not in tracked)
+    except (OperationError, OSError):
         return 0
     for entry in entries:
         latest = newest(entry, budget)
@@ -863,8 +873,7 @@ def expire_tree_tmp(root: Path, now: float) -> int:
             if tree.is_symlink() or folder.is_symlink() or not folder.is_dir():
                 continue
             try:
-                listing = git(tree, "ls-files", "-z", TMP).split("\0")
-                tracked = {Path(name).parts[1] for name in listing if name}
+                tracked = tracked_tmp(tree)
                 for entry in sorted(folder.iterdir()):
                     latest = None if entry.name in tracked else newest(entry, budget)
                     if latest is not None and now - latest > TMP_SECONDS:

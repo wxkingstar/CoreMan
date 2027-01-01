@@ -256,3 +256,33 @@ async def test_daemon_runs_an_on_demand_turn_in_the_working_directory(tmp_path, 
     assert sent["env_vars"][worktree.SESSION_ENV] == "s1"
     assert "worktree" not in sent and "worktree_on_demand" not in sent
     assert not (repo / worktree.DIRECTORY / "s1").exists()
+
+
+@pytest.mark.parametrize("case", ["edited", "branch", "blocked"])
+def test_on_demand_turn_gets_a_worktree_when_the_main_checkout_is_not_current(repo, remote, case):
+    """主检出停在旧代码上时，定时任务不能拿它干活；续跑也留在同一个目录。"""
+    worktree.ensure(repo, "other")
+    if case == "edited":
+        (repo / "README.md").write_text("local edit")
+    elif case == "branch":
+        git(repo, "switch", "-q", "-c", "feature")
+    else:
+        (repo / "new.txt").write_text("in the way")
+    push_upstream(remote, "two", name="new.txt")
+    tree = worktree.ensure(repo, "s1", on_demand=True)
+    assert tree == repo / worktree.DIRECTORY / "s1"
+    assert (tree / "new.txt").read_text() == "two"
+    git(repo, "stash", "-q", "-u")
+    git(repo, "switch", "-q", worktree.default_branch(repo))
+    assert worktree.ensure(repo, "s2", on_demand=True) == repo
+    assert worktree.ensure(repo, "s1", on_demand=True) == tree
+
+
+def test_on_demand_turn_reads_the_latest_code_in_the_main_checkout(repo, remote):
+    """早先换机落下的 `.env.example` 先放回来，不再挡着快进。"""
+    push_upstream(remote, "A=", name=".env.example")
+    git(repo, "pull", "-q")
+    (repo / ".env.example").unlink()
+    push_upstream(remote, "two", name="new.txt")
+    assert worktree.ensure(repo, "s1", on_demand=True) == repo
+    assert (repo / "new.txt").read_text() == "two" and (repo / ".env.example").exists()
