@@ -19,6 +19,8 @@ from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import CredentialBinding, PersonalCredential
 from coreman.core.logging import get_logger
 from coreman.core.personal_credentials.policy import value_aad
+from coreman.core.work_tasks import github_token
+from coreman.core.work_tasks.github_token import Token as ReadToken
 
 log = get_logger(__name__)
 
@@ -161,7 +163,7 @@ class Person:
     `reader` 是平台自己的只读令牌：他的令牌读不到时用它读，不用来写。
     """
 
-    def __init__(self, http: httpx.AsyncClient, values: list[str], reader: str | None = None):
+    def __init__(self, http: httpx.AsyncClient, values: list[str], reader: ReadToken | None = None):
         self._http = http
         self._values = list(values)
         self._reader = reader
@@ -199,8 +201,22 @@ class Person:
 
     async def get(self, path: str) -> Any:
         """读：返回内容；都读不到抛 `Refused`。"""
-        values = [*self._values, *([self._reader] if self._reader else [])]
-        return (await self._try(values, "GET", path, None))[1]
+        try:
+            return (await self._try(list(self._values), "GET", path, None))[1]
+        except Refused as refused:
+            try:
+                reader = await github_token.value(self._reader, path)
+            except github_token.Unavailable as exc:
+                raise Unavailable(str(exc), unsent=True) from None
+            if not reader:
+                raise
+            try:
+                return (await request(self._http, reader, "GET", path))[1]
+            except Refused as exc:
+                if exc.status == 401:
+                    github_token.forget(self._reader, path)
+                # 他自己有令牌的，说他的为什么不行。
+                raise (refused if self._values else exc) from None
 
     async def call(
         self, method: str, path: str, body: dict[str, Any] | None = None

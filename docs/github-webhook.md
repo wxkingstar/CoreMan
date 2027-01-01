@@ -111,7 +111,29 @@ AI 员工常用真人的 GitHub 令牌发言，为了不自问自答：
 |---|---|
 | `GITHUB_WEBHOOK_SECRET` | webhook 的签名密钥（GitHub 上填的 Secret）。配了才开接口；不配时接口回 503，平台照旧只靠轮询。 |
 | `WORK_TASK_GITHUB_TOKEN` | 可选，但建议配。只读令牌（Pull requests、Commit statuses、Actions、Contents、Deployments 读）：查 PR 当前提交与能否合并、CI 每个 job 的结果、发布失败的步骤、某次发布是否包含这次合并。没配时 CI 结果按收到的事件算（只到 workflow 一级），冲突检查不做，发布只认合并提交本身。细粒度个人令牌没有 Checks 这项权限可选，平台改从 Actions 接口查各个 job；别的 GitHub 应用报的检查看不到，没过也不会拦住合并卡。 |
+| `WORK_TASK_GITHUB_CREDENTIAL_HELPER` | 可选，代替上面那条固定令牌：一条按仓库现取短期令牌的命令，两个都配时用它。见下面「按仓库现取令牌」。 |
 | `GITHUB_DEPLOY_WORKFLOWS` | 可选，JSON。哪些 workflow 是发布：仓库（`owner/name`，`"*"` 为所有仓库）→ {环境名: workflow 名的通配}。仓库自己的优先于 `"*"`。例：`{"*": {"test": "deploy-test*", "prod": "release*"}, "acme/web": {"staging": "Deploy staging"}}`。发布 workflow 不算进 CI 结果。 |
+
+### 按仓库现取令牌
+
+令牌由别的系统按仓库发、很快过期时（例如 GitHub App 的 installation token），配
+`WORK_TASK_GITHUB_CREDENTIAL_HELPER`。它是一条命令，按 [git 凭据助手](https://git-scm.com/docs/gitcredentials)
+的格式取令牌：平台在后面加上 `get` 运行（不经 shell，所以不支持管道、变量），标准输入是
+
+```
+protocol=https
+host=github.com
+path=acme/web.git
+```
+
+命令在标准输出写 `password=<令牌>`，最好再写 `password_expiry_utc=<到期的 Unix 时间，秒>`：
+
+- 写了到期时间的用到到期前 5 分钟，没写的用 5 分钟；令牌只留在内存里。
+- 正常结束、没写 `password`：这个仓库没有令牌可用，和没有权限一样处理，5 分钟后再问。
+- 退出码不是 0、15 秒没结束：这次没取到，不当成没有权限，30 秒后再试。标准错误的内容不记录。
+
+令牌要的权限和 `WORK_TASK_GITHUB_TOKEN` 一样；GitHub App 的令牌可以再给 Checks 读权限，别的应用报的检查
+也看得到。会读 GitHub 的不止一个服务，API、worker、scheduler 和各个网关里都要能运行这条命令。
 
 手动触发（`workflow_dispatch`）的发布，运行记录里的提交只是触发时的默认分支，平台不当成发布版本。
 依次从两处认实际发的提交，都认不出就保持未确认（照常通知、照常发发布卡）：
