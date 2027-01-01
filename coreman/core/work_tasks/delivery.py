@@ -1170,6 +1170,7 @@ def prs(root: WorkTask, task: str = "") -> list[dict[str, Any]]:
             "url": url,
             "branch": entry.get("branch") or seen.get("branch", ""),
             "task": entry.get("task") or seen.get("task", ""),
+            "at": entry.get("at"),
         }
     merged, gone = merged_prs(root), closed(root)
     out = [
@@ -1177,6 +1178,8 @@ def prs(root: WorkTask, task: str = "") -> list[dict[str, Any]]:
             "name": key.partition("/")[2],
             "url": pr["url"],
             "branch": pr["branch"],
+            # 开着、关掉的是登记的时间，合并了的是看到合并的时间。
+            "at": pr["at"],
             "state": "merged" if key in merged else "closed" if key in gone else "open",
         }
         for key, pr in reversed(found.items())

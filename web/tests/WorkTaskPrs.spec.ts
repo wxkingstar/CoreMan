@@ -4,7 +4,7 @@ import type { WorkTaskPr } from '@/api/workTasks'
 import { closePage, openPage, press, t, taskDetail, taskRow, taskServer } from './workTaskPages'
 
 const pr = (n: number, state: WorkTaskPr['state'], branch = `feat/p${n}`): WorkTaskPr => ({
-  name: `shop#${n}`, url: `https://github.com/acme/shop/pull/${n}`, branch, state,
+  name: `shop#${n}`, url: `https://github.com/acme/shop/pull/${n}`, branch, state, at: '2026-11-02T00:00:00Z',
 })
 
 describe('任务页：PR 和分支', () => {
@@ -20,13 +20,17 @@ describe('任务页：PR 和分支', () => {
     ])
     expect(rows[1].text()).toContain('feat/p2')
     expect(rows[1].text()).toContain(t('workTasks.prStates.merged'))
-    expect(rows[2].text()).not.toContain(t('workTasks.branch'))
+    expect(rows.map(row => row.find('[data-test="copy-branch"]').exists())).toEqual([true, true, false])
+    expect(rows.map(row => row.attributes('data-state'))).toEqual(['open', 'merged', 'closed'])
+    expect(wrapper.findAll('.count').map(one => one.text())).toEqual(
+      (['open', 'merged', 'closed'] as const).map(state => `1 ${t(`workTasks.prStates.${state}`)}`),
+    )
   })
 
   it('多的先收起来；没有 PR 就不占地方', async () => {
     const server = taskServer({ 'GET /T-7': taskDetail(7, { prs: [1, 2, 3, 4, 5].map(n => pr(n, 'open')) }) })
     const { wrapper } = await openPage('/work-tasks/T-7')
-    expect(wrapper.text()).toContain(t('workTasks.prsMore', { n: 2 }))
+    expect(wrapper.text()).toContain(t('workTasks.prsMore', { n: 1 }))
     expect(wrapper.text()).not.toContain('shop#5')
     await press(wrapper, 'all-prs')
     expect(wrapper.text()).toContain('shop#5')

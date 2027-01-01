@@ -132,7 +132,9 @@ async def test_a_pr_with_the_code_is_linked_and_its_merge_is_recorded(s):
     assert _stages(s.row)[-1] == ("pr_open", PR8)
     assert s.row.delivery["pr_url"] == PR8 and s.row.delivery["head_sha"] == HEAD
     # 任务页列出来：新的在前，带分支名。
-    assert delivery.prs(s.row) == [
+    listed = delivery.prs(s.row)
+    assert all(pr.pop("at") for pr in listed)
+    assert listed == [
         {"name": "shop#8", "url": PR8, "branch": "fix-back", "state": "open"},
         {"name": "shop#7", "url": PR, "branch": "", "state": "open"},
     ]
@@ -261,7 +263,8 @@ async def test_the_branch_of_a_pr_an_agent_registers(s):
     assert made["ok"], made
     await s.db.refresh(s.row)
     mine = [{"name": "shop#8", "url": PR8, "branch": "feat/page", "state": "open"}]
-    assert (await view.detail(s.db, child, s.bob))["prs"] == mine
+    (own,) = (await view.detail(s.db, child, s.bob))["prs"]
+    assert own.pop("at") and [own] == mine
     assert len((await view.detail(s.db, s.row, s.bob))["prs"]) == 2
     # 之前登记、没记分支的，下次有动静时补上；合并了的排到后面。
     await _pr(s, "synchronize", "返回", number=7, branch="old-branch")

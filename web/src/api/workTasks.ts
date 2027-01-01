@@ -193,7 +193,7 @@ export interface WorkTask {
   steps?: number; steps_done?: number; decisions?: number; decisions_open?: number
 }
 /** 这件事的一个 PR；`name` 是「仓库#编号」，`branch` 看不到时是空的。 */
-export interface WorkTaskPr { name: string; url: string; branch: string; state: 'open' | 'merged' | 'closed' }
+export interface WorkTaskPr { name: string; url: string; branch: string; at: string | null; state: 'open' | 'merged' | 'closed' }
 export interface WorkTaskEvent {
   id: number; kind: string; actor_type: 'human' | 'bot' | 'system'; actor_name: string
   human_text: string; agent_detail: Record<string, unknown>; created_at: string

@@ -473,11 +473,6 @@ function commentKey(e: KeyboardEvent): void {
               :title="detail.parent.title"
             />
           </p>
-          <WorkTaskPrs
-            v-if="detail?.prs?.length"
-            :key="detail.code"
-            :prs="detail.prs"
-          />
         </div>
         <!-- 操作按钮：够宽时在标题右边；一栏时挪到全貌下面，不占手机的第一屏。 -->
         <Teleport
@@ -745,6 +740,12 @@ function commentKey(e: KeyboardEvent): void {
         class="task-actions-slot"
       />
       <aside class="task-side">
+        <WorkTaskPrs
+          v-if="detail.prs?.length"
+          :key="detail.code"
+          class="task-detail cm-panel"
+          :prs="detail.prs"
+        />
         <section class="task-detail cm-panel">
           <div class="timeline-head">
             <h4>{{ t('workTasks.timeline') }}</h4>
