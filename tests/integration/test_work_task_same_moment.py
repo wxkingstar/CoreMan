@@ -90,10 +90,16 @@ async def _sent(db_session: AsyncSession, like: str) -> list[OutboxItem]:
 async def test_a_follow_up_cancelled_at_that_moment_is_not_started(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:
-    """有人正在取消其中一件，另一位点了「全部开工」：取消的那件不开，别的照开。"""
+    """有人正在取消其中一件，另一位点了「按选的办」：取消的那件不开，别的照开。"""
     lead, helper, alice, root = await _setup(db_session)
     helper.enabled = True
     await _hand_in(db_session, root, lead, _items(helper, "补重试测试", "整理文档"))
+    # 选过做、没开成的那种：已经有任务，还没开工。
+    for one in await aftercare.unstarted(db_session, root):
+        task = await aftercare._ai(db_session, root, one.item, "已上线")
+        aftercare._relate(root, task.code)
+        aftercare._mark(one, code=task.code)
+    await db_session.commit()
     kept, dropped = await _planned(db_session, root)
     factory = make_session_factory(db_engine)
 
@@ -125,26 +131,27 @@ async def test_a_follow_up_cancelled_at_that_moment_is_not_started(
 async def test_two_people_starting_everything_start_it_once(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:
-    """两位同时点了「全部开工」：每件只开一次，后点的那位没有要开的。"""
+    """两位同时点了「按选的办」：每件只开一次，后点的那位没有要开的。"""
     lead, helper, alice, root = await _setup(db_session)
     helper.enabled = True
     bob = await _person(db_session, "bob")
     await _hand_in(db_session, root, lead, _items(helper, "补重试测试", "整理文档"))
-    planned = await _planned(db_session, root)
     factory = make_session_factory(db_engine)
 
     async def start_all(who: uuid.UUID) -> str:
         async with factory() as session:
-            row, person = await session.get(WorkTask, root.id), await session.get(User, who)
+            # 网页、飞书上点的都先锁住这件事。
+            row = await session.get(WorkTask, root.id, with_for_update=True)
+            person = await session.get(User, who)
             assert row is not None and person is not None
             line = await aftercare.start_all(session, row, person)
             await session.commit()
             return line
 
-    first, second = await at_once(
-        db_engine, _row(planned[0].id), start_all(alice.id), start_all(bob.id)
-    )
+    first, second = await at_once(db_engine, _row(root.id), start_all(alice.id), start_all(bob.id))
 
+    planned = await _planned(db_session, root)
+    assert len(planned) == 2
     assert all(task.code in first for task in planned) and "没开成" not in first
     assert second == ""
     for task in await _planned(db_session, root):

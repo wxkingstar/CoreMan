@@ -36,7 +36,7 @@ describe('任务页：指派和开工', () => {
   const delivered = (follow: string[]) => taskDetail(7, {
     status: 'done',
     overview: overview({
-      state: 'done', follow,
+      state: 'done', follow: follow.map(code => ({ key: code, code, to_name: bot.name, text: '补测试' })),
       aftercare: follow.map(code => ({ kind: 'ai' as const, to_name: bot.name, text: '补测试', code, status: 'todo' })),
     }),
   })

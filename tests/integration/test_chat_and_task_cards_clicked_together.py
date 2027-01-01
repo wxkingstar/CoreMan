@@ -277,7 +277,7 @@ async def test_each_click_on_an_answered_card_updates_it_once(
     assert counts == [1, 1, 2]
 
 
-# ---- 交付结果卡的「全部开工」 -----------------------------------------------------------
+# ---- 交付结果卡的「按选的办」 -----------------------------------------------------------
 
 
 async def test_start_all_shows_what_it_started_once_per_click(
@@ -288,7 +288,6 @@ async def test_start_all_shows_what_it_started_once_per_click(
     root.platform = root.chat_id = None
     await db_session.commit()
     await follow_up._deliver(db_session, root, lead, follow_up._items(helper, "补重试测试"))
-    (planned,) = await follow_up._planned(db_session, root)
     action = {
         "task_id": cards.card_task_id(root),
         "event_key": aftercare.START_EVENT,
@@ -297,6 +296,7 @@ async def test_start_all_shows_what_it_started_once_per_click(
     event = await pressed_by(db_session, lead, "alice", "oc_dm")
     assert await process(db_engine, lead, event, action) == "started"
     assert await process(db_engine, lead, event, action) == "expired"
+    (planned,) = await follow_up._planned(db_session, root)
     (shown,) = await updates(db_session)
     assert f"后续一起开工：{planned.code}" in shown
     # 又点一次：没有可开的了，卡片照样刷新成现状；那件事只开工过一次。

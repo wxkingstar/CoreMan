@@ -565,17 +565,23 @@ DESCRIPTIONS = {
         "不写运行编号、单号、分支、字段名、状态码这些细节（放进 output）；output 完整输出；"
         "digest 记要（背景、结论、关键数据或产出位置、决定、遗留问题）；"
         "artifacts=[{title,url}]；有子任务时 report（完整汇报）必填。"
-        "aftercare 可选：交付后还要别人接着做的事，每条 {kind, to_id, text, due_at?}，"
+        "aftercare 可选：交付后还要别人接着做的事，"
+        "每条 {kind, to_id, text, due_at?, readonly?, start_at?, when?}，"
         f"最多 {aftercare.ITEMS_MAX} 条，平台按 kind 安排下去，不会只是写在卡上："
         "check=请这位同事验收（这件事先停在待验收，他点通过才完成，"
         f"{task_service.AUTO_PASS_AFTER.days} 天没回自动通过，那只算收尾、不算他验收过；"
         "只能一位）；"
-        "decide=请这位同事拍板（例如要不要另开任务修某个问题），平台另起一件事交回你去问他、"
-        "按答复办；todo=要这位同事点头或亲手做的事，建成派给他的任务，和 create_task 派给同事一样"
+        "decide=请这位同事在几种做法里拍板，平台另起一件事交回你去问他、按答复办，同一个人的几条合成"
+        "一件；只是做不做的不写 decide，写 ai；"
+        "todo=要这位同事点头或亲手做的事，建成派给他的任务，和 create_task 派给同事一样"
         "必须写 proposal（他点同意就由那位 AI 员工去做）或 human_only 加 human_reason"
         "（为什么只能由人做），要合并或发布代码的不写成 todo；"
-        "ai=这位 AI 员工接着做的事，建成派给它的任务，列在验收卡或交付结果卡上，"
-        "人点一下就一起开工（只是开工，合并、发布仍各走各的卡），不用另外问要不要做；"
+        "ai=这位 AI 员工接着做的事，列成验收卡或交付结果卡上的清单，人逐条选做、不做、以后再说，"
+        "选了做才建成任务开工（只是开工，合并、发布仍各走各的卡），不用另外问要不要做；"
+        "只查不改的核对写 readonly=true，不用人点、直接开工，平台会拦下它写业务系统；"
+        "要等到某个时间的写 start_at（带时区，90 天以内），到点自动开始；要等某个条件的"
+        "（如「订单满 100 单后」）再写 when，和 readonly=true、start_at（最早什么时候去看）一起，"
+        "到点先看条件，没到会约下次再看；"
         "notice=只是让他知道、不用做什么（在群里 @ 他说一声）。"
         "to_id 用 find_assignees 查（ai 填 AI 员工 id，其余填同事 id）；"
         f"text 写要他做什么（≤{aftercare.TEXT_MAX} 字，不用写他的名字）；"
@@ -614,7 +620,9 @@ DESCRIPTIONS = {
         "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘（从 10 分钟起，没有新进展"
         "就一次比一次长）；要到某个时间再接着做（例如额度几点恢复、说好几点再叫某位员工），"
         "写 wake_at（带时区，如 2026-12-04T18:30:00+08:00，7 天以内），到点平台叫醒你，"
-        "没有在等的子任务时也可以只写它。等的时候能管这件事的人补的话、在子任务上补的话"
+        "没有在等的子任务时也可以只写它；"
+        "交付后安排给你、写了条件还没到的事，也用 wake_at 约下次看。"
+        "等的时候能管这件事的人补的话、在子任务上补的话"
         "也会交回你，等不等由你定。"
         "要等不归你管的事，写 events（员工、牵头都能用），每项写一样："
         "pr_merged 填 PR 链接（合并或关掉都叫你）；task_done 填别的任务的编号，不是你的子任务"
@@ -1039,6 +1047,9 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                         "to_id": _STR,
                         "text": _STR,
                         "due_at": _STR,
+                        "readonly": {"type": "boolean"},
+                        "start_at": _STR,
+                        "when": _STR,
                         "proposal": approval.PROPOSAL_SCHEMA,
                         **by_hand.SCHEMAS,
                     },
@@ -2907,7 +2918,8 @@ def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
     """到点叫醒：只给牵头的事（平台巡检到点叫醒它），要带时区、在将来、不超过 7 天。"""
     if raw in (None, ""):
         return None
-    if not is_lead(row) or row.parent_id is not None:
+    looking = aftercare.conditional(row)
+    if not looking and (not is_lead(row) or row.parent_id is not None):
         raise Invalid("wake_at 只能用在你牵头的事上")
     try:
         at = datetime.fromisoformat(str(raw))
@@ -2916,6 +2928,11 @@ def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
     if at.tzinfo is None:
         raise Invalid("wake_at 要带时区，如 2026-12-04T18:30:00+08:00")
     now = task_now()
+    if looking:
+        try:
+            return aftercare.look_again(row, at).astimezone(UTC)
+        except aftercare.Invalid as exc:
+            raise Invalid(str(exc)) from None
     if at <= now:
         raise Invalid("wake_at 要在将来")
     if at - now > WAKE_MAX:

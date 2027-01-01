@@ -156,6 +156,20 @@ async def _lent(
     return found is not None and not _pushes(await _root(session, row), user_id)
 
 
+READ_ONLY = (
+    "没有加入确认列表，也没有执行：这件事是只读核对，只查不改。把要改什么、为什么写进交付结果，"
+    "并在 aftercare 写一条 ai，由人选做不做。"
+)
+
+
+async def _checks_only(session: AsyncSession, payload: dict[str, Any]) -> bool:
+    """这件事（或它所属的整件事）是交付后安排的只读核对（见 work_tasks.aftercare）。"""
+    from coreman.core.work_tasks import aftercare
+
+    row = await session.get(WorkTask, int(payload["work_task_id"]))
+    return row is not None and aftercare.readonly(await _root(session, row))
+
+
 async def _acting(
     session: AsyncSession, task: Task, user_id: uuid.UUID
 ) -> tuple[Bot, InboundEvent, WorkTask | None] | None:
@@ -165,6 +179,7 @@ async def _acting(
         payload.get("work_mode") == "discussion"
         or payload.get("work_readonly")
         or str(task.user_id) != str(user_id)
+        or (payload.get("work_task_id") and await _checks_only(session, payload))
     ):
         return None
     bot = await session.get(Bot, task.bot_id)
@@ -551,6 +566,8 @@ async def why_not(session: AsyncSession, task: Task, user_id: uuid.UUID) -> str 
     """`where` 说不行时给 AI 员工的真实原因；说不出更具体的返回 None。"""
     from coreman.core.work_tasks.service import name_of
 
+    if (task.payload or {}).get("work_task_id") and await _checks_only(session, task.payload):
+        return READ_ONLY
     acting = await _acting(session, task, user_id)
     if acting is None or acting[2] is None:
         return None

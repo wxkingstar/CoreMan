@@ -521,6 +521,11 @@ class AnswerIn(BaseModel):
     assignee: AssigneeIn | None = None
 
 
+class FollowUpsIn(BaseModel):
+    # 清单上每条选了什么（key → do / skip / later）；没写的算做。
+    picks: dict[str, Literal["do", "skip", "later"]] = Field(default_factory=dict, max_length=50)
+
+
 class TextIn(BaseModel):
     text: str = Field(default="", max_length=service.COMMENT_MAX)
 
@@ -667,15 +672,17 @@ async def start_work_task(
 async def start_follow_ups(
     code: str,
     request: Request,
+    body: FollowUpsIn | None = None,
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """交付后安排给 AI 员工、还没开工的一起开工：和飞书结果卡上的「全部开工」一样。"""
+    """交付后安排给 AI 员工、还没开工的按选的办：和飞书结果卡上的清单一样，不带内容就全部开工。"""
+    picks = body.picks if body is not None else {}
 
     async def op(row: WorkTask) -> None:
         if not service.can_manage(row, user):
             raise WorkTaskError(403, "只有发起人、代表人、执行人、验收人或管理员能这样做")
-        if row.status != "done" or not await aftercare.start_all(session, row, user):
+        if row.status != "done" or not await aftercare.start_all(session, row, user, picks=picks):
             raise WorkTaskError(409, "没有还没开工的安排了，请刷新")
 
     return await _act(request, session, user, code, op)

@@ -2068,7 +2068,9 @@ async def _settle_turn(
     ):
         return await state_line(session, row)
     if outcome == "done" and (prs := _delivered_prs(row, submitted, body)):
-        origin = row if row.dispatcher_bot_id else await aftercare.led_origin(session, row)
+        origin = row if row.dispatcher_bot_id else None
+        if origin is None and not aftercare.readonly(row):  # 只读核对里提到的 PR 不是它改的
+            origin = await aftercare.led_origin(session, row)
         if origin is None:
             if note := await _unmerged_note(prs):
                 result = service.clip(result, SUMMARY_LIMIT - len(note)) + note

@@ -510,7 +510,7 @@ async def overview(
         or row.status == "review"
         or (row.status == "waiting" and waiting.get("kind") == "human")
         or progress.held_by_person(row)
-        or (row.status == "todo" and service.needs_drive(row))
+        or (row.status == "todo" and service.needs_drive(row) and service.scheduled_at(row) is None)
     ):
         state = "need_human"
     else:
@@ -529,8 +529,10 @@ async def overview(
         "done": finished,
         # 交付后的安排：请谁验收、拍板、去办、哪位员工接着做、知会谁，建成的任务带上现状。
         "aftercare": await aftercare.view(session, row),
-        # 其中安排给 AI 员工、还没开工的：能一起开工（见 aftercare.offered）。
-        "follow": [task.code for task in await aftercare.offered(session, row)],
+        # 其中安排给 AI 员工、还没开工的清单：选了「以后再说」的也在，随时能改主意（见 aftercare）。
+        "follow": [one.out() for one in await aftercare.unstarted(session, row)]
+        if row.status == "done"
+        else [],
         "decisions": decisions_of(tree, names),
         "latest": (
             {
