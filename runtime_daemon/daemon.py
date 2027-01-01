@@ -2004,6 +2004,8 @@ class Daemon:
                 data["working_dir"] = str(directory)
             if not isinstance(data.get("worktree", False), bool):
                 raise ValueError("worktree 必须是布尔值")
+            if not isinstance(data.get("worktree_on_demand", False), bool):
+                raise ValueError("worktree_on_demand 必须是布尔值")
             # API inputs are rooted; CLI tools retain their original permission semantics.
             for extra in data.get("add_dirs") or []:
                 self.agents[provider].workspace(extra)
@@ -2113,6 +2115,7 @@ class Daemon:
                     }
                 except OSError as exc:
                     LOG.warning("scratch directory unavailable: %s", type(exc).__name__)
+            on_demand = data.pop("worktree_on_demand", False)
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
                 self.worktree_sessions[identity] = data.get("session_id", "")
@@ -2124,12 +2127,13 @@ class Daemon:
                             data.get("session_id", ""),
                             str((data.get("env_vars") or {}).get(worktree.GROUP_ENV, "")),
                             self.busy_sessions,
+                            on_demand,
                         )
                     )
                 except OperationError as exc:
                     raise WorkspacePrepareFailed(operation_message(exc)) from exc
                 if data.get("session_id"):
-                    # 多仓库工作区：会话留在工作目录，改哪个仓库再用 coreman-worktree 建 worktree。
+                    # 多仓库工作区、定时任务：会话留在工作目录，要改仓库再用 coreman-worktree 建。
                     data["env_vars"] = {
                         **(data.get("env_vars") or {}),
                         worktree.SESSION_ENV: data["session_id"],

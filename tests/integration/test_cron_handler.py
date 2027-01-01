@@ -43,6 +43,28 @@ async def claim(session: AsyncSession) -> Task:
     return task
 
 
+async def test_development_mode_run_starts_without_a_worktree(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """定时任务多数只读代码：不预先建 worktree，要改代码时再建。"""
+    now = datetime.now(UTC)
+    row = await job(db_session, now, target_chats=["test-group"])
+    bot = await db_session.get(Bot, row.bot_id)
+    assert bot is not None
+    bot.dev_mode = True
+    await db_session.commit()
+    await run_tick(make_session_factory(db_engine), now)
+    fake = FakeRelay("normal")
+    ctx = build_ctx(
+        db_engine, await claim(db_session), relay_client_factory=lambda _: fake.client()
+    )
+    await CronRunHandler().run(ctx)
+    [body] = fake.requests
+    assert body["worktree"] is True and body["worktree_on_demand"] is True
+    prompt = body["messages"][0]["content"]
+    assert prompt.index("# Development Mode") < prompt.index("# Code in Scheduled Runs")
+
+
 async def test_cron_fresh_identity_atomic_log_and_delivery(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:

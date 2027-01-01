@@ -284,6 +284,17 @@ you are on a detached HEAD at its tip: commit here and push the same way.
 If the working directory is neither such a worktree nor a multi-repository workspace, this
 section does not apply."""
 
+# 开发模式的员工跑定时任务时接在 DEV_MODE_RULE 后面：多数只读代码，不预先建 worktree。节点没升级时
+# 工作目录已经是本会话的 worktree，第一句的条件不成立，这一段不起作用。
+DEV_MODE_SCHEDULED_RULE = """# Code in Scheduled Runs
+
+A scheduled run starts without a worktree. When the working directory is a repository's main
+checkout (its path has no `.coreman-worktrees/`), other conversations share it: read and run
+the code there, but do not edit files Git tracks, leave new files among them, switch branches
+or commit. Most scheduled tasks need nothing more. Only when the task itself asks you to change
+the repository, run `coreman-worktree .` first. It creates this run's worktree and prints its
+path: do all of that work inside it, following the Development Mode rules above."""
+
 # Claude 后台任务的追加段：节点的驱动能让带后台任务的进程长驻（心跳声明
 # claude_background_sessions_v1）才给，平台会在每项完成时主动通知提问人。
 BACKGROUND_TASKS_RULE = """# Background Tasks

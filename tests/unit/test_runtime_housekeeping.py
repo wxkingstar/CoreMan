@@ -842,3 +842,89 @@ def test_duplicate_packs_under_a_multi_pack_index_stay_when_it_is_not_safe(root,
     assert old.exists() and new.exists()
     assert index.read_bytes() == before
     assert expired(root) is None
+
+
+def test_old_tmp_entries_in_session_worktrees_expire(root, bare):
+    clone(bare, root / "repos/api", deps=False)
+    tree = worktree.ensure(root / "repos/api", "s1")
+    (tree / "tmp/kept").mkdir(parents=True)
+    (tree / "tmp/kept/note.md").write_text("x")
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", "tracked tmp")
+    for name in ("old", "new"):
+        (tree / "tmp" / name).mkdir()
+        (tree / "tmp" / name / "a.png").write_text("x")
+    for name in ("old", "kept"):
+        age(tree / "tmp" / name, 8 * DAY)
+    assert housekeeping.tidy(root, NOW)["tmp"] == 1
+    assert sorted(p.name for p in (tree / "tmp").iterdir()) == ["kept", "new"]
+    [batch] = (root / housekeeping.EXPIRED).iterdir()
+    assert (batch / tree.relative_to(root) / "tmp/old/a.png").exists()
+
+
+@pytest.fixture
+def leftovers(root, monkeypatch):
+    """换机快照放回之后的仓库：对象库里大半是没有引用的旧内容。返回 (仓库, 旧内容, 分离 HEAD 的
+    worktree 里才有的提交)。"""
+    monkeypatch.setattr(housekeeping, "GARBAGE_BYTES", 100_000)
+    repo = root / "repos/api"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "README.md").write_text("one\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "init")
+    tree = worktree.ensure(repo, "s1")
+    git(tree, "switch", "-q", "--detach")
+    git(tree, "commit", "-q", "--allow-empty", "-m", "only here")
+    (tree / "video.mp4").write_bytes(os.urandom(400_000))
+    assert worktree.save_uncommitted(repo, tree)
+    ref = f"{worktree.UNCOMMITTED_REF}/s1"
+    blob = git(repo, "rev-parse", f"{ref}:video.mp4")
+    (tree / "video.mp4").unlink()
+    git(repo, "repack", "-a", "-d", "-q")
+    git(repo, "update-ref", "-d", ref)
+    return repo, blob, git(tree, "rev-parse", "HEAD")
+
+
+def has(repo, name):
+    return (
+        subprocess.run(["git", "cat-file", "-e", name], cwd=repo, capture_output=True).returncode
+        == 0
+    )
+
+
+def test_snapshots_left_in_the_object_store_go_after_two_weeks(root, leftovers):
+    repo, blob, commit = leftovers
+    assert housekeeping.tidy(root, NOW)["gc"] == 1
+    # 不满两周：先留着，期间也不反复重新打包。
+    assert has(repo, blob)
+    assert housekeeping.tidy(root, NOW + 10 * DAY)["gc"] == 0
+    assert housekeeping.tidy(root, NOW + 16 * DAY)["gc"] == 1
+    assert not has(repo, blob) and has(repo, commit)
+    git(repo, "fsck", "--full")
+    assert housekeeping.tidy(root, NOW + 32 * DAY)["gc"] == 0
+
+
+@pytest.mark.parametrize("case", ["healthy", "small", "running", "borrowed", "old-git"])
+def test_object_store_that_should_not_be_repacked_is_left_alone(root, leftovers, case, monkeypatch):
+    repo, blob, _ = leftovers
+    if case == "healthy":
+        git(repo, "update-ref", "refs/tags/video", blob)
+    elif case == "small":
+        monkeypatch.setattr(housekeeping, "GARBAGE_BYTES", 10**6)
+    elif case == "running":
+        (repo / ".git/gc.pid").write_text("1 host")
+    elif case == "borrowed":
+        git(root, "clone", "-q", "--shared", str(repo), str(root / "copy"))
+    else:
+        real = housekeeping.git
+        monkeypatch.setattr(
+            housekeeping,
+            "git",
+            lambda where, *args, **kw: (
+                "git version 2.34.1" if args == ("version",) else real(where, *args, **kw)
+            ),
+        )
+    packs = sorted((repo / ".git/objects/pack").iterdir())
+    assert housekeeping.tidy(root, NOW + 30 * DAY)["gc"] == 0
+    assert sorted((repo / ".git/objects/pack").iterdir()) == packs and has(repo, blob)

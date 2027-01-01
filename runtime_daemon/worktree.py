@@ -53,6 +53,7 @@ from pathlib import Path
 
 from .agent import OperationError, run_command
 from .workspace import (
+    BUILD_CACHE_NAMES,
     REBUILD_MARK,
     USED_MARK,
     WORKTREES_DEPTH,
@@ -81,6 +82,9 @@ TRASH_LIMIT = 100 * 1024 * 1024
 HANDED = ".handed"
 # 没有提交进仓库的技能与项目 MCP 配置只在主检出里：链接进 worktree，并列入本地排除免得误提交。
 SHARED = (".mcp.json", ".agents/skills", ".claude/skills")
+# 一看名字就知道是工具生成的缓存目录。仓库的 .gitignore 漏写时列入本地排除：不然 Git 当它是没提交的
+# 改动，worktree 收不起来，换机还会把整个缓存存进 .git。build、dist 这类名字可能是成果，不列。
+CACHE_EXCLUDES = [f"{name}/" for name in sorted(BUILD_CACHE_NAMES) if name.startswith(".")]
 # 换机时会话 worktree 里没提交的内容存成这个前缀下的提交（save_uncommitted），随主仓库 .git 走。
 UNCOMMITTED_REF = "refs/coreman/uncommitted"
 # 一个 worktree 的未跟踪文件合计超过这么多就不存：换机失败，请员工先提交或清理。
@@ -190,8 +194,12 @@ def ensure(
     session_id: str,
     group: str = "",
     busy: Callable[[], set[str] | None] | None = None,
+    on_demand: bool = False,
 ) -> Path:
     """返回这个会话的 worktree；不是 Git 仓库（或会话 id 为空）时原样返回工作目录。
+
+    on_demand（定时任务）：多数只读代码，不预先建，也留在工作目录里跑；要改代码时 Agent 自己用
+    `coreman-worktree .` 建，和多仓库工作区一样。
 
     多仓库工作区里，这个会话早先建过的 worktree 每轮都备好：Agent 记得路径，续聊时不一定再叫
     `coreman-worktree`，收起了的（见 parking）、换机过来还没检出的不能让它看到空目录；移交给了
@@ -199,9 +207,9 @@ def ensure(
 
     group 是主任务编号，busy 返回眼下不能碰的会话（问不出来返回 None）；都给了才会接手同组的
     worktree。"""
-    if not session_id or not is_repo(repo):
+    if on_demand or not session_id or not is_repo(repo):
         if SESSION.fullmatch(session_id or ""):
-            for nested in nested_repos(repo):
+            for nested in [repo] if is_repo(repo) else nested_repos(repo):
                 tree = nested / DIRECTORY / session_id
                 if (tree / ".git").is_file() or handed(nested, session_id):
                     prepare(nested, tree)
@@ -294,7 +302,7 @@ def adopt(tree: Path) -> None:
 
 def create(repo: Path, tree: Path) -> bool:
     """建会话 worktree；仓库没有任何提交可作起点时不建，返回 False。"""
-    exclude(repo, ["/" + DIRECTORY + "/"])
+    exclude(repo, ["/" + DIRECTORY + "/", *CACHE_EXCLUDES])
     git(repo, "worktree", "prune")
     if tree.exists() and any(tree.iterdir()):
         raise OperationError("会话 worktree 目录已存在且不是 worktree")
@@ -526,6 +534,7 @@ def refresh(repo: Path, now: float | None = None) -> None:
         return
     now = time.time() if now is None else now
     with locked(repo):
+        exclude(repo, CACHE_EXCLUDES)
         base = fetch(repo)
         if base and git(repo, "branch", "--show-current") == base:
             # 只看已跟踪的文件：主检出里常有没进仓库的临时文件，不能因此一直停在旧代码上。
@@ -926,13 +935,15 @@ def clean_ignored(tree: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """`coreman-worktree <仓库目录>`：多仓库工作区里，给本会话要改的仓库建（或找到）worktree，
-    输出它的路径。"""
+    """`coreman-worktree <仓库目录>`：会话在工作目录里跑时（多仓库工作区、定时任务），给它要改的
+    仓库建（或找到）worktree，输出它的路径。"""
     parser = argparse.ArgumentParser(
         prog="coreman-worktree",
-        description="开发模式的多仓库工作区：给本会话要改的仓库建好自己的 worktree，输出路径",
+        description="开发模式：给本会话要改的仓库建好自己的 worktree，输出路径",
     )
-    parser.add_argument("repository", help="仓库主检出的目录，例如 repos/api")
+    parser.add_argument(
+        "repository", help="仓库主检出的目录，例如 repos/api；工作目录本身就是仓库时用 ."
+    )
     from . import parking
 
     args = parser.parse_args(argv)

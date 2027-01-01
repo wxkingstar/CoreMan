@@ -544,6 +544,7 @@ class CronRunHandler:
                         await ctx.settings_store.get("max_context_tokens", default=None)
                     ),
                     worktree=bot.dev_mode,
+                    worktree_on_demand=bot.dev_mode,
                     user_content=sanitize_user_input(prompt),
                     turn_context=build_turn_context(tag=tag, speaker=speaker, notes=ctx.turn_notes),
                     provider_config=provider_config,

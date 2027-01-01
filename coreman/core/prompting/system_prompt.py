@@ -43,6 +43,7 @@ from coreman.core.prompting.defaults import (
     CODEX_COMMANDS_RULE,
     DEFAULT_CRON_MODE,
     DEV_MODE_RULE,
+    DEV_MODE_SCHEDULED_RULE,
     FILE_STORAGE_RULE,
     IDENTITY_TAG_RULE,
     IDENTITY_UNKNOWN_NOTE,
@@ -247,6 +248,7 @@ def build_system_prompt(
         else READ_ONLY_CHECKOUT_RULE
         if read_only_checkout
         else RULES_LAYOUT_RULE,
+        DEV_MODE_SCHEDULED_RULE if dev_mode and scheduled else "",
         dev_preview if dev_mode else "",
         FILE_STORAGE_RULE if file_storage else WORKSPACE_CLEANUP_RULE,
         NODE_TOOLBOX_RULE.format(venv='"$TMPDIR/venv"' if file_storage else "tmp/venv"),
