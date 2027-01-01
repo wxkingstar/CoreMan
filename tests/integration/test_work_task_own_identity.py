@@ -13,6 +13,7 @@ from coreman.core.db.models import (
     BotAllowedUser,
     CredentialRequest,
     Task,
+    User,
     UserIdentity,
     WorkTask,
     WorkTaskEvent,
@@ -912,31 +913,40 @@ async def test_a_lost_turn_is_awaited_even_if_the_last_one_fails(db_session, mon
     assert (child.status, child.summary) == ("done", "都做好了")
 
 
-async def test_an_open_form_still_holds_the_delivery(db_session, monkeypatch):
-    """代表人那一轮发了凭证表单、只回了一句：他在别人那一轮跑着时填完，轮到时以他的身份接着做完。"""
-    s = await _ready(db_session, monkeypatch)
-    child, his, first, second = await _two_waiting(s)
+async def _form(s, row: WorkTask, turn: Task, person, key: str = "API_KEY") -> CredentialRequest:
+    """`turn` 这一轮给 `person` 发的凭证表单。"""
     form = CredentialRequest(
-        origin_task_id=his.id,
-        user_id=s.bob.id,
-        bot_id=s.staff.id,
+        origin_task_id=turn.id,
+        user_id=person.id,
+        bot_id=row.assignee_bot_id,
         origin_kind="chat",
-        origin_chat_id=f"work:{child.code}",
+        origin_chat_id=f"work:{row.code}",
         origin_chat_type="single",
-        fields=[{"key": "API_KEY", "label": "k", "secret": True}],
+        fields=[{"key": key, "label": "k", "secret": True}],
         save=True,
         expires_at=now() + timedelta(hours=1),
     )
     s.db.add(form)
     await s.db.commit()
+    return form
+
+
+async def _fills(s, form: CredentialRequest, person) -> None:
+    values = {form.fields[0]["key"]: "k-778899"}
+    filled = await credentials.submit(s.db, s.cipher, form.id, actor_id=person.id, values=values)
+    assert filled.status == "saved"
+    await s.db.commit()
+
+
+async def test_an_open_form_still_holds_the_delivery(db_session, monkeypatch):
+    """代表人那一轮发了凭证表单、只回了一句：他在别人那一轮跑着时填完，轮到时以他的身份接着做完。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his, first, second = await _two_waiting(s)
+    form = await _form(s, child, his, s.bob)
     await _ends(s, his, "请先填一下表单。")
     assert child.delivery["unsettled"]["waiting"]
     await _opens(s, first, s.alice)
-    filled = await credentials.submit(
-        s.db, s.cipher, form.id, actor_id=s.bob.id, values={"API_KEY": "k-778899"}
-    )
-    assert filled.status == "saved"
-    await s.db.commit()
+    await _fills(s, form, s.bob)
     await _ends(s, first, "不客气。")
     await _opens(s, second, s.carol)
     await _ends(s, second, "不客气。")
@@ -1004,3 +1014,128 @@ async def test_the_platforms_own_words_are_not_hers(db_session, monkeypatch):
     monkeypatch.setattr(turns, "_withdrawn", withdrawn)
     await turns.keep(s.db, child, first)
     assert not turns.has_apart(child)
+
+
+async def _edited_while_paused(s) -> tuple[WorkTask, Task, Task]:
+    """暂停期间 carol 改了要求，继续之后：bob 在跑的一轮、排着的她那一轮。"""
+    child = await _child(s)
+    child.reviewer_user_id = s.carol.id
+    await _stopped(s, child)
+    await _pause(s, child)
+    await people._tell(s.db, child, s.carol, "carol把要求改成三步")
+    await s.db.commit()
+    his, hers = await _continue(s, child)
+    return child, his, hers
+
+
+async def test_a_form_filled_within_the_turn_is_not_lost(db_session, monkeypatch):
+    """代表人那一轮还没结束他就填了表单：不拿「请先填一下」当结果，轮到时接着做。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his, hers = await _edited_while_paused(s)
+    await _fills(s, await _form(s, child, his, s.bob), s.bob)
+    await _ends(s, his, "请先填一下表单。")
+    await _opens(s, hers, s.carol)
+    await _ends(s, hers, "不客气。")
+    (resumed,) = [t for t in await _left(s, child) if t.id not in (his.id, hers.id)]
+    assert child.status == "waiting" and resumed.user_id == s.bob.id
+    assert resumed.payload["work_trigger"] == "credential"
+
+
+async def test_only_the_form_still_open_is_waited_for(db_session, monkeypatch):
+    """同一轮发了两张表单、只填了第一张：照旧等第二张。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his, hers = await _edited_while_paused(s)
+    await _fills(s, await _form(s, child, his, s.bob), s.bob)
+    await _form(s, child, his, s.bob, "OTHER_KEY")
+    await _ends(s, his, "请先填一下表单。")
+    await _opens(s, hers, s.carol)
+    await _ends(s, hers, "不客气。")
+    assert child.waiting_on["credential"]["keys"] == ["OTHER_KEY"]
+    assert not [t for t in await _left(s, child) if t.id not in (his.id, hers.id)]
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_filling_a_form_does_not_lend_the_right_to_write(db_session, monkeypatch, late):
+    """旁人自己补的话要他填凭证：填完接着做的一轮照旧不能写业务系统，中间有没有别人的一轮都一样。"""
+    s = await _ready(db_session, monkeypatch)
+    dave = await _person(s.db, "dave")
+    child = await _child(s)
+    child.reviewer_user_id = s.carol.id
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, dave, SAID)
+    await s.db.commit()
+    await _pause(s, child)
+    await people._tell(s.db, child, s.carol, "carol把要求改成三步")
+    await s.db.commit()
+    his, first, second = await _continue(s, child)
+    assert [first.user_id, second.user_id] == [dave.id, s.carol.id]
+    for stopped in await _turns(s.db, child):
+        if stopped.cancel_requested_at is not None:
+            stopped.status = "cancelled"
+    await _ends(s, his, "看过了。")
+    await _opens(s, first, dave)
+    form = await _form(s, child, first, dave)
+    await _ends(s, first, "请先填一下表单。")
+    await _opens(s, second, s.carol)
+    if not late:
+        await _fills(s, form, dave)
+    await _ends(s, second, "不客气。")
+    if late:
+        await _fills(s, form, dave)
+    (resumed,) = [t for t in await _left(s, child) if t.id not in (his.id, first.id, second.id)]
+    assert resumed.user_id == dave.id
+    assert await work_writes.refused(s.db, child, dave.id, resumed.payload)
+
+
+async def test_an_edit_survives_a_delivery_while_held(db_session, monkeypatch):
+    """等批准时暂停、carol 改了要求：之后代表人的一轮直接交付，她改的也要先处理。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    child.reviewer_user_id = s.carol.id
+    await _stopped(s, child)
+    service.ask_approve(child, s.bob.id, "删表")
+    await _pause(s, child)
+    await people._tell(s.db, child, s.carol, "carol把要求改成三步")
+    bot = await s.db.get(Bot, child.assignee_bot_id)
+    await control.resume(s.db, child, s.bob, bot, where="任务页")
+    github_hooks._queue(child, now(), "PR 有冲突")
+    await s.db.commit()
+    assert await github_hooks._lead_wakes(s.db, now(), github_hooks.Config()) == 1
+    await s.db.refresh(child)
+    assert service.holds(child)
+    (his,) = await _left(s, child)
+    s.row = child
+    await _opens(s, his)
+    await _ends(s, his, f"{child.code} 完成：不用删了")
+    (hers,) = await _left(s, child)
+    assert hers.user_id == s.carol.id and "三步" in hers.payload["work_note"]
+    await _opens(s, hers, s.carol)
+    await _ends(s, hers, "已经是三步了。")
+    assert (child.status, child.summary) == ("done", "不用删了")
+
+
+@pytest.mark.parametrize("ending", ["done", "error"])
+async def test_words_on_a_subtask_do_not_cover_his_turn(db_session, monkeypatch, ending):
+    """暂停期间 alice 改了要求、carol 在下级事上说了话：两人那两轮都做完才收尾，结论还在。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    asked = await _question_below(s, child, s.carol)
+    await _stopped(s, child)
+    await _pause(s, child)
+    await people._tell(s.db, child, s.alice, "alice把要求改成三步")
+    await execute.tell_parent(s.db, asked, s.carol, SAID)
+    await s.db.commit()
+    his, first, second = await _continue(s, child)
+    assert {first.user_id, second.user_id} == {s.alice.id, s.carol.id}
+    if ending == "done":
+        await _ends(s, his, f"{child.code} 完成：三步都好了")
+    else:
+        await _ends(s, his, "缺权限", "error", error_code="claude_error")
+    for turn in (first, second):
+        assert child.status == "waiting"
+        await _opens(s, turn, await s.db.get(User, turn.user_id))
+        await _ends(s, turn, "不客气。")
+    if ending == "done":
+        assert (child.status, child.summary) == ("done", "三步都好了")
+    else:
+        assert child.status == "waiting" and "缺权限" in child.waiting_on["human_text"]

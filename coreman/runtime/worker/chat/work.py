@@ -1221,9 +1221,9 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
         # 只回一句不算交付，不用留。
         await turns.apart(session, row)
         if row.status == "in_progress" and row.principal_pinned and not results.leads(row):
-            # 停着时别人改的要求也这时排：等收尾再排的话，这一轮没做成就没有它的结论可留了。
+            # 停着时别人说的、改的要求也这时排：等收尾再排的话，这一轮没做成就没有它的结论可留了。
             for user_id in results.speakers(row):
-                if user_id != row.principal_user_id and results.on_itself(row, user_id):
+                if user_id != row.principal_user_id:
                     await execute.pass_words(session, row, user_id)
         if row.status == "in_progress" and await turns.apart_behind(session, row, ctx.task.id):
             # 这几轮没做完之前都算在排队：前一位交付的留着，不被后一位随口一句顶掉。
@@ -2310,8 +2310,10 @@ async def _news_first(
     """
     before = row.status, row.waiting_on, row.ask
     # 等人批准时交付的：暂停时停下的、别人说的那几轮还留着（见 `mark_started`），这时排。
-    left_apart = turns.has_apart(row)
-    said = left_apart and await turns.apart(session, row)
+    # 停着时别人说的、改的要求也一样还存着。
+    stored = row.principal_pinned and bool(results.speakers(row))
+    left_apart = turns.has_apart(row) or (stored and service.holds(row))
+    said = await turns.apart(session, row)
     if not said and not await _unseen(session, row):
         return False
     if left_apart:
@@ -2500,6 +2502,9 @@ async def _more_to_do(
     decided = await _decided(session, row, chat_task_id, submitted, wanted, first, body)
     form = await wakeups.open_form(session, chat_task_id)
     following = await people.following(session, row, chat_task_id)
+    if form is None and turns.is_apart(following):
+        # 这一轮还没结束他就填了，后面排着别人的一轮，没在原会话续接：轮到时再接着做。
+        form = await wakeups.filled_form(session, chat_task_id)
     lead = is_lead(row) and row.parent_id is None
     ended = log_status in ("success", "ask_user")
     if (
@@ -2536,6 +2541,8 @@ async def _more_to_do(
         _approval_unsent(session, wanted)
         what = "写操作确认卡" if confirmer is not None else "凭证表单"
         decided = f"发出的{what}还没人处理，仍然有效，他处理完平台会交回你，没处理之前不算做完"
+        if confirmer is None and form is not None and form.status == "submitted":
+            decided = "发出的凭证表单他已经填了，平台随后叫你接着做那件事，没做完之前不算做完"
         if waiting["kind"] == service.WRITING:
             decided = "提交的一批写操作平台正在测试系统里执行，做完把结果交回你，没做完之前不算做完"
     decided = decided or "请人选了一项，他还没答"
@@ -2639,9 +2646,20 @@ async def _settle_kept(
         before_ask, before_status = row.ask, row.status
         _stop_on(row, waiting)
         said = str(waiting["human_text"])
-        line = await _parked(session, row, run, before_ask, before_status, said, now, base_url)
-        resumed = await wakeups.form_filled(session, row, last["turn"])
-        return await state_line(session, row) if resumed else line
+        if not await wakeups.form_filled(session, row, last["turn"]):
+            return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
+        if run is not None:
+            run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
+        await session.flush()
+        await flow.settle(
+            session,
+            row,
+            before_ask=before_ask,
+            before_status=before_status,
+            actor_id=None,
+            base_url=base_url,
+        )
+        return await state_line(session, row)
     if run is not None:
         run.status = "failed" if failed else "waiting"
         run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now

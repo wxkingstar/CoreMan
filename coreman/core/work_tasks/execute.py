@@ -1081,8 +1081,9 @@ async def _pass(
         _not_passed(session, parent, user, bot, said_now)
         return False
     note += instead
-    # 代表人锁定、暂停期间别人说的：这一轮没做完之前，前面交付的留着（见 turns.apart_behind）。
-    apart = {turns.APART_KEY: True} if pinned and itself and user_id != before else {}
+    # 代表人锁定、别人说的：这一轮没做完之前，前面交付的留着（见 turns.apart_behind）。
+    others = pinned and user_id != before and not results.leads(parent)
+    apart = {turns.APART_KEY: True} if others else {}
     try:
         async with session.begin_nested():
             said = results.told(parent, user_id, edited=edited)

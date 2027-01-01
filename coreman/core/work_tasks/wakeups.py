@@ -995,7 +995,12 @@ async def form_wait(session: AsyncSession, form: CredentialRequest) -> dict[str,
         "kind": "human",
         "user_id": str(form.user_id),
         "human_text": text[: service.STUCK_TEXT_MAX],
-        "credential": {"user_id": str(form.user_id), "bot_id": str(form.bot_id), "keys": keys},
+        "credential": {
+            "user_id": str(form.user_id),
+            "bot_id": str(form.bot_id),
+            "keys": keys,
+            "turn": form.origin_task_id,
+        },
     }
 
 
@@ -1012,16 +1017,9 @@ async def form_filled(session: AsyncSession, row: WorkTask, chat_task_id: int) -
     （中间有别人的一轮，见 personal_credentials 的 `newer_turn_by_other`）：以他的身份接着做。"""
     if "credential" not in (row.waiting_on or {}):
         return False
-    form = await session.scalar(
-        select(CredentialRequest)
-        .where(CredentialRequest.origin_task_id == chat_task_id)
-        .order_by(CredentialRequest.created_at)
-        .limit(1)
-    )
-    if form is None or form.status != "submitted" or form.resume_task_id is not None:
-        return False
-    user = await session.get(User, form.user_id)
-    if user is None or form.deliver is not None:
+    form = await filled_form(session, chat_task_id)
+    user = await session.get(User, form.user_id) if form is not None else None
+    if form is None or user is None or await open_form(session, chat_task_id) is not None:
         return False
     keys = sorted(str(f.get("key")) for f in form.fields)
     said = (
@@ -1035,8 +1033,37 @@ async def form_filled(session: AsyncSession, row: WorkTask, chat_task_id: int) -
         trigger="credential",
         note=said + NOTE_CONTINUE,
         user=user,
-        detail={"keys": keys},
+        detail={"keys": keys, **await _still_borrowed(session, row, user, chat_task_id)},
     )
+
+
+async def filled_form(session: AsyncSession, chat_task_id: int) -> CredentialRequest | None:
+    """这一轮发出、他已经填了、却没在原会话续接的凭证表单（最后一张）。直接投递的不算。"""
+    found: CredentialRequest | None = await session.scalar(
+        select(CredentialRequest)
+        .where(
+            CredentialRequest.origin_task_id == chat_task_id,
+            CredentialRequest.status == "submitted",
+            CredentialRequest.resume_task_id.is_(None),
+            CredentialRequest.deliver.is_(None),
+        )
+        .order_by(CredentialRequest.created_at.desc())
+        .limit(1)
+    )
+    return found
+
+
+async def _still_borrowed(
+    session: AsyncSession, row: WorkTask, user: User, chat_task_id: int | None
+) -> dict[str, str]:
+    """发表单的那一轮（`chat_task_id`）做的是他自己补的话、不能写业务系统的：填完接着做也不能。之后
+    可能又有别人的一轮，不能只看最后一轮（见 `_last_actor`）。"""
+    from coreman.core.systems_catalog import work_writes
+
+    turn = await session.get(Task, chat_task_id) if chat_task_id else None
+    if turn is None or not await work_writes.refused(session, row, user.id, turn.payload or {}):
+        return {}
+    return {service.BORROWED: str(user.id)}
 
 
 def _wants(row: WorkTask, user_id: uuid.UUID, keys: set[str]) -> bool:
@@ -1094,9 +1121,10 @@ async def credential_saved(
         note = (
             f"{name_of(user)}已保存凭证 {'、'.join(sorted(keys))}（这一轮起可用）。" + NOTE_CONTINUE
         )
-        if await _restart(
-            session, row, trigger="credential", note=note, user=user, detail={"keys": sorted(keys)}
-        ):
+        marker = (row.waiting_on or {}).get("credential")
+        asked = marker.get("turn") if isinstance(marker, dict) else None
+        detail = {"keys": sorted(keys), **await _still_borrowed(session, row, user, asked)}
+        if await _restart(session, row, trigger="credential", note=note, user=user, detail=detail):
             woke += 1
     return woke
 
