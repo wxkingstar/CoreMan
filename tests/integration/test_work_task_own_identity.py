@@ -858,11 +858,21 @@ async def test_words_of_several_people_are_not_folded_into_one_speaker(db_sessio
     assert await turns._folds_into(s.db, hers, hers)
     hers.payload = {**hers.payload, turns.WORDS_KEY: [str(s.bob.id), str(s.carol.id)]}
     assert not await turns._folds_into(s.db, hers, hers)
+    # 断了并进排着的一轮时，说话的人合起来。
+    child.requester_user_id = s.carol.id
+    hers.status = "running"
+    await s.db.commit()
+    await execute._hand_back(s.db, child, s.carol, "再看看日志")
+    await s.db.commit()
+    assert await turns.merge(s.db, child, hers)
+    (later,) = [turn for turn in await _turns(s.db, child) if turn.id != hers.id]
+    assert later.payload[turns.WORDS_KEY] == [str(s.bob.id), str(s.carol.id)]
+    assert SAID in later.payload["work_note"]
 
 
-@pytest.mark.parametrize("running", [True, False])
-async def test_an_answer_half_done_says_so(db_session, monkeypatch, running):
-    """答复那一轮已经在做时暂停：继续后告诉员工先核对，不重复做。"""
+@pytest.mark.parametrize("status", ["running", "failed", "queued"])
+async def test_an_answer_half_done_says_so(db_session, monkeypatch, status):
+    """答复那一轮已经在做、断了等重来时暂停：继续后告诉员工先核对，不重复做。"""
     s = await _ready(db_session, monkeypatch)
     await _says(s, SAID, s.alice)
     (hers,) = await _turns(s.db, s.row)
@@ -870,6 +880,8 @@ async def test_an_answer_half_done_says_so(db_session, monkeypatch, running):
     drop = (turns.WORDS_KEY, turns.OTHERS_KEY, turns.ORIGINAL_KEY)
     kept = {k: v for k, v in hers.payload.items() if k not in drop}
     hers.payload = {**kept, "work_trigger": "resume", "work_note": note}
-    hers.status = "running" if running else "queued"
+    hers.status = status
     await turns.keep(s.db, s.row, hers)
-    assert ("做到一半" in str(s.row.delivery)) is running and "T-9" in str(s.row.delivery)
+    assert ("做到一半" in str(s.row.delivery)) is (status != "queued") and "T-9" in str(
+        s.row.delivery
+    )

@@ -364,9 +364,12 @@ async def _folds(
     plain: bool,
     silent: bool,
     words: bool,
+    several: bool = False,
 ) -> bool:
     """断掉的这一轮能不能并进以 `platform_user_id` 的身份做的另一轮（`plain`：那一轮照常动手，
     不是讨论汇总、只读排查；`silent`：那一轮不出声）。
+
+    `several`：几个人的话合在一起的也并（调用方把说话的人合起来）；不然并进去就记不清是谁说的。
 
     不能用这个人的权限去办那个人说的事；并进不出声的一轮，说话的人就等不到答复；带着图片、文件的
     要连那条消息一起交，都另排一轮。
@@ -383,14 +386,15 @@ async def _folds(
         and not ("act_as" in by and BORROWED in by)
         and not limited(turn)
         and is_words(turn) == words
-        # 几个人的话合在一起的一轮不并：并进去就记不清是谁说的。
-        and len(words_by(turn)) < 2
+        and (several or len(words_by(turn)) < 2)
         and not (silent and not (turn.payload or {}).get("work_silent"))
         and not (event is not None and _attached(event))
     )
 
 
-async def _folds_into(session: AsyncSession, turn: Task, later: Task) -> bool:
+async def _folds_into(
+    session: AsyncSession, turn: Task, later: Task, *, several: bool = False
+) -> bool:
     payload = later.payload or {}
     return await _folds(
         session,
@@ -399,6 +403,7 @@ async def _folds_into(session: AsyncSession, turn: Task, later: Task) -> bool:
         plain=not limited(later),
         silent=bool(payload.get("work_silent")),
         words=is_words(later),
+        several=several,
     )
 
 
@@ -428,11 +433,12 @@ async def merge(
         .execution_options(populate_existing=True)
     )
     for later in waiting:
-        if not _handed(later) or not await _folds_into(session, turn, later):
+        if not _handed(later) or not await _folds_into(session, turn, later, several=True):
             continue
         original = _passed_on(row, await original_note(session, turn))
         if original:
             own = _passed_on(row, await _own(session, later))
+            people = list(dict.fromkeys([*words_by(turn), *words_by(later)]))
             both = join(original, own) if later.id > turn.id else join(own, original)
             later.payload = {
                 **later.payload,
@@ -440,6 +446,7 @@ async def merge(
                 ORIGINAL_KEY: fit(both, NOTE_LIMIT),
                 **_beside(str(later.payload.get(OTHERS_KEY) or ""), original),
                 **said_with(later.payload, turn.payload or {}),
+                **({WORDS_KEY: people} if people else {}),
             }
         return True
     return False
@@ -548,7 +555,7 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
         from coreman.core.work_tasks import later, results
 
         # 他答了问他的：结果放回任务上，仍以他的身份再交一次。
-        if results.put_back(row, turn, own=True) and turn.status in tasks.ACTIVE:
+        if results.put_back(row, turn, own=True) and turn.status != "queued":
             codes = "、".join(results_in(str((turn.payload or {}).get("work_note") or "")))
             later.keep(row, f"answer:{turn.id}", HALF_DONE.format(codes))
         return
