@@ -372,8 +372,10 @@ async def _answered_by(session: AsyncSession, child: WorkTask) -> uuid.UUID | No
     """这件事是谁答的；不是人答的（AI 员工做的、取消的）返回空。
 
     只认真的开口的人：在卡片、任务页上点的人（代答的是代答的人），或调度员记成完成的那一轮里说了话
-    的（见 `agent_tools.resolve_task` 的 `SPOKE`）。在等谁、派给谁，不等于他答了。"""
-    if child.status != "done" or child.assignee_user_id is None:
+    的（见 `agent_tools.resolve_task` 的 `SPOKE`）。在等谁、派给谁，不等于他答了。
+
+    派给他的事他在卡上写了自己的话（「其他」）：还没记完成、停在等人，话已经交回，也算他答的。"""
+    if child.status not in ("done", "waiting") or child.assignee_user_id is None:
         return None
     last = await session.scalar(
         select(WorkTaskEvent)

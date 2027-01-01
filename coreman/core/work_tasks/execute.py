@@ -1016,6 +1016,8 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
     # 他起不来这一轮的也一样（见 stand_in）。
     # 代表人锁定的不借代表人的身份：以他自己的身份做，或只进讨论（见 start 的 words_of）。
     before, pinned = parent.principal_user_id, parent.principal_pinned
+    itself = results.on_itself(parent, user_id)
+    where = "" if itself else "在子任务上"
     borrowed = await service.borrows(session, parent, user) if pinned else {}
     instead = ""
     if pinned:
@@ -1033,7 +1035,7 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
                 session,
                 parent,
                 bot=bot,
-                trigger="child_comment",
+                trigger="edited" if itself else "child_comment",
                 triggered_by={"user_id": str(user.id), "name": name_of(user), **borrowed},
                 note=note,
                 words_of=user if pinned and not instead else None,
@@ -1050,7 +1052,7 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
             kind="resume_failed",
             actor_type="system",
             actor_id=None,
-            human_text=f"{name_of(user)}在子任务上补充的，没能交回{bot.name}：{exc.message}",
+            human_text=f"{name_of(user)}{where}补充的，没能交回{bot.name}：{exc.message}",
             detail={"reason": exc.message, "note": note},
         )
         return False

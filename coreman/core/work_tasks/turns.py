@@ -516,8 +516,40 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
         note = await original_note(session, turn)
     if note:
         item = {"at": now().isoformat(), "turn": turn.id, "note": KEPT_HEAD + fit(note, KEPT_LIMIT)}
+        if row.principal_pinned and turn.user_id and (_others(row, turn) or limited(turn)):
+            # 不并进代表人那一轮，另排（见 `apart`）。依据的消息撤回了的不能照原样再排。
+            item["apart"] = "words" if withdrawn else "again"
         kept.append(item)
     row.delivery = {**data, "github_wake": kept}
+
+
+def _others(row: WorkTask, turn: Task) -> bool:
+    """这一轮不是以代表人的身份做的。"""
+    return turn.user_id != row.principal_user_id
+
+
+async def apart(session: AsyncSession, row: WorkTask) -> None:
+    """代表人锁定的事继续推进了：暂停时停下的、别人说的话带起来的几轮和讨论，各自照原样再排一次
+    （排在接着推进的那一轮前面），不借代表人的身份。照原样排不了的（消息撤回了、换了员工）当成他说
+    的话存着，由平台另交（见 `results`）。调用方已锁住这一行。"""
+    from coreman.core.work_tasks import results  # 它引用本模块
+
+    if not any(item.get("apart") for item in (row.delivery or {}).get("github_wake") or []):
+        return
+    await session.flush()
+    await session.refresh(row, attribute_names=["delivery"], with_for_update=True)
+    data = dict(row.delivery or {})
+    kept = data.pop("github_wake", None) or []
+    left = [item for item in kept if not item.get("apart")]
+    row.delivery = {**data, "github_wake": left} if left else data
+    for item in kept:
+        turn = await session.get(Task, item["turn"]) if item.get("apart") else None
+        if turn is None:
+            continue
+        if item["apart"] == "again" and turn.bot_id == row.assignee_bot_id:
+            await again(session, row, turn, head=INTERRUPTED)
+        elif (user := await session.get(User, turn.user_id)) is not None:
+            results.say_on(row, user, f"{name_of(user)}的那一轮停下时还没办的：{item['note']}")
 
 
 async def _withdrawn(session: AsyncSession, row: WorkTask, turn: Task) -> bool:

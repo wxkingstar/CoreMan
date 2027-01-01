@@ -89,6 +89,11 @@ def say(row: WorkTask, child: WorkTask, user: User, text: str) -> None:
     _write(row, WORDS, [*_said(row), said])
 
 
+def say_on(row: WorkTask, user: User, text: str) -> None:
+    """他对这件事本身说的、改的，它此刻接不了：同样按人分开存着。"""
+    _write(row, WORDS, [*_said(row), {"user_id": str(user.id), "code": row.code, "text": text}])
+
+
 def _said(row: WorkTask) -> list[dict[str, Any]]:
     return list((row.delivery or {}).get(WORDS) or [])
 
@@ -101,6 +106,11 @@ def speakers(row: WorkTask) -> list[uuid.UUID]:
 def spoken_on(row: WorkTask) -> list[str]:
     """存着的话说在哪几件子任务上。"""
     return list(dict.fromkeys(said["code"] for said in _said(row)))
+
+
+def on_itself(row: WorkTask, user_id: uuid.UUID) -> bool:
+    """他存着的话都是对这件事本身说的（见 `say_on`），没有说在子任务上的。"""
+    return all(said["code"] == row.code for said in _said(row) if said["user_id"] == str(user_id))
 
 
 def words(row: WorkTask, user_id: uuid.UUID) -> str:

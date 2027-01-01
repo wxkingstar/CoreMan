@@ -18,6 +18,7 @@ from coreman.core.db.models import (
 from coreman.core.systems_catalog import work_writes
 from coreman.core.work_tasks import (
     agent_tools,
+    control,
     execute,
     flow,
     people,
@@ -27,11 +28,12 @@ from coreman.core.work_tasks import (
     turns,
     wakeups,
 )
+from coreman.runtime.worker import work_task_control_cards
 from tests.integration.test_work_task_events_together import _says
 from tests.integration.test_work_task_github_hooks import _turns
 from tests.integration.test_work_task_patrol import _finish_runs
 from tests.integration.test_work_task_people import _person
-from tests.integration.test_work_task_waits import _call, _child, _lead, _opens
+from tests.integration.test_work_task_waits import _call, _child, _ends, _lead, _opens
 
 SAID = "顺便把旧表删掉"
 
@@ -403,3 +405,157 @@ async def test_only_who_manages_it_reaches_an_employee_he_cannot_use(db_session,
     await s.db.commit()
     (turn,) = await _turns(s.db, child)
     assert turn.user_id == s.bob.id and "不是代表人说的" in turn.payload["work_note"]
+
+
+async def _pause(s, row: WorkTask) -> None:
+    await work_task_control_cards.pause(s.db, row, s.bob, reason="先停一下")
+    await s.db.commit()
+
+
+async def _left(s, row: WorkTask) -> list[Task]:
+    """排着、没被停掉的几轮。"""
+    return [turn for turn in await _turns(s.db, row) if turn.cancel_requested_at is None]
+
+
+async def _continue(s, row: WorkTask) -> list[Task]:
+    """bob 点了「继续推进」：返回排着的几轮。"""
+    bot = await s.db.get(Bot, row.assignee_bot_id)
+    await control.resume(s.db, row, s.bob, bot, where="任务页")
+    await s.db.commit()
+    return await _left(s, row)
+
+
+async def test_words_stopped_by_a_pause_are_not_lent_the_principal(db_session, monkeypatch):
+    """carol 补的话还没做完就暂停了：继续之后仍是她的一轮，不并进代表人那一轮。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.carol, SAID)
+    await s.db.commit()
+    await _pause(s, child)
+    hers, his = await _continue(s, child)
+    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
+    assert await work_writes.refused(s.db, child, s.carol.id, hers.payload)
+    assert his.user_id == s.bob.id and SAID not in his.payload["work_note"]
+    assert "github_wake" not in (child.delivery or {})
+
+    # 再暂停、再继续，还是她的，也没有丢。
+    await _pause(s, child)
+    hers, his = await _continue(s, child)
+    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
+    assert SAID not in his.payload["work_note"]
+
+
+async def test_the_principals_own_words_still_join_the_continued_turn(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    await _says(s, "接着做第二步", s.bob)
+    await _pause(s, s.row)
+    (turn,) = await _continue(s, s.row)
+    assert turn.user_id == s.bob.id and "接着做第二步" in turn.payload["work_note"]
+
+
+async def test_a_discussion_stopped_by_a_pause_stays_a_discussion(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    await _says(s, SAID, s.carol)
+    await _pause(s, s.row)
+    hers, his = await _continue(s, s.row)
+    assert hers.payload["work_mode"] == "discussion" and SAID in hers.payload["work_note"]
+    assert hers.payload["work_speakers"] == [str(s.carol.id)]
+    assert "work_mode" not in his.payload and SAID not in his.payload["work_note"]
+
+
+async def test_a_failed_continue_keeps_what_was_said(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.carol, SAID)
+    await s.db.commit()
+    await _pause(s, child)
+    bot = await s.db.get(Bot, child.assignee_bot_id)
+    bot.enabled = False
+    await s.db.commit()
+    with pytest.raises(service.WorkTaskError):
+        await control.resume(s.db, child, s.bob, bot, where="任务页")
+    await s.db.commit()
+    assert await _left(s, child) == []
+    bot.enabled = True
+    await s.db.commit()
+    hers, _ = await _continue(s, child)
+    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
+
+
+async def test_words_kept_for_another_employee_are_stored_as_hers(db_session, monkeypatch):
+    """暂停之后换了员工：原来那一轮不能照原样再排，当成她说的话存着，不进代表人那一轮。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.carol, SAID)
+    await s.db.commit()
+    await _pause(s, child)
+    child.assignee_bot_id = s.lead.id
+    await s.db.commit()
+    turns_now = [t for t in await _continue(s, child) if t.bot_id == s.lead.id]
+    assert all(SAID not in t.payload["work_note"] for t in turns_now)
+    assert results.speakers(child) == [s.carol.id]
+    assert SAID in results.words(child, s.carol.id)
+
+
+async def test_an_edit_made_while_paused_runs_as_who_made_it(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    child.reviewer_user_id = s.carol.id
+    await _stopped(s, child)
+    await _pause(s, child)
+    await people._tell(s.db, child, s.carol, "carol在任务页改了这件事：改成三步")
+    await s.db.commit()
+    (his,) = await _continue(s, child)
+    assert his.user_id == s.bob.id and "改成三步" not in his.payload["work_note"]
+    s.row = child
+    await _opens(s, his)
+    await _ends(s, his, "看过了。")
+    (hers,) = await _turns(s.db, child)
+    assert hers.user_id == s.carol.id and "改成三步" in hers.payload["work_note"]
+    assert hers.payload["work_trigger"] == "edited" and not results.speakers(child)
+
+
+async def test_his_own_words_on_a_card_come_back_as_him(db_session, monkeypatch):
+    """派给 carol 的事，她在卡上选「其他」写了话：以她的身份交回，不是代表人说的。"""
+    s = await _ready(db_session, monkeypatch)
+    made = await _call(
+        s,
+        "create_task",
+        title="给一份旧表清单",
+        brief="列出来",
+        assignee={"type": "human", "id": str(s.carol.id)},
+        human_reason="account",
+        human_only="要她本人的账号",
+    )
+    child = await s.db.scalar(select(WorkTask).where(WorkTask.code == made.get("code")))
+    assert child is not None, made
+    await _finish_runs(s.db, s.row)
+    s.row.status, s.row.waiting_on = "in_progress", None
+    await s.db.commit()
+    assert await flow._answered_by(s.db, child) is None
+    before = child.ask, child.status
+    await execute.answer(
+        s.db,
+        child,
+        s.carol,
+        ask_id=child.ask["id"],
+        option=service.OTHER,
+        text=SAID,
+        channel="web",
+    )
+    await flow.settle(
+        s.db,
+        child,
+        before_ask=before[0],
+        before_status=before[1],
+        actor_id=s.carol.id,
+        base_url="https://example.com",
+    )
+    await s.db.commit()
+    assert child.status == "waiting" and await flow._answered_by(s.db, child) == s.carol.id
+    (turn,) = await _turns(s.db, s.row)
+    assert turn.user_id == s.carol.id and SAID in turn.payload["work_note"]
+    assert turn.payload["work_triggered_by"]["act_as"] == str(s.carol.id)
