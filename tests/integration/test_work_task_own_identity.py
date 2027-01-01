@@ -825,3 +825,43 @@ async def test_her_words_wait_for_the_subtasks(db_session, monkeypatch):
     child, _ = await _woken_by_github(s, held=False, codes=("T-999",))
     assert flow.waiting_for_children(child)
     assert not await _left(s, child) and turns.has_apart(child)
+
+
+@pytest.mark.parametrize("fate", ["said", "error"])
+async def test_two_people_stopped_by_a_pause_do_not_undo_each_other(db_session, monkeypatch, fate):
+    """暂停前两个人都补了话：前一位那一轮交付的留着，后一位随口一句、报错都不顶掉。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    child.reviewer_user_id = s.carol.id
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.alice, "按钮改成蓝色")
+    assert await execute.resume(s.db, child, s.carol, "辛苦了")
+    await s.db.commit()
+    await _pause(s, child)
+    his, first, second = await _continue(s, child)
+    assert [first.user_id, second.user_id] == [s.alice.id, s.carol.id]
+    await _ends(s, his, f"{child.code} 完成：页面改成两步")
+    await _opens(s, first, s.alice)
+    await _ends(s, first, f"{child.code} 完成：按钮也改成蓝色了")
+    assert child.status == "waiting"
+    await _opens(s, second, s.carol)
+    if fate == "said":
+        await _ends(s, second, "不客气。")
+    else:
+        await _ends(s, second, "模型报错", "error", error_code="claude_error")
+    assert (child.status, child.summary) == ("done", "按钮也改成蓝色了")
+
+
+async def test_a_result_written_without_the_format_is_not_replaced(db_session, monkeypatch):
+    """代表人那一轮没写「T-x 完成」、直接写了结果：carol 那一轮随口一句也不顶掉。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.carol, "辛苦了")
+    await s.db.commit()
+    await _pause(s, child)
+    his, hers = await _continue(s, child)
+    await _ends(s, his, "页面改成两步，已经部署测试")
+    await _opens(s, hers, s.carol)
+    await _ends(s, hers, "不客气。")
+    assert (child.status, child.summary) == ("done", "页面改成两步，已经部署测试")

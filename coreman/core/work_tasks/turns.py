@@ -82,9 +82,12 @@ _RESULT_MIN = 300
 SAID_KEY = "work_said"
 # 说明已经交出去了：暂停、取消、换人时先收走，这一轮过一会儿才真的停下；停下时不再收一遍。
 TAKEN_KEY = "work_note_taken"
+# 暂停时停下、继续后另排的别人那几轮（见 `apart`）。断了再排的也带着。
+APART_KEY = "work_apart"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
 _CARRIED = (
+    APART_KEY,
     "work_task_id",
     "work_trigger",
     "work_triggered_by",
@@ -570,10 +573,28 @@ async def apart(session: AsyncSession, row: WorkTask) -> bool:
             withdrawn, note = True, str((turn.payload or {}).get(OTHERS_KEY) or "")
         same = turn is not None and not withdrawn and turn.bot_id == row.assignee_bot_id
         if same and turn is not None and await _still_his(session, row, turn):
-            made = await again(session, row, turn, head=INTERRUPTED) or made
+            extra = {APART_KEY: True}
+            made = await again(session, row, turn, head=INTERRUPTED, extra=extra) or made
         elif note:
             await _as_words(session, row, item["speakers"], note)
     return made
+
+
+async def apart_behind(session: AsyncSession, row: WorkTask, turn_id: int) -> bool:
+    """另排的别人那几轮还有没做完的（不算 `turn_id` 这一轮）：这一轮定下来的先留着。"""
+    found = await session.scalar(
+        select(Task.id)
+        .where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.status.in_(tasks.OPEN),
+            Task.id != turn_id,
+            Task.cancel_requested_at.is_(None),
+            Task.payload.has_key(APART_KEY),
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def _still_his(session: AsyncSession, row: WorkTask, turn: Task) -> bool:

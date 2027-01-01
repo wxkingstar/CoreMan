@@ -1212,19 +1212,17 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
     if row.status == "in_progress" and ctx.public_base_url:
         await session.flush()
         await cards.follow_approved(session, row, ctx.public_base_url)
-    if (
-        not paused
-        and (
-            row.status == "in_progress"
-            or (results.leads(row) and not await _approved_next(session, ctx, row))
-        )
-        and await turns.apart(session, row)
-        and row.status == "in_progress"
+    if not paused and (
+        row.status == "in_progress"
+        or (results.leads(row) and not await _approved_next(session, ctx, row))
     ):
         # 暂停时停下的、别人说的那几轮，排在这一轮后面：和正在做时有人补了话一样。在等子任务、等人
         # 批准的先留着：这时排出去，别人随口一句会抢在子任务的结果、他的答复前面算成交付。牵头的
         # 只回一句不算交付，不用留。
-        waits.queue(row, intake.bot.name)
+        await turns.apart(session, row)
+        if row.status == "in_progress" and await turns.apart_behind(session, row, ctx.task.id):
+            # 这几轮没做完之前都算在排队：前一位交付的留着，不被后一位随口一句顶掉。
+            waits.queue(row, intake.bot.name)
 
 
 async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
@@ -2488,6 +2486,17 @@ async def _more_to_do(
     following = await people.following(session, row, chat_task_id)
     lead = is_lead(row) and row.parent_id is None
     ended = log_status in ("success", "ask_user")
+    if (
+        not decided
+        and log_status == "success"
+        and following is not None
+        and turns.APART_KEY in (following.payload or {})
+        and unsettled.held(row) is None
+        and (turn := await session.get(Task, chat_task_id)) is not None
+        and turns.APART_KEY not in (turn.payload or {})
+    ):
+        # 继续之后推进的这一轮没按格式写结论：后面排的是暂停前别人说的话，不能拿那句话当结果。
+        decided = f"写的是：{first}"
     waiting: dict[str, Any] | None = None
     if confirmer is not None:
         waiting = await _write_card_wait(session, row.assignee_bot_id, confirmer, chat_task_id)
