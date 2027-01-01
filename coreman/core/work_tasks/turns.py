@@ -40,7 +40,7 @@ from coreman.core.personal_credentials.cards import delivered_resume_text
 from coreman.core.personal_credentials.service import RESUME_KIND as CREDENTIAL_KIND
 from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.work_tasks import gate, stand_in
-from coreman.core.work_tasks.service import BORROWED, name_of, now
+from coreman.core.work_tasks.service import BORROWED, borrows, name_of, now
 
 # 重来的一轮，说明开头固定是这句：做过的写操作可能已经生效，先核对再动手。
 INTERRUPTED = "上一轮中断了，先核对上次做到哪，再接着做。"
@@ -603,8 +603,11 @@ def is_apart(turn: Task | None) -> bool:
     return APART_KEY in payload or APART_KEY in (payload.get("work_triggered_by") or {})
 
 
-async def apart_behind(session: AsyncSession, row: WorkTask, turn_id: int) -> bool:
-    """另排的别人那几轮还有没做完的（不算 `turn_id` 这一轮）：这一轮定下来的先留着。"""
+async def apart_behind(
+    session: AsyncSession, row: WorkTask, turn_id: int, *, any_turn: bool = False
+) -> bool:
+    """另排的别人那几轮还有没做完的（不算 `turn_id` 这一轮）：这一轮定下来的先留着。`any_turn`：别的
+    也算，这一轮本身就是另排的时用：之后又有人补了话、他填完表单续接的，也要等它做完。"""
     found = await session.scalar(
         select(Task.id)
         .where(
@@ -613,7 +616,10 @@ async def apart_behind(session: AsyncSession, row: WorkTask, turn_id: int) -> bo
             Task.status.in_(tasks.OPEN),
             Task.id != turn_id,
             Task.cancel_requested_at.is_(None),
-            or_(
+            Task.kind.in_(OWNER_KINDS),
+            true()
+            if any_turn
+            else or_(
                 Task.payload.has_key(APART_KEY),
                 Task.payload["work_triggered_by"].has_key(APART_KEY),
             ),
@@ -642,7 +648,9 @@ async def _as_words(session: AsyncSession, row: WorkTask, speakers: list[str], n
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     found = [await session.get(User, uuid.UUID(raw)) for raw in speakers]
     others = [u for u in found if u is not None and u.id != row.principal_user_id]
-    others.sort(key=lambda u: str(u.id) in gate.requirement_owners(row))
+    free = {u.id for u in others if not await borrows(session, row, u)}
+    # 话合在一起分不开是谁说的：先算给没有权限推进这件事的人，不多给权限。
+    others.sort(key=lambda u: (str(u.id) in gate.requirement_owners(row), u.id in free))
     names = "、".join(name_of(u) for u in others)
     his = next((u for u in found if u is not None and u.id == row.principal_user_id), None)
     for user in others:

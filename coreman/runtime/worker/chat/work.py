@@ -1212,20 +1212,19 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
     if row.status == "in_progress" and ctx.public_base_url:
         await session.flush()
         await cards.follow_approved(session, row, ctx.public_base_url)
-    if not paused and (
-        row.status == "in_progress"
-        or (results.leads(row) and not await _approved_next(session, ctx, row))
-    ):
+    if not paused and row.status == "in_progress" and not results.leads(row):
         # 暂停时停下的、别人说的那几轮，排在这一轮后面：和正在做时有人补了话一样。在等子任务、等人
         # 批准的先留着：这时排出去，别人随口一句会抢在子任务的结果、他的答复前面算成交付。牵头的
-        # 只回一句不算交付，不用留。
+        # 收尾时再排（见 `settle_turn`）。
+        apart = turns.is_apart(ctx.task)
         await turns.apart(session, row)
-        if row.status == "in_progress" and row.principal_pinned and not results.leads(row):
+        if row.principal_pinned and not apart:
             # 停着时别人说的、改的要求也这时排：等收尾再排的话，这一轮没做成就没有它的结论可留了。
+            # 另排的那几轮自己没做成、放回来的不在这里排，不然两个人的会轮着一直重排下去。
             for user_id in results.speakers(row):
                 if user_id != row.principal_user_id:
                     await execute.pass_words(session, row, user_id)
-        if row.status == "in_progress" and await turns.apart_behind(session, row, ctx.task.id):
+        if await turns.apart_behind(session, row, ctx.task.id, any_turn=apart):
             # 这几轮没做完之前都算在排队：前一位交付的留着，不被后一位随口一句顶掉。
             waits.queue(row, intake.bot.name)
 
@@ -1596,9 +1595,28 @@ async def settle_turn(
     if (
         handed is not None
         and handed.assignee_bot_id == bot_id
+        and results.leads(handed)
+        and (
+            handed.status == "in_progress"
+            or (
+                handed.status == "waiting"
+                and (handed.waiting_on or {}).get("kind") in ("queue", "task", "ci")
+            )
+        )
+        and await turns.apart(session, handed)
+        and handed.status == "in_progress"
+    ):
+        # 牵头的：暂停时停下的讨论等这一轮收尾再排。停下等人（填表单、卡住、还缺）的先留着，不然
+        # 讨论一开始就没人记得在等他。
+        me = await session.get(Bot, bot_id)
+        waits.queue(handed, me.name if me else "AI 员工")
+    if (
+        handed is not None
+        and handed.assignee_bot_id == bot_id
         and (not _given_back(turn, log_status) or await flow.all_in(session, handed))
     ):
-        await flow.hand_over(session, handed, base_url=base_url)
+        retry = log_status in ("success", "ask_user") or not turns.is_apart(turn)
+        await flow.hand_over(session, handed, base_url=base_url, words=retry)
     if code and turn is not None and (turn.payload or {}).get(execute.QUIET_KEY):
         row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
         if row is not None and row.assignee_bot_id == bot_id:
@@ -2248,7 +2266,8 @@ async def _settle_turn(
     )
     if outcome == "failed" and not results.leads(row):
         # 这一轮跑着时等的子任务有了结果的：不用等人处理完，这就交回。
-        await flow.hand_over(session, row, base_url=base_url, stopped=stopped)
+        retry = broken is None or not turns.is_apart(broken)
+        await flow.hand_over(session, row, base_url=base_url, stopped=stopped, words=retry)
     if following is not None:
         await batches.start(session, following, base_url=base_url)
     if card_wanted:

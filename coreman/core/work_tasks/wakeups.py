@@ -37,7 +37,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
@@ -319,6 +319,7 @@ async def wait_approval(
         "since": since.isoformat(),
         "checked_at": now.isoformat(),
         "next_at": next_at.isoformat(),
+        "turn": await _last_turn(session, row),
     }
     row.waiting_on = waits.keep(
         row,
@@ -955,6 +956,7 @@ async def mark_runtime(
             "node_id": str(node.id),
             "version": node.version,
             "at": now.isoformat(),
+            "turn": chat_task_id,
         },
     }
     add_event(
@@ -1033,7 +1035,8 @@ async def form_filled(session: AsyncSession, row: WorkTask, chat_task_id: int) -
         trigger="credential",
         note=said + NOTE_CONTINUE,
         user=user,
-        detail={"keys": keys, **await _still_borrowed(session, row, user, chat_task_id)},
+        detail={"keys": keys},
+        after=chat_task_id,
     )
 
 
@@ -1123,22 +1126,47 @@ async def credential_saved(
         )
         marker = (row.waiting_on or {}).get("credential")
         asked = marker.get("turn") if isinstance(marker, dict) else None
-        detail = {"keys": sorted(keys), **await _still_borrowed(session, row, user, asked)}
-        if await _restart(session, row, trigger="credential", note=note, user=user, detail=detail):
+        if await _restart(
+            session,
+            row,
+            trigger="credential",
+            note=note,
+            user=user,
+            detail={"keys": sorted(keys)},
+            after=asked,
+        ):
             woke += 1
     return woke
 
 
-async def _last_actor(session: AsyncSession, row: WorkTask) -> tuple[User | None, dict[str, str]]:
-    """上一轮以谁的身份做（答复人身份交回的那种）：接着做仍以他的身份。
-
-    后一项是他没有权限推进这件事的记号（见 `service.borrows`），接着带上。"""
-    run = await session.scalar(
-        select(WorkTaskRun)
+async def _last_turn(session: AsyncSession, row: WorkTask) -> int | None:
+    found: int | None = await session.scalar(
+        select(WorkTaskRun.chat_task_id)
         .where(WorkTaskRun.work_task_id == row.id)
         .order_by(WorkTaskRun.id.desc())
         .limit(1)
     )
+    return found
+
+
+async def _last_actor(
+    session: AsyncSession, row: WorkTask, chat_task_id: int | None = None
+) -> tuple[User | None, dict[str, str]]:
+    """上一轮以谁的身份做（答复人身份交回的那种）：接着做仍以他的身份。
+
+    后一项是他没有权限推进这件事的记号（见 `service.borrows`），接着带上。`chat_task_id`：要接着做的
+    是这一轮，之后可能又有别人的一轮；不给就看最后一轮。"""
+    run = await session.scalar(
+        select(WorkTaskRun)
+        .where(
+            WorkTaskRun.work_task_id == row.id,
+            WorkTaskRun.chat_task_id == chat_task_id if chat_task_id else true(),
+        )
+        .order_by(WorkTaskRun.id.desc())
+        .limit(1)
+    )
+    if run is None and chat_task_id:
+        return await _last_actor(session, row)
     by = (run.triggered_by or {}) if run is not None else {}
     if not (raw := by.get("act_as")):
         return None, {}
@@ -1163,8 +1191,10 @@ async def _restart(
     quiet: bool = False,
     said: list[dict[str, Any]] | None = None,
     happened_at: datetime | None = None,
+    after: int | None = None,
 ) -> bool:
-    """叫执行员工接着做。`quiet`：复查审批这样多半没进展的一轮，不出声；`said`：说明里带着的别人的
+    """叫执行员工接着做。`after`：接着的是哪一轮（见 `_last_actor`）。
+    `quiet`：复查审批这样多半没进展的一轮，不出声；`said`：说明里带着的别人的
     话、动静（见 execute.start）。`happened_at`：不给就是平台说好接着做的时刻。"""
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None or not bot.enabled:
@@ -1172,13 +1202,15 @@ async def _restart(
     waiting, code = dict(row.waiting_on or {}), row.code
     before = row.principal_user_id
     as_user: User | None = None
-    last, borrowed = await _last_actor(session, row)
+    last, borrowed = await _last_actor(session, row, after)
     if user is not None:
         # 人存的凭证：以他的身份做（代表人锁定的不换代表人，这一轮以他的身份做）。
         service.drive(row, user.id)
         as_user = user if row.principal_user_id != user.id else None
         # 上一轮是他自己补的话、没有权限推进：点了授权、存了凭证也还是那句话。
         borrowed = borrowed if last is not None and last.id == user.id else {}
+        if after is not None:
+            borrowed = await _still_borrowed(session, row, user, after)
     else:
         as_user = last
     # 调度员交来的、群里发起的：本来就不出声，结果由平台交回上级或进展卡。
@@ -1215,12 +1247,7 @@ async def _restart(
 
 async def _interrupted_quietly(session: AsyncSession, row: WorkTask) -> bool:
     """被中断的那一轮是不出声的复查：接着做的这一轮也不出声。"""
-    chat_task_id = await session.scalar(
-        select(WorkTaskRun.chat_task_id)
-        .where(WorkTaskRun.work_task_id == row.id)
-        .order_by(WorkTaskRun.id.desc())
-        .limit(1)
-    )
+    chat_task_id = await _last_turn(session, row)
     turn = await session.get(Task, chat_task_id) if chat_task_id is not None else None
     return turn is not None and bool((turn.payload or {}).get(execute.QUIET_KEY))
 
@@ -1459,6 +1486,7 @@ async def _recheck_approval(
         detail={"reason": service.APPROVAL},
         # 有人问了进展的那一次照常出声；到点兜底、审批系统通知的复查不出声。
         quiet=not approval.get("asked"),
+        after=approval.get("turn"),
     ):
         return True
     await _give_up(session, row, "执行员工停用或开不了工", base_url)
@@ -1493,6 +1521,7 @@ async def _on_runtime(session: AsyncSession, row: WorkTask, now: datetime, base_
         trigger="runtime",
         note=head + NOTE_CONTINUE,
         detail={"node_id": str(node_id), "cause": auto.get("cause")},
+        after=auto.get("turn"),
     ):
         return True
     row.waiting_on = {**(row.waiting_on or {}), "auto": {**auto, "tried": now.isoformat()}}
