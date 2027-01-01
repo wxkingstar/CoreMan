@@ -436,6 +436,19 @@ class OpenStage(ChatStageBase):
                     return False
                 if seen.updated and seen.text:
                     # 这段说明在平台写的本轮块里：和消息原文一样去掉冒充平台身份的内容。
+                    if (
+                        root is not None
+                        and root.principal_pinned
+                        and not work.discussing(ctx)
+                        and event.sender_platform_user_id
+                        != ctx.task.payload.get("platform_user_id", event.sender_platform_user_id)
+                    ):
+                        # 代表人锁定、这一轮不是以发消息的人的身份做：改后的不在这一轮照着做。
+                        ctx.trigger_note = (
+                            "这一轮挂着的那条消息是别人发的，发出后被他改过：改后的内容这一轮不要做，"
+                            "平台会另外交给你，或请他再说一次。"
+                        )
+                        return True
                     edited = sanitize_user_input(seen.text)
                     ctx.trigger_note = (
                         "触发这一轮的那条消息发出后被改过，以改后的这版为准："

@@ -559,14 +559,13 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
             codes = "、".join(results_in(str((turn.payload or {}).get("work_note") or "")))
             later.keep(row, f"answer:{turn.id}", HALF_DONE.format(codes))
         return
-    if said_by := _others(row, turn):
+    if (said_by := _others(row, turn)) is not None:
         from coreman.core.work_tasks import results
 
         if not taken(turn):
             results.put_back(row, turn)
-            item = {"turn": turn.id, "users": said_by}
-            again = [*((row.delivery or {}).get(SAY_AGAIN) or []), item]
-            row.delivery = {**(row.delivery or {}), SAY_AGAIN: again}
+            if said_by:
+                say_later(row, turn.id, said_by)
         return
     withdrawn = await _withdrawn(session, row, turn)
     if any(item.get("turn") == turn.id for item in kept):
@@ -586,6 +585,13 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
     row.delivery = {**data, "github_wake": kept}
 
 
+def say_later(row: WorkTask, source: int | str, users: list[str]) -> None:
+    """停下时这几个人说的没有留下，接着推进后请他们再说一次（见 `ask_again`）。`source`：哪一轮，
+    或停下后改过的哪条消息。"""
+    again = [*((row.delivery or {}).get(SAY_AGAIN) or []), {"turn": source, "users": users}]
+    row.delivery = {**(row.delivery or {}), SAY_AGAIN: again}
+
+
 def _answer_of_another(row: WorkTask, turn: Task) -> bool:
     """代表人锁定时，只是把别人的答复交回牵头的一轮（见 flow.resume_parent）。并进过别的事的、写操作
     已经执行过的不算；不牵头的任务放回去就没人再叫，也不算。"""
@@ -602,13 +608,13 @@ def _answer_of_another(row: WorkTask, turn: Task) -> bool:
     )
 
 
-def _others(row: WorkTask, turn: Task) -> list[str]:
-    """代表人锁定时，别人随口说的话带起来的一轮，要请哪几个人再说一次；不是的返回空。讨论里有别人
-    的，代表人自己说的也没留下，一起请。"""
+def _others(row: WorkTask, turn: Task) -> list[str] | None:
+    """代表人锁定时，别人随口说的话带起来的一轮，要请哪几个人再说一次；不是的返回 None。讨论里有
+    别人的，代表人自己说的也没留下，一起请；说话的人都认不出时没有人可请。"""
     if not row.principal_pinned or not is_words(turn) or not turn.user_id:
-        return []
+        return None
     said = words_by(turn) or [str(u) for u in (turn.payload or {}).get("work_speakers") or []]
-    return said if any(u != str(row.principal_user_id) for u in said) else []
+    return said if any(u != str(row.principal_user_id) for u in said) or not said else None
 
 
 def _hears(row: WorkTask, user: User) -> bool:
@@ -632,22 +638,24 @@ async def ask_again(session: AsyncSession, row: WorkTask, base_url: str) -> None
         return
     over = row.status in ("done", "review")
     people: dict[str, User] = {}
-    turn_ids: dict[str, int] = {}
+    found_in: dict[str, int | str] = {}
     waiting: list[dict[str, Any]] = []
     for item in left:
-        turn = await session.get(Task, item["turn"])
-        if turn is None:
-            continue
-        # 带起那一轮的消息撤回了，后来并进去的话没有撤回。
-        if OTHERS_KEY not in (turn.payload or {}) and await _withdrawn(session, row, turn):
-            continue
+        source = item["turn"]
+        if isinstance(source, int):
+            turn = await session.get(Task, source)
+            if turn is None:
+                continue
+            # 带起那一轮的消息撤回了，后来并进去的话没有撤回。
+            if OTHERS_KEY not in (turn.payload or {}) and await _withdrawn(session, row, turn):
+                continue
         later = []
         for raw in item["users"]:
             user = await session.get(User, uuid.UUID(raw))
             if user is None:
                 continue
             if over or _hears(row, user):
-                people[raw], turn_ids[raw] = user, turn.id
+                people[raw], found_in[raw] = user, source
             else:
                 later.append(raw)
         if later:
@@ -680,7 +688,7 @@ async def ask_again(session: AsyncSession, row: WorkTask, base_url: str) -> None
                     user_id=user.id,
                     head="提醒你",
                     line=line,
-                    dedupe=f"{turn_ids[raw]}:{user.id}:say_again",
+                    dedupe=f"{found_in[raw]}:{user.id}:say_again",
                     base_url=base_url,
                 )
                 break
