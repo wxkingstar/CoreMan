@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import re
+import shlex
 from functools import lru_cache
 from typing import Literal
 
@@ -177,6 +178,10 @@ class Settings(BaseSettings):
     rules_backup_token: SecretStr | None = Field(default=None, alias="RULES_BACKUP_TOKEN")
     # 开发类任务的 PR 由平台盯着（合并了自动记阶段）：只要读 Pull requests 的令牌；没配不查。
     work_task_github_token: SecretStr | None = Field(default=None, alias="WORK_TASK_GITHUB_TOKEN")
+    # 或者给一条按仓库现取短期令牌的命令（见 work_tasks/github_token.py）；配了先用它。
+    work_task_github_credential_helper: str = Field(
+        default="", alias="WORK_TASK_GITHUB_CREDENTIAL_HELPER"
+    )
     # 合并卡、发布卡上点了同意，由平台以点的人的身份合并、发布（见 work_tasks/ship.py）：先用他自己
     # 存的 GitHub 令牌（个人凭证 GITHUB_PERSONAL_TOKEN）；他没有时，经这个已登记的 MCP 系统
     # （token_delivery=mcp，令牌按点的人签发）调它的工具。参数模板是 JSON，占位符
@@ -239,6 +244,12 @@ class Settings(BaseSettings):
     @property
     def decision_ready(self) -> bool:
         return bool(self.openai_api_key and self.openai_api_key.get_secret_value())
+
+    @field_validator("work_task_github_credential_helper")
+    @classmethod
+    def _splittable(cls, value: str) -> str:
+        shlex.split(value)  # 引号没配对的在启动时就报出来
+        return value
 
     @field_validator("business_token_providers")
     @classmethod

@@ -36,7 +36,9 @@ class Api:
         self._make = partial(httpx.AsyncClient, transport=httpx.MockTransport(self._reply))
         monkeypatch.setattr(httpx, "AsyncClient", self.client)
         secret = SecretStr(token) if token else None
-        settings = SimpleNamespace(work_task_github_token=secret)
+        settings = SimpleNamespace(
+            work_task_github_token=secret, work_task_github_credential_helper=""
+        )
         monkeypatch.setattr(config, "get_settings", lambda: settings)
 
     def client(self, **more: Any) -> httpx.AsyncClient:
