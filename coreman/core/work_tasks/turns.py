@@ -92,7 +92,8 @@ SAID_KEY = "work_said"
 TAKEN_KEY = "work_note_taken"
 # 任务的 `delivery` 上：停下时哪几轮是别人说的话、没有留给代表人那一轮（见 `ask_again`）。
 SAY_AGAIN = "say_again"
-# 代表人锁定时，这一轮只是别人随口说的话（不是答卡、批准、改要求）；不和别的并成一轮。
+# 代表人锁定时，这一轮只是别人随口说的话（不是答卡、批准、改要求），写是哪几个人说的；
+# 不和别的并成一轮。
 WORDS_KEY = "work_words"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
@@ -138,7 +139,12 @@ def limited(turn: Task) -> bool:
 def is_words(turn: Task) -> bool:
     """这一轮只是随口说的话（见 `WORDS_KEY`），或讨论汇总。"""
     payload = turn.payload or {}
-    return bool(payload.get(WORDS_KEY)) or payload.get("work_mode") == DISCUSSION
+    return bool(words_by(turn)) or payload.get("work_mode") == DISCUSSION
+
+
+def words_by(turn: Task) -> list[str]:
+    """随口说的话是哪几个人说的。点完确认卡、完成授权续接的一轮不算：里面有已经执行的结果。"""
+    return [] if continues(turn) else list((turn.payload or {}).get(WORDS_KEY) or [])
 
 
 # ---- 这一轮要办的事 ---------------------
@@ -464,6 +470,8 @@ async def again(
         if event is not None and event.chat_id == work_session_key(row.code):
             # 来源那一轮就不出声，没有会话可回。
             payload["work_silent"] = True
+    if not is_words(turn):
+        payload.pop(WORDS_KEY, None)
     original = join(before, await original_note(session, turn, message=False))
     made = await tasks.enqueue(
         session,
@@ -567,11 +575,16 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
 
 
 def _answer_of_another(row: WorkTask, turn: Task) -> bool:
-    """代表人锁定时，只是把别人的答复交回来的一轮（见 flow.resume_parent）；并进过别的事的不算。"""
+    """代表人锁定时，只是把别人的答复交回牵头的一轮（见 flow.resume_parent）。并进过别的事的、写操作
+    已经执行过的不算；不牵头的任务放回去就没人再叫，也不算。"""
     payload = turn.payload or {}
     return (
         row.principal_pinned
+        and is_lead(row)
         and payload.get("work_trigger") == "resume"
+        and not continues(turn)
+        and ORIGINAL_KEY not in payload
+        and OTHERS_KEY not in payload
         and turn.user_id not in (None, row.principal_user_id)
         and not (payload.get("work_triggered_by") or {}).get("joined")
     )
@@ -582,7 +595,7 @@ def _others(row: WorkTask, turn: Task) -> list[str]:
     的，代表人自己说的也没留下，一起请。"""
     if not row.principal_pinned or not is_words(turn) or not turn.user_id:
         return []
-    said = [str(u) for u in (turn.payload or {}).get("work_speakers") or []] or [str(turn.user_id)]
+    said = words_by(turn) or [str(u) for u in (turn.payload or {}).get("work_speakers") or []]
     return said if any(u != str(row.principal_user_id) for u in said) else []
 
 
@@ -609,7 +622,10 @@ async def ask_again(session: AsyncSession, row: WorkTask, base_url: str) -> None
     waiting: list[dict[str, Any]] = []
     for item in left:
         turn = await session.get(Task, item["turn"])
-        if turn is None or await _withdrawn(session, row, turn):
+        if turn is None:
+            continue
+        # 带起那一轮的消息撤回了，后来并进去的话没有撤回。
+        if OTHERS_KEY not in (turn.payload or {}) and await _withdrawn(session, row, turn):
             continue
         later = []
         for raw in item["users"]:

@@ -1149,6 +1149,7 @@ async def record(
                     note=note,
                     discussion=discussion,
                     act_as=(str(requester_id), requester_name) if direct else None,
+                    spoke=list(dict.fromkeys(str(uid) for uid in heard if uid)),
                     silent=silent,
                 )
                 if opened:
@@ -1549,6 +1550,7 @@ async def hand_off(
     dedupe: str = "",
     discussion: list[str] | None = None,
     act_as: tuple[str, str] | None = None,
+    spoke: list[str] | None = None,
     silent: bool = False,
     readonly: bool = False,
     kept: str = "",
@@ -1557,6 +1559,8 @@ async def hand_off(
 
     `act_as`：（用户 id，名字）代表人锁定的任务群里需求负责人说的话，这一轮以他的身份做，
     代表人不变（和答复人身份交回的那种一样，见 `execute.start` 的 as_user）。
+
+    `spoke`：和 `act_as` 一起用：这一批里说了话的每个人（见 `turns.WORDS_KEY`）；不传就是他一个。
 
     `silent`：这一轮的回复不发到群里（见 `record`）。
 
@@ -1581,7 +1585,9 @@ async def hand_off(
     from coreman.core.work_tasks import flow, github_hooks, turns
 
     plain = discussion is None and not readonly
-    words = plain and act_as is not None and row.principal_pinned
+    words: list[str] = []
+    if plain and act_as and row.principal_pinned and act_as[0] != str(row.principal_user_id):
+        words = spoke or [act_as[0]]
     stored, by, said = "", dict[str, Any](), list[dict[str, Any]]()
     if plain:
         # 汇总讨论、只读排查的那种不接着推进这件事，不带。
@@ -1597,7 +1603,7 @@ async def hand_off(
         silent=silent,
         plain=plain,
         spoken=True,
-        words=words,
+        words=bool(words),
     )
     others = turns.join(kept, stored)
     note, told = turns.with_left_over(turns.join(note + kept, stored), left, others=others)
@@ -1644,7 +1650,7 @@ async def hand_off(
                     else {}
                 ),
                 **({"work_triggered_by": act} if act else {}),
-                **({turns.WORDS_KEY: True} if words else {}),
+                **({turns.WORDS_KEY: words} if words else {}),
                 **({"work_readonly": True} if readonly and act_as is not None else {}),
             },
         ),

@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import delete, select
 
+from coreman.core.chat import dispatch
 from coreman.core.db.models import (
     Bot,
     BotAllowedUser,
@@ -23,6 +24,7 @@ from coreman.core.work_tasks import (
     control,
     execute,
     flow,
+    folding,
     people,
     results,
     service,
@@ -654,21 +656,128 @@ async def test_a_discussion_with_the_principal_asks_everyone_again(db_session, m
     assert sorted(await _asked(s)) == sorted([str(s.carol.id), str(s.bob.id)])
 
 
-async def test_what_was_already_written_reaches_the_continued_turn(db_session, monkeypatch):
-    """她点了确认卡、平台已经执行：结果交给继续推进那一轮，不请她重说，免得再写一遍。"""
+@pytest.mark.parametrize("trigger", ["comment", "resume"])
+async def test_what_was_already_written_reaches_the_continued_turn(
+    db_session, monkeypatch, trigger
+):
+    """她点了确认卡、平台已经执行，续接的一轮照搬了原来那轮的载荷：结果交给继续推进那一轮，不请她
+    重说，免得再写一遍。"""
     s = await _ready(db_session, monkeypatch)
     await _reached(s, s.carol)
-    child, hers = await _comment_on(s, s.carol)
-    key = next(iter(turns.RESULTS))
-    gone = (turns.WORDS_KEY, "work_trigger", "work_note", "work_task_id")
-    kept = {k: v for k, v in hers.payload.items() if k not in gone}
-    hers.payload = {**kept, key: "已写入 3 条"}
+    await _says(s, SAID, s.carol)
+    (hers,) = await _turns(s.db, s.row)
+    kept = {k: v for k, v in hers.payload.items() if k not in ("work_mode", "work_speakers")}
+    kept |= {turns.WORDS_KEY: [str(s.carol.id)], "work_trigger": trigger}
+    hers.payload = {**kept, next(iter(turns.RESULTS)): "已写入 3 条"}
     await s.db.commit()
-    await _pause(s, child)
-    his = await _continue(s, child)
+    await _pause(s, s.row)
+    his = await _continue(s, s.row)
     assert "已写入 3 条" in his.payload["work_note"]
-    await _ends(s, his, f"{child.code} 完成：两步")
+    await _ends(s, his, "接着推。")
     assert await _asked(s) == []
+
+
+async def test_everyone_in_the_batch_is_asked_again(db_session, monkeypatch):
+    """群里一批话有需求负责人的、也有代表人的，以需求负责人的身份做：停下后两个人都请。"""
+    s = await _ready(db_session, monkeypatch)
+    for person in (s.alice, s.bob):
+        await _reached(s, person)
+    await _says(s, SAID, s.alice)
+    (hers,) = await _turns(s.db, s.row)
+    event = hers.inbound_event_id
+    hers.status = "cancelled"
+    await dispatch.hand_off(
+        s.db,
+        s.row,
+        event_id=event,
+        requester_pid=hers.payload["platform_user_id"],
+        note="bob：旧字段先保留\nalice：导出加分页",
+        dedupe="batch",
+        act_as=(str(s.alice.id), "alice"),
+        spoke=[str(s.bob.id), str(s.alice.id)],
+    )
+    await s.db.commit()
+    await _pause(s, s.row)
+    his = await _continue(s, s.row)
+    assert "旧字段先保留" not in his.payload["work_note"]
+    await _ends(s, his, "接着推。")
+    assert sorted(await _asked(s)) == sorted([str(s.alice.id), str(s.bob.id)])
+
+
+async def test_his_own_words_in_the_group_are_not_set_apart(db_session, monkeypatch):
+    """代表人自己也是需求负责人：他在群里说的照旧和别的合在一轮。"""
+    s = await _ready(db_session, monkeypatch)
+    await _says(s, "先看一下", s.bob)
+    (his,) = await _turns(s.db, s.row)
+    event, pid = his.inbound_event_id, his.payload["platform_user_id"]
+    his.status = "cancelled"
+    me = (str(s.bob.id), "bob")
+    await dispatch.hand_off(
+        s.db, s.row, event_id=event, requester_pid=pid, note="x", dedupe="me", act_as=me
+    )
+    await s.db.commit()
+    (turn,) = await _turns(s.db, s.row)
+    assert turns.WORDS_KEY not in turn.payload
+
+
+async def test_words_folded_into_a_withdrawn_message_are_asked_for(db_session, monkeypatch):
+    """第一句撤回了，后来并进同一轮的第二句没有撤回：仍请他再说一次。"""
+    s = await _ready(db_session, monkeypatch)
+    await _reached(s, s.alice)
+    await _says(s, "第一句", s.alice)
+    await _says(s, "第二句", s.alice)
+    (_,) = await _turns(s.db, s.row)
+    await _pause(s, s.row)
+
+    async def withdrawn(*_):
+        return True
+
+    monkeypatch.setattr(turns, "_withdrawn", withdrawn)
+    await _ends(s, await _continue(s, s.row), "接着推。")
+    assert await _asked(s) == [str(s.alice.id)]
+
+
+async def test_what_the_platform_put_first_outlives_her_words(db_session, monkeypatch):
+    """她那一轮最前面平台交代的一段，暂停后仍交给继续推进那一轮。"""
+    s = await _ready(db_session, monkeypatch)
+    await _says(s, SAID, s.alice)
+    (hers,) = await _turns(s.db, s.row)
+    folding.head(hers, "你上一轮刚交付过：做好了")
+    await s.db.commit()
+    await _pause(s, s.row)
+    note = (await _continue(s, s.row)).payload["work_note"]
+    assert "你上一轮刚交付过" in note and SAID not in note
+
+
+@pytest.mark.parametrize("lead", [True, False])
+async def test_an_answer_goes_with_the_turn_when_nobody_would_call_again(
+    db_session, monkeypatch, lead
+):
+    """答复那一轮并进过别的事，或任务不牵头（放回去没人再叫）：都交给继续推进那一轮。"""
+    s = await _ready(db_session, monkeypatch)
+    row = s.row if lead else await _child(s)
+    await _stopped(s, row)
+    await execute._hand_back(s.db, row, s.alice, "只做第一步", answered=True)
+    (hers,) = await _turns(s.db, row)
+    extra = {turns.ORIGINAL_KEY: "只做第一步"} if lead else {}
+    hers.payload = {**hers.payload, "work_trigger": "resume", **extra}
+    await s.db.commit()
+    await _pause(s, row)
+    assert "只做第一步" in (await _continue(s, row)).payload["work_note"]
+
+
+async def test_later_words_do_not_jump_ahead_of_an_earlier_change(db_session, monkeypatch):
+    """先补一句、再改要求、又补一句：第三句排在改要求之后。"""
+    s = await _ready(db_session, monkeypatch)
+    await _says(s, "一一", s.alice)
+    await people._tell(s.db, s.row, s.alice, "二二")
+    await _says(s, "三三", s.alice)
+    notes = [str(turn.payload["work_note"]) for turn in await _turns(s.db, s.row)]
+    assert [next(w for w in ("一一", "二二", "三三") if w in note) for note in notes] == [
+        "一一",
+        "二二",
+        "三三",
+    ]
 
 
 @pytest.mark.parametrize("how", ["answered", "approved", "trying"])

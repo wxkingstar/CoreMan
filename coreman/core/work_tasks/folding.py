@@ -136,11 +136,20 @@ async def fold(
     speaker = str(triggered_by.get("user_id") or "") or None
     if trigger in _ALONE or quiet or not note:
         return None
-    for turn in await session.scalars(_queued(row)):
+    waiting = list(await session.scalars(_queued(row)))
+    # 他随口说的话和他答卡、改要求的各排各的：后说的不并到先说的前面去。
+    apart = [
+        turn.id
+        for turn in waiting
+        if (turn.payload or {}).get("platform_user_id") == platform_user_id
+        and bool(turns.words_by(turn)) != words
+    ]
+    for turn in waiting:
         payload = turn.payload or {}
         earlier = _speaker(payload)
         if (
             payload.get("platform_user_id") != platform_user_id
+            or turn.id < max(apart, default=0)
             or payload.get("work_trigger") in ("approved", "approval")
             or turns.limited(turn) != discussion
             or turns.is_words(turn) != (discussion or words)
@@ -202,4 +211,7 @@ def head(turn: Task, text: str) -> None:
     if turns.ORIGINAL_KEY in payload or payload.get("work_trigger") in turns.RESUMED:
         own = str(payload.get(turns.ORIGINAL_KEY) or "")
         out[turns.ORIGINAL_KEY] = turns.fit(turns.join(text, own), turns.NOTE_LIMIT)
+    if turns.is_words(turn):
+        # 暂停时他的话不留，平台交代的这一段要留下（见 `turns.keep`）。
+        out |= turns.said_with(payload, {turns.SAID_KEY: turns.news(text)})
     turn.payload = {**payload, **out}
