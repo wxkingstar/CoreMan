@@ -24,6 +24,7 @@ from coreman.core.work_tasks import (
     results,
     service,
     tools,
+    turns,
     wakeups,
 )
 from tests.integration.test_work_task_events_together import _says
@@ -366,3 +367,39 @@ async def test_a_chat_start_needs_a_principal_who_can_use_the_employee(db_sessio
     out = await tools.start_task(s.db, s.lead, cap, {"codes": [s.row.code]})
     (result,) = out["results"]
     assert not result["started"] and "可用名单" in result["reason"], out
+
+
+async def test_an_answer_does_not_join_the_turn_of_his_own_words(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    asked = await _question_below(s, child, s.carol)
+    await _stopped(s, child)
+    assert await execute.tell_parent(s.db, asked, s.carol, SAID)
+    await s.db.commit()
+    bot = await s.db.get(Bot, child.assignee_bot_id)
+    by = {"children": ["T-900"]}
+    await execute.start(
+        s.db, child, bot=bot, trigger="resume", triggered_by=by, note="按天", as_user=s.carol
+    )
+    await s.db.commit()
+    words, answer = await _turns(s.db, child)
+    assert await work_writes.refused(s.db, child, s.carol.id, words.payload)
+    assert not await work_writes.refused(s.db, child, s.carol.id, answer.payload)
+    # 补话那一轮断了，也不并进答复那一轮。
+    assert not await turns.merge(s.db, child, words)
+
+
+async def test_only_who_manages_it_reaches_an_employee_he_cannot_use(db_session, monkeypatch):
+    """验收人改了要求，照样告诉员工、写明是谁改的；旁人补的话不借代表人的身份，只留在经过里。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    await _only(s, s.bob)
+    assert not await execute.resume(s.db, child, s.carol, SAID)
+    assert await _turns(s.db, child) == []
+    child.reviewer_user_id = s.carol.id
+    await s.db.commit()
+    await people._tell(s.db, child, s.carol, "carol在任务页改了这件事")
+    await s.db.commit()
+    (turn,) = await _turns(s.db, child)
+    assert turn.user_id == s.bob.id and "不是代表人说的" in turn.payload["work_note"]

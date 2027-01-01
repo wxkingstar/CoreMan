@@ -30,6 +30,7 @@ from coreman.core.work_tasks import (
     progress,
     results,
     service,
+    stand_in,
     turns,
     unsettled,
     view,
@@ -234,6 +235,9 @@ async def _tell(
     before = row.principal_user_id
     # 管不了这件事、只是传了要的附件的，和他补一句话一样（见 execute.start 的 words_of）。
     borrowed = await service.borrows(session, row, user) if row.principal_pinned else {}
+    # 能管这件事的人改了要求，他自己用不了这位员工：要求已经改了，以代表人的身份告诉员工。
+    pinned = row.principal_pinned and not borrowed
+    instead = await stand_in.needed(session, row, bot, user) if pinned else ""
     service.drive(row, user.id)
     try:
         async with session.begin_nested():
@@ -249,8 +253,8 @@ async def _tell(
                     **({folding.FILES: True} if files else {}),
                     **borrowed,
                 },
-                note=note,
-                as_user=execute.own_name(row, user),
+                note=note + instead,
+                as_user=None if instead else execute.own_name(row, user),
                 words_of=user if borrowed else None,
                 silent=row.requester_bot_id is not None or progress.group_root(row),
                 wake=True,

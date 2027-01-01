@@ -67,9 +67,11 @@ def _speaker(payload: dict[str, Any]) -> str | None:
 
 
 def _asked_turn(payload: dict[str, Any], triggered_by: dict[str, Any]) -> bool:
-    """排着的是他答了问他的那一轮，能写业务系统；新来的是他自己补的、没有这个权限：各排各的。"""
+    """一轮是他答了问他的，能写业务系统；另一轮是他自己补的、没有这个权限：各排各的。"""
     by = payload.get("work_triggered_by") or {}
-    return BORROWED in triggered_by and "act_as" in by and BORROWED not in by
+    return (BORROWED in triggered_by and "act_as" in by and BORROWED not in by) or (
+        BORROWED in by and "act_as" in triggered_by and BORROWED not in triggered_by
+    )
 
 
 def _parts(turn: Task) -> list[dict[str, Any]]:

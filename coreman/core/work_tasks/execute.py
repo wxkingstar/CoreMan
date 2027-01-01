@@ -402,7 +402,10 @@ async def start(
         await woke(session, row, folded, happened_at=happened_at)
         return
     if chat_type == "single" and not silent:
-        await _announce(session, row, bot, chat_id, principal, pid, event_id, line)
+        # 说在代表人的私聊里：以别人的身份做的一轮，收的人也是代表人。
+        to = pid if actor.id == principal.id else await feishu_user_id(session, principal.id)
+        if to:
+            await _announce(session, row, bot, chat_id, principal, to, event_id, line)
     turn = await tasks.enqueue(
         session,
         tasks.NewTask(
@@ -963,7 +966,8 @@ async def _hand_back(
                 note=note,
                 silent=silent,
                 wake=True,  # 能不能叫上面已经核对过
-                # 答的是问他的卡：以他的身份做；自己补的话看 words_of。
+                # 答的是问他的卡：以他的身份做；自己补的话看 words_of，他用不了这位员工就叫不起来，
+                # 不退回代表人的身份。
                 as_user=own_name(row, user) if (his or answered) and not instead else None,
                 words_of=None if his or answered else user,
                 said=turns.news(kept),
