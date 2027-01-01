@@ -207,3 +207,145 @@ def test_a_note_that_may_state_a_withheld_rule_is_not_shown() -> None:
     for lines, shown in (((known, held), ""), ((known,), "退货先经小明批准")):
         raw = replace(page("systems/orders", "订单系统", *lines), summary="退货先经小明批准")
         assert build(raw).pages["systems/orders"].summary == shown
+
+
+# 一家虚构公司的知识库，给下面的考题用。改检索算法时先看这组题：
+# 答对的不能变少，不该有结果的不能变多。
+EXAM = build(
+    page(
+        "playbooks/returns",
+        "退货流程",
+        "- 买家申请退货后先由客服登记原因（K-1）",
+        "- 仓库收到包裹后质检，不通过的退回买家（K-1）",
+        "- 买家拒收的包裹按退货处理（K-1）",
+        "## 审核",
+        "- 退货由订单助手审核（K-1）",
+    ),
+    page(
+        "systems/orders",
+        "订单系统",
+        "- 订单系统归订单助手（K-1）",
+        "- 负责下单、发货、取消订单（K-1）",
+        "## 已变更",
+        "- 订单系统原来归仓储助手（K-1）",
+    ),
+    page(
+        "systems/stock",
+        "仓储系统",
+        "- 管理入库、出库和盘点（K-1）",
+        "- 每天凌晨同步库存到订单系统（K-1）",
+    ),
+    page(
+        "playbooks/release",
+        "上线流程",
+        "- 合并后由运维助手发布到正式环境（K-1）",
+        "- 发布失败先回滚再排查（K-1）",
+    ),
+    page(
+        "playbooks/refund",
+        "退款流程",
+        "- 退款先核对订单，再由财务助手打款（K-1）",
+        "- 部分退款要写明原因（K-1）",
+    ),
+    page(
+        "company/terms",
+        "术语口径",
+        "- 成交额按付款时间统计，不含取消的订单（K-1）",
+        "- 新客指第一次下单的买家（K-1）",
+    ),
+    page(
+        "systems/coupon",
+        "优惠券系统",
+        "- 优惠券由营销助手创建（K-1）",
+        "- 过期的优惠券不能恢复（K-1）",
+    ),
+    page(
+        "playbooks/alert",
+        "告警处理",
+        "- 数据库告警先看慢查询（K-1）",
+        "- 夜间告警由值班助手处理（K-1）",
+    ),
+    page(
+        "company/shipping",
+        "物流规则",
+        "- 海外包裹由物流助手跟踪（K-1）",
+        "- 包裹丢失按保价赔付（K-1）",
+    ),
+    *(
+        page(f"bots/helper{number}", f"{word}助手", f"- 整理{word}相关的日报（K-1）")
+        for number, word in enumerate(
+            "商品 图片 短视频 直播 广告 店铺 会员 积分 采购 合同 发票 考勤 报销 翻译".split()
+        )
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("query", "first"),
+    [
+        ("退货被买家拒收", "playbooks/returns"),
+        ("退货被买家拒收了怎么处理", "playbooks/returns"),
+        ("退货 拒收", "playbooks/returns"),
+        ("谁审核退货", "playbooks/returns"),
+        ("Jellycat 退货", "playbooks/returns"),
+        ("订单系统归谁", "systems/orders"),
+        ("库存多久同步一次到订单系统", "systems/stock"),
+        ("线上发布失败了要怎么回滚", "playbooks/release"),
+        ("部分退款需要写原因吗", "playbooks/refund"),
+        ("新客是怎么定义的", "company/terms"),
+        ("成交额包不包含取消的订单", "company/terms"),
+        ("优惠券过期了还能不能恢复", "systems/coupon"),
+        ("半夜数据库告警谁来处理", "playbooks/alert"),
+        pytest.param(
+            "买家收到货不满意想退货怎么办",
+            "playbooks/returns",
+            marks=pytest.mark.xfail(raises=AssertionError, reason="说法和库里不同"),
+        ),
+        pytest.param(
+            "客户的包裹在海外丢了怎么赔",
+            "company/shipping",
+            marks=pytest.mark.xfail(raises=AssertionError, reason="说法和库里不同"),
+        ),
+        pytest.param(
+            "Jellycat Shopify 退货",
+            "playbooks/returns",
+            marks=pytest.mark.xfail(raises=AssertionError, reason="三个词只有一个库里有"),
+        ),
+    ],
+)
+def test_exam_the_right_page_comes_first(query: str, first: str) -> None:
+    hits = EXAM.search(query)
+    assert hits and hits[0].section.page.path == first
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "退货火星殖民政策",
+        "火星殖民",
+        "年会抽奖名单",
+        "办公室空调温度调节",
+        "怎么申请签证去欧洲",
+        "订单之外的股票投资建议",
+        "员工宿舍怎么分配",
+        "明天天气怎么样",
+        "公司团建去哪里玩",
+        "停车位申请流程",
+    ],
+)
+def test_exam_nothing_is_better_than_something_unrelated(query: str) -> None:
+    assert EXAM.search(query) == []
+
+
+def test_exam_a_question_about_two_things_finds_one_of_them() -> None:
+    found = {hit.section.page.path for hit in EXAM.search("海外买家申请退货后包裹丢失")[:3]}
+    assert found & {"playbooks/returns", "company/shipping"}
+
+
+def test_exam_the_current_owner_comes_before_the_former_one() -> None:
+    assert texts(EXAM.search("订单系统归谁"))[0].startswith("- 订单系统归订单助手")
+    hits = EXAM.search("订单系统归谁", history=True)
+    assert [hit.section.history for hit in hits if hit.section.page.path == "systems/orders"] == [
+        False,
+        True,
+    ]

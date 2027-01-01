@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import Select, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.bots import rules_backup
@@ -29,13 +30,16 @@ from coreman.core.db.models import (
     BotMember,
     BotSystemGrant,
     BusinessSystem,
+    ChatLog,
     InboundEvent,
+    KnowledgeQuery,
     RelayServer,
     SystemCatalog,
     Team,
     User,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskRun,
 )
 from coreman.core.logging import get_logger
 from coreman.core.relay.agent_client import AgentError
@@ -448,6 +452,32 @@ async def roster(
     return out
 
 
+# 各驱动报的工具名前缀不同：`mcp__服务名__knowledge_read`、`服务名_knowledge_read` 或原名。
+_READ_TOOL = re.compile(r"(?:^|[^a-z])knowledge_read$")
+
+
+async def consulted(
+    session: AsyncSession, task_ids: Collection[int] | Select[tuple[int]]
+) -> set[int]:
+    """这些执行轮次里，哪些从知识库看到过内容：搜到了结果，或读过页。没搜到的不算。"""
+    found = set(
+        await session.scalars(
+            select(KnowledgeQuery.task_id).where(
+                KnowledgeQuery.task_id.in_(task_ids), func.cardinality(KnowledgeQuery.pages) > 0
+            )
+        )
+    )
+    used = await session.execute(
+        select(ChatLog.task_id, ChatLog.tools_used).where(
+            ChatLog.task_id.in_(task_ids), func.cardinality(ChatLog.tools_used) > 0
+        )
+    )
+    for task_id, names in used:
+        if task_id is not None and any(_READ_TOOL.search(name) for name in names):
+            found.add(task_id)
+    return found
+
+
 def key_event(kind: str) -> bool:
     return kind in TASK_EVENT_KINDS or kind.startswith(TASK_EVENT_PREFIXES)
 
@@ -460,6 +490,7 @@ def render_task(
     parent: str | None,
     closed: date,
     steps: Sequence[tuple[date, str]] = (),
+    informed: bool = False,
 ) -> str:
     lines = [f"## {row.code} {clip(row.title, 200)}", f"- 完成日期：{closed.isoformat()}"]
     if requester:
@@ -468,6 +499,8 @@ def render_task(
         lines.append(f"- 执行：{assignee}")
     if parent:
         lines.append(f"- 上级任务：{parent}")
+    if informed:
+        lines.append("- 执行中查过知识库")
     if row.summary:
         lines.append(f"- 结果：{clip(row.summary, 500)}")
     for title, value, limit in (
@@ -562,6 +595,16 @@ async def tasks(session: AsyncSession, cursor: Mapping[str, Any]) -> Collected:
         if key_event(event.kind) and (text := clip(event.human_text, TASK_EVENT_CHARS)):
             steps.setdefault(event.work_task_id, []).append((event.created_at.date(), text))
 
+    own = WorkTaskRun.work_task_id.in_([row.id for row in rows])
+    rounds = await consulted(session, select(WorkTaskRun.chat_task_id).where(own))
+    informed = {
+        work_task_id
+        for chat_task_id, work_task_id in await session.execute(
+            select(WorkTaskRun.chat_task_id, WorkTaskRun.work_task_id).where(own)
+        )
+        if chat_task_id in rounds
+    }
+
     def standard(row: WorkTask) -> bool:
         involved = (row.assignee_bot_id, row.requester_bot_id, row.dispatcher_bot_id)
         return all(bots[i].kind == "standard" for i in involved if i is not None and i in bots)
@@ -623,6 +666,7 @@ async def tasks(session: AsyncSession, cursor: Mapping[str, Any]) -> Collected:
             parent=parent.code if parent is not None else None,
             closed=row.closed_at.date(),
             steps=steps.get(row.id, []),
+            informed=row.id in informed,
         )
         if pending and size + len(text) > BATCH_CHARS:
             flush(last)
