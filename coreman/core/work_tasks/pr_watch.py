@@ -3,7 +3,7 @@
 
 只看 `work_tasks.delivery.pr_url` 是 GitHub PR 链接、还没记过合并或关掉的事；每件事最多每 5
 分钟查一次；GitHub 没答上来（限流、不通）的，这一轮就此打住，都歇几分钟再查。要配
-`WORK_TASK_GITHUB_TOKEN`（只读 Pull requests 即可），没配不查。
+平台的只读令牌（只要 Pull requests，见 github_token），没配不查。
 发布与线上版本号仍由做发布的 AI 员工交回证据（`record_stage released`）。
 """
 
@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import WORK_TASK_OPEN, WorkTask
 from coreman.core.work_tasks import delivery, group_manage, merge_review, one_by_one
+from coreman.core.work_tasks.github_token import Token
 from coreman.core.work_tasks.service import add_event
 
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
@@ -42,7 +43,7 @@ def _passed(data: dict[str, Any], key: str, now: datetime, wait: timedelta) -> b
 async def tick(
     session: AsyncSession,
     now: datetime,
-    token: str | None,
+    token: Token | None,
     http: httpx.AsyncClient | None = None,
     every: timedelta = CHECK_EVERY,
 ) -> int:

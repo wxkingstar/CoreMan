@@ -16,7 +16,7 @@
 - 一件事有几个 PR 的（几个仓库，或同一个仓库的几个修复）放一张卡：第一个写在卡上，其余在
   `more` 里（见 `each`、`repo_card`）。
 
-读 PR 用 `WORK_TASK_GITHUB_TOKEN`（只读 Pull requests 即可）；没配时不读，照样要这些链接。
+读 PR 用平台的只读令牌（只要 Pull requests，见 github_token）；没配时不读，照样要这些链接。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md。
 """
 
@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import WorkTask
 from coreman.core.logging import get_logger
+from coreman.core.work_tasks import github_token
 
 log = get_logger(__name__)
 
@@ -75,25 +76,24 @@ class PullRequest:
         return "" if self.base == self.default or not self.default else self.base
 
 
-def token() -> str | None:
-    try:
-        from coreman.core.config import get_settings
-
-        secret = get_settings().work_task_github_token
-    except Exception:  # noqa: BLE001 拿不到配置（如测试环境）就不读 PR
-        return None
-    return secret.get_secret_value() if secret else None
+def token() -> github_token.Token | None:
+    """平台的只读令牌；没配、拿不到配置（如测试环境）就不读 PR。"""
+    return github_token.configured()
 
 
 async def _get(path: str, *, http: httpx.AsyncClient | None = None) -> Any:
     """读 GitHub API；没配令牌、读不到都返回 None。"""
-    secret = token()
+    source, full = token(), f"/repos/{path}"
+    try:
+        secret = await github_token.value(source, full)
+    except github_token.Unavailable:
+        return None
     if not secret:
         return None
     client = http or httpx.AsyncClient(timeout=TIMEOUT)
     try:
         response = await client.get(
-            f"https://api.github.com/repos/{path}",
+            f"https://api.github.com{full}",
             headers={
                 "Authorization": f"Bearer {secret}",
                 "Accept": "application/vnd.github+json",
@@ -106,6 +106,8 @@ async def _get(path: str, *, http: httpx.AsyncClient | None = None) -> Any:
     finally:
         if http is None:
             await client.aclose()
+    if response.status_code == 401:
+        github_token.forget(source, full)
     if response.status_code != 200:
         log.warning("merge_review_read_failed", status=response.status_code)
         return None

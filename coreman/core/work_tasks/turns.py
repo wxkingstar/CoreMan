@@ -95,6 +95,8 @@ SAY_AGAIN = "say_again"
 # 代表人锁定时，这一轮只是别人随口说的话（不是答卡、批准、改要求），写是哪几个人说的；
 # 不和别的并成一轮。
 WORDS_KEY = "work_words"
+# 这一轮是哪几个人说的话带起来的：只用来认谁真的开过口（见 `agent_tools._spoke`）。
+HEARD_KEY = "work_heard"
 HALF_DONE = "{} 的结果交回过一次，那一轮做到一半停下了：再交回时先核对做到哪，做过的不要重做。"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
@@ -108,6 +110,7 @@ _CARRIED = (
     "work_speakers",
     "work_readonly",
     WORDS_KEY,
+    HEARD_KEY,
     OTHERS_KEY,
     SAID_KEY,
     "bot_key",
@@ -469,6 +472,8 @@ async def again(
     if not _handed(turn):
         # 直接找它说的、点完卡续接的：再排的是平台交给它的一轮，仍以原来那个人的身份做。
         payload["work_trigger"] = "retry"
+        if turn.user_id and not continues(turn):
+            payload[HEARD_KEY] = [str(turn.user_id)]
         user = await session.get(User, turn.user_id) if turn.user_id else None
         if user is not None and user.id != (row.principal_user_id or row.requester_user_id):
             payload["work_triggered_by"] = {"act_as": str(user.id), "act_as_name": name_of(user)}

@@ -26,6 +26,7 @@ from coreman.core.db.models import (
     TaskStream,
     WorkTask,
     WorkTaskAttachment,
+    WorkTaskMessage,
 )
 from coreman.core.object_store import LocalObjectStore, object_store
 from coreman.core.work_tasks import attachments, sources
@@ -240,6 +241,35 @@ async def test_someone_elses_edit_is_not_followed_as_the_principal(
     done, relay = await run_turn(db_engine, db_session, task)
     assert done.status == "succeeded"
     assert "上上周" not in asked_with(relay) and "这一轮不要做" in asked_with(relay)
+
+
+async def test_an_edit_already_handled_is_not_brought_up_again(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """以前改过、已经按改后的处理过：之后别人那一轮不说「改后的不要做」。"""
+    row, origin, _, task = await _work_turn(db_session)
+    origin.sender_platform_user_id = "u2"
+    _still_there(monkeypatch, updated=True)
+    await sources.remember(db_session, row, origin)
+    mark = await db_session.scalar(select(WorkTaskMessage))
+    mark.content = "查一下上上周退货率"
+    await db_session.commit()
+    _, relay = await run_turn(db_engine, db_session, task)
+    assert "平台已经处理" in asked_with(relay) and "这一轮不要做" not in asked_with(relay)
+
+
+async def test_the_turn_for_an_edit_is_told_to_follow_it(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """就是为改后的内容排的那一轮：照改后的做，不说已经处理过。"""
+    row, origin, _, task = await _work_turn(db_session)
+    _still_there(monkeypatch, updated=True)
+    await sources.remember(db_session, row, origin)
+    mark = await db_session.scalar(select(WorkTaskMessage))
+    mark.content = "查一下上上周退货率"
+    await db_session.commit()
+    _, relay = await run_turn(db_engine, db_session, task)
+    assert "以改后的这版为准" in asked_with(relay) and "不用重做" not in asked_with(relay)
 
 
 @pytest.mark.parametrize("edited", [False, True])

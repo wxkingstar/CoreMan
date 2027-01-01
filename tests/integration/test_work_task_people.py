@@ -29,7 +29,7 @@ from coreman.core.db.models import (
 from coreman.core.db.session import make_session_factory
 from coreman.core.feishu_docs import consent
 from coreman.core.personal_credentials import service as credentials
-from coreman.core.systems_catalog import confirm
+from coreman.core.systems_catalog import confirm, work_writes
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     approval,
@@ -333,6 +333,18 @@ async def test_an_attachment_goes_to_whoever_asked_for_material(db_session, monk
     await _attach(s, name="规格.pdf", code=s.root.code)
     (same,) = await _turns(s.db, s.row)
     assert same.id == turn.id and "规格.pdf" in same.payload["work_note"]
+
+
+async def test_a_bystanders_attachment_lends_him_no_rights(db_session, monkeypatch):
+    """代表人没锁定：他传了要的附件就以他的身份接着做，但记着他原本推进不了这件事。"""
+    s = await _employee(db_session, monkeypatch, running=False)
+    s.row.status = "waiting"
+    s.row.waiting_on = {"kind": "human", "human_text": "等补充：最新的价目表"}
+    carol = await _person(s.db, "carol")
+    await _attach(s, carol)
+    (turn,) = await _turns(s.db, s.row)
+    assert turn.user_id == carol.id
+    assert await work_writes.refused(s.db, s.row, carol.id, turn.payload)
 
 
 async def test_an_attachment_nobody_asked_for_goes_to_the_lead(db_session, monkeypatch):
