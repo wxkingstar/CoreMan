@@ -478,6 +478,7 @@ class SchedulerService(Service):
             attachments,
             due,
             github_hooks,
+            github_token,
             ledger,
             nobody,
             nudges,
@@ -502,11 +503,8 @@ class SchedulerService(Service):
 
         async def watched(session: AsyncSession, now: datetime) -> int:
             # 收 GitHub webhook 时合并当场就记，轮询只作兜底、隔得更久。
-            token = get_settings().work_task_github_token
             every = pr_watch.FALLBACK_EVERY if github_hooks.enabled() else pr_watch.CHECK_EVERY
-            return await pr_watch.tick(
-                session, now, token.get_secret_value() if token else None, every=every
-            )
+            return await pr_watch.tick(session, now, github_token.configured(), every=every)
 
         async def swept(session: AsyncSession, now: datetime) -> int:
             await attachments.sweep(session, now)

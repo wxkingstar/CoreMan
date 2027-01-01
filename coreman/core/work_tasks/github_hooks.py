@@ -25,7 +25,7 @@
 
 每条事件、每件任务各用一个短事务，读 GitHub 时不锁任务行。GitHub 这次没答上来（限流、出错、网络
 不通）的事件过一会儿再处理，不当成「没有」（见 `Unreadable`、`_handle`）。
-认不出的仓库、PR 一律忽略。查 PR 状态、检查明细、失败原因要 `WORK_TASK_GITHUB_TOKEN`；没配时
+认不出的仓库、PR 一律忽略。查 PR 状态、检查明细、失败原因要平台的只读令牌（见 github_token）；没配时
 只用事件本身的内容（冲突检查不做）。
 """
 
@@ -64,6 +64,7 @@ from coreman.core.work_tasks import (
     delivery,
     execute,
     flow,
+    github_token,
     handover,
     merge_review,
     one_by_one,
@@ -78,6 +79,7 @@ from coreman.core.work_tasks import (
     turns,
     waits,
 )
+from coreman.core.work_tasks.github_token import Token
 from coreman.core.work_tasks.service import WorkTaskError, add_event, ask_to, clip, holds
 
 log = get_logger(__name__)
@@ -132,7 +134,7 @@ RETRY_KEY = "_retry"
 
 @dataclass(frozen=True)
 class Config:
-    token: str | None = None
+    token: Token | None = None
     deploy: dict[str, dict[str, str]] = field(default_factory=dict)
     base_url: str = ""
 
@@ -145,9 +147,8 @@ def config() -> Config:
         settings = get_settings()
     except Exception:  # noqa: BLE001 拿不到配置就当没配
         return Config()
-    token = settings.work_task_github_token
     return Config(
-        token=token.get_secret_value() if token else None,
+        token=github_token.configured(),
         deploy=settings.github_deploy_workflows,
         base_url=settings.public_base_url,
     )
@@ -303,15 +304,19 @@ def _unreadable(response: httpx.Response) -> bool:
     )
 
 
-async def _get(client: httpx.AsyncClient, token: str | None, path: str) -> Any:
+async def _get(client: httpx.AsyncClient, token: Token | None, path: str) -> Any:
     """GET GitHub 接口。没令牌、确实没有、令牌没有权限返回 None；没答上来抛 `Unreadable`。"""
-    if not token:
+    try:
+        value = await github_token.value(token, path)
+    except github_token.Unavailable as exc:
+        raise Unreadable(str(exc)) from exc
+    if not value:
         return None
     try:
         response = await client.get(
             f"{API}{path}",
             headers={
-                "Authorization": f"Bearer {token}",
+                "Authorization": f"Bearer {value}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
@@ -327,6 +332,8 @@ async def _get(client: httpx.AsyncClient, token: str | None, path: str) -> Any:
             # 令牌缺权限时 GitHub 在这个响应头里写明要哪一项（如 checks=read）。
             needs=response.headers.get("x-accepted-github-permissions"),
         )
+        if response.status_code == 401:
+            github_token.forget(token, path)
         if _unreadable(response):
             raise Unreadable(f"HTTP {response.status_code}")
         return None
@@ -334,7 +341,7 @@ async def _get(client: httpx.AsyncClient, token: str | None, path: str) -> Any:
 
 
 async def _pages(
-    client: httpx.AsyncClient, token: str | None, path: str, key: str
+    client: httpx.AsyncClient, token: Token | None, path: str, key: str
 ) -> list[dict[str, Any]] | None:
     """翻页读完一个列表（`path` 里带着 `per_page=100`，内容在 `key` 下）；拒绝时同 `_get` 返回
     None，有一页没答上来抛 `Unreadable`：不能拿看到的一半当全部。"""
@@ -350,7 +357,7 @@ async def _pages(
     return rows
 
 
-async def _peek(client: httpx.AsyncClient, token: str | None, path: str) -> Any:
+async def _peek(client: httpx.AsyncClient, token: Token | None, path: str) -> Any:
     """同 `_get`，没答上来也返回 None：给有别的依据可用、或自己会再读的地方。"""
     try:
         return await _get(client, token, path)
@@ -763,7 +770,7 @@ def _latest(
 
 
 async def newest_checks(
-    client: httpx.AsyncClient, token: str, repo: str, head: str, rows: list[dict[str, Any]]
+    client: httpx.AsyncClient, token: Token, repo: str, head: str, rows: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """同一项检查在这个提交上又跑过一次的（草稿转成正式、改了标题又触发），只看最新的一次。
 
@@ -790,7 +797,7 @@ async def newest_checks(
 
 async def _action_jobs(
     client: httpx.AsyncClient,
-    token: str,
+    token: Token,
     repo: str,
     head: str,
     deploy: dict[str, dict[str, str]],
@@ -822,7 +829,7 @@ async def current_head(
     session: AsyncSession,
     repo: str,
     number: int,
-    token: str | None,
+    token: Token | None,
     client: httpx.AsyncClient,
 ) -> str:
     """PR 现在的提交：有令牌读 GitHub，否则用收到的 PR 事件里最新的；都没有返回空。
@@ -969,7 +976,7 @@ def ci_note(ci: dict[str, Any], result: CiResult) -> str:
 
 async def _check_runs(
     client: httpx.AsyncClient,
-    token: str,
+    token: Token,
     repo: str,
     head: str,
     deploy: dict[str, dict[str, str]],
@@ -1581,7 +1588,7 @@ async def _on_push(
 
 
 async def _failure(
-    client: httpx.AsyncClient, token: str | None, repo: str, run_id: Any
+    client: httpx.AsyncClient, token: Token | None, repo: str, run_id: Any
 ) -> list[str]:
     """失败的 job 和步骤（要令牌）。"""
     path = f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
@@ -1602,7 +1609,7 @@ async def _failure(
 
 
 async def _contains(
-    client: httpx.AsyncClient, token: str | None, repo: str, base: str, head: str
+    client: httpx.AsyncClient, token: Token | None, repo: str, base: str, head: str
 ) -> bool:
     if base == head:
         return True
@@ -1630,7 +1637,7 @@ def deployed_sha(run: dict[str, Any]) -> str:
 
 
 async def released_sha(
-    client: httpx.AsyncClient, token: str | None, repo: str, env: str, run: dict[str, Any]
+    client: httpx.AsyncClient, token: Token | None, repo: str, env: str, run: dict[str, Any]
 ) -> str:
     """同 `deployed_sha`；手动触发、标题没写提交号时，再查这次运行自己写的发布记录
     （见 `ship_steps.release_record`），查不到、说法不一返回空串（保持未确认）。"""

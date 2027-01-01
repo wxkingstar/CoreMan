@@ -84,6 +84,7 @@ def test_nothing_configured_means_the_platform_has_no_tools(
         "WORK_TASK_RELEASE_PLAN_TOOL",
         "WORK_TASK_RELEASE_RETRY_ON",
         "WORK_TASK_GITHUB_TOKEN",
+        "WORK_TASK_GITHUB_CREDENTIAL_HELPER",
         "GITHUB_DEPLOY_WORKFLOWS",
     ):
         monkeypatch.delenv(name, raising=False)
