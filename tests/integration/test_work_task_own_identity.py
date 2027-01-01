@@ -734,10 +734,9 @@ async def test_an_edit_and_a_comment_are_handed_over_apart(db_session, monkeypat
     assert "蓝色" not in edit.payload["work_note"]
 
 
-@pytest.mark.parametrize("held", [True, False])
-async def test_github_news_does_not_sweep_away_what_she_said(db_session, monkeypatch, held):
-    """等人批准时继续、或继续的那一轮没跑成，她的话还留着：GitHub 有动静另叫一轮，也照样交出去。"""
-    s = await _ready(db_session, monkeypatch)
+async def _woken_by_github(s, *, held: bool, codes: tuple[str, ...] = ()) -> tuple[WorkTask, Task]:
+    """carol 补的话被暂停停下，任务不在暂停了；GitHub 有动静，以 bob 的身份另叫了一轮。`codes`：
+    那一轮开始时在等这几件子任务。"""
     child = await _child(s)
     await _stopped(s, child)
     assert await execute.resume(s.db, child, s.carol, SAID)
@@ -756,9 +755,73 @@ async def test_github_news_does_not_sweep_away_what_she_said(db_session, monkeyp
     await s.db.refresh(child)
     (his,) = await _left(s, child)
     assert "PR 有冲突" in his.payload["work_note"] and SAID not in his.payload["work_note"]
+    if codes:
+        child.waiting_on = {"kind": "task", "codes": list(codes), "human_text": "等子任务"}
     s.row = child
     await _opens(s, his)
-    (_, hers) = [his, *await _left(s, child)]
-    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
     await s.db.refresh(child)
     assert service.holds(child) == held
+    return child, his
+
+
+async def test_github_news_does_not_sweep_away_what_she_said(db_session, monkeypatch):
+    """继续的那一轮没跑成，她的话还留着：GitHub 有动静另叫一轮，也照样交出去。"""
+    s = await _ready(db_session, monkeypatch)
+    child, _ = await _woken_by_github(s, held=False)
+    (hers,) = await _left(s, child)
+    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
+
+
+@pytest.mark.parametrize("option", ["approve", "decline"])
+async def test_her_words_wait_for_his_answer(db_session, monkeypatch, option):
+    """等 bob 批准时先不排她的话，免得她随口一句抢在他答复前面算成交付；他答复后那一轮开始再排。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his = await _woken_by_github(s, held=True)
+    assert not await _left(s, child) and turns.has_apart(child)
+    await _ends(s, his, "冲突解决了。")
+    assert service.holds(child) and not await _left(s, child)
+    await execute.answer(
+        s.db, child, s.bob, ask_id=child.ask["id"], option=option, text="先别删", channel="web"
+    )
+    await s.db.commit()
+    (answered,) = await _left(s, child)
+    assert answered.user_id == s.bob.id
+    await _opens(s, answered)
+    (hers,) = await _left(s, child)
+    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
+    await _ends(s, answered, f"{child.code} 完成：按你说的办了")
+    await _opens(s, hers, s.carol)
+    await _ends(s, hers, "好的，知道了。")
+    assert (child.status, child.summary) == ("done", "按你说的办了")
+
+
+@pytest.mark.parametrize("fate", ["said", "lost", "error"])
+async def test_a_delivery_while_held_still_hands_over_her_words(db_session, monkeypatch, fate):
+    """等批准时 bob 的一轮直接交付了：先处理她的话，他交付的留着，任务不卡在排队。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his = await _woken_by_github(s, held=True)
+    await _ends(s, his, f"{child.code} 完成：不用删了")
+    assert child.status == "waiting" and not child.ask and not turns.has_apart(child)
+    (hers,) = await _left(s, child)
+    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
+    await _opens(s, hers, s.carol)
+    if fate == "said":
+        await _ends(s, hers, "好的，知道了。")
+    elif fate == "error":
+        await _ends(s, hers, "模型报错", "error", error_code="claude_error")
+    else:
+        await _ends(s, hers, "断了", "error", error_code="RelayError")
+        assert await wakeups._restart(s.db, child, trigger="retry", note="接着做")
+        await s.db.commit()
+        (again,) = [t for t in await _left(s, child) if t.id != hers.id]
+        await _opens(s, again, s.carol)
+        await _ends(s, again, "好的，知道了。")
+    assert (child.status, child.summary) == ("done", "不用删了")
+
+
+async def test_her_words_wait_for_the_subtasks(db_session, monkeypatch):
+    """不牵头的在等子任务：先不排她的话，免得她随口一句抢在子任务结果前面算成交付。"""
+    s = await _ready(db_session, monkeypatch)
+    child, _ = await _woken_by_github(s, held=False, codes=("T-999",))
+    assert flow.waiting_for_children(child)
+    assert not await _left(s, child) and turns.has_apart(child)

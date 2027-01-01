@@ -542,6 +542,11 @@ def _speakers(turn: Task) -> list[str]:
     return said or [str(turn.user_id)]
 
 
+def has_apart(row: WorkTask) -> bool:
+    """暂停时停下的、别人说的话还留着没排（见 `apart`）。"""
+    return any(item.get("apart") for item in (row.delivery or {}).get("github_wake") or [])
+
+
 async def apart(session: AsyncSession, row: WorkTask) -> bool:
     """代表人锁定的事继续推进、那一轮开始了：暂停时停下的、别人说的话带起来的几轮和讨论，各自照
     原样再排一次，不借代表人的身份。和它正在做时有人补了话一样（见 worker 的 `mark_started`）：
@@ -550,7 +555,7 @@ async def apart(session: AsyncSession, row: WorkTask) -> bool:
     照原样排不了的（消息撤回了、换了员工、他现在用不了这位员工）当成他说的话，见
     `execute.store_words`。
     """
-    if not any(item.get("apart") for item in (row.delivery or {}).get("github_wake") or []):
+    if not has_apart(row):
         return False
     made = False
     data = dict(row.delivery or {})

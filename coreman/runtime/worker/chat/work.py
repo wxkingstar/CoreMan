@@ -1214,12 +1214,16 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
         await cards.follow_approved(session, row, ctx.public_base_url)
     if (
         not paused
-        and not await _approved_next(session, ctx, row)
+        and (
+            row.status == "in_progress"
+            or (results.leads(row) and not await _approved_next(session, ctx, row))
+        )
         and await turns.apart(session, row)
         and row.status == "in_progress"
     ):
         # 暂停时停下的、别人说的那几轮，排在这一轮后面：和正在做时有人补了话一样。在等子任务、等人
-        # 批准的照旧等。
+        # 批准的先留着：这时排出去，别人随口一句会抢在子任务的结果、他的答复前面算成交付。牵头的
+        # 只回一句不算交付，不用留。
         waits.queue(row, intake.bot.name)
 
 
@@ -2290,9 +2294,14 @@ async def _news_first(
 
     返回叫起来了没有：叫不起来的照常算交付，不能把任务卡在排队里。
     """
-    if not await _unseen(session, row):
-        return False
     before = row.status, row.waiting_on, row.ask
+    # 等人批准时交付的：暂停时停下的、别人说的那几轮还留着（见 `mark_started`），这时排。
+    left_apart = turns.has_apart(row)
+    said = left_apart and await turns.apart(session, row)
+    if not said and not await _unseen(session, row):
+        return False
+    if left_apart:
+        row.ask = None  # 交付了，请的批准不作数：留着会挡住后面那一轮
     was = (run.status, run.ended_at) if run is not None else None
     if run is not None:
         run.status, run.outcome, run.ended_at = "waiting", text, now
@@ -2300,7 +2309,7 @@ async def _news_first(
         # 被停掉的那一轮放回来的不在等的里面：放进去，下面才交得出去。
         for child in await flow.unshown(session, row):
             waits.owe(row, str(child.code))
-    if left := waits.current(row):
+    if not said and (left := waits.current(row)):
         row.status, row.waiting_on = "waiting", left
     else:
         me = await session.get(Bot, row.assignee_bot_id)
@@ -2315,7 +2324,11 @@ async def _news_first(
             kind="comment",
             actor_type="system",
             actor_id=None,
-            human_text="这次先不算交付：子任务那边又有了新的结果或话，看过再交付",
+            human_text=(
+                "这次先不算交付：暂停前别人说的话还没处理，处理完再交付"
+                if left_apart
+                else "这次先不算交付：子任务那边又有了新的结果或话，看过再交付"
+            ),
         )
         if is_lead(row) and row.parent_id is None:
             await people.ended_with_more(
@@ -2331,6 +2344,15 @@ async def _news_first(
                 reply=body[:4000],
                 status=log_status,
                 waiting=None,
+            )
+        if left_apart and before[2]:
+            await cards.sync(
+                session,
+                row,
+                before_ask=before[2],
+                before_status=before[0],
+                actor_id=None,
+                base_url=base_url,
             )
         return True
     row.status, row.waiting_on, row.ask = before
