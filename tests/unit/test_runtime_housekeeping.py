@@ -905,7 +905,7 @@ def test_snapshots_left_in_the_object_store_go_after_two_weeks(root, leftovers):
     assert housekeeping.tidy(root, NOW + 32 * DAY)["gc"] == 0
 
 
-@pytest.mark.parametrize("case", ["healthy", "small", "running", "borrowed", "old-git"])
+@pytest.mark.parametrize("case", ["healthy", "small", "running", "borrowed", "partial", "old-git"])
 def test_object_store_that_should_not_be_repacked_is_left_alone(root, leftovers, case, monkeypatch):
     repo, blob, _ = leftovers
     if case == "healthy":
@@ -916,6 +916,9 @@ def test_object_store_that_should_not_be_repacked_is_left_alone(root, leftovers,
         (repo / ".git/gc.pid").write_text("1 host")
     elif case == "borrowed":
         git(root, "clone", "-q", "--shared", str(repo), str(root / "copy"))
+    elif case == "partial":
+        [pack] = (repo / ".git/objects/pack").glob("*.pack")
+        pack.with_suffix(".promisor").touch()
     else:
         real = housekeeping.git
         monkeypatch.setattr(
@@ -928,3 +931,16 @@ def test_object_store_that_should_not_be_repacked_is_left_alone(root, leftovers,
     packs = sorted((repo / ".git/objects/pack").iterdir())
     assert housekeeping.tidy(root, NOW + 30 * DAY)["gc"] == 0
     assert sorted((repo / ".git/objects/pack").iterdir()) == packs and has(repo, blob)
+
+
+def test_tracked_files_under_the_workspace_tmp_stay(root):
+    """仓库里提交过 tmp/ 下的文件：挪走就成了没提交的改动，主检出从此不再快进。"""
+    git(root, "init", "-q", "-b", "main")
+    (root / "tmp").mkdir()
+    for name in ("kept.json", "old.json"):
+        (root / "tmp" / name).write_text("{}")
+    git(root, "add", "tmp/kept.json")
+    git(root, "commit", "-q", "-m", "tracked tmp")
+    age(root / "tmp", 8 * DAY)
+    assert housekeeping.tidy(root, NOW)["tmp"] == 1
+    assert [p.name for p in (root / "tmp").iterdir()] == ["kept.json"]
