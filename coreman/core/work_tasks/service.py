@@ -166,11 +166,15 @@ def may_push(row: WorkTask, root: WorkTask | None, user: User) -> bool:
     )
 
 
+# 经过里的记号，值是他的用户 id（见 `borrows`）。
+BORROWED = "borrowed_by"
+
+
 async def borrows(session: AsyncSession, row: WorkTask, user: User) -> dict[str, str]:
     """他没有权限推进这件事，只是补了话或叫它接着做：记在经过里的记号，写业务系统时据此拦下
     （见 systems_catalog/work_writes.refused）。换代表人之前调用：换了之后他当然「能管」这件事。"""
     root = await session.get(WorkTask, row.root_id) if row.root_id else None
-    return {} if may_push(row, root, user) else {"borrowed_by": str(user.id)}
+    return {} if may_push(row, root, user) else {BORROWED: str(user.id)}
 
 
 def _manage(row: WorkTask, user: User) -> None:

@@ -232,6 +232,8 @@ async def _tell(
         note = await execute.waiting_note(session, row, said)
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id
+    # 管不了这件事、只是传了要的附件的，和他补一句话一样（见 execute.start 的 words_of）。
+    borrowed = await service.borrows(session, row, user) if row.principal_pinned else {}
     service.drive(row, user.id)
     try:
         async with session.begin_nested():
@@ -245,9 +247,11 @@ async def _tell(
                     "name": name_of(user),
                     folding.SINCE: now().isoformat(),
                     **({folding.FILES: True} if files else {}),
+                    **borrowed,
                 },
                 note=note,
                 as_user=execute.own_name(row, user),
+                words_of=user if borrowed else None,
                 silent=row.requester_bot_id is not None or progress.group_root(row),
                 wake=True,
                 run_after=now() + folding.GATHER,

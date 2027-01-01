@@ -1088,7 +1088,7 @@ async def _last_actor(session: AsyncSession, row: WorkTask) -> tuple[User | None
         return None, {}
     if user is None or user.status != "active":
         return None, {}
-    return user, {k: v for k, v in by.items() if k == "borrowed_by"}
+    return user, {k: v for k, v in by.items() if k == service.BORROWED}
 
 
 async def _restart(
@@ -1112,13 +1112,15 @@ async def _restart(
     waiting, code = dict(row.waiting_on or {}), row.code
     before = row.principal_user_id
     as_user: User | None = None
-    borrowed: dict[str, str] = {}
+    last, borrowed = await _last_actor(session, row)
     if user is not None:
         # 人存的凭证：以他的身份做（代表人锁定的不换代表人，这一轮以他的身份做）。
         service.drive(row, user.id)
         as_user = user if row.principal_user_id != user.id else None
+        # 上一轮是他自己补的话、没有权限推进：点了授权、存了凭证也还是那句话。
+        borrowed = borrowed if last is not None and last.id == user.id else {}
     else:
-        as_user, borrowed = await _last_actor(session, row)
+        as_user = last
     # 调度员交来的、群里发起的：本来就不出声，结果由平台交回上级或进展卡。
     unheard = row.requester_bot_id is not None or progress.group_root(row)
     try:

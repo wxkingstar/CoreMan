@@ -20,7 +20,7 @@ from coreman.core.chat import steering
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import Task, User, WorkTask
 from coreman.core.work_tasks import turns
-from coreman.core.work_tasks.service import now
+from coreman.core.work_tasks.service import BORROWED, now
 
 # 并进去的几段：谁说的话、平台说的事分开记，说明太长时只省平台的（见 `render`）。
 PARTS_KEY = "work_parts"
@@ -64,6 +64,12 @@ def _speaker(payload: dict[str, Any]) -> str | None:
     if by.get("user_id"):
         return str(by["user_id"])
     return "group" if payload.get("work_trigger") == "dispatch" else None
+
+
+def _asked_turn(payload: dict[str, Any], triggered_by: dict[str, Any]) -> bool:
+    """排着的是他答了问他的那一轮，能写业务系统；新来的是他自己补的、没有这个权限：各排各的。"""
+    by = payload.get("work_triggered_by") or {}
+    return BORROWED in triggered_by and "act_as" in by and BORROWED not in by
 
 
 def _parts(turn: Task) -> list[dict[str, Any]]:
@@ -134,6 +140,7 @@ async def fold(
             or payload.get("work_trigger") in ("approved", "approval")
             or turns.limited(turn) != discussion
             or payload.get("work_readonly")
+            or _asked_turn(payload, triggered_by)
             or payload.get(_QUIET)
             # 正在往跑着的那一轮里送，送出去的话不能再变（见 lead_note）。
             or payload.get(steering.STEER_KEY)

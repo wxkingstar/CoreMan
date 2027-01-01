@@ -4,16 +4,33 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
-from coreman.core.db.models import BotAllowedUser, WorkTask, WorkTaskEvent, WorkTaskRun
+from coreman.core.db.models import (
+    Bot,
+    BotAllowedUser,
+    Task,
+    UserIdentity,
+    WorkTask,
+    WorkTaskEvent,
+    WorkTaskRun,
+)
 from coreman.core.systems_catalog import work_writes
-from coreman.core.work_tasks import agent_tools, execute, flow, results, service, wakeups
+from coreman.core.work_tasks import (
+    agent_tools,
+    execute,
+    flow,
+    people,
+    results,
+    service,
+    tools,
+    wakeups,
+)
 from tests.integration.test_work_task_events_together import _says
 from tests.integration.test_work_task_github_hooks import _turns
 from tests.integration.test_work_task_patrol import _finish_runs
 from tests.integration.test_work_task_people import _person
-from tests.integration.test_work_task_waits import _call, _child, _lead
+from tests.integration.test_work_task_waits import _call, _child, _lead, _opens
 
 SAID = "顺便把旧表删掉"
 
@@ -32,6 +49,22 @@ async def _ready(db_session, monkeypatch):
     s.carol = await _person(s.db, "carol")
     await _stopped(s, s.row)
     return s
+
+
+async def _ran(s, row: WorkTask, turn: Task) -> None:
+    """这一轮开始过。"""
+    s.db.add(
+        WorkTaskRun(
+            work_task_id=row.id,
+            chat_task_id=turn.id,
+            bot_id=row.assignee_bot_id,
+            principal_user_id=s.bob.id,
+            session_key=turn.session_key,
+            trigger=turn.payload["work_trigger"],
+            triggered_by=turn.payload["work_triggered_by"],
+            status="running",
+        )
+    )
 
 
 async def _asks(s, person) -> WorkTask:
@@ -111,18 +144,7 @@ async def test_a_comment_on_a_subtask_runs_as_whoever_wrote_it(db_session, monke
     assert await work_writes.refused(s.db, child, s.carol.id, turn.payload)
 
     # 断了平台自动重来，还是他的身份，记号也还在。
-    s.db.add(
-        WorkTaskRun(
-            work_task_id=child.id,
-            chat_task_id=turn.id,
-            bot_id=child.assignee_bot_id,
-            principal_user_id=s.bob.id,
-            session_key=turn.session_key,
-            trigger="comment",
-            triggered_by=by,
-            status="running",
-        )
-    )
+    await _ran(s, child, turn)
     await _stopped(s, child)
     assert await wakeups._restart(s.db, child, trigger="retry", note="接着做")
     (again,) = await _turns(s.db, child)
@@ -199,3 +221,148 @@ async def test_old_records_without_a_speaker_lend_nobody(db_session, monkeypatch
     await s.db.commit()
     assert await flow._answered_by(s.db, child) is None
     assert agent_tools._spoke(None, child) == {}
+
+
+async def _only(s, *people) -> None:
+    """牵头的调度员、做子任务的员工都只给这几位用。"""
+    for bot in (s.lead, s.staff):
+        for person in people:
+            s.db.add(BotAllowedUser(bot_id=bot.id, user_id=person.id))
+    await s.db.commit()
+
+
+async def _question_below(s, child: WorkTask, person) -> WorkTask:
+    """做子任务的员工问 `person` 的一件。"""
+    asked = WorkTask(
+        title="问：按天还是按周？",
+        status="todo",
+        source="agent",
+        requester_bot_id=child.assignee_bot_id,
+        principal_user_id=child.principal_user_id,
+        principal_pinned=True,
+        assignee_user_id=person.id,
+        parent_id=child.id,
+        root_id=child.root_id,
+        depth=child.depth + 1,
+    )
+    s.db.add(asked)
+    await s.db.commit()
+    return asked
+
+
+async def test_words_of_someone_who_cannot_use_the_employee_still_arrive(db_session, monkeypatch):
+    """他用不了上级那位员工：和答了卡片一样，话照样送到并写明是谁说的，不能一直存着挡住交付。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    asked = await _question_below(s, child, s.carol)
+    await _stopped(s, child)
+    await _only(s, s.bob)
+    assert await execute.tell_parent(s.db, asked, s.carol, SAID)
+    await s.db.commit()
+    (turn,) = await _turns(s.db, child)
+    assert SAID in turn.payload["work_note"] and "不是代表人说的" in turn.payload["work_note"]
+    assert not results.speakers(child)
+
+
+async def test_a_discussion_needs_no_feishu_account_of_the_speaker(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    await s.db.execute(delete(UserIdentity).where(UserIdentity.user_id == s.carol.id))
+    await s.db.commit()
+    await _says(s, SAID, s.carol)
+    (turn,) = await _turns(s.db, s.row)
+    assert turn.payload["work_mode"] == "discussion"
+    assert turn.payload["work_speakers"] == [str(s.carol.id)]
+
+
+async def test_the_employee_is_told_whose_words_they_are(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    await _says(s, SAID, s.carol)
+    (turn,) = await _turns(s.db, s.row)
+    told = await _opens(s, turn)
+    assert "代表人看过后" not in told and f"carol（{s.carol.id}）" in told
+
+    child = await _child(s)
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.carol, SAID)
+    await s.db.commit()
+    (turn,) = await _turns(s.db, child)
+    s.row = child
+    told = await _opens(s, turn)
+    assert "这一轮是carol看过后补充的话，不是代表人说的" in told
+
+
+async def test_a_file_from_a_bystander_lends_no_right_to_write(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    for row in (child, s.row):
+        await people._tell(s.db, row, s.carol, "carol在任务页传了附件", files=True)
+    await s.db.commit()
+    (turn,) = await _turns(s.db, child)
+    assert turn.user_id == s.carol.id
+    assert await work_writes.refused(s.db, child, s.carol.id, turn.payload)
+    (turn,) = await _turns(s.db, s.row)
+    assert turn.payload["work_mode"] == "discussion"
+
+
+async def test_granting_access_does_not_turn_words_into_an_answer(db_session, monkeypatch):
+    """她补了话，员工请她授权，她点了同意：接着做的还是那句话，照旧不能写业务系统。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.carol, SAID)
+    await s.db.commit()
+    (turn,) = await _turns(s.db, child)
+    await _ran(s, child, turn)
+    await _stopped(s, child)
+    assert await wakeups._restart(s.db, child, trigger="feishu", note="同意了", user=s.carol)
+    (again,) = await _turns(s.db, child)
+    assert again.user_id == s.carol.id
+    assert await work_writes.refused(s.db, child, s.carol.id, again.payload)
+
+
+async def test_words_do_not_join_the_turn_that_carries_an_answer(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    asked = await _question_below(s, child, s.carol)
+    await _stopped(s, child)
+    bot = await s.db.get(Bot, child.assignee_bot_id)
+    by = {"children": ["T-900"]}
+    await execute.start(
+        s.db, child, bot=bot, trigger="resume", triggered_by=by, note="按天", as_user=s.carol
+    )
+    await s.db.commit()
+    assert await execute.tell_parent(s.db, asked, s.carol, SAID)
+    await s.db.commit()
+    answer, words = await _turns(s.db, child)
+    assert SAID not in answer.payload["work_note"] and SAID in words.payload["work_note"]
+    assert not await work_writes.refused(s.db, child, s.carol.id, answer.payload)
+    assert await work_writes.refused(s.db, child, s.carol.id, words.payload)
+
+
+async def test_answering_one_question_does_not_answer_another(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    child = await _asks(s, s.carol)
+    turn = Task(
+        bot_id=s.lead.id,
+        kind="chat",
+        user_id=s.carol.id,
+        payload={
+            "work_task_id": s.row.id,
+            "work_trigger": "resume",
+            "work_triggered_by": {"children": ["T-900"], "act_as": str(s.carol.id)},
+        },
+    )
+    assert agent_tools._spoke(turn, child) == {}
+    turn.payload = {**turn.payload, "work_trigger": "dispatch"}
+    assert agent_tools._spoke(turn, child) == {flow.SPOKE: str(s.carol.id)}
+
+
+async def test_a_chat_start_needs_a_principal_who_can_use_the_employee(db_session, monkeypatch):
+    s = await _ready(db_session, monkeypatch)
+    s.row.status, s.row.claimed_at, s.row.waiting_on = "todo", None, None
+    await _only(s, s.alice)
+    cap = tools.Capability(s.turn.id, s.lead.id, s.alice.id, "chat", private=True)
+    out = await tools.start_task(s.db, s.lead, cap, {"codes": [s.row.code]})
+    (result,) = out["results"]
+    assert not result["started"] and "可用名单" in result["reason"], out

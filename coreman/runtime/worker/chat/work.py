@@ -26,6 +26,7 @@ from coreman.core.chat.dispatch import (
     DISCUSSION_SPOKEN,
     LEAD_POLICY,
     is_lead,
+    speaks_directly,
     task_link,
     work_session_key,
 )
@@ -672,6 +673,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     extra = str(ctx.task.payload.get("work_note") or "")
     if extra:
         trigger = ctx.task.payload.get("work_trigger")
+        himself = await _user(session, acting_as(ctx))
         if trigger == "remark":
             lines.append(
                 f"这一轮是验收人看过交付后写的话（没有选通过或退回）：{extra}\n"
@@ -687,6 +689,22 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
                     "不再需要的 cancel_task 取消；等齐了再用 submit_result 交付。"
                 )
             lines.append(f"{extra}\n{after}")
+        elif discussing(ctx):
+            lines.append(f"这一批群里的讨论：\n{extra}")
+            # propose_plan 的 reporter 填这里的 id：谁报的问题问谁。
+            speakers = [
+                f"{name_of(user)}（{user.id}）"
+                for raw in ctx.task.payload.get("work_speakers") or []
+                if (user := await _user(session, raw)) is not None
+            ]
+            if speakers:
+                lines.append(
+                    "这一批说话的人（propose_plan 的 reporter 填这里的 id）：" + "、".join(speakers)
+                )
+        elif trigger == "comment" and himself is not None:
+            lines.append(
+                f"这一轮是{name_of(himself)}看过后补充的话，不是代表人说的，以他自己的身份做：{extra}"
+            )
         elif trigger == "comment":
             lines.append(f"这一轮是代表人看过后补充的话，按它接着做：{extra}")
         elif trigger in (
@@ -705,21 +723,13 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             watch.TRIGGER,
         ):
             lines.append(extra)
-        elif discussing(ctx):
-            lines.append(f"这一批群里的讨论：\n{extra}")
-            # propose_plan 的 reporter 填这里的 id：谁报的问题问谁。
-            speakers = [
-                f"{name_of(user)}（{user.id}）"
-                for raw in ctx.task.payload.get("work_speakers") or []
-                if (user := await _user(session, raw)) is not None
-            ]
-            if speakers:
-                lines.append(
-                    "这一批说话的人（propose_plan 的 reporter 填这里的 id）：" + "、".join(speakers)
-                )
         elif acting_as(ctx) is not None and ctx.task.payload.get("work_readonly"):
             # 讨论汇总里有人报的问题，只读排查（见 agent_tools.propose_plan 的 readonly）。
             lines.append(extra)
+        elif himself is not None and row.principal_pinned and not speaks_directly(row, himself.id):
+            lines.append(
+                f"这一轮是{name_of(himself)}说的话，不是代表人说的，以他自己的身份做：{extra}"
+            )
         elif acting_as(ctx) is not None and row.principal_pinned:
             lines.append(
                 f"这一轮是需求负责人在群里说的话，以他的身份做：{extra}\n"

@@ -114,6 +114,13 @@ def own_name(row: WorkTask, user: User) -> User | None:
     return user if row.principal_pinned and row.principal_user_id != user.id else None
 
 
+async def lasting(session: AsyncSession, row: WorkTask, bot: Bot, user: User) -> None:
+    """代表人锁定的事第一次开工：这一轮以叫的人的身份做，之后平台叫的、拆出去的都以代表人的身份做，
+    代表人用不了这位员工就先别开。用不了时抛 `WorkTaskError`。"""
+    if row.claimed_at is None and row.principal_user_id and own_name(row, user) is not None:
+        await usable_bot(session, bot.id, row.principal_user_id)
+
+
 async def only_discusses(session: AsyncSession, row: WorkTask, bot: Bot, user: User) -> bool:
     """代表人锁定的牵头任务上，他补的话只进讨论：不是代表人，也不是能用这位员工的需求负责人。
 
@@ -217,6 +224,8 @@ async def start(
     # 讨论汇总不以谁的身份做事，不看说话的人能不能用它（和群里一样）。
     await usable_bot(session, bot.id, principal.id if discussion else actor.id)
     pid = await feishu_user_id(session, actor.id)
+    if not pid and discussion:
+        pid = await feishu_user_id(session, principal.id)  # 只用来排这一轮，不以谁的身份做
     if not pid:
         raise WorkTaskError(409, f"{name_of(actor)}没有飞书身份，没法以他的身份去做")
     if as_user is not None:
@@ -254,6 +263,9 @@ async def start(
     if not quiet and not discussion:
         # 它忙着、停着时存下的子任务结果和话，和这一轮一起交；这一轮又断了也不能丢。
         alone = trigger == "approved" or triggered_by.get("user_id") not in (None, str(actor.id))
+        if as_user is not None and service.BORROWED not in triggered_by:
+            # 他答了问他的，这一轮能写业务系统；他自己补的话没有这个权限，另排一轮。
+            alone = alone or bool(await service.borrows(session, row, as_user))
         news, by, more = await flow.with_stored(session, row, actor, words=not alone)
         said += more
         if news:
@@ -519,9 +531,7 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
         )
     note = await waiting_note(session, row, f"{name_of(user)}在任务页叫你看一下。") if wake else ""
     borrowed = await service.borrows(session, row, user) if row.claimed_at is not None else {}
-    if row.claimed_at is None and row.principal_user_id and own_name(row, user) is not None:
-        # 第一轮以叫的人的身份做，之后平台叫的、拆出去的都以代表人的身份做：他用不了就先别开。
-        await usable_bot(session, bot.id, row.principal_user_id)
+    await lasting(session, row, bot, user)
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id
     service.drive(row, user.id)
@@ -1003,11 +1013,15 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
     # 代表人锁定的不借代表人的身份：以他自己的身份做，或只进讨论（见 start 的 words_of）。
     before, pinned = parent.principal_user_id, parent.principal_pinned
     borrowed = await service.borrows(session, parent, user) if pinned else {}
-    if not pinned and service.can_manage(parent, user):
-        if instead := await stand_in.needed(session, parent, bot, user):
-            note += instead
-        else:
+    instead = ""
+    if pinned:
+        if not await only_discusses(session, parent, bot, user):
+            instead = await stand_in.needed(session, parent, bot, user)
+    elif service.can_manage(parent, user):
+        instead = await stand_in.needed(session, parent, bot, user)
+        if not instead:
             service.drive(parent, user.id)
+    note += instead
     try:
         async with session.begin_nested():
             said = results.told(parent, user_id)
@@ -1018,7 +1032,7 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
                 trigger="child_comment",
                 triggered_by={"user_id": str(user.id), "name": name_of(user), **borrowed},
                 note=note,
-                words_of=user if pinned else None,
+                words_of=user if pinned and not instead else None,
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
                 said=said,

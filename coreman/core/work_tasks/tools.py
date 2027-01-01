@@ -423,6 +423,7 @@ async def start_task(
                         else None
                     )
                 if by is not None:
+                    await execute.lasting(session, row, bot, by)
                     drive(row, by.id)
                 if row.assignee_bot_id != bot.id:
                     # 创建人叫了别的员工：被叫的那位接手。
