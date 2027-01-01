@@ -597,7 +597,9 @@ async def _as_words(session: AsyncSession, row: WorkTask, speakers: list[str], n
         if bot is None or not await stand_in.needed(session, row, bot, user):
             await execute.store_words(session, row, user, f"{names}之前说的，停下时还没办：{note}")
             return
-    if his is not None:
+    if his is not None and not others:
+        results.say_on(row, his, note)
+    elif his is not None:
         said = f"停下的一轮讨论，其中{names}的话不是代表人说的，要动手先请代表人确认：{note}"
         results.say_on(row, his, said)
     elif others:

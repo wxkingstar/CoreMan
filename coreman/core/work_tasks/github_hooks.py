@@ -2154,8 +2154,11 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
             await _missed(session, row, now, str(reason), cfg)
             return 0
         data = dict(row.delivery or {})
-        if awaited := _awaited(data.pop("github_wake", None) or []):
+        rest = data.pop("github_wake", None) or []
+        if awaited := _awaited(rest):
             waits.drop(row, events=awaited)
+        if row.status in WORK_TASK_OPEN and (left := [w for w in rest if w.get("apart")]):
+            data["github_wake"] = left  # 别人说的话没有跟着交，留到那一轮开始时再排
         row.delivery = data
         return int(reason is None)
 

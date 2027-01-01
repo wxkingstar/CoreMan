@@ -21,6 +21,7 @@ from coreman.core.work_tasks import (
     control,
     execute,
     flow,
+    github_hooks,
     people,
     results,
     service,
@@ -28,6 +29,7 @@ from coreman.core.work_tasks import (
     turns,
     wakeups,
 )
+from coreman.core.work_tasks.service import now
 from coreman.runtime.worker import work_task_control_cards
 from tests.integration.test_work_task_events_together import _says
 from tests.integration.test_work_task_github_hooks import _turns
@@ -694,6 +696,9 @@ async def test_a_discussion_moved_to_another_employee_loses_nobody(db_session, m
     await turns._as_words(s.db, s.row, both, SAID)
     assert results.speakers(s.row) == [s.bob.id]
     assert "不是代表人说的" in results.words(s.row, s.bob.id)
+    results.told(s.row, s.bob.id)
+    await turns._as_words(s.db, s.row, [str(s.bob.id)], SAID)  # 本来就是代表人自己说的
+    assert results.words(s.row, s.bob.id) == SAID
 
 
 async def test_losing_access_during_the_pause_does_not_block_the_delivery(db_session, monkeypatch):
@@ -727,3 +732,33 @@ async def test_an_edit_and_a_comment_are_handed_over_apart(db_session, monkeypat
     assert "三步" not in talk.payload["work_note"]
     assert "work_mode" not in edit.payload and "三步" in edit.payload["work_note"]
     assert "蓝色" not in edit.payload["work_note"]
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_github_news_does_not_sweep_away_what_she_said(db_session, monkeypatch, held):
+    """等人批准时继续、或继续的那一轮没跑成，她的话还留着：GitHub 有动静另叫一轮，也照样交出去。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.carol, SAID)
+    await s.db.commit()
+    await _pause(s, child)
+    for stopped in await _turns(s.db, child):
+        stopped.status = "cancelled"
+    if held:
+        service.ask_approve(child, s.bob.id, "删表")
+    else:
+        child.waiting_on = {"kind": "human", "user_id": str(s.bob.id), "human_text": "卡住了"}
+    await s.db.commit()
+    github_hooks._queue(child, now(), "PR 有冲突")
+    await s.db.commit()
+    assert await github_hooks._lead_wakes(s.db, now(), github_hooks.Config()) == 1
+    await s.db.refresh(child)
+    (his,) = await _left(s, child)
+    assert "PR 有冲突" in his.payload["work_note"] and SAID not in his.payload["work_note"]
+    s.row = child
+    await _opens(s, his)
+    (_, hers) = [his, *await _left(s, child)]
+    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
+    await s.db.refresh(child)
+    assert service.holds(child) == held

@@ -1152,11 +1152,6 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
             row.waiting_on = waits.keep(row, {}) or None
             row.ask = row.ask if waits.card(row) else None
             row.status = "in_progress"
-            if await turns.apart(session, row):
-                # 暂停时停下的、别人说的那几轮，排在这一轮后面：和正在做时有人补了话一样。
-                waits.queue(row, intake.bot.name)
-    elif not paused and flow.waiting_for_children(row):
-        await turns.apart(session, row)
     if row.claimed_at is None:
         row.claimed_at = row.updated_at
         await aftercare.due_from_start(session, row)
@@ -1217,6 +1212,15 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
     if row.status == "in_progress" and ctx.public_base_url:
         await session.flush()
         await cards.follow_approved(session, row, ctx.public_base_url)
+    if (
+        not paused
+        and not await _approved_next(session, ctx, row)
+        and await turns.apart(session, row)
+        and row.status == "in_progress"
+    ):
+        # 暂停时停下的、别人说的那几轮，排在这一轮后面：和正在做时有人补了话一样。在等子任务、等人
+        # 批准的照旧等。
+        waits.queue(row, intake.bot.name)
 
 
 async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
