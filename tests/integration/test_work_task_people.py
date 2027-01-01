@@ -199,13 +199,13 @@ async def test_someone_elses_edit_is_a_turn_of_its_own(db_session, monkeypatch):
 async def test_edits_are_told_apart_by_who_made_them_when_the_principal_is_fixed(
     db_session, monkeypatch
 ):
-    """代表人锁定时每个人的都以代表人的身份做：合成一轮看的是谁改的。"""
+    """代表人锁定时，别人改的以他自己的身份做，代表人不换；合成一轮看的是谁改的。"""
     s = await _employee(db_session, monkeypatch, running=False)
     s.row.reviewer_user_id, s.row.principal_pinned = s.bob.id, True
     await _edit(s, s.bob, brief=NEW)
     await _edit(s, s.bob, title="改退货页面")
     (turn,) = await _turns(s.db, s.row)
-    assert turn.user_id == s.alice.id
+    assert turn.user_id == s.bob.id and s.row.principal_user_id == s.alice.id
     assert NEW in turn.payload["work_note"] and "改退货页面" in turn.payload["work_note"]
     await _edit(s, brief="还是两步")
     assert len(await _turns(s.db, s.row)) == 2
@@ -260,7 +260,7 @@ async def test_edits_while_children_are_running_keep_the_wait(db_session, monkey
     child = await _child(s)
     assert (await _call(s, "wait_for"))["ok"]
     await _finish_runs(s.db, s.row)
-    await _edit(s, brief=NEW)
+    await _edit(s, s.bob, brief=NEW)
     (turn,) = await _turns(s.db, s.row)
     assert NEW in turn.payload["work_note"] and child.code in turn.payload["work_note"]
     assert s.row.waiting_on["codes"] == [child.code]

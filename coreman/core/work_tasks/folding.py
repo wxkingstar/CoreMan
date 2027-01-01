@@ -115,10 +115,11 @@ async def fold(
     quiet: bool,
     priority: int = 0,
     run_after: datetime | None = None,
+    discussion: bool = False,
 ) -> Task | None:
     """把新来的一轮并进排着的，返回并进了哪一轮，没并返回空。`told`：`turns.with_left_over`
     给的载荷键；`said`：里面有谁在子任务上说的话（见 `turns.SAID_KEY`）；`run_after`：还等着他把话
-    说全，到这时才开始。
+    说全，到这时才开始；`discussion`：新来的只是讨论，只并进同样的一轮。
     """
     if run_after is None:
         await hurry(session, row)
@@ -131,7 +132,8 @@ async def fold(
         if (
             payload.get("platform_user_id") != platform_user_id
             or payload.get("work_trigger") in ("approved", "approval")
-            or turns.limited(turn)
+            or turns.limited(turn) != discussion
+            or payload.get("work_readonly")
             or payload.get(_QUIET)
             # 正在往跑着的那一轮里送，送出去的话不能再变（见 lead_note）。
             or payload.get(steering.STEER_KEY)

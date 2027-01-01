@@ -84,7 +84,7 @@ async def test_a_result_nobody_read_is_not_delivered_over(db_session, monkeypatc
     told = await s.db.scalars(select(OutboxItem.payload["markdown"].astext))
     assert not any("你后来补的话" in (text or "") for text in told)  # 没人补过话
     # 他叫它接着做：没看过的结果还在，看过不用改就照先前的交付算。
-    await _says(s, "接着做")
+    await _says(s, "接着做", s.bob)
     (turn,) = await _turns(s.db, s.row)
     assert turn.payload["work_note"].count(REPORT) == 1
     await _opens(s, turn)
@@ -255,11 +255,7 @@ async def test_a_failed_turn_with_another_behind_it_loses_nothing(db_session, mo
     _news(s)
     turn = await _runs(s)
     assert NEW in turn.payload["work_note"]
-    await _says(s, BLUE)
-    if not same:
-        (behind,) = [each for each in await _turns(s.db, s.row) if each.id != turn.id]
-        behind.payload = {**behind.payload, "platform_user_id": "ou_other"}
-        await s.db.commit()
+    await _says(s, BLUE, s.bob if same else s.alice)
     await _breaks(s, turn, code="bad")
     assert await _kept(s) == 1
     assert (_notes(await _turns(s.db, s.row)).count(NEW) == 1) == same
@@ -281,6 +277,7 @@ async def test_a_second_try_that_is_stopped_still_gives_it_back(
         child = await _child(s, "写用例")
         s.row.principal_user_id, s.row.requester_user_id = s.alice.id, s.alice.id
         s.row.owners, child.principal_user_id = {}, s.bob.id
+        s.row.principal_pinned = False
         s.row.status, s.row.waiting_on = "in_progress", None
         await _quiet_down(s)
         assert await execute.tell_parent(s.db, child, s.bob, WORDS)

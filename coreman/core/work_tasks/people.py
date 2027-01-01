@@ -247,6 +247,7 @@ async def _tell(
                     **({folding.FILES: True} if files else {}),
                 },
                 note=note,
+                as_user=execute.own_name(row, user),
                 silent=row.requester_bot_id is not None or progress.group_root(row),
                 wake=True,
                 run_after=now() + folding.GATHER,
@@ -273,7 +274,7 @@ def _gathered_by(user: User) -> tuple[Any, ...]:
         Task.status == "queued",
         Task.cancel_requested_at.is_(None),
         or_(Task.payload["work_trigger"].astext == TRIGGER, by["joined"].contains([TRIGGER])),
-        # 按谁动的手认，不按以谁的身份做认：代表人锁定时每个人的都以代表人的身份做。
+        # 按谁动的手认。
         by["user_id"].astext == str(user.id),
         # 断了排在以后重来的不算：到时间才能做，并进去、提前了都不对。
         ~Task.payload.has_key(tasks.REDO_KEY),
@@ -308,6 +309,7 @@ async def reopened(session: AsyncSession, row: WorkTask, user: User, reason: str
                     trigger="web",
                     triggered_by={"user_id": str(user.id), "name": name_of(user)},
                     note=note,
+                    as_user=execute.own_name(row, user),
                     silent=row.requester_bot_id is not None,
                 )
         except WorkTaskError as exc:

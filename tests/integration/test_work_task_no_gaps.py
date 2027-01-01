@@ -682,7 +682,7 @@ async def _stopped(s, *running: Task) -> None:
 async def test_recalled_words_do_not_come_back_but_others_do(db_session, monkeypatch, paused_first):
     s = await _lead_on_a_live_node(db_session, monkeypatch)
     # 任务页上有人说了一句，那一轮断了；群里那条消息带起的一轮把它的话并了进去。
-    assert await execute.resume(s.db, s.row, s.alice, SAID)
+    assert await execute.resume(s.db, s.row, s.bob, SAID)
     await s.db.commit()
     (first,) = await _turns(s.db, s.row)
     await _opens(s, first)

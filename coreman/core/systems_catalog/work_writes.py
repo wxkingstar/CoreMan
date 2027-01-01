@@ -115,6 +115,8 @@ async def refused(
 def _asked_himself(payload: dict[str, Any], user_id: uuid.UUID) -> bool:
     """平台问了他、他答了、点了同意或「交给 AI 试试」，这一轮才以他的身份做：答的时候已经核对过。"""
     by = payload.get("work_triggered_by") or {}
+    if by.get(BORROWED):
+        return False  # 没人问他，是他自己补的话
     asked = payload.get("work_trigger") in ("approved", "try_ai")
     return str(user_id) in (by.get("act_as"), by.get("user_id") if asked else None)
 

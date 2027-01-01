@@ -25,6 +25,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
+    InboundEvent,
     Task,
     TaskStream,
     User,
@@ -3363,8 +3364,26 @@ async def close_task(
     }
 
 
+def _spoke(turn: Task | None, child: WorkTask) -> dict[str, str]:
+    """在等的那位这一轮里真的说了话：这一轮是他说的话、以他的身份做，或讨论里有他。没有的不记，
+    结果照样交回，但不以他的身份做（见 `flow._answered_by`）。"""
+    from coreman.core.work_tasks.flow import SPOKE
+
+    if turn is None:
+        return {}
+    who = str(child.assignee_user_id)
+    speakers = (turn.payload or {}).get("work_speakers") or [str(turn.user_id)]
+    return {SPOKE: who} if who in speakers else {}
+
+
 async def resolve_task(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    base_url: str = "",
+    *,
+    turn: Task | None = None,
 ) -> dict[str, Any]:
     """同事用别的方式答复了（群里回话、发文件、选「其他」）：牵头的调度员判断解决了，记成完成。"""
     child = await _own_child(session, row, me, args)
@@ -3390,7 +3409,7 @@ async def resolve_task(
         actor_type="bot",
         actor_id=str(me.id),
         human_text=clip(f"{me.name}按答复记为完成：{result}", 200),
-        detail={"result": result},
+        detail={"result": result, **_spoke(turn, child)},
     )
     done = await cascade.close_descendants(
         session, child, actor_type="bot", actor_id=str(me.id), base_url=base_url
@@ -3412,6 +3431,11 @@ async def _reporter(session: AsyncSession, args: dict[str, Any], speakers: set[s
     if person is None or person.status != "active":
         raise Invalid("reporter 不存在或已停用")
     return person
+
+
+async def _unheard(session: AsyncSession, row: WorkTask, turn: Task) -> bool:
+    event = await session.get(InboundEvent, turn.inbound_event_id)
+    return event is not None and event.chat_id == dispatch.work_session_key(row.code)
 
 
 async def _readonly(
@@ -3461,6 +3485,8 @@ async def _readonly(
         note=note,
         dedupe=f"readonly:{chat_task_id}:{reporter.id}",
         act_as=(str(reporter.id), who),
+        # 任务页上补的话带起的讨论，来源那一轮没有会话可回。
+        silent=await _unheard(session, row, turn),
         readonly=True,
     )
     # 和交接一起提交：由接手排查的下一轮回复，普通讨论仍发终稿。
@@ -3923,7 +3949,7 @@ async def invoke(
                 elif name == "cancel_task":
                     fixed = await cancel_task(session, row, me, args, base_url)
                 else:
-                    fixed = await resolve_task(session, row, me, args, base_url)
+                    fixed = await resolve_task(session, row, me, args, base_url, turn=turn)
                 await progress.refresh(session, row, base_url=base_url)
                 return fixed
             if name == "close_task":
