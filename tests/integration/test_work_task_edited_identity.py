@@ -253,3 +253,14 @@ async def test_what_he_left_is_not_done_as_whoever_resent(db_session, monkeypatc
     (hers,) = await _left(s, s.row)
     assert hers.user_id == s.alice.id and NEW in hers.payload["work_note"]
     assert "接着做第二步" not in hers.payload["work_note"]
+
+
+async def test_what_he_left_stays_when_nobody_can_go_on(db_session, monkeypatch):
+    """代表人、重发的人都用不了这位员工：没做完的留着，继续时还在。"""
+    s = await _loose(db_session, monkeypatch)
+    await _says(s, "接着做第二步", s.bob)
+    await _only(s, s.alice)
+    pid = await _pid(s, s.carol)
+    await _resend(s, await _message(s, pid), pid)
+    assert await _left(s, s.row) == []
+    assert "接着做第二步" in str(s.row.delivery["github_wake"])

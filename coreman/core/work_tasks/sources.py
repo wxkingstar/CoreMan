@@ -369,6 +369,16 @@ async def _someone_else(
     return sender if sender.user_id != principal else None
 
 
+async def _able(session: AsyncSession, bot: Bot, sender: Speaker) -> User | None:
+    """认得出、又用得了这位员工的人。"""
+    from coreman.core.api_tasks.service import allowed_to_use
+
+    user = await session.get(User, sender.user_id) if sender.user_id else None
+    if user is None or user.status != "active" or not await allowed_to_use(session, bot, user.id):
+        return None
+    return user
+
+
 async def _pass_on(
     session: AsyncSession,
     root: WorkTask,
@@ -381,16 +391,13 @@ async def _pass_on(
     代表人。代表人锁定的不换：需求负责人以他自己的身份做，其他人的只进讨论。
 
     没锁定、又认不出他或他用不了这位员工的：不交，经过里记着改后的内容。"""
-    from coreman.core.api_tasks.service import allowed_to_use
     from coreman.core.chat.dispatch import hand_off, speaks_directly
 
     bot = await session.get(Bot, root.assignee_bot_id) if root.assignee_bot_id else None
     if bot is None:
         return
     user = await session.get(User, sender.user_id) if sender.user_id else None
-    able = (
-        user is not None and user.status == "active" and await allowed_to_use(session, bot, user.id)
-    )
+    able = await _able(session, bot, sender) is not None
     if not root.principal_pinned:
         if user is None or not able:
             return
@@ -427,10 +434,10 @@ async def _pass_on(
     )
 
 
-async def _go_on(session: AsyncSession, root: WorkTask, who: str) -> None:
+async def _go_on(session: AsyncSession, root: WorkTask, who: str, sender: Speaker) -> None:
     """别人撤回后重发了：停下前代表人没做完的先接着做，仍以代表人的身份；重发的内容另外交。
 
-    代表人这时起不来：锁定的照旧留着；没锁定的接下来换成重发的人，留着的话不能并进他那一轮。"""
+    代表人这时起不来：锁定的照旧留着；没锁定的接下来要换成重发的人时，留着的话不能并进他那一轮。"""
     from coreman.core.chat.dispatch import is_lead
     from coreman.core.work_tasks import execute, github_hooks, progress, turns
     from coreman.core.work_tasks.service import WorkTaskError
@@ -464,7 +471,11 @@ async def _go_on(session: AsyncSession, root: WorkTask, who: str) -> None:
         root.waiting_on, root.delivery = paused, before
         log.warning("work_task_resend_resume_failed", code=root.code, reason=exc.message)
         held = (root.delivery or {}).get("github_wake") or []
-        if not root.principal_pinned and any(item.get("turn") for item in held):
+        if (
+            not root.principal_pinned
+            and any(item.get("turn") for item in held)
+            and await _able(session, bot, sender)
+        ):
             left = [item for item in held if not item.get("turn")]
             root.delivery = {**(root.delivery or {}), "github_wake": left}
             add_event(
@@ -522,7 +533,7 @@ async def review(
         if sender is None:
             await hand_back(session, root, found[-1].id, note, kept=github_hooks.take_wakes(root))
         else:
-            await _go_on(session, root, who)
+            await _go_on(session, root, who, sender)
             await _pass_on(session, root, sender, row, found[-1].id, note)
         await progress.refresh(session, root, base_url=base_url)
         return
