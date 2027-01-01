@@ -171,10 +171,27 @@ func TestCleanEnvFiltersStaleCredentialsAndOverrides(t *testing.T) {
 			t.Errorf("env carries %q", bad)
 		}
 	}
-	for _, want := range []string{"MY_VAR=1", "XDG_DATA_HOME=/seats/abc", "OPENCODE_DB=/data/opencode/opencode.db", "OPENCODE_DISABLE_AUTOUPDATE=1"} {
+	for _, want := range []string{"MY_VAR=1", "XDG_DATA_HOME=/seats/abc", "OPENCODE_DB=/data/opencode/opencode.db", "OPENCODE_DISABLE_AUTOUPDATE=1", "OPENCODE_DISABLE_FILEWATCHER=1"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("env missing %q", want)
 		}
+	}
+}
+
+func TestCleanEnvRespectsExplicitFilewatcherOverride(t *testing.T) {
+	t.Setenv("OPENCODE_DISABLE_FILEWATCHER", "0")
+	env := cleanEnv(nil)
+	count := 0
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "OPENCODE_DISABLE_FILEWATCHER=") {
+			count++
+			if entry != "OPENCODE_DISABLE_FILEWATCHER=0" {
+				t.Fatalf("unexpected override entry: %q", entry)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 OPENCODE_DISABLE_FILEWATCHER entry, got %d", count)
 	}
 }
 

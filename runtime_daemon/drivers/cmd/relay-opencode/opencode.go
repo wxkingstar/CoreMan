@@ -57,9 +57,13 @@ func resolveUploadDir(workingDir, sessionsAbsDir, sessionID string) string {
 // tools credentials reach only a turn that mounts their server.
 func cleanEnv(extra map[string]string) []string {
 	var env []string
+	hasFilewatcherSetting := false
 	for _, e := range os.Environ() {
 		if strings.HasPrefix(e, "COREMAN_CA_FILE=") || strings.HasPrefix(e, "COREMAN_COLLABORATION_") || strings.HasPrefix(e, "COREMAN_BOT_HELP_") || strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") || strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") || strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") || strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") || strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") || strings.HasPrefix(e, "COREMAN_EXT_API_KEY=") || strings.HasPrefix(e, "OPENCODE_CONFIG_CONTENT=") || strings.HasPrefix(e, "OPENCODE_PERMISSION=") || strings.HasPrefix(e, seatHomeEnv+"=") {
 			continue
+		}
+		if strings.HasPrefix(e, "OPENCODE_DISABLE_FILEWATCHER=") || strings.HasPrefix(e, "OPENCODE_FILEWATCHER_DISABLE=") {
+			hasFilewatcherSetting = true
 		}
 		env = append(env, e)
 	}
@@ -67,6 +71,9 @@ func cleanEnv(extra map[string]string) []string {
 		env = append(env, "XDG_DATA_HOME="+seat, "OPENCODE_DB="+filepath.Join(defaultDataDir(), "opencode.db"))
 	}
 	env = append(env, "OPENCODE_DISABLE_AUTOUPDATE=1")
+	if !hasFilewatcherSetting {
+		env = append(env, "OPENCODE_DISABLE_FILEWATCHER=1")
+	}
 	feishu := openai.FeishuPersonalEnabled(extra)
 	wecom := openai.WecomPersonalEnabled(extra)
 	docs := openai.FeishuDocsEnabled(extra)
