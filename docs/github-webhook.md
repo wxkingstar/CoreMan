@@ -148,8 +148,8 @@ path=acme/web.git
 - 正常结束、没写 `password`：这个仓库没有令牌可用，和没有权限一样处理，5 分钟后再问。
 - 退出码不是 0、15 秒没结束：这次没取到，不当成没有权限，30 秒后再试。标准错误的内容不记录。
 
-令牌要的权限和 `WORK_TASK_GITHUB_TOKEN` 一样；GitHub App 的令牌可以再给 Checks 读权限，别的应用报的检查
-也看得到。会读 GitHub 的不止一个服务，API、worker、scheduler 和各个网关里都要能运行这条命令。
+令牌要的权限和 `WORK_TASK_GITHUB_TOKEN` 一样；GitHub App 的令牌可以再给 Checks 读权限：别的应用报的检查
+也看得到，检查没过时还会把 GitHub 页面上标出来的报错一起交给员工。会读 GitHub 的不止一个服务，API、worker、scheduler 和各个网关里都要能运行这条命令。
 
 手动触发（`workflow_dispatch`）的发布，运行记录里的提交只是触发时的默认分支，平台不当成发布版本。
 依次从两处认实际发的提交，都认不出就保持未确认（照常通知、照常发发布卡）：

@@ -613,11 +613,17 @@ async def _annotations(gh: Person, repo: str, job_id: Any) -> tuple[list[str], l
         return [], []
     found: dict[bool, dict[str, None]] = {True: {}, False: {}}
     for row in data if isinstance(data, list) else []:
-        note = " ".join(str(row.get("message") or "").split())
         failed = row.get("annotation_level") == "failure"
-        if note and not NOISE.match(note) and (failed or not SYSTEM_NOTE.search(note)):
+        note = note_of(row)
+        if note and (failed or not SYSTEM_NOTE.search(note)):
             found[failed][note] = None
     return list(found[True]), list(found[False])
+
+
+def note_of(annotation: dict[str, Any]) -> str:
+    """一条批注说了什么；只说退出码的没有用，返回空。"""
+    note = " ".join(str(annotation.get("message") or "").split())
+    return "" if NOISE.match(note) else note
 
 
 def _held_up(

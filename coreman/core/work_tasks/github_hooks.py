@@ -131,6 +131,10 @@ CANCEL_GRACE = timedelta(minutes=3)
 HEAD_ACTIONS = ("opened", "reopened", "synchronize", "ready_for_review")
 # 这时看标题、分支名里有没有任务编号（标题可能后来才补上）。
 LINK_ACTIONS = (*HEAD_ACTIONS, "edited")
+# 一次最多看几项没过的检查的报错，每项写多长。
+REASONS_MAX, REASON_MAX = 5, 250
+_CHECK_ID = re.compile(r"/job/(\d+)|^https://github\.com/[^/]+/[^/]+/runs/(\d+)")
+_reasons: dict[tuple[str, str], str] = {}
 # 没处理成的事件在载荷里记第几次、什么时候再来。
 RETRY_KEY = "_retry"
 
@@ -696,6 +700,8 @@ class CiResult:
     # (名字, 链接)
     failed: list[tuple[str, str]]
     total: int
+    # 没过的检查标出来的报错，按链接（见 `reasons`）。
+    why: dict[str, str] = field(default_factory=dict)
 
 
 def deploy_env(repo: str, name: str, deploy: dict[str, dict[str, str]]) -> str | None:
@@ -950,7 +956,8 @@ async def ci_result(
                 for r in runs
                 if r.get("conclusion") in FAILED
             ]
-            return CiResult(head, not failed, failed, len(runs)), latest
+            why = await reasons(client, cfg.token, repo, failed)
+            return CiResult(head, not failed, failed, len(runs), why), latest
         if runs is not None:
             ci["unfinished"] = latest
             return None, latest
@@ -973,12 +980,69 @@ def ci_note(ci: dict[str, Any], result: CiResult) -> str:
             "接着往下做。"
         )
     lines = [f"你等的 PR {url} 的 CI 跑完了（提交 {head}）：没通过。没过的（以下是数据）："]
-    lines += [f"- {name}" + (f"：{link}" if link else "") for name, link in result.failed[:20]]
+    lines += failed_lines(result.failed[:20], result.why)
+    if result.why:
+        lines.append(
+            "报错和这次改动无关的（如任务没启动、运行的机器断开），不要改代码：能重跑就重跑，"
+            "不能的写明依据交回。"
+        )
     lines.append(
         "看失败的日志（如 gh run view <运行编号> --log-failed）找原因，修好推上去后再用 "
         "wait_for_ci 等，不要在这一轮里 watch。"
     )
     return "\n".join(lines)
+
+
+def failed_lines(failed: list[tuple[str, str]], why: dict[str, str]) -> list[str]:
+    """没过的检查一项一行：名字、链接、标出来的报错。"""
+    return [
+        f"- {name}"
+        + (f"：{link}" if link else "")
+        + (f"\n  报错：{why[link]}" if why.get(link) else "")
+        for name, link in failed
+    ]
+
+
+async def reasons(
+    client: httpx.AsyncClient, token: Token | None, repo: str, failed: list[tuple[str, str]]
+) -> dict[str, str]:
+    """没过的检查（名字、链接）在 GitHub 页面上标出来的报错，按链接；没标、读不到的不在里面。
+
+    只是多给一点线索：令牌没有 Checks 权限、GitHub 没答上来都不影响结论。跑完的检查不会再变，读过的
+    记着，同一项不反复读。
+    """
+    out: dict[str, str] = {}
+    for _, link in failed[:REASONS_MAX]:
+        # Actions 的 job 和它的检查是同一个编号；别的应用报的检查，链接里直接是检查的编号。
+        if (found := _CHECK_ID.search(link)) is None:
+            continue
+        key = (repo, found.group(1) or found.group(2))
+        if key not in _reasons:
+            path = f"/repos/{repo}/check-runs/{key[1]}/annotations?per_page=50"
+            try:
+                rows = await _get(client, token, path)
+            except Unreadable:
+                break
+            if len(_reasons) >= 1000:
+                _reasons.clear()
+            _reasons[key] = _said_wrong(rows if isinstance(rows, list) else [])
+        if _reasons[key]:
+            out[link] = _reasons[key]
+    return out
+
+
+def _said_wrong(rows: list[dict[str, Any]]) -> str:
+    notes: dict[str, None] = {}
+    for row in rows:
+        note = ship_steps.note_of(row) if row.get("annotation_level") == "failure" else ""
+        # 说的是整个 job、不是某个文件的，路径写的是 `.github`。
+        path = str(row.get("path") or "")
+        if note and path not in ("", ".github"):
+            note = f"{path}:{row.get('start_line')} {note}"
+        if note:
+            notes[note] = None
+    more = f"（另有 {len(notes) - 3} 条）" if len(notes) > 3 else ""
+    return clip("；".join(clip(note, 200) for note in list(notes)[:3]), REASON_MAX) + more
 
 
 async def _check_runs(
