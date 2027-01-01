@@ -378,6 +378,7 @@ export const SAMPLES = {
     get: [[TASK], [TASK, 71, 50]], events: [[TASK, 71, 50]], markdown: [[TASK]], stats: [[], [7]],
     create: [[{ title: '标题', summary: '摘要', brief: '说明', assignee: { type: 'bot', id: BOT }, reviewer_user_id: USER, review_required: true, priority: 'high', due_at: WHEN, start: true }]],
     assign: [[TASK, { assignee: { type: 'human', id: USER }, note: '请看', review_required: false, start: false, mode: 'whole', card: 'T-72', children: 'keep' }]],
+    ready: [[TASK, '改好了']], giveBack: [[TASK, '还差列表页']],
     start: [[TASK]], startFollowUps: [[TASK, { k1: 'skip' }]],
     answer: [[TASK, { ask_id: ITEM, option: 'items', text: '可以', picks: { a: '1' }, notes: { a: '备注' }, assignee: { type: 'human', id: USER } }]],
     comment: [[TASK, '进展']], complete: [[TASK, '做完了']], cancel: [[TASK, '不做了']], reopen: [[TASK, '还有问题']],

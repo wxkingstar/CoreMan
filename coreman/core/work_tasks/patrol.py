@@ -9,7 +9,8 @@
 或换节点）不定时跟进，有了结果平台照常交回；
 谁手里都没有（这一轮结束了却没在等任何事）停满 10 分钟就叫醒它；停下等人时下面还有子任务开着、
 有了它没看过的动静，满 30 分钟叫醒它；员工请人批准的卡 10 分钟没人点，每张卡叫它看一次；
-过了截止叫一次；人暂停着的一律不叫；它 wait_for 时定了到点叫醒（wake_at），到点叫它。见
+过了截止叫一次；人暂停着的一律不叫；有人在本地开发的等他说改好了（见 `takeover`），三天没动静才叫；
+它 wait_for 时定了到点叫醒（wake_at），到点叫它。见
 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md。
 """
 
@@ -38,6 +39,7 @@ from coreman.core.logging import get_logger
 from coreman.core.work_tasks import (
     execute,
     judging,
+    local_dev,
     one_by_one,
     progress,
     service,
@@ -56,6 +58,8 @@ STEP = timedelta(minutes=10)
 MAX_INTERVAL = timedelta(minutes=70)
 IDLE_AFTER = timedelta(minutes=10)
 QUEUE_LONG = timedelta(minutes=5)
+# 有人在本地开发、牵头的手上没别的事：安静这么久才叫它去问一句。
+LOCAL_IDLE = timedelta(days=3)
 # 牵头的事停下等人、子任务却还开着：子任务有了它没看过的动静，安静满这么久就叫醒它。
 ORPHAN_AFTER = timedelta(minutes=30)
 # 一轮最多叫醒几件，别一下子把调度员的队排满。
@@ -288,6 +292,14 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
     if patrolled is not None and now - patrolled < gap:
         return None
     last = await _last_activity(session, row)
+    if row.status == "in_progress" and local_dev.working(row):
+        if now - last < LOCAL_IDLE:
+            return None
+        name = local_dev.of(row)["name"]
+        return Verdict(
+            f"这一轮是平台巡检：{row.code} 由{name}在本地开发，已经{_ago(now, last)}没有动静。"
+            f"在群里问{name}一句做到哪了、要不要交回来；问完就结束这一轮，不要派员工改代码。"
+        )
     if row.status == "in_progress":
         if now - last < IDLE_AFTER:
             return None

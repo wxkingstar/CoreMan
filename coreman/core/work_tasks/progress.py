@@ -47,7 +47,7 @@ from coreman.core.db.models import (
 from coreman.core.feishu_cards import style
 from coreman.core.feishu_cards.compile import count_elements
 from coreman.core.feishu_cards.sanitize import MAX_BYTES, MAX_ELEMENTS
-from coreman.core.work_tasks import delivery
+from coreman.core.work_tasks import delivery, local_dev
 from coreman.core.work_tasks.service import (
     ask_to,
     awaited,
@@ -701,6 +701,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         rest.append({"tag": "markdown", "content": goal})
     if bar and not need:
         elements.append(bar)
+    if not closed and (locally := local_dev.line(root)):
+        doing.insert(0, f"🔵 {locally}")
     if doing or private:
         rest.append({"tag": "markdown", "content": "\n".join(["**正在做**", *private, *doing])})
     if plan:

@@ -487,6 +487,7 @@ class SchedulerService(Service):
             reach,
             review_pass,
             stalled,
+            takeover,
             unanswered,
             waiting_digest,
             watch,
@@ -530,6 +531,8 @@ class SchedulerService(Service):
             ("digest", lambda session, now: waiting_digest.tick(session, now, base_url)),
             # 卡在别人手里满一个工作日：11 点私聊告诉提需求的人。
             ("stalled", lambda session, now: stalled.tick(session, now, base_url)),
+            # 在本地开发、部署了却没说改好的：问他一次。
+            ("local_dev", lambda session, now: takeover.tick(session, now, base_url)),
             ("pr_watch", watched),
             ("attachments", swept),
             # 没人管的事：只记下来、写告警日志，不补叫。

@@ -25,7 +25,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import aftercare, approval, service
+from coreman.core.work_tasks import aftercare, approval, merge_review, service
 from tests.api import test_systems_write_confirm as write_confirm
 from tests.api.test_admin_cli import add_user
 from tests.api.test_systems_approved_writes import CANCEL, NOTE_ARGS, PLAN, _ready, _request, listed
@@ -254,6 +254,43 @@ async def test_handing_over_one_card_leaves_the_rest_alone(cli, db_session):
         await db_session.refresh(row)
     assert name.ask["to_user_id"] == str(bob) and "他更清楚" in name.ask["said"]
     assert color.ask["to_user_id"] == alice and root.assignee_bot_id == bot.id
+
+
+async def test_developing_locally_from_take_to_return(cli, db_session, monkeypatch):
+    root, _, _ = await _led(db_session)
+    root.goal_kind, root.brief = "development", "返回不该回到第一页"
+    root.dispatcher_bot_id = root.assignee_bot_id
+    await db_session.commit()
+    code, _, err = await cli("tasks", "ready", root.code, "--as", "alice")
+    assert code == 1 and "没有人在本地开发" in err
+    code, out, err = await cli("tasks", "take", root.code, "--as", "alice")
+    assert code == 0, err
+    branch = root.code.replace("-", "").lower()
+    assert "返回不该回到第一页" in out and f"{branch}-<简短说明>" in out
+    code, out, _ = await cli("tasks", "show", root.code, "--as", "alice")
+    assert "alice在本地开发" in out
+    code, _, err = await cli("tasks", "take", root.code, "--as", "bob")
+    assert code == 1 and "只有能管这件事的人" in err
+
+    async def unread(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(merge_review, "read", unread)
+    url = "https://github.com/acme/shop/pull/8"
+    wrong = ("tasks", "ready", root.code, "--pr", "https://example.com/8", "--as", "alice")
+    code, _, err = await cli(*wrong)
+    assert code == 1 and "不是 GitHub PR 链接" in err
+    code, _, err = await cli(
+        "tasks", "ready", root.code, "-m", "返回改好了", "--pr", url, "--as", "alice"
+    )
+    assert code == 0, err
+    await db_session.refresh(root)
+    assert root.delivery["local_dev"]["state"] == "ready" and root.delivery["pr_url"] == url
+    assert "返回改好了" in root.delivery["github_wake"][-1]["note"]
+    code, _, err = await cli("tasks", "return", root.code, "-m", "剩列表页", "--as", "alice")
+    assert code == 0, err
+    await db_session.refresh(root)
+    assert "local_dev" not in root.delivery
 
 
 @pytest.mark.parametrize(("choice", "left"), [("stop", "cancelled"), ("keep", "todo")])

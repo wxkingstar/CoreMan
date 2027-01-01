@@ -31,6 +31,7 @@ from coreman.core.logging import get_logger
 from coreman.core.work_tasks import (
     delivery,
     github_hooks,
+    local_dev,
     merge_review,
     one_by_one,
     pr_state,
@@ -162,6 +163,13 @@ async def tell(
     child, marks = await maker(session, root, url), _marks(what, url, head, quiet)
     if child is None:
         said = lead if is_lead(root) else note  # 没有牵头的员工：这件事就是它自己在做
+        if held := local_dev.of(root):
+            said = (
+                f"（{held['name']}在本地开发这件事，这个 PR 由他处理：下面写的派员工去改不适用，"
+                f"他没动静时在群里提醒他。）\n{said}"
+            )
+            if local_dev.working(root) and not must:
+                marks["quiet"] = True
         github_hooks._queue(root, now, said[:NOTE_MAX], human=human, **marks)
         return None
     if human and root.assignee_bot_id is None:

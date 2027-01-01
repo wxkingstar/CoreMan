@@ -58,9 +58,10 @@ const handMode = ref<'card' | 'whole'>('card')
 const handCard = ref('')
 const handLeft = ref<'' | 'stop' | 'keep'>('')
 // 交付、取消、重开都要先写一句话：和指派一样在按钮下面出一个框，提交失败时框和写的内容都留着，可以直接再点。
-type NoteAction = 'complete' | 'cancel' | 'reopen'
+type NoteAction = 'complete' | 'cancel' | 'reopen' | 'ready' | 'giveBack'
 const NOTE_PROMPTS: Record<NoteAction, string> = {
   complete: 'workTasks.deliverPrompt', cancel: 'workTasks.cancelPrompt', reopen: 'workTasks.reopenPrompt',
+  ready: 'workTasks.localDev.readyPrompt', giveBack: 'workTasks.localDev.returnPrompt',
 }
 const noting = ref<NoteAction | null>(null)
 const noteText = ref('')
@@ -449,6 +450,11 @@ function commentKey(e: KeyboardEvent): void {
               :actor="detail.requester"
               :empty="detail.requester_name || '—'"
             /></span>
+            <span
+              v-if="detail.local_dev"
+              class="pair"
+              data-test="local-dev"
+            ><span>{{ t('workTasks.localDev.label') }}</span><span class="value">{{ t(`workTasks.localDev.${detail.local_dev.state}`, { name: detail.local_dev.name, at: formatDateTime(detail.local_dev.at) }) }}</span></span>
             <el-tag
               v-if="detail.priority !== 'normal'"
               size="small"
@@ -480,6 +486,24 @@ function commentKey(e: KeyboardEvent): void {
         >
           <div class="task-actions-wrap">
             <div class="task-actions">
+              <template v-if="detail.local_dev?.can_act">
+                <el-button
+                  v-if="detail.local_dev.state === 'working'"
+                  size="small"
+                  type="primary"
+                  data-test="local-ready"
+                  @click="startNote('ready')"
+                >
+                  {{ t('workTasks.localDev.readyButton') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  data-test="local-return"
+                  @click="startNote('giveBack')"
+                >
+                  {{ t('workTasks.localDev.returnButton') }}
+                </el-button>
+              </template>
               <template v-if="!closed && detail.can_manage && !detail.mirror">
                 <el-button
                   size="small"

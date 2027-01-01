@@ -556,6 +556,7 @@ export default {
     handoff: '转交', assign: '指派', toAi: '交给 AI 员工', deliver: '已完成', cancel: '取消任务', reopen: '重开',
     watch: '关注', unwatch: '取消关注', handoffNote: '交接说明：做到哪了、还剩什么、要注意什么（交给 AI 员工时越全越好）',
     handCard: '只换个人点这张卡', handCardHint: 'AI 员工继续牵头，只是这张卡改成问他。', handNow: '（现在问的是{name}）', handNotAllowed: '合并卡、发布卡只能换给放行名单里的人。',
+    localDev: { label: '本地开发', working: '{name}在做（{at} 起）', ready: '{name}改好了一轮（{at}），等测试和验收', readyButton: '改好了', returnButton: '交回 AI 员工', readyPrompt: '改了什么、在哪个环境测、怎么验收？（可选）', returnPrompt: '做到哪了、还剩什么？（可选）' },
     handWhole: '整件事由他负责，AI 停下', handWholeHint: 'AI 员工停下手上的活。他会收到带「已完成」的卡，随时可以点「交给 AI 接着做」。', handStop: '没结束的都停掉', handKeep: '让它们继续，有结果时私聊告诉他',
     confirmAssign: '确定', principal: '代表人', reviewer: '验收人', noReview: '不验收', parent: '父任务', children: '子任务',
     commentPlaceholder: '写评论：所有人都能看到，也会带给接手的 AI 员工', comment: '评论',

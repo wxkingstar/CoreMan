@@ -477,6 +477,9 @@
 "POST /api/admin/work-tasks/{code}/assign" = { need = "task.manage", json = { assignee = { type = "human", id = "$colleague" } } }
 "POST /api/admin/work-tasks/{code}/start" = { need = "task.resume", object = "paused-task" }  # 没暂停、派给 AI 员工的，谁都能以自己的身份叫开工
 "POST /api/admin/work-tasks/{code}/start-follow-ups" = { need = "task.manage", object = "done-task" }
+"POST /api/admin/work-tasks/{code}/take" = "task.manage"  # 它的需求、技术负责人也能
+"POST /api/admin/work-tasks/{code}/ready" = { need = "task.manage", json = { text = "改好了" } }
+"POST /api/admin/work-tasks/{code}/return" = { need = "task.manage", json = { text = "还差列表页" } }
 "POST /api/admin/work-tasks/{code}/answer" = { need = "task.answer", object = "asking-task", json = { ask_id = "a1", option = "yes" } }
 "POST /api/admin/work-tasks/{code}/comment" = { need = "login", json = { text = "补充一句" } }
 "POST /api/admin/work-tasks/{code}/complete" = { need = "task.assignee", json = { text = "做完了" } }

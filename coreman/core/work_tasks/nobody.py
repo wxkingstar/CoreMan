@@ -2,7 +2,7 @@
 
 有着落是下面任何一样：有一轮在跑、在排队，或后台阶段还在跑；平台正在合并、发布、写测试系统；人手里
 有一张能点的卡；在等登记过、还会来的事（CI、约好的时间、别的事、额度、节点、审批，或还有着落的
-子任务）；已暂停；等人叫开工；人接下在做，或整件事由人负责。都不是就是没人管，写明缺在哪。
+子任务）；已暂停；等人叫开工；人接下在做，或整件事由人负责、有人在本地开发。都不是就是没人管，写明缺在哪。
 
 隔 5 分钟看一次，连着两次都是同一个原因才记一条（刚换状态的那一下不算），写一条告警日志
 `work_task_nobody`；同一件事同一个原因 24 小时内只记一次。本来就没法给他发卡的（他没有飞书身份、
@@ -48,6 +48,7 @@ from coreman.core.work_tasks import (
     expiry,
     flow,
     github_hooks,
+    local_dev,
     progress,
     reach,
     service,
@@ -316,6 +317,8 @@ class _Look:
             return found[0]
         if row.status == "in_progress" and row.assignee_user_id is not None:
             return ""
+        if row.status == "in_progress" and local_dev.working(row):
+            return ""  # 有人在本地开发，等他说改好了
         if self._coming(row):
             return ""
         return "no_turn" if (row.waiting_on or {}).get("kind") == "queue" else "nobody"

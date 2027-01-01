@@ -66,6 +66,7 @@ from coreman.core.work_tasks import (
     flow,
     github_token,
     handover,
+    local_dev,
     merge_review,
     one_by_one,
     patrol,
@@ -128,6 +129,8 @@ YES = (
 CANCEL_GRACE = timedelta(minutes=3)
 # PR 当前提交、开着没有会变的动静。
 HEAD_ACTIONS = ("opened", "reopened", "synchronize", "ready_for_review")
+# 这时看标题、分支名里有没有任务编号（标题可能后来才补上）。
+LINK_ACTIONS = (*HEAD_ACTIONS, "edited")
 # 一次最多看几项没过的检查的报错，每项写多长。
 REASONS_MAX, REASON_MAX = 5, 250
 _CHECK_ID = re.compile(r"/job/(\d+)|^https://github\.com/[^/]+/[^/]+/runs/(\d+)")
@@ -222,6 +225,10 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
             "merge_commit_sha": pr.get("merge_commit_sha"),
             "merged_at": pr.get("merged_at"),
             "draft": bool(pr.get("draft")),
+            # 按任务编号自动关联用（见 takeover.link）；标题本身不存。
+            "codes": local_dev.codes_in(pr.get("title"), (pr.get("head") or {}).get("ref")),
+            "author": _login(pr.get("user")),
+            "merged_by": _login(pr.get("merged_by")),
         }
         if was := ((payload.get("changes") or {}).get("base") or {}).get("ref"):
             out["payload"]["base_from"] = was.get("from")  # 改了目标分支，原来是哪个
@@ -1312,6 +1319,12 @@ async def on_closed(
     if await ship.busy(session, root, pr_url=url):
         # 平台自己在合并它：做完会把结果交回牵头的员工，这里不另外叫。
         return True
+    if local_dev.working(root):
+        # 他在本地做，合并、换 PR 都是他自己的安排：只记着，等他说改好了再接着推进。
+        what = "已经合并" if pr.get("merged") else "被关掉了，没有合并"
+        name = local_dev.of(root)["name"]
+        _queue(root, now, f"PR {url} {what}（{name}在本地开发）。", quiet=True)
+        return True
     if pr.get("merged"):
         sha = str(pr.get("merge_commit_sha") or "")[:7]
         _queue(
@@ -1349,13 +1362,27 @@ async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: d
     number = p.get("number")
     if not isinstance(number, int):
         return "ignored: no number"
+    merged, linked = bool(p.get("merged")), []
+    # 关掉没合并的不关联：之后改标题也一样。
+    if merged or (ev.action in LINK_ACTIONS and p.get("state") != "closed"):
+        from coreman.core.work_tasks import takeover  # 它引用本模块
+
+        linked = await takeover.link(
+            session,
+            list(p.get("codes") or []),
+            str(p.get("author") or ""),
+            str(p.get("html_url") or pr_link(ev.repo, number)),
+            ev.head_sha,
+            merged=merged,
+        )
+        await session.flush()
     roots = await _roots(session, ev.repo, number)
     if not roots:
         return "ignored: no task"
     if not p.get("merged") and await _superseded(session, ev, number):
         return "ignored: newer event"
     url = str(p.get("html_url") or pr_link(ev.repo, number))
-    if ev.action == "closed":
+    if ev.action == "closed" or (merged and linked):  # 合并之后才在标题里补上编号的，当场记已合并
         done = 0
         for root in roots:
             if await _lock_open(session, root) and await on_closed(
@@ -1923,6 +1950,15 @@ async def _on_workflow_run(
         quiet = ok and not await _expected(session, root, env)
         for question in asked:
             quiet = await _close_released(session, root, question, cfg.base_url) or quiet
+        if local_dev.working(root):
+            # 他自己在合并、部署：没成功的告诉他，牵头的员工等他说改好了。
+            quiet = True
+            if not ok:
+                from coreman.core.work_tasks import takeover  # 它引用本模块
+
+                why = f"没过的：{'；'.join(reasons)}。" if reasons else ""
+                said = f"{repo} {text}。{why}运行记录：{url}"
+                await takeover.tell(session, root, said, f"deploy:{url}", cfg.base_url)
         marks: dict[str, Any] = {"quiet": True} if quiet else {}
         _queue(root, ev.received_at, note, **marks)
     return f"deploy {env}: {told} task(s)" if told else f"deploy {env}: no task"
