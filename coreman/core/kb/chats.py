@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from urllib.parse import quote
@@ -26,13 +26,16 @@ from sqlalchemy import Date, cast, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core.api_tasks import SYNTHETIC_PREFIX, WORK_SYNTHETIC_PREFIX
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     Bot,
     ChatLog,
+    GroupObserveDecision,
     InboundEvent,
     KnowledgeChat,
+    Task,
     User,
     UserIdentity,
 )
@@ -354,69 +357,93 @@ async def still_readable(session: AsyncSession, unit: Unit) -> bool:
     return row.scan_from is None or day > row.scan_from.isoformat()
 
 
-def alone_windows(
-    said: Sequence[tuple[datetime, str]], private: Sequence[tuple[datetime, str]]
-) -> list[tuple[datetime, datetime | None]]:
-    """群里只有一个人的那些时段（含起点、不含终点；终点为空表示直到现在）。
+@dataclass(frozen=True)
+class _Alone:
+    """一个群里只有一个人的时段（含起点、不含终点；终点为空表示直到现在），以及每条消息最早收到的时刻。"""
 
-    `said` 是按时间排好的（时刻, 发言人），`private` 是只给本人看的各轮。把连着由同一个人说的话算
-    一段，中间没有别人开过口：第一段（第二个人还没开口）一律算，其余的段里有只给本人看的一轮才算
-    ——多人群里的人退到只剩一个，后来又进了人。
+    windows: tuple[tuple[datetime, datetime | None], ...] = ()
+    first: Mapping[str, datetime] = field(default_factory=dict)
+
+    def at(self, moment: datetime) -> bool:
+        return any(start <= moment and (end is None or moment < end) for start, end in self.windows)
+
+
+def alone_windows(
+    said: Sequence[tuple[datetime, str]], alone: Sequence[tuple[datetime, str]]
+) -> tuple[tuple[datetime, datetime | None], ...]:
+    """群里只有一个人的那些时段。
+
+    `said` 是按时间排好的（时刻, 发言人），`alone` 是其中当时认出「群里只有他一个人」的。把连着由
+    同一个人说的话算一段，中间没有别人开过口：第一段（第二个人还没开口）一律算，其余的段里有一句
+    当时认出来的才算——多人群里的人退到只剩一个，后来又进了人。
     """
     runs: list[tuple[datetime, str]] = []
     for at, who in said:
         if not runs or runs[-1][1] != who:
             runs.append((at, who))
     hidden = {0} if runs else set()
-    for at, who in private:
-        # 这一轮晚于它的那句话开始：归到他在这之前最近的一段。
+    for at, who in alone:
         mine = [i for i, (start, speaker) in enumerate(runs) if speaker == who and start <= at]
         if mine:
             hidden.add(mine[-1])
-    return [(runs[i][0], runs[i + 1][0] if i + 1 < len(runs) else None) for i in sorted(hidden)]
+    return tuple(
+        (runs[i][0], runs[i + 1][0] if i + 1 < len(runs) else None) for i in sorted(hidden)
+    )
 
 
-async def _alone(
-    session: AsyncSession, platform: str, chat_id: str
-) -> list[tuple[datetime, datetime | None]]:
+async def _alone(session: AsyncSession, platform: str, chat_id: str) -> _Alone:
     """这个群只有一个人的时段：那时是当私聊说的，后来进了人也不能补读。"""
-    said = await session.execute(
-        select(InboundEvent.received_at, InboundEvent.sender_platform_user_id)
-        .where(
-            InboundEvent.platform == platform,
-            InboundEvent.chat_id == chat_id,
-            InboundEvent.chat_type == "group",
-            InboundEvent.kind == "message",
-            InboundEvent.sender_platform_user_id.is_not(None),
-            InboundEvent.bot_id.in_(select(Bot.id).where(Bot.kind == "standard")),
+    here = (
+        InboundEvent.platform == platform,
+        InboundEvent.chat_id == chat_id,
+        InboundEvent.chat_type == "group",
+        InboundEvent.kind == "message",
+        InboundEvent.sender_platform_user_id.is_not(None),
+        # 任务开工、API 发起的是平台代写的，署名的人不一定在群里，不算有人开口。
+        InboundEvent.platform_msg_id.not_like(f"{SYNTHETIC_PREFIX}%"),
+        InboundEvent.platform_msg_id.not_like(f"{WORK_SYNTHETIC_PREFIX}%"),
+    )
+    first: dict[str, datetime] = {}
+    said: list[tuple[datetime, str]] = []
+    for msg_id, at, who in await session.execute(
+        select(
+            InboundEvent.platform_msg_id,
+            InboundEvent.received_at,
+            InboundEvent.sender_platform_user_id,
         )
+        .where(*here, InboundEvent.bot_id.in_(select(Bot.id).where(Bot.kind == "standard")))
         .order_by(InboundEvent.received_at, InboundEvent.id)
-    )
-    private = await session.execute(
-        select(ChatLog.request_at, ChatLog.platform_user_id).where(
-            ChatLog.platform == platform,
-            ChatLog.chat_id == chat_id,
-            ChatLog.chat_type == "group",
-            ChatLog.private.is_(True),
-            ChatLog.platform_user_id.is_not(None),
+    ):
+        # 同一条消息别的员工可能晚些才收到：按最早的一份算。
+        if msg_id not in first:
+            first[msg_id] = at
+            said.append((at, who))
+    asked = select(InboundEvent.platform_msg_id, InboundEvent.sender_platform_user_id)
+    found = {
+        (msg_id, who)
+        for stmt in (
+            # 按私聊处理的一轮：看它答的是哪句话。续接的轮次开始得晚，同样认当初那句。
+            asked.join(Task, Task.inbound_event_id == InboundEvent.id)
+            .join(ChatLog, ChatLog.task_id == Task.id)
+            .where(*here, ChatLog.private.is_(True)),
+            # 调度员的一轮不按私聊处理，但它判断过群里是不是只有一个人。
+            asked.join(
+                GroupObserveDecision, GroupObserveDecision.event_id == InboundEvent.id
+            ).where(*here, GroupObserveDecision.outcome == "solo"),
         )
-    )
-    return alone_windows(
-        [(at, str(who)) for at, who in said], [(at, str(who)) for at, who in private]
-    )
+        for msg_id, who in await session.execute(stmt)
+    }
+    alone = [(first[msg_id], who) for msg_id, who in found if msg_id in first]
+    return _Alone(alone_windows(said, alone), first)
 
 
 async def _render(
     session: AsyncSession,
     item: _Day,
     zone: ZoneInfo,
-    alone: Sequence[tuple[datetime, datetime | None]] = (),
+    alone: _Alone,
 ) -> list[str]:
-    """一个群一天的对话，一行一条；`alone` 这些时段里的不要。没有内容返回空。"""
-
-    def hidden(at: datetime) -> bool:
-        return any(start <= at and (end is None or at < end) for start, end in alone)
-
+    """一个群一天的对话，一行一条；群里只有一个人时说的不要。没有内容返回空。"""
     start, end = _bounds(item.day, zone)
     standard = select(Bot.id).where(Bot.kind == "standard")
     events = (
@@ -446,8 +473,11 @@ async def _render(
                 ChatLog.task_id,
                 Bot.name,
                 Bot.group_role,
+                InboundEvent.received_at,
             )
             .join(Bot, Bot.id == ChatLog.bot_id)
+            .outerjoin(Task, Task.id == ChatLog.task_id)
+            .outerjoin(InboundEvent, InboundEvent.id == Task.inbound_event_id)
             .where(
                 ChatLog.platform == item.platform,
                 ChatLog.chat_id == item.chat_id,
@@ -468,7 +498,11 @@ async def _render(
         payload = payload or {}
         sender = payload.get("sender") or {}
         # 别的机器人发的卡片在事件里读不出正文，AI 员工的回复统一从对话记录取。
-        if msg_id in seen or sender.get("sender_type") == "bot" or hidden(received_at):
+        if (
+            msg_id in seen
+            or sender.get("sender_type") == "bot"
+            or alone.at(alone.first.get(msg_id, received_at))
+        ):
             continue
         seen.add(msg_id)
         text = message_text(payload)
@@ -498,8 +532,19 @@ async def _render(
         label = names.get(who) or aliases.setdefault(who, f"同事 {len(aliases) + 1}")
         lines.append((at, f"{label}：{text}"))
     informed = await consulted(session, {row.task_id for row in logs if row.task_id is not None})
-    for request_at, response_at, user_name, question, answer, task_id, bot_name, role in logs:
-        if hidden(request_at):
+    for (
+        request_at,
+        response_at,
+        user_name,
+        question,
+        answer,
+        task_id,
+        bot_name,
+        role,
+        asked_at,
+    ) in logs:
+        # 排过队的一轮开始得晚：按它答的那句话是什么时候说的算。
+        if alone.at(asked_at or request_at):
             continue
         # 入站事件已经过了保留期的日子，人的话只剩对话记录里的这一问。
         if not events and question:
@@ -557,7 +602,7 @@ async def collect(
         if reasons[chat] is not None:
             out.note(f"group_skipped_{reasons[chat]}")
     batches = 0
-    alone: dict[tuple[str, str], list[tuple[datetime, datetime | None]]] = {}
+    alone: dict[tuple[str, str], _Alone] = {}
     async with factory() as session:
         for item in todo:
             if reasons[(item.platform, item.chat_id)] is not None:

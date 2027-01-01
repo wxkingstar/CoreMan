@@ -10,7 +10,15 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from coreman.core.db.models import Bot, ChatLog, InboundEvent, KnowledgeChat, KnowledgeQuery
+from coreman.core.db.models import (
+    Bot,
+    ChatLog,
+    GroupObserveDecision,
+    InboundEvent,
+    KnowledgeChat,
+    KnowledgeQuery,
+    Task,
+)
 from coreman.core.db.session import make_session_factory
 from coreman.core.kb import chats, extract, runner
 from coreman.core.settings_store import SettingsStore
@@ -348,12 +356,53 @@ async def test_a_group_where_only_one_person_ever_spoke_counts_as_solo(
     assert await progress(store) == {"feishu:oc_quiet": "2026-11-29"}
 
 
+async def turn(
+    engine: AsyncEngine, event: InboundEvent, at: datetime, answer: str, *, private: bool = False
+) -> None:
+    """订单助手答了 `event` 这句话：这一轮 `at` 开始。"""
+    async with make_session_factory(engine)() as session:
+        alpha = (await session.execute(select(Bot).where(Bot.bot_key == "alpha"))).scalar_one()
+        task = Task(bot_id=alpha.id, kind="chat", payload={}, inbound_event_id=event.id)
+        session.add(task)
+        await session.flush()
+        session.add(
+            ChatLog(
+                bot_id=alpha.id,
+                bot_key="alpha",
+                platform="feishu",
+                platform_user_id=event.sender_platform_user_id,
+                chat_type="group",
+                chat_id=event.chat_id,
+                message_type="text",
+                message_content="问",
+                response_content=answer,
+                status="success",
+                request_at=at,
+                response_at=at,
+                task_id=task.id,
+                private=private,
+            )
+        )
+        await session.commit()
+
+
+async def heard(engine: AsyncEngine, words: str) -> InboundEvent:
+    """群里说过的那句 `words`。"""
+    async with make_session_factory(engine)() as session:
+        rows = (await session.execute(select(InboundEvent))).scalars()
+        (found,) = [row for row in rows if words in chats.message_text(row.payload)]
+        session.expunge(found)
+        return found
+
+
+@pytest.mark.parametrize("noticed", ["private_turn", "dispatcher"])
 async def test_what_was_said_while_alone_again_is_never_read(
     db_engine: AsyncEngine,
     model,  # noqa: F811
     group_info,  # noqa: F811
+    noticed: str,
 ) -> None:
-    """多人群退到只剩一个人（那几轮只给本人看），后来又进了人：那段时间的不读，前后照读。"""
+    """多人群退到只剩一个人，后来又进了人：那段时间的不读，前后照读。"""
     store = await caught_up(db_engine, model)
     factory = make_session_factory(db_engine)
     hour = timedelta(hours=1)
@@ -364,36 +413,65 @@ async def test_what_was_said_while_alone_again_is_never_read(
     await say(db_engine, "oc_group", begin + 2.5 * hour, "私下又说一句" + TALK)
     await say(db_engine, "oc_group", begin + 3 * hour, "又来人了" + TALK, who=("u3",))
     await say(db_engine, "oc_group", begin + 4 * hour, "公开说的" + TALK)
-    async with factory() as session:
-        alpha = (await session.execute(select(Bot).where(Bot.bot_key == "alpha"))).scalar_one()
-        for private, minutes, answer in ((True, 121, "私下答的"), (False, 155, "没标上的")):
-            at = begin + timedelta(minutes=minutes)
+    asked = await heard(db_engine, "私下问的")
+    if noticed == "private_turn":
+        await turn(db_engine, asked, begin + 2 * hour, "私下答的", private=True)
+        # 续接的一轮到大家都在时才开始：不能连累后面公开说的。
+        await turn(db_engine, asked, begin + 4.5 * hour, "私下续的", private=True)
+    else:
+        async with factory() as session:
             session.add(
-                ChatLog(
-                    bot_id=alpha.id,
-                    bot_key="alpha",
-                    platform="feishu",
-                    platform_user_id="u1",
-                    chat_type="group",
+                GroupObserveDecision(
+                    bot_id=asked.bot_id,
                     chat_id="oc_group",
-                    message_type="text",
-                    message_content="问",
-                    response_content=answer,
-                    status="success",
-                    request_at=at,
-                    response_at=at,
-                    private=private,
+                    event_id=asked.id,
+                    mode="on",
+                    outcome="solo",
                 )
             )
+            await session.commit()
+    # 排在后面、进了人才开始答的一轮：答的仍是私下说的那句。
+    await turn(db_engine, await heard(db_engine, "私下又说一句"), begin + 3.5 * hour, "排队后答的")
+    await turn(db_engine, await heard(db_engine, "公开说的"), begin + 4.1 * hour, "公开答的")
+
+    await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    (told,) = group_calls(model)
+    for read in ("大家都在", "又来人了", "公开说的", "公开答的"):
+        assert read in told
+    for kept in ("最早一个人", "私下问的", "私下又说一句", "私下答的", "私下续的", "排队后答的"):
+        assert kept not in told
+
+
+async def test_only_real_people_speaking_end_the_time_alone(
+    db_engine: AsyncEngine,
+    model,  # noqa: F811
+    group_info,  # noqa: F811
+) -> None:
+    """平台代写的开工消息不算有人开口；同一句话别的员工晚些才收到，按最早的一份算。"""
+    store = await caught_up(db_engine, model)
+    factory = make_session_factory(db_engine)
+    minute = timedelta(minutes=1)
+    await say(db_engine, "oc_group", YESTERDAY, "一个人说的" + TALK)
+    await say(db_engine, "oc_group", YESTERDAY + 5 * minute, "代写的开工" + TALK, who=("u9",))
+    await say(db_engine, "oc_group", YESTERDAY + 10 * minute, "还是一个人" + TALK)
+    await say(db_engine, "oc_group", YESTERDAY + 20 * minute, "第二个人来了" + TALK, who=("u2",))
+    await say(db_engine, "oc_group", YESTERDAY + 25 * minute, "还是一个人" + TALK, bot_key="alpha")
+    async with factory() as session:
+        rows = list((await session.execute(select(InboundEvent))).scalars())
+        for row in rows:
+            words = chats.message_text(row.payload)
+            if "代写的开工" in words:
+                row.platform_msg_id = f"work:{uuid.uuid4().hex}"
+            elif "还是一个人" in words:
+                row.platform_msg_id = "om_same"
         await session.commit()
 
     await runner.run(factory, store, NOW, cipher=CIPHER)
 
     (told,) = group_calls(model)
-    for read in ("大家都在", "又来人了", "公开说的"):
-        assert read in told
-    for kept in ("最早一个人", "私下问的", "私下又说一句", "私下答的", "没标上的"):
-        assert kept not in told
+    assert "第二个人来了" in told
+    assert "一个人说的" not in told and "还是一个人" not in told
 
 
 async def test_what_the_dispatcher_says_is_not_evidence(
