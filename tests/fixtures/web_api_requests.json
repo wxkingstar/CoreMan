@@ -5811,6 +5811,18 @@
    "events_limit"
   ]
  },
+ "workTasks.workTasks.giveBack": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/return",
+    "path": "/api/admin/work-tasks/T-71/return",
+    "body": {
+     "text": "还差列表页"
+    }
+   }
+  ]
+ },
  "workTasks.workTasks.list": {
   "requests": [
    {
@@ -5851,6 +5863,18 @@
     "route": "/api/admin/work-tasks/{}",
     "path": "/api/admin/work-tasks/T-71",
     "query": "format=md"
+   }
+  ]
+ },
+ "workTasks.workTasks.ready": {
+  "requests": [
+   {
+    "method": "POST",
+    "route": "/api/admin/work-tasks/{}/ready",
+    "path": "/api/admin/work-tasks/T-71/ready",
+    "body": {
+     "text": "改好了"
+    }
    }
   ]
  },

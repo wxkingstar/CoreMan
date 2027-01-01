@@ -45,12 +45,14 @@ from coreman.core.work_tasks import (
     flow,
     handover,
     markdown,
+    merge_review,
     people,
     progress,
     service,
     ship_wait,
     signal_report,
     stop,
+    takeover,
     tier_report,
     tiers,
     whose,
@@ -540,6 +542,16 @@ class UpdateIn(BaseModel):
     review_required: bool | None = None
 
 
+class ReadyIn(BaseModel):
+    text: str = Field(default="", max_length=takeover.NOTE_MAX)
+    # 标题和分支名都没写编号、没能自动关联的 PR。
+    prs: list[str] = Field(default_factory=list, max_length=takeover.PRS_MAX)
+
+
+class ReturnIn(BaseModel):
+    text: str = Field(default="", max_length=takeover.NOTE_MAX)
+
+
 class WatchIn(BaseModel):
     on: bool = True
 
@@ -666,6 +678,68 @@ async def start_work_task(
         await execute.drive_start(session, row, user)
 
     return await _act(request, session, user, code, op)
+
+
+@router.post("/{code}/take")
+async def take_work_task(
+    code: str,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """在自己电脑上做这件事的开发，AI 员工继续管验收和复测（见 takeover）。"""
+    base_url = request.app.state.settings.public_base_url
+    return await _act(
+        request,
+        session,
+        user,
+        code,
+        lambda row: takeover.take(session, row, user, base_url),
+        stops=True,
+    )
+
+
+@router.post("/{code}/ready")
+async def ready_work_task(
+    code: str,
+    body: ReadyIn,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """本地这一轮改好了：叫 AI 员工安排复测、验收。"""
+    _active(user)
+    try:
+        urls = takeover.pr_urls(body.prs)
+    except WorkTaskError as exc:
+        raise _fail(exc) from exc
+    # 先读 GitHub 再锁任务。
+    prs = [(url, await merge_review.read(url)) for url in urls]
+    return await _act(
+        request,
+        session,
+        user,
+        code,
+        lambda row: takeover.ready(session, row, user, body.text, prs),
+    )
+
+
+@router.post("/{code}/return")
+async def return_work_task(
+    code: str,
+    body: ReturnIn,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """不在本地做了，开发交回 AI 员工。"""
+    return await _act(
+        request,
+        session,
+        user,
+        code,
+        lambda row: takeover.give_back(session, row, user, body.text),
+    )
 
 
 @router.post("/{code}/start-follow-ups")

@@ -258,6 +258,7 @@ export interface WorkTaskDetail extends WorkTask {
   /** 下面还在执行的任务：关这件时会被一并叫停、取消，关之前提示。 */
   running_descendants?: { code: string; title: string }[]
   handover?: WorkTaskHandover | null
+  local_dev?: WorkTaskLocalDev | null
   overview: WorkTaskOverview
   /** 新建或指派时选了现在开工但没开成的原因（只在那一次的返回里有）。 */
   start_error?: string
@@ -292,6 +293,8 @@ export interface WorkTaskQuery {
   /** 只看还没结束的。 */
   unfinished?: boolean
 }
+/** 有人把开发接到自己电脑上做：谁、到哪一步；`can_act` 是我能不能说改好了、交回 AI 员工。 */
+export interface WorkTaskLocalDev { user_id: string; name: string; at: string; state: 'working' | 'ready'; can_act: boolean }
 /** AI 员工牵头的事转交给人：只换个人点某张卡（`card` 是那件的编号），或整件事由他负责、没结束的停掉还是继续。 */
 export interface HandoverIn { mode?: 'card' | 'whole'; card?: string; children?: 'stop' | 'keep' }
 export interface AssigneeIn { type: 'human' | 'bot'; id: string }
@@ -370,6 +373,10 @@ export const workTasks = {
   complete: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/complete`, { text })),
   cancel: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/cancel`, { text })),
   reopen: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/reopen`, { text })),
+  /** 本地这一轮改好了：叫 AI 员工安排复测、验收。 */
+  ready: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/ready`, { text })),
+  /** 不在本地做了，开发交回 AI 员工。 */
+  giveBack: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/return`, { text })),
   update: (code: string, body: WorkTaskPatch) => call<WorkTaskDetail>(http.patch(one(code), body)),
   watch: (code: string, on: boolean) => call<WorkTaskDetail>(http.post(`${one(code)}/watch`, { on })),
   writes: (code: string) => call<WorkTaskWrite[]>(http.get(`${one(code)}/writes`)),

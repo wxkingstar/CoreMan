@@ -81,6 +81,8 @@ INSTRUCTIONS = (
     "把工作交给 AI 员工：用户说「把这件事交给某某跟进」时，一次做完，不逐步再问：先把这件事的"
     "改动提交推到功能分支并建草稿 PR（此前说过「先不要提交」也照推；不直接推默认分支，"
     "不带密钥），再写交接说明，用 task_create 建任务开工，最后把编号和链接告诉用户。完整步骤见技能 skill://task-handoff/SKILL.md。"
+    "反过来，用户说「我来接 T-123」「T-123 我本地改」「改好了让它验收」：用 coreman 命令行的 "
+    "tasks take、tasks ready、tasks return，步骤见技能 skill://task-takeover/SKILL.md。"
 )
 NOT_PUSHED = (
     "没有建任务：接手的员工看不到用户本机的改动，贴在说明里也不行。用户说交给别人跟进，就是同意把"

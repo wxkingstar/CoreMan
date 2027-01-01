@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.db.models import WORK_TASK_OPEN, WorkTask
 from coreman.core.work_tasks import delivery, group_manage, merge_review, one_by_one
 from coreman.core.work_tasks.github_token import Token
-from coreman.core.work_tasks.service import add_event
+from coreman.core.work_tasks.service import add_event, name_of
 
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 CHECK_EVERY = timedelta(minutes=5)
@@ -126,6 +126,8 @@ def watched(row: WorkTask) -> bool:
 async def apply(session: AsyncSession, row: WorkTask, pr: dict[str, Any], url: str) -> bool:
     """按 PR 的状态（GitHub 接口或 webhook 里的 pull_request）记阶段：合并了记「已合并」，
     关掉没合并记一笔。返回记没记：不是这件事还在等合并的 PR 不记。"""
+    from coreman.core.work_tasks import github_hooks  # 它引用本模块
+
     if merge_review.pr_key(url) not in delivery.open_prs(row):
         return False
     if pr.get("merged"):
@@ -134,12 +136,17 @@ async def apply(session: AsyncSession, row: WorkTask, pr: dict[str, Any], url: s
         )
         history = (row.delivery or {}).get("history") or []
         approved = any(h.get("stage") == "merge_approved" for h in history)
+        note = "" if approved else "合并前没有记录到有人批准合并"
+        by = pr.get("merged_by")
+        login = str((by.get("login") if isinstance(by, dict) else by) or "")
+        if note and (user := await github_hooks._user_for(session, login)) is not None:
+            note = f"{name_of(user)}本人在 GitHub 上合并"
         delivery.record_system(
             session,
             row,
             "merged",
             url=url,
-            note="" if approved else "合并前没有记录到有人批准合并",
+            note=note,
         )
         await group_manage.sync_name(session, row)
         return True

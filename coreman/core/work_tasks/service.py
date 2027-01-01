@@ -1176,6 +1176,9 @@ async def assign(
         # 当成一件事派出去，问题（可能是合并卡、发布卡）就没了。
         raise WorkTaskError(409, "这是在问人的问题：只能换个人来答，不能当任务派")
     unsettled.drop(row)
+    if (data := row.delivery or {}).get("local_dev"):
+        # 整件事换了人做，原来谁在本地开发不再算数（见 local_dev）。
+        row.delivery = {k: v for k, v in data.items() if k != "local_dev"}
     note = _require(note, "交接说明", BRIEF_MAX, required=False)
     paused = (row.waiting_on or {}).get("kind") == "paused"
     if paused and not stopping and await shipping_below(session, row):

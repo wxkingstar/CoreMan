@@ -335,9 +335,12 @@ POST /api/admin/work-tasks/{code}/cancel
 POST /api/admin/work-tasks/{code}/comment
 POST /api/admin/work-tasks/{code}/complete
 GET /api/admin/work-tasks/{code}/events
+POST /api/admin/work-tasks/{code}/ready
 POST /api/admin/work-tasks/{code}/reopen
+POST /api/admin/work-tasks/{code}/return
 POST /api/admin/work-tasks/{code}/start
 POST /api/admin/work-tasks/{code}/start-follow-ups
+POST /api/admin/work-tasks/{code}/take
 POST /api/admin/work-tasks/{code}/watch
 GET /api/admin/work-tasks/{code}/writes
 """

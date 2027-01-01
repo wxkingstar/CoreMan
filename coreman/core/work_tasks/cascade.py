@@ -63,9 +63,11 @@ async def close_descendants(
     actor_id: str | None,
     base_url: str = "",
     because: str = "",
+    only: list[WorkTask] | None = None,
 ) -> Cascaded:
     """`row` 刚完成或取消：取消它下面还开着的任务，停掉在跑的那一轮，收掉问人的卡片。
-    `because`：这件本身没结束、只停掉下面的（整件事转交给人时选了停掉），写明原因。"""
+    `because`：这件本身没结束、只停掉下面的（整件事转交给人时选了停掉），写明原因。
+    `only`：只停这几件和它们下面的，别的照旧。"""
     result = Cascaded()
     if row.status not in CLOSED and not because:
         return result
@@ -77,7 +79,14 @@ async def close_descendants(
     verb = "完成" if row.status == "done" else "取消"
     head = because or f"上级任务 {row.code} 已{verb}"
     at = now()
-    for child in await open_descendants(session, row):
+    below = await open_descendants(session, row)
+    if only is not None:
+        inside = {one.id for one in only}
+        for item in below:  # 先上后下
+            if item.parent_id in inside:
+                inside.add(item.id)
+        below = [item for item in below if item.id in inside]
+    for child in below:
         halfway, short, was = "", "", child.waiting_on or {}
         if progress.shipping(child):
             # 平台可能刚做完一步（合并了、发布触发了）：锁住重读，按最新的说。

@@ -307,6 +307,10 @@
    "labels": ["workTasks.overview.aftercareKinds.{}"],
    "values": ["ai", "check", "decide", "notice", "todo"]
   },
+  "task.local_dev": {
+   "labels": ["workTasks.localDev.{}"],
+   "values": ["ready", "working"]
+  },
   "task.follow_pick": {
    "labels": ["workTasks.followPicks.{}"],
    "values": ["do", "later", "skip"]
@@ -541,5 +545,5 @@
   }
  },
  "switch_job_ends": ["cancelled", "failed", "succeeded"],
- "event_kinds": ["accept_try_ai", "answer", "approval_request", "approval_unsent", "approve_decline", "approve_failed", "approve_other", "approve_self", "approved", "approved_write", "ask_reminded", "asked", "cancelled", "card_passed", "card_unreached", "cascade", "claimed", "comment", "created", "delivered", "done", "due_soon", "failed", "handoff", "mirrored", "missing_report", "overdue", "pick", "plan", "progress", "reopened", "rerun", "rerun_failed", "resume_failed", "stage", "start_failed", "started", "stuck", "submitted", "subtask", "test_items", "test_write", "waiting", "write_card"]
+ "event_kinds": ["accept_try_ai", "answer", "approval_request", "approval_unsent", "approve_decline", "approve_failed", "approve_other", "approve_self", "approved", "approved_write", "ask_reminded", "asked", "cancelled", "card_passed", "card_unreached", "cascade", "claimed", "comment", "created", "delivered", "done", "due_soon", "failed", "handoff", "local_ready", "local_return", "local_take", "mirrored", "missing_report", "overdue", "pick", "plan", "progress", "reopened", "rerun", "rerun_failed", "resume_failed", "stage", "start_failed", "started", "stuck", "submitted", "subtask", "test_items", "test_write", "waiting", "write_card"]
 }

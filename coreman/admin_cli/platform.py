@@ -1580,6 +1580,27 @@ def register_tasks(sub: Any) -> None:
         "code", help="任务编号"
     )
 
+    p = leaf(
+        ops,
+        "take",
+        "接手在本地开发：AI 员工不再派人改代码，继续管验收和复测；打印背景和分支名",
+        tasks_take,
+    )
+    p.add_argument("codes", nargs="+", metavar="编号", help="任务编号，可以一次接几件")
+    p = leaf(ops, "ready", "本地这一轮改好了：叫 AI 员工安排复测、验收", tasks_ready)
+    p.add_argument("codes", nargs="+", metavar="编号", help="任务编号，可以一次报几件")
+    p.add_argument("-m", "--message", default="", help="改了什么、在哪测、怎么验收")
+    p.add_argument(
+        "--pr",
+        action="append",
+        default=[],
+        metavar="链接",
+        help="标题和分支名都没写任务编号的 PR，可写多次（写了编号的平台已经自动关联）",
+    )
+    p = leaf(ops, "return", "不在本地做了，开发交回 AI 员工", tasks_return)
+    p.add_argument("code", help="任务编号")
+    p.add_argument("-m", "--message", default="", help="做到哪了、还剩什么")
+
     leaf(
         ops,
         "start-follow-ups",
@@ -1815,6 +1836,7 @@ def print_task(data: dict[str, Any]) -> None:
             ("优先级", "priority"),
             ("截止", "due_at"),
             ("承接", lambda d: actor_name(d["assignee"])),
+            ("本地开发", _local),
             ("开工方式", start_mode),
             ("代表人", lambda d: actor_name(d["principal"])),
             ("验收人", lambda d: actor_name(d["reviewer"])),
@@ -1993,6 +2015,66 @@ async def tasks_assign(c: AdminClient, args: argparse.Namespace) -> int:
 
 async def tasks_start(c: AdminClient, args: argparse.Namespace) -> int:
     return echo(args, await c.request("POST", f"{TASKS}/{args.code}/start", body={}))
+
+
+def _local(data: dict[str, Any]) -> str | None:
+    held = data.get("local_dev")
+    if not held:
+        return None
+    doing = "在本地开发" if held["state"] == "working" else "在本地改好了一轮，等测试和验收"
+    return f"{held['name']}{doing}（{held['at']}）"
+
+
+async def tasks_take(c: AdminClient, args: argparse.Namespace) -> int:
+    found = []
+    for wanted in args.codes:
+        # 一件一件接、接好就打印：后面的接不了时，看得出前面的已经接手了。
+        data = await c.request("POST", f"{TASKS}/{wanted}/take", body={})
+        found.append(data)
+        if args.json:
+            continue
+        code = data["code"]
+        print(f"\n{code} {data['title']}：已接手，{data['now']}")
+        if data.get("summary"):
+            print(f"一句话说明：{data['summary']}")
+        if brief := (data.get("agent") or {}).get("brief"):
+            print(f"背景与要求：\n{brief}")
+        history = (data.get("delivery") or {}).get("history") or []
+        prs = dict.fromkeys(one["url"] for one in history if one.get("stage") == "pr_open")
+        for url in prs:
+            print(f"已有的 PR：{url}")
+        said = [e for e in data.get("events") or [] if e["actor_type"] == "human"]
+        if said:
+            print("最近大家说的：")
+            for event in said[-10:]:
+                print(f"- {event['created_at']} {event['human_text']}")
+        print(f"全部经过：coreman tasks show {code}")
+    if args.json:
+        output.dump(found)
+        return 0
+    codes = " ".join(data["code"] for data in found)
+    branch = "-".join(data["code"].replace("-", "").lower() for data in found)
+    print(f"\n分支名建议：{branch}-<简短说明>；PR 标题写上 {codes}，合并和部署会自动记到任务上")
+    print(f"改好了：coreman tasks ready {codes} -m 改了什么、在哪测")
+    return 0
+
+
+async def tasks_ready(c: AdminClient, args: argparse.Namespace) -> int:
+    body = {"text": args.message, "prs": args.pr}
+    found = []
+    for code in args.codes:
+        data = await c.request("POST", f"{TASKS}/{code}/ready", body=body)
+        found.append(data)
+        if not args.json:
+            echo(args, data)
+    if args.json:
+        output.dump(found)
+    return 0
+
+
+async def tasks_return(c: AdminClient, args: argparse.Namespace) -> int:
+    body = {"text": args.message}
+    return echo(args, await c.request("POST", f"{TASKS}/{args.code}/return", body=body))
 
 
 async def tasks_start_follow_ups(c: AdminClient, args: argparse.Namespace) -> int:

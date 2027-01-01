@@ -89,6 +89,7 @@ async def test_the_handoff_skill_is_served(app: Any, db_session: AsyncSession, f
         assert hello["capabilities"]["resources"] == {}
         assert mcp_rpc.SKILLS_EXTENSION in hello["capabilities"]["extensions"]
         assert skills.HANDOFF_URI in hello["instructions"]
+        assert skills.TAKEOVER_URI in hello["instructions"]
         # Codex 平时只看得到说明的第一行：交接和目录都要在里面。
         first = hello["instructions"].splitlines()[0]
         assert "task_create" in first and "systems_search" in first
@@ -96,7 +97,7 @@ async def test_the_handoff_skill_is_served(app: Any, db_session: AsyncSession, f
         uri = {"uri": skills.HANDOFF_URI}
         assert (await rpc(client, "skills/get", uri))["result"]["skill"] == listed[0]
         resources = (await rpc(client, "resources/list"))["result"]["resources"]
-        assert [r["uri"] for r in resources] == [skills.HANDOFF_URI]
+        assert [r["uri"] for r in resources] == [skills.HANDOFF_URI, skills.TAKEOVER_URI]
         text = (await rpc(client, "resources/read", uri))["result"]["contents"][0]["text"]
         # 客户端按清单核对大小和摘要，对不上就不加载。
         manifest = listed[0]["resources"][0]

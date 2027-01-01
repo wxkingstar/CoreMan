@@ -54,6 +54,7 @@ from coreman.core.work_tasks import (
     group_manage,
     holds,
     live_check,
+    local_dev,
     merge_ready,
     merge_review,
     pr_talk,
@@ -2028,6 +2029,12 @@ async def _ask(
             raise Invalid(str(exc)) from None
         if checks := _checks(args.get("checks")):
             looking["checks"] = checks
+    if (args.get("pr_url") or args.get("release_repo")) and local_dev.working(top):
+        name = local_dev.of(top)["name"]
+        raise Invalid(
+            f"{name}正在本地开发这件事，合并和发布由他自己做：现在不发合并卡、发布卡。"
+            "等他说改好了或交回来再问"
+        )
     try:
         # 合并卡、发布卡：放哪些 PR、仓库；都已经合并、已经在线上的不发卡。
         card = await repo_card.read(session, top, args)

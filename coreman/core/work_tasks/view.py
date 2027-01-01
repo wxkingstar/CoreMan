@@ -22,7 +22,15 @@ from coreman.core.db.models import (
     WorkTaskRun,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import aftercare, approval, progress, review_pass, service, todo
+from coreman.core.work_tasks import (
+    aftercare,
+    approval,
+    local_dev,
+    progress,
+    review_pass,
+    service,
+    todo,
+)
 
 
 async def names_of(
@@ -180,6 +188,16 @@ def _returned_to(row: WorkTask, names: dict[str, str]) -> dict[str, Any] | None:
     return actor_out(None, uuid.UUID(raw), names) if raw else None
 
 
+def local_out(row: WorkTask, viewer: User | None) -> dict[str, Any] | None:
+    held = local_dev.of(row)
+    if not held or row.status not in WORK_TASK_OPEN:
+        return None
+    mine = viewer is not None and (
+        str(viewer.id) == held["user_id"] or service.can_manage(row, viewer)
+    )
+    return {**{k: held[k] for k in ("user_id", "name", "at", "state")}, "can_act": mine}
+
+
 def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -> dict[str, Any]:
     """给人看的那一层。"""
     return {
@@ -203,6 +221,8 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         "priority": row.priority,
         "goal_kind": row.goal_kind,
         "delivery": row.delivery,
+        # 有人把开发接到本地做：谁、到哪一步（见 local_dev）；他和能管的人能说改好了、交回。
+        "local_dev": local_out(row, viewer),
         "due_at": row.due_at,
         "start_mode": row.start_mode,
         "claimed_at": row.claimed_at,

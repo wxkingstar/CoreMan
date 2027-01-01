@@ -37,6 +37,7 @@ from coreman.core.logging import failure_fields, get_logger
 from coreman.core.systems_catalog.service import Issuance
 from coreman.core.work_tasks import (
     github_hooks,
+    local_dev,
     merge_review,
     one_by_one,
     patrol,
@@ -135,6 +136,8 @@ async def hold(
         child, new = await pr_news.call_maker(session, top, state, now, asking=True)
         if child is not None:
             then = f"平台已叫 {await pr_news.named(session, child)} 去修"
+        elif held := local_dev.of(top):
+            then = f"这是{held['name']}在本地开发的，在群里请他修好推上去"
         else:
             then = f"{pr_news.NOBODY}，派员工" if is_lead(row) else "你自己"
             then += "在原来的 PR 上修好、推上去"
@@ -350,6 +353,14 @@ async def forget(session: AsyncSession, row: WorkTask) -> None:
         await session.flush()
         await session.refresh(top, with_for_update=True)
     _store(top, [one for one in _pending(top) if one["asker"] != row.id])
+
+
+async def forget_all(session: AsyncSession, root: WorkTask) -> None:
+    """有人接手在本地开发了：登记的自动发卡都作废，合并由他自己做。调用方已锁住这一行。"""
+    for one in _pending(root):
+        mine = one["asker"] == root.id
+        asker = root if mine else await session.get(WorkTask, one["asker"])
+        _void(root, asker, one, task_now(), "")
 
 
 # ---- 都过了就发卡 ----------------------------------------------------------------------------

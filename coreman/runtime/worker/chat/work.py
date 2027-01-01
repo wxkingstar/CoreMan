@@ -64,6 +64,7 @@ from coreman.core.work_tasks import (
     group_create,
     group_manage,
     lead_note,
+    local_dev,
     merge_review,
     patrol,
     people,
@@ -664,6 +665,8 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
                     if board
                     else "群公告还是空的：先用 set_announcement 写好。"
                 )
+        if doing := local_dev.rules(row):
+            lines.append(doing)
         if row.owners:
             # 谁的话直接交给它、验收谁答算数，按平台登记的算：群公告写了、没登记的要补登记。
             lines.append("平台登记的负责人：" + "；".join(group_create.role_lines(row.owners)))
@@ -1469,7 +1472,8 @@ async def _lead_continues(
         # 还在等人批准：其余在等的先收着，他点之前不叫醒。
         service.wait_on_ask(row)
     roused = run is not None and (run.trigger != patrol.KIND or "joined" in run.triggered_by)
-    if row.status == "in_progress" and roused:
+    # 有人在本地开发的，等他说改好了（见 takeover），不算没安排下一步。
+    if row.status == "in_progress" and roused and not local_dev.working(row):
         await patrol.nudge(session, row)
     await flow.settle(
         session,
