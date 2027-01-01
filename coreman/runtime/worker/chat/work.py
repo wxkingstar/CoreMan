@@ -2054,7 +2054,7 @@ async def _settle_turn(
                 kind="comment",
                 actor_type="system",
                 actor_id=None,
-                human_text="这次先不算交付：之前断掉的一轮还没重来，做完再交付",
+                human_text="这次先不算交付：后面还有一轮没做，做完再交付",
             )
         if run is not None:
             run.status, run.outcome, run.ended_at = "waiting", text, now

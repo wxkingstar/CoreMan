@@ -2144,9 +2144,8 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
         wakes = [
             wake for wake in (row.delivery or {}).get("github_wake") or [] if not wake.get("apart")
         ]
-        if not wakes and row.assignee_bot_id and row.status in ("in_progress", "waiting"):
-            await turns.apart(session, row)  # 只剩别人说的话：各自另排，不叫代表人那一轮
-            return 1
+        if not wakes and row.status in WORK_TASK_OPEN:
+            return 0  # 只剩别人说的话：和接着推进的那一轮一起排（见 turns.apart）
         since = signals.told_since(wakes)
         reason = await _wake(session, row, _told(wakes), "github", since) if wakes else "empty"
         if reason == "running":

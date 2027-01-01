@@ -226,7 +226,7 @@ async def _tell(
     ):
         return
     if results.on_hold(row):
-        _keep(row, user, said)
+        await _keep(session, row, user, said)
         return
     note = said
     if service.waiting_for_children(row):
@@ -262,7 +262,7 @@ async def _tell(
             )
     except WorkTaskError as exc:
         row.principal_user_id = before
-        _keep(row, user, said)
+        await _keep(session, row, user, said)
         add_event(
             session,
             row,
@@ -274,10 +274,10 @@ async def _tell(
         )
 
 
-def _keep(row: WorkTask, user: User, said: str) -> None:
+async def _keep(session: AsyncSession, row: WorkTask, user: User, said: str) -> None:
     """现在交不了，先存着。代表人锁定时别人说的不和代表人那一轮一起交，另排一轮。"""
     if execute.own_name(row, user) is not None:
-        results.say_on(row, user, said, edited=True)
+        await execute.store_words(session, row, user, said, edited=True)
     else:
         later.keep(row, f"{TRIGGER}:{uuid.uuid4().hex}", said)
 

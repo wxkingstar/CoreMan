@@ -240,6 +240,8 @@ async def start(
         # 之前存的 chat_id 是代表人的私聊，不是任务群，清掉。
         row.dispatcher_bot_id, row.platform, row.chat_id = bot.id, "feishu", None
     given = original is not None
+    # 暂停时停下的、别人说的那几轮先各自排上，这一轮排在它们后面收尾。
+    after = not discussion and await turns.apart(session, row)
     if trigger != "github" and not discussion:
         # GitHub 的动静之前没能叫起它、一直留着的，和这一轮一起交；这一轮又断了也不能丢。
         missed = await github_hooks.with_missed(session, row, "")
@@ -400,8 +402,6 @@ async def start(
     woke = partial(signals.woke, trigger=trigger, triggered_by=triggered_by, note=note)
     if folded:
         await woke(session, row, folded, happened_at=happened_at)
-        if not discussion:
-            await turns.apart(session, row)
         return
     if chat_type == "single" and not silent:
         # 说在代表人的私聊里：以别人的身份做的一轮，收的人也是代表人。
@@ -425,6 +425,7 @@ async def start(
                 **turns.said_with({turns.SAID_KEY: said}),
                 "work_trigger": trigger,
                 "work_silent": silent,
+                **({turns.GOES_ON: True} if after else {}),
                 **({QUIET_KEY: True} if quiet else {}),
                 **({steering.STEER_KEY: steer} if steer else {}),
                 "work_triggered_by": triggered_by,
@@ -440,8 +441,6 @@ async def start(
         ),
     )
     await woke(session, row, turn, happened_at=happened_at)
-    if not discussion:
-        await turns.apart(session, row)
 
 
 async def _opening(
@@ -1010,12 +1009,58 @@ async def tell_parent(session: AsyncSession, child: WorkTask, user: User, text: 
     return await pass_words(session, parent, user.id)
 
 
+async def store_words(
+    session: AsyncSession, row: WorkTask, user: User, text: str, *, edited: bool = False
+) -> None:
+    """代表人锁定的事，别人对它说的、改的，现在交不了：按人存着，之后以他的身份另排一轮。
+
+    旁人用不了这位员工的，之后也叫不起来，又不能借代表人的身份：只留在经过里，不存，免得一直挡着
+    交付。"""
+    bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
+    if (
+        bot is not None
+        and await service.borrows(session, row, user)
+        and not await only_discusses(session, row, bot, user)
+        and await stand_in.needed(session, row, bot, user)
+    ):
+        _not_passed(session, row, user, bot, text)
+        return
+    results.say_on(row, user, text, edited=edited)
+
+
+def _not_passed(session: AsyncSession, row: WorkTask, user: User, bot: Bot, text: str) -> None:
+    add_event(
+        session,
+        row,
+        kind="resume_failed",
+        actor_type="system",
+        actor_id=None,
+        human_text=f"没能以{name_of(user)}的身份交给{bot.name}：{clip(text, 400)}",
+        detail={"note": text},
+    )
+
+
 async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID) -> bool:
-    """把这个人在子任务上说的、存着的话交给上级的 AI 员工，排一轮；交不出去的仍存着。"""
+    """把这个人存着的话（在子任务上说的，对这件事说的、改的）交给它的 AI 员工；交不出去的仍存着。
+
+    说的话和改的要求分开交：能管这件事的人改了要求就照着做，说的话可能只进讨论。"""
+    both = results.edits(parent, user_id)
+    if len(both) < 2:
+        return await _pass(session, parent, user_id, edited=True in both)
+    passed = [await _pass(session, parent, user_id, edited=each) for each in (False, True)]
+    return any(passed)
+
+
+async def _pass(
+    session: AsyncSession, parent: WorkTask, user_id: uuid.UUID, *, edited: bool
+) -> bool:
     user, bot = await session.get(User, user_id), await session.get(Bot, parent.assignee_bot_id)
     if user is None or bot is None:
         return False
-    note = await waiting_note(session, parent, results.words(parent, user_id))
+    said_now = results.words(parent, user_id, edited=edited)
+    if not said_now:
+        return False  # 刚跟着他的另一轮一起交了
+    note = await waiting_note(session, parent, said_now)
     # 能管上级任务的人才换成以他的身份做；否则仍以上级的代表人身份，话照样带过去。
     # 他起不来这一轮的也一样（见 stand_in）。
     # 代表人锁定的不借代表人的身份：以他自己的身份做，或只进讨论（见 start 的 words_of）。
@@ -1024,10 +1069,10 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
     where = "" if itself else "在子任务上"
     borrowed = await service.borrows(session, parent, user) if pinned else {}
     # 能管这件事的人改了要求、传了附件：和没停着时一样，以他自己的身份做（见 people._tell）。
-    edited = pinned and not borrowed and results.edits(parent, user_id)
+    his = pinned and not borrowed and edited
     instead = ""
     if pinned:
-        if edited or not await only_discusses(session, parent, bot, user):
+        if his or not await only_discusses(session, parent, bot, user):
             instead = await stand_in.needed(session, parent, bot, user)
     elif service.can_manage(parent, user):
         instead = await stand_in.needed(session, parent, bot, user)
@@ -1035,31 +1080,22 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
             service.drive(parent, user.id)
     if itself and borrowed and instead:
         # 旁人对这件事说的，他又用不了这位员工：叫不起来，也不借代表人的身份，话留在经过里。
-        text = clip(results.words(parent, user_id), 400)
-        results.told(parent, user_id)
-        add_event(
-            session,
-            parent,
-            kind="resume_failed",
-            actor_type="system",
-            actor_id=None,
-            human_text=f"没能以{name_of(user)}的身份交给{bot.name}：{text}",
-            detail={"reason": instead.strip()},
-        )
+        results.told(parent, user_id, edited=edited)
+        _not_passed(session, parent, user, bot, said_now)
         return False
     note += instead
     try:
         async with session.begin_nested():
-            said = results.told(parent, user_id)
+            said = results.told(parent, user_id, edited=edited)
             await start(
                 session,
                 parent,
                 bot=bot,
-                trigger="edited" if itself else "child_comment",
+                trigger="edited" if edited else "comment" if itself else "child_comment",
                 triggered_by={"user_id": str(user.id), "name": name_of(user), **borrowed},
                 note=note,
-                as_user=own_name(parent, user) if edited and not instead else None,
-                words_of=user if pinned and not edited and not instead else None,
+                as_user=own_name(parent, user) if his and not instead else None,
+                words_of=user if pinned and not his and not instead else None,
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
                 said=said,

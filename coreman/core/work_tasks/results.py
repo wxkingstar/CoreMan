@@ -114,20 +114,25 @@ def on_itself(row: WorkTask, user_id: uuid.UUID) -> bool:
     return all(said.get("on") for said in _said(row) if said["user_id"] == str(user_id))
 
 
-def edits(row: WorkTask, user_id: uuid.UUID) -> bool:
-    """他存着的都是改了要求、传了附件，没有别的话。"""
-    return all(said.get("edited") for said in _said(row) if said["user_id"] == str(user_id))
+def edits(row: WorkTask, user_id: uuid.UUID) -> set[bool]:
+    """他存着的里面有哪几种：改了要求、传了附件（真），说的话（假）。"""
+    return {bool(said.get("edited")) for said in _said(row) if said["user_id"] == str(user_id)}
 
 
-def words(row: WorkTask, user_id: uuid.UUID) -> str:
-    return "\n".join(said["text"] for said in _said(row) if said["user_id"] == str(user_id))
+def _his(said: dict[str, Any], user_id: uuid.UUID, edited: bool | None) -> bool:
+    return said["user_id"] == str(user_id) and edited in (None, bool(said.get("edited")))
 
 
-def told(row: WorkTask, user_id: uuid.UUID) -> list[dict[str, Any]]:
+def words(row: WorkTask, user_id: uuid.UUID, *, edited: bool | None = None) -> str:
+    """`edited`：只要改了要求的（真）或说的话（假）；不给就是全部。"""
+    return "\n".join(said["text"] for said in _said(row) if _his(said, user_id, edited))
+
+
+def told(row: WorkTask, user_id: uuid.UUID, *, edited: bool | None = None) -> list[dict[str, Any]]:
     """他说的这几句交出去了：不再存着，返回它们，记在带着它们的那一轮上（见 `turns.SAID_KEY`）。"""
     said = _said(row)
-    _write(row, WORDS, [item for item in said if item["user_id"] != str(user_id)])
-    return [item for item in said if item["user_id"] == str(user_id)]
+    _write(row, WORDS, [item for item in said if not _his(item, user_id, edited)])
+    return [item for item in said if _his(item, user_id, edited)]
 
 
 def put_back(row: WorkTask, turn: Task, *, own: bool = False) -> bool:

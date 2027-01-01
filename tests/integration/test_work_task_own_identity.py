@@ -433,21 +433,21 @@ async def test_words_stopped_by_a_pause_are_not_lent_the_principal(db_session, m
     assert await execute.resume(s.db, child, s.carol, SAID)
     await s.db.commit()
     await _pause(s, child)
-    his, hers = await _continue(s, child)
+    hers, his = await _continue(s, child)
     assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
     assert await work_writes.refused(s.db, child, s.carol.id, hers.payload)
     assert his.user_id == s.bob.id and SAID not in his.payload["work_note"]
     assert "github_wake" not in (child.delivery or {})
-    # 代表人那一轮先做完也不算交付：她的还没做。
+    # 她那一轮随口回一句，不算交付；代表人那一轮最后收尾，以它的结果为准。
     s.row = child
-    await _opens(s, his)
-    await _ends(s, his, "做好了。")
-    await s.db.refresh(child)
-    assert child.status != "done"
     await _opens(s, hers, s.carol)
-    await _ends(s, hers, "也做好了。")
+    await _ends(s, hers, "好的，旧表先留着。")
     await s.db.refresh(child)
-    assert child.status == "done"
+    assert child.status not in ("done", "review")
+    await _opens(s, his)
+    await _ends(s, his, "还缺：接口地址")
+    await s.db.refresh(child)
+    assert child.status == "waiting" and "接口地址" in child.waiting_on["human_text"]
 
 
 async def test_pausing_twice_loses_nothing(db_session, monkeypatch):
@@ -460,7 +460,7 @@ async def test_pausing_twice_loses_nothing(db_session, monkeypatch):
     await _continue(s, child)
     # 再暂停、再继续，还是她的，也没有丢。
     await _pause(s, child)
-    his, hers = await _continue(s, child)
+    hers, his = await _continue(s, child)
     assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
     assert SAID not in his.payload["work_note"]
 
@@ -477,7 +477,7 @@ async def test_a_discussion_stopped_by_a_pause_stays_a_discussion(db_session, mo
     s = await _ready(db_session, monkeypatch)
     await _says(s, SAID, s.carol)
     await _pause(s, s.row)
-    his, hers = await _continue(s, s.row)
+    hers, his = await _continue(s, s.row)
     assert hers.payload["work_mode"] == "discussion" and SAID in hers.payload["work_note"]
     assert hers.payload["work_speakers"] == [str(s.carol.id)]
     assert "work_mode" not in his.payload and SAID not in his.payload["work_note"]
@@ -499,7 +499,7 @@ async def test_a_failed_continue_keeps_what_was_said(db_session, monkeypatch):
     assert await _left(s, child) == []
     bot.enabled = True
     await s.db.commit()
-    _, hers = await _continue(s, child)
+    hers, _ = await _continue(s, child)
     assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
 
 
@@ -611,6 +611,10 @@ async def test_a_bystander_who_cannot_use_the_new_employee_does_not_borrow(db_se
     child = await _child(s)
     await _stopped(s, child)
     await _only(s, s.bob)
+    # 存的时候就看得出交不出去：不存，免得挡着交付。
+    await execute.store_words(s.db, child, s.carol, SAID)
+    assert not results.speakers(child)
+    # 存下之后才被移出名单的。
     results.say_on(child, s.carol, SAID)
     assert not await execute.pass_words(s.db, child, s.carol.id)
     await s.db.commit()
@@ -661,3 +665,25 @@ async def test_a_discussion_moved_to_another_employee_is_not_the_principals(
         payload={"work_mode": "discussion", "work_speakers": [str(s.carol.id), str(s.bob.id)]},
     )
     assert turns._speaks(s.row, turn) == str(s.carol.id)
+    # 需求负责人先说的也一样：她的话会照着做，不能把 carol 的算成她的。
+    turn.payload = {"work_speakers": [str(s.alice.id), str(s.carol.id)]}
+    assert turns._speaks(s.row, turn) == str(s.carol.id)
+
+
+async def test_an_edit_and_a_comment_are_handed_over_apart(db_session, monkeypatch):
+    """carol 能管这件事：改的要求照着做，在子任务上说的话仍只进讨论。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    child.reviewer_user_id = s.row.reviewer_user_id = s.carol.id
+    await _pause(s, s.row)
+    await people._tell(s.db, s.row, s.carol, "carol在任务页改了这件事：改成三步")
+    assert await execute.tell_parent(s.db, child, s.carol, "按钮换成蓝色")
+    await s.db.commit()
+    (his,) = await _continue(s, s.row)
+    await _opens(s, his)
+    await _ends(s, his, "看过了。")
+    talk, edit = await _turns(s.db, s.row)
+    assert talk.payload["work_mode"] == "discussion" and "蓝色" in talk.payload["work_note"]
+    assert "三步" not in talk.payload["work_note"]
+    assert "work_mode" not in edit.payload and "三步" in edit.payload["work_note"]
+    assert "蓝色" not in edit.payload["work_note"]
