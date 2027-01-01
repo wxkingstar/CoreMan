@@ -1780,10 +1780,14 @@ async def _settle_turn(
             _approval_unsent(session, wanted)
         if not queued:
             await _outdated(session, row)  # 它另外登记了要等的：先前留着的不作数了
-        if broken is not None and not await spare(broken) and unread:
+        redone = broken is not None and await spare(broken)
+        if broken is not None and not redone and unread:
             # 员工自己报错的不重来：它带着的并进后面排着的一轮，并不进去的放回任务上。
             if not await turns.merge(session, row, broken):
                 results.put_back(row, broken, own=True)
+        if queued and log_status not in ("success", "ask_user"):
+            why = (first or error_message or log_status)[:SUMMARY_LIMIT]
+            await _keep_failed(session, row, chat_task_id, log_status, why, redone=redone)
         # 留给后面那一轮去定的，卡先不发：它没有改主意时照留着的发，不会发两次。
         told = (
             await _tool_event(session, row, chat_task_id, "stuck")
@@ -1896,6 +1900,13 @@ async def _settle_turn(
         ):
             # 还有没看过的（这一轮带着却没跑成，或被人停掉后放回来了）：不照留着的办，停下等人，
             # 留着的等看过的那一轮再定。
+            if await turns.behind(session, row, chat_task_id):
+                # 前面断掉的那一轮还等着重来：等它做完，留着的再作数（同上）。
+                me = await session.get(Bot, bot_id)
+                waits.queue(row, me.name if me else "AI 员工")
+                if run is not None:
+                    run.status, run.outcome, run.ended_at = "failed", failure, now
+                return await state_line(session, row)
             return await replay(last, broken=broken)
     form = (
         await wakeups.open_form(session, chat_task_id)
@@ -2489,11 +2500,11 @@ async def _more_to_do(
     if (
         not decided
         and log_status == "success"
-        and following is not None
-        and turns.APART_KEY in (following.payload or {})
+        and form is None
+        and confirmer is None
+        and turns.is_apart(following)
         and unsettled.held(row) is None
-        and (turn := await session.get(Task, chat_task_id)) is not None
-        and turns.APART_KEY not in (turn.payload or {})
+        and not turns.is_apart(await session.get(Task, chat_task_id))
     ):
         # 继续之后推进的这一轮没按格式写结论：后面排的是暂停前别人说的话，不能拿那句话当结果。
         decided = f"写的是：{first}"
@@ -2534,6 +2545,44 @@ async def _more_to_do(
         waiting=waiting,
     )
     return True
+
+
+async def _keep_failed(
+    session: AsyncSession,
+    row: WorkTask,
+    chat_task_id: int,
+    log_status: str,
+    why: str,
+    *,
+    redone: bool,
+) -> None:
+    """继续之后推进的这一轮没做成、不再重来，后面排着暂停前别人说的话：停下的原因留着，那几轮没有
+    重新收尾就照它停下等人，不拿别人随口的一句当结果。"""
+    if redone and not await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(WorkTaskEvent.chat_task_id == chat_task_id, WorkTaskEvent.kind == wakeups.GAVE_UP)
+        .limit(1)
+    ):
+        return
+    following = await people.following(session, row, chat_task_id)
+    if (
+        following is None
+        or not turns.is_apart(following)
+        or results.leads(row)
+        or unsettled.held(row) is not None
+        or turns.is_apart(await session.get(Task, chat_task_id))
+    ):
+        return
+    await people.kept_for_next(
+        session,
+        row,
+        chat_task_id,
+        following,
+        f"没做成：{why}",
+        reply=why,
+        status=log_status,
+        waiting=None,
+    )
 
 
 async def _outdated(session: AsyncSession, row: WorkTask) -> None:

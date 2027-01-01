@@ -166,7 +166,7 @@ async def fold(
         if speaker and earlier is None:
             # 之后再来别人的话时，看得出这一轮里已经有他说的。
             by |= {k: v for k, v in triggered_by.items() if k in ("user_id", "name")}
-        by |= {k: v for k, v in triggered_by.items() if k == FILES}
+        by |= {k: v for k, v in triggered_by.items() if k in (FILES, turns.APART_KEY)}
         if trigger != payload.get("work_trigger"):
             # 这一轮不再只是巡检叫的那一轮（见 worker 收尾时要不要追问）。
             by["joined"] = list(dict.fromkeys([*(by.get("joined") or []), trigger]))
@@ -192,7 +192,7 @@ def head(turn: Task, text: str) -> None:
     """平台要先交代的一段写在 `turn`（排着的一轮）说明的最前面，说明太长也不省；那一轮又断了、带起它
     的消息撤回了，这段都还在。"""
     payload = turn.payload or {}
-    parts = [{"said": True, "text": text}, *_parts(turn)]
+    parts = [{"said": True, "head": True, "text": text}, *_parts(turn)]
     others = turns.join(text, str(payload.get(turns.OTHERS_KEY) or ""))
     out = {"work_note": render(parts), PARTS_KEY: parts}
     out[turns.OTHERS_KEY] = turns.fit(others, turns.NOTE_LIMIT)

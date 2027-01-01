@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 from sqlalchemy import delete, select
 
 from coreman.core.db.models import (
     Bot,
     BotAllowedUser,
+    CredentialRequest,
     Task,
     UserIdentity,
     WorkTask,
@@ -865,3 +868,111 @@ async def test_a_result_written_without_the_format_is_not_replaced(db_session, m
     await _opens(s, hers, s.carol)
     await _ends(s, hers, "不客气。")
     assert (child.status, child.summary) == ("done", "页面改成两步，已经部署测试")
+
+
+async def _two_waiting(s) -> tuple[WorkTask, Task, Task, Task]:
+    """暂停前 alice、carol 各补了话，继续之后：bob 在跑的一轮、排着的她们两轮。"""
+    child = await _child(s)
+    child.reviewer_user_id = s.carol.id
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.alice, "按钮改成蓝色")
+    assert await execute.resume(s.db, child, s.carol, "辛苦了")
+    await s.db.commit()
+    await _pause(s, child)
+    his, first, second = await _continue(s, child)
+    return child, his, first, second
+
+
+@pytest.mark.parametrize("status", ["error", "stopped"])
+async def test_his_failure_is_not_covered_by_a_passing_remark(db_session, monkeypatch, status):
+    """代表人那一轮没做成：后面别人随口一句不算交付，照旧停下等人。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his, first, second = await _two_waiting(s)
+    await _ends(s, his, "模型报错", status, error_code="claude_error")
+    for turn, who in ((first, s.alice), (second, s.carol)):
+        await _opens(s, turn, who)
+        await _ends(s, turn, "不客气。")
+    assert child.status == "waiting" and "模型报错" in child.waiting_on["human_text"]
+    assert not (child.delivery or {}).get("unsettled")
+
+
+async def test_a_lost_turn_is_awaited_even_if_the_last_one_fails(db_session, monkeypatch):
+    """代表人那一轮断了还没重来：alice 交付、carol 报错都不算有了结果，等他那一轮做完。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his, first, second = await _two_waiting(s)
+    await _ends(s, his, "断了", "error", error_code="RelayError")
+    (again,) = [t for t in await _left(s, child) if t.id not in (his.id, first.id, second.id)]
+    await _opens(s, first, s.alice)
+    await _ends(s, first, f"{child.code} 完成：按钮改成蓝色了")
+    await _opens(s, second, s.carol)
+    await _ends(s, second, "模型报错", "error", error_code="claude_error")
+    assert child.status == "waiting" and child.waiting_on["kind"] == "queue"
+    await _opens(s, again)
+    await _ends(s, again, f"{child.code} 完成：都做好了")
+    assert (child.status, child.summary) == ("done", "都做好了")
+
+
+async def test_an_open_form_still_holds_the_delivery(db_session, monkeypatch):
+    """代表人那一轮发了凭证表单、只回了一句：他在别人那一轮跑着时填完，也等续接的那一轮做完。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his, first, second = await _two_waiting(s)
+    form = CredentialRequest(
+        origin_task_id=his.id,
+        user_id=s.bob.id,
+        bot_id=s.staff.id,
+        origin_kind="chat",
+        origin_chat_id=f"work:{child.code}",
+        origin_chat_type="single",
+        fields=[{"key": "API_KEY", "label": "k", "secret": True}],
+        expires_at=now() + timedelta(hours=1),
+    )
+    s.db.add(form)
+    await s.db.commit()
+    await _ends(s, his, "请先填一下表单。")
+    assert child.delivery["unsettled"]["waiting"]
+    await _opens(s, first, s.alice)
+    form.status = "submitted"
+    await s.db.commit()
+    await _ends(s, first, "不客气。")
+    await _opens(s, second, s.carol)
+    await _ends(s, second, "不客气。")
+    assert child.status == "waiting"
+
+
+async def test_an_edit_during_the_pause_does_not_undo_the_delivery(db_session, monkeypatch):
+    """暂停前 alice 补了话、暂停期间 carol 改了要求：等 carol 那轮也做完才交付，结论是 alice 的。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    child.reviewer_user_id = s.carol.id
+    await _stopped(s, child)
+    assert await execute.resume(s.db, child, s.alice, "按钮改成蓝色")
+    await s.db.commit()
+    await _pause(s, child)
+    await people._tell(s.db, child, s.carol, "carol把要求改成三步")
+    await s.db.commit()
+    his, hers = await _continue(s, child)
+    await _ends(s, his, f"{child.code} 完成：两步")
+    await _opens(s, hers, s.alice)
+    await _ends(s, hers, f"{child.code} 完成：按钮也改成蓝色了")
+    assert child.status == "waiting"
+    (last,) = [t for t in await _left(s, child) if t.id not in (his.id, hers.id)]
+    assert last.user_id == s.carol.id and "三步" in last.payload["work_note"]
+    await _opens(s, last, s.carol)
+    await _ends(s, last, "已经是三步了。")
+    assert (child.status, child.summary) == ("done", "按钮也改成蓝色了")
+
+
+async def test_the_platforms_own_words_are_not_hers(db_session, monkeypatch):
+    """她的消息撤回了：平台写在她那一轮前面的「你上一轮刚交付过」不当成她说的话再交一次。"""
+    s = await _ready(db_session, monkeypatch)
+    child, his, first, second = await _two_waiting(s)
+    await _ends(s, his, f"{child.code} 完成：两步")
+    await s.db.refresh(first)
+    assert "刚交付过" in first.payload["work_note"]
+
+    async def withdrawn(*_):
+        return True
+
+    monkeypatch.setattr(turns, "_withdrawn", withdrawn)
+    await turns.keep(s.db, child, first)
+    assert not turns.has_apart(child)

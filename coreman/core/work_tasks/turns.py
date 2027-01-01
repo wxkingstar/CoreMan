@@ -82,7 +82,8 @@ _RESULT_MIN = 300
 SAID_KEY = "work_said"
 # 说明已经交出去了：暂停、取消、换人时先收走，这一轮过一会儿才真的停下；停下时不再收一遍。
 TAKEN_KEY = "work_note_taken"
-# 暂停时停下、继续后另排的别人那几轮（见 `apart`）。断了再排的也带着。
+# 暂停时停下、继续后另排的别人那几轮（见 `apart`）。断了再排的也带着。暂停期间别人说的、改的要求
+# 另排的一轮记在触发人上（见 `execute._pass`）。
 APART_KEY = "work_apart"
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
@@ -530,8 +531,25 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
         if row.principal_pinned and turn.user_id and (_others(row, turn) or limited(turn)):
             # 不并进代表人那一轮，另排（见 `apart`）。依据的消息撤回了的不能照原样再排。
             item |= {"apart": "words" if withdrawn else "again", "speakers": _speakers(turn)}
+            if withdrawn:
+                if not (note := _not_his(turn)):
+                    row.delivery = {**data, "github_wake": kept}
+                    return
+                item["note"] = KEPT_HEAD + fit(note, KEPT_LIMIT)
         kept.append(item)
     row.delivery = {**data, "github_wake": kept}
+
+
+def _not_his(turn: Task) -> str:
+    """消息撤回了的一轮里不是它自己的那部分，平台先交代的一段（见 `folding.head`）不算谁说的话。"""
+    from coreman.core.work_tasks.folding import PARTS_KEY  # 它引用本模块
+
+    payload = turn.payload or {}
+    note = str(payload.get(OTHERS_KEY) or "")
+    for part in payload.get(PARTS_KEY) or []:
+        if part.get("head"):
+            note = note.replace(str(part["text"]), "")
+    return note.strip()
 
 
 def _others(row: WorkTask, turn: Task) -> bool:
@@ -570,7 +588,7 @@ async def apart(session: AsyncSession, row: WorkTask) -> bool:
         withdrawn = item["apart"] == "words"
         if turn is not None and not withdrawn and await _withdrawn(session, row, turn):
             # 换过员工之后才撤回的，那时没去掉（见 `keep_open`）。
-            withdrawn, note = True, str((turn.payload or {}).get(OTHERS_KEY) or "")
+            withdrawn, note = True, _not_his(turn)
         same = turn is not None and not withdrawn and turn.bot_id == row.assignee_bot_id
         if same and turn is not None and await _still_his(session, row, turn):
             extra = {APART_KEY: True}
@@ -578,6 +596,11 @@ async def apart(session: AsyncSession, row: WorkTask) -> bool:
         elif note:
             await _as_words(session, row, item["speakers"], note)
     return made
+
+
+def is_apart(turn: Task | None) -> bool:
+    payload = (turn.payload if turn is not None else None) or {}
+    return APART_KEY in payload or APART_KEY in (payload.get("work_triggered_by") or {})
 
 
 async def apart_behind(session: AsyncSession, row: WorkTask, turn_id: int) -> bool:
@@ -590,7 +613,10 @@ async def apart_behind(session: AsyncSession, row: WorkTask, turn_id: int) -> bo
             Task.status.in_(tasks.OPEN),
             Task.id != turn_id,
             Task.cancel_requested_at.is_(None),
-            Task.payload.has_key(APART_KEY),
+            or_(
+                Task.payload.has_key(APART_KEY),
+                Task.payload["work_triggered_by"].has_key(APART_KEY),
+            ),
         )
         .limit(1)
     )
