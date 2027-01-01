@@ -1128,6 +1128,8 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
     paused = progress.is_paused(row)
     if paused:
         await _keep_words(session, ctx, intake, row)
+    else:
+        await turns.ask_again(session, row, ctx.public_base_url)
     if (
         not paused
         and (not flow.waiting_for_children(row) or waits.only_events(row))
@@ -1212,21 +1214,6 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
     if row.status == "in_progress" and ctx.public_base_url:
         await session.flush()
         await cards.follow_approved(session, row, ctx.public_base_url)
-    if not paused and row.status == "in_progress" and not results.leads(row):
-        # 暂停时停下的、别人说的那几轮，排在这一轮后面：和正在做时有人补了话一样。在等子任务、等人
-        # 批准的先留着：这时排出去，别人随口一句会抢在子任务的结果、他的答复前面算成交付。牵头的
-        # 收尾时再排（见 `settle_turn`）。
-        apart = turns.is_apart(ctx.task)
-        await turns.apart(session, row)
-        if row.principal_pinned and not apart:
-            # 停着时别人说的、改的要求也这时排：等收尾再排的话，这一轮没做成就没有它的结论可留了。
-            # 另排的那几轮自己没做成、放回来的不在这里排，不然两个人的会轮着一直重排下去。
-            for user_id in results.speakers(row):
-                if user_id != row.principal_user_id:
-                    await execute.pass_words(session, row, user_id)
-        if await turns.apart_behind(session, row, ctx.task.id, any_turn=apart):
-            # 这几轮没做完之前都算在排队：前一位交付的留着，不被后一位随口一句顶掉。
-            waits.queue(row, intake.bot.name)
 
 
 async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
@@ -1595,28 +1582,9 @@ async def settle_turn(
     if (
         handed is not None
         and handed.assignee_bot_id == bot_id
-        and results.leads(handed)
-        and (
-            handed.status == "in_progress"
-            or (
-                handed.status == "waiting"
-                and (handed.waiting_on or {}).get("kind") in ("queue", "task", "ci")
-            )
-        )
-        and await turns.apart(session, handed)
-        and handed.status == "in_progress"
-    ):
-        # 牵头的：暂停时停下的讨论等这一轮收尾再排。停下等人（填表单、卡住、还缺）的先留着，不然
-        # 讨论一开始就没人记得在等他。
-        me = await session.get(Bot, bot_id)
-        waits.queue(handed, me.name if me else "AI 员工")
-    if (
-        handed is not None
-        and handed.assignee_bot_id == bot_id
         and (not _given_back(turn, log_status) or await flow.all_in(session, handed))
     ):
-        retry = log_status in ("success", "ask_user") or not turns.is_apart(turn)
-        await flow.hand_over(session, handed, base_url=base_url, words=retry)
+        await flow.hand_over(session, handed, base_url=base_url)
     if code and turn is not None and (turn.payload or {}).get(execute.QUIET_KEY):
         row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
         if row is not None and row.assignee_bot_id == bot_id:
@@ -1803,14 +1771,10 @@ async def _settle_turn(
             _approval_unsent(session, wanted)
         if not queued:
             await _outdated(session, row)  # 它另外登记了要等的：先前留着的不作数了
-        redone = broken is not None and await spare(broken)
-        if broken is not None and not redone and unread:
+        if broken is not None and not await spare(broken) and unread:
             # 员工自己报错的不重来：它带着的并进后面排着的一轮，并不进去的放回任务上。
             if not await turns.merge(session, row, broken):
                 results.put_back(row, broken, own=True)
-        if queued and log_status not in ("success", "ask_user"):
-            why = (first or error_message or log_status)[:SUMMARY_LIMIT]
-            await _keep_failed(session, row, chat_task_id, log_status, why, redone=redone)
         # 留给后面那一轮去定的，卡先不发：它没有改主意时照留着的发，不会发两次。
         told = (
             await _tool_event(session, row, chat_task_id, "stuck")
@@ -1923,13 +1887,6 @@ async def _settle_turn(
         ):
             # 还有没看过的（这一轮带着却没跑成，或被人停掉后放回来了）：不照留着的办，停下等人，
             # 留着的等看过的那一轮再定。
-            if await turns.behind(session, row, chat_task_id):
-                # 前面断掉的那一轮还等着重来：等它做完，留着的再作数（同上）。
-                me = await session.get(Bot, bot_id)
-                waits.queue(row, me.name if me else "AI 员工")
-                if run is not None:
-                    run.status, run.outcome, run.ended_at = "failed", failure, now
-                return await state_line(session, row)
             return await replay(last, broken=broken)
     form = (
         await wakeups.open_form(session, chat_task_id)
@@ -2266,8 +2223,7 @@ async def _settle_turn(
     )
     if outcome == "failed" and not results.leads(row):
         # 这一轮跑着时等的子任务有了结果的：不用等人处理完，这就交回。
-        retry = broken is None or not turns.is_apart(broken)
-        await flow.hand_over(session, row, base_url=base_url, stopped=stopped, words=retry)
+        await flow.hand_over(session, row, base_url=base_url, stopped=stopped)
     if following is not None:
         await batches.start(session, following, base_url=base_url)
     if card_wanted:
@@ -2327,16 +2283,9 @@ async def _news_first(
 
     返回叫起来了没有：叫不起来的照常算交付，不能把任务卡在排队里。
     """
-    before = row.status, row.waiting_on, row.ask
-    # 等人批准时交付的：暂停时停下的、别人说的那几轮还留着（见 `mark_started`），这时排。
-    # 停着时别人说的、改的要求也一样还存着。
-    stored = row.principal_pinned and bool(results.speakers(row))
-    left_apart = turns.has_apart(row) or (stored and service.holds(row))
-    said = await turns.apart(session, row)
-    if not said and not await _unseen(session, row):
+    if not await _unseen(session, row):
         return False
-    if left_apart:
-        row.ask = None  # 交付了，请的批准不作数：留着会挡住后面那一轮
+    before = row.status, row.waiting_on, row.ask
     was = (run.status, run.ended_at) if run is not None else None
     if run is not None:
         run.status, run.outcome, run.ended_at = "waiting", text, now
@@ -2344,7 +2293,7 @@ async def _news_first(
         # 被停掉的那一轮放回来的不在等的里面：放进去，下面才交得出去。
         for child in await flow.unshown(session, row):
             waits.owe(row, str(child.code))
-    if not said and (left := waits.current(row)):
+    if left := waits.current(row):
         row.status, row.waiting_on = "waiting", left
     else:
         me = await session.get(Bot, row.assignee_bot_id)
@@ -2359,11 +2308,7 @@ async def _news_first(
             kind="comment",
             actor_type="system",
             actor_id=None,
-            human_text=(
-                "这次先不算交付：暂停前别人说的话还没处理，处理完再交付"
-                if left_apart
-                else "这次先不算交付：子任务那边又有了新的结果或话，看过再交付"
-            ),
+            human_text="这次先不算交付：子任务那边又有了新的结果或话，看过再交付",
         )
         if is_lead(row) and row.parent_id is None:
             await people.ended_with_more(
@@ -2379,15 +2324,6 @@ async def _news_first(
                 reply=body[:4000],
                 status=log_status,
                 waiting=None,
-            )
-        if left_apart and before[2]:
-            await cards.sync(
-                session,
-                row,
-                before_ask=before[2],
-                before_status=before[0],
-                actor_id=None,
-                base_url=base_url,
             )
         return True
     row.status, row.waiting_on, row.ask = before
@@ -2521,22 +2457,8 @@ async def _more_to_do(
     decided = await _decided(session, row, chat_task_id, submitted, wanted, first, body)
     form = await wakeups.open_form(session, chat_task_id)
     following = await people.following(session, row, chat_task_id)
-    if form is None and turns.is_apart(following):
-        # 这一轮还没结束他就填了，后面排着别人的一轮，没在原会话续接：轮到时再接着做。
-        form = await wakeups.filled_form(session, chat_task_id)
     lead = is_lead(row) and row.parent_id is None
     ended = log_status in ("success", "ask_user")
-    if (
-        not decided
-        and log_status == "success"
-        and form is None
-        and confirmer is None
-        and turns.is_apart(following)
-        and unsettled.held(row) is None
-        and not turns.is_apart(await session.get(Task, chat_task_id))
-    ):
-        # 继续之后推进的这一轮没按格式写结论：后面排的是暂停前别人说的话，不能拿那句话当结果。
-        decided = f"写的是：{first}"
     waiting: dict[str, Any] | None = None
     if confirmer is not None:
         waiting = await _write_card_wait(session, row.assignee_bot_id, confirmer, chat_task_id)
@@ -2560,8 +2482,6 @@ async def _more_to_do(
         _approval_unsent(session, wanted)
         what = "写操作确认卡" if confirmer is not None else "凭证表单"
         decided = f"发出的{what}还没人处理，仍然有效，他处理完平台会交回你，没处理之前不算做完"
-        if confirmer is None and form is not None and form.status == "submitted":
-            decided = "发出的凭证表单他已经填了，平台随后叫你接着做那件事，没做完之前不算做完"
         if waiting["kind"] == service.WRITING:
             decided = "提交的一批写操作平台正在测试系统里执行，做完把结果交回你，没做完之前不算做完"
     decided = decided or "请人选了一项，他还没答"
@@ -2576,44 +2496,6 @@ async def _more_to_do(
         waiting=waiting,
     )
     return True
-
-
-async def _keep_failed(
-    session: AsyncSession,
-    row: WorkTask,
-    chat_task_id: int,
-    log_status: str,
-    why: str,
-    *,
-    redone: bool,
-) -> None:
-    """继续之后推进的这一轮没做成、不再重来，后面排着暂停前别人说的话：停下的原因留着，那几轮没有
-    重新收尾就照它停下等人，不拿别人随口的一句当结果。"""
-    if redone and not await session.scalar(
-        select(WorkTaskEvent.id)
-        .where(WorkTaskEvent.chat_task_id == chat_task_id, WorkTaskEvent.kind == wakeups.GAVE_UP)
-        .limit(1)
-    ):
-        return
-    following = await people.following(session, row, chat_task_id)
-    if (
-        following is None
-        or not turns.is_apart(following)
-        or results.leads(row)
-        or unsettled.held(row) is not None
-        or turns.is_apart(await session.get(Task, chat_task_id))
-    ):
-        return
-    await people.kept_for_next(
-        session,
-        row,
-        chat_task_id,
-        following,
-        f"没做成：{why}",
-        reply=why,
-        status=log_status,
-        waiting=None,
-    )
 
 
 async def _outdated(session: AsyncSession, row: WorkTask) -> None:
@@ -2665,20 +2547,7 @@ async def _settle_kept(
         before_ask, before_status = row.ask, row.status
         _stop_on(row, waiting)
         said = str(waiting["human_text"])
-        if not await wakeups.form_filled(session, row, last["turn"]):
-            return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
-        if run is not None:
-            run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
-        await session.flush()
-        await flow.settle(
-            session,
-            row,
-            before_ask=before_ask,
-            before_status=before_status,
-            actor_id=None,
-            base_url=base_url,
-        )
-        return await state_line(session, row)
+        return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
     if run is not None:
         run.status = "failed" if failed else "waiting"
         run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now

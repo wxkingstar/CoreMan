@@ -462,12 +462,9 @@ def _saves(root: WorkTask) -> bool:
 
 def _take(root: WorkTask, lead: str) -> str:
     data = dict(root.delivery or {})
-    kept = data.pop("github_wake", None) or []
-    wakes = [wake for wake in kept if not wake.get("apart")]
+    wakes = data.pop("github_wake", None)
     if not wakes:
         return ""
-    if left := [wake for wake in kept if wake.get("apart")]:
-        data["github_wake"] = left  # 别人说的话，由 `turns.apart` 另排
     root.delivery = data
     if awaited := _awaited(wakes):
         waits.drop(root, events=awaited)
@@ -2141,12 +2138,8 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
         row = await one_by_one.lock(session, row_id, queued)
         if row is None or not _wakeable(row, now):
             return 0
-        wakes = [
-            wake for wake in (row.delivery or {}).get("github_wake") or [] if not wake.get("apart")
-        ]
-        if not wakes and row.status in WORK_TASK_OPEN:
-            return 0  # 只剩别人说的话：接着推进的那一轮开始时再排（见 turns.apart）
-        since = signals.told_since(wakes)
+        wakes = (row.delivery or {}).get("github_wake")
+        since = signals.told_since(wakes or [])
         reason = await _wake(session, row, _told(wakes), "github", since) if wakes else "empty"
         if reason == "running":
             return 0
@@ -2154,11 +2147,8 @@ async def _lead_wakes(session: AsyncSession, now: datetime, cfg: Config) -> int:
             await _missed(session, row, now, str(reason), cfg)
             return 0
         data = dict(row.delivery or {})
-        rest = data.pop("github_wake", None) or []
-        if awaited := _awaited(rest):
+        if awaited := _awaited(data.pop("github_wake", None) or []):
             waits.drop(row, events=awaited)
-        if row.status in WORK_TASK_OPEN and (left := [w for w in rest if w.get("apart")]):
-            data["github_wake"] = left  # 别人说的话没有跟着交，留到那一轮开始时再排
         row.delivery = data
         return int(reason is None)
 

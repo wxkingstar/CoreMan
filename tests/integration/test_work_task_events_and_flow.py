@@ -196,15 +196,14 @@ async def test_five_kinds_of_news_while_paused_come_with_the_resumed_turn(
         await s.db.commit()
     (turn,) = await _turns(s.db, root)
     note = turn.payload["work_note"]
-    told = (REPORT, BLUE, "结算好了", REMARK, "unit")
+    told = (REPORT, BLUE, NEW, "结算好了", REMARK, "unit")
     assert all(note.count(text) >= 1 for text in told), note
-    assert [note.count(text) for text in told[:4]] == [1] * 4, note
-    # 那一轮以 bob（代表人）的身份做：别人说的、改的不混进来，紧跟着另起一轮，写明是谁说的。
-    assert LATER not in note and NEW not in note
+    assert [note.count(text) for text in told[:5]] == [1] * 5, note
+    # 那一轮以 bob（代表人）的身份做：别人说的不混进来，紧跟着另起一轮，写明是谁说的。
+    assert LATER not in note
     await _runs_a_turn(s)
     after = await _note(s)
-    assert LATER in after and NEW in after and "alice" in after
-    assert not any(text in after for text in told[:4])
+    assert LATER in after and "alice" in after and not any(text in after for text in told[:5])
     await _runs_a_turn(s)
     for n in range(3):
         await tick(s, hub, (20 + 2 * n) * MINUTE)

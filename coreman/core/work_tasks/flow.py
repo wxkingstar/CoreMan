@@ -562,20 +562,13 @@ async def all_in(session: AsyncSession, row: WorkTask) -> bool:
 
 
 async def hand_over(
-    session: AsyncSession,
-    row: WorkTask,
-    *,
-    base_url: str,
-    stopped: bool = False,
-    words: bool = True,
+    session: AsyncSession, row: WorkTask, *, base_url: str, stopped: bool = False
 ) -> None:
     """这一轮收尾了：跑着时存下的结果、话，现在接得了的就交（同一个事务，不等巡检）。
 
     不牵头的没有另外存，在等的里面有结果的就是，也没有巡检兜底：这一轮是被人停掉的（`stopped`），
     跑着时才有的也照样交；只剩从这一轮放回来的不为它又叫起来，不然停一次叫一次，留给下一轮带。
-    牵头的停掉了先不又叫起来，都留给下一轮。
-
-    `words`：为假时存着的话先不交：另排的一轮（见 `turns.apart`）没做成，当场再交会轮着一直重排。"""
+    牵头的停掉了先不又叫起来，都留给下一轮。"""
     if not results.leads(row):
         await session.flush()
         if not stopped or (await _ready(session, row, kept=False))[0]:
@@ -585,7 +578,7 @@ async def hand_over(
     await session.flush()
     if results.leads(row) and results.stored(row):
         await resume_parent(session, row.id, base_url=base_url)
-    if words and results.speakers(row) and not await results.busy(session, row, spoken=True):
+    if results.speakers(row) and not await results.busy(session, row, spoken=True):
         for user_id in results.speakers(row):
             await execute.pass_words(session, row, user_id)
 

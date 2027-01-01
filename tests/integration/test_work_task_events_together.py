@@ -270,8 +270,7 @@ async def test_everything_that_came_while_paused_is_handed_over_once(db_session,
     assert await _click(*click, "resume") == "work_task_resumed"
     (turn,) = await _turns(s.db, root)
     note = turn.payload["work_note"]
-    # alice 改的不混进代表人 bob 那一轮，之后另起一轮交。
-    assert [note.count(text) for text in (REPORT, NEW, "结算好了")] == [1, 0, 1], note
+    assert [note.count(text) for text in (REPORT, NEW, "结算好了")] == [1, 1, 1], note
     seen = await _all_of(s, hub, root, lead)
     assert [seen.count(text) for text in (REPORT, NEW, "结算好了")] == [1, 1, 1], seen
     assert REMARK not in seen  # PR 上的话直接交给做它的员工

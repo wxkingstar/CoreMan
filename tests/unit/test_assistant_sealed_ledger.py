@@ -220,8 +220,7 @@ COLUMN_REFERENCES = {
     # 明文键 serialize_session、stale_hold；提前等额度的任务按 quota_wait_since 筛：只有普通员工的
     # 载荷里这个键是明文，个人助理的筛不到，照旧等到原定时间；work_redo 只有任务会话的一轮才有
     "coreman/core/bus/tasks.py": 5,
-    # 明文键 work_original / work_apart / work_triggered_by：只有任务会话的一轮才有
-    "coreman/core/work_tasks/turns.py": 3,
+    "coreman/core/work_tasks/turns.py": 1,  # 明文键 work_original：只有任务会话的一轮才有
     "coreman/core/work_tasks/folding.py": 1,  # 明文键 work_task_id：只有任务会话的一轮才有
     # 明文键 work_triggered_by / work_trigger / work_redo：只有任务会话的一轮才有
     "coreman/core/work_tasks/people.py": 4,

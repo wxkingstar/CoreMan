@@ -345,10 +345,7 @@ class _Look:
     def _coming(self, row: WorkTask) -> bool:
         """GitHub 的动静还没交给它、过一会儿会再叫它。"""
         wakes = (row.delivery or {}).get("github_wake") or []
-        return any(
-            not wake.get("apart") and ("tries" not in wake or wake.get("next"))
-            for wake in github_hooks._loud(wakes)
-        )
+        return any("tries" not in wake or wake.get("next") for wake in github_hooks._loud(wakes))
 
     # ---- 在等的 ----
 

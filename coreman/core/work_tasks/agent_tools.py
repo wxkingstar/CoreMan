@@ -2713,7 +2713,7 @@ async def _news_first(
     others = [*results.spoken_on(row), *(str(c.code) for c in news if c not in own)]
     if others:
         said = (
-            f"有人刚说了话、给了答复（{'、'.join(dict.fromkeys(others))}），要以他的身份"
+            f"有人刚在子任务上说了话、给了答复（{'、'.join(dict.fromkeys(others))}），要以他的身份"
             "处理：先不交付，结束这一轮，平台马上交给你"
         )
     elif news:

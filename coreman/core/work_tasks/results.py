@@ -89,12 +89,6 @@ def say(row: WorkTask, child: WorkTask, user: User, text: str) -> None:
     _write(row, WORDS, [*_said(row), said])
 
 
-def say_on(row: WorkTask, user: User, text: str, *, edited: bool = False) -> None:
-    """他对这件事本身说的，它此刻接不了：同样按人分开存着。`edited`：改了要求、传了附件。"""
-    item = {"user_id": str(user.id), "code": row.code, "text": text, "on": "itself"}
-    _write(row, WORDS, [*_said(row), {**item, **({"edited": True} if edited else {})}])
-
-
 def _said(row: WorkTask) -> list[dict[str, Any]]:
     return list((row.delivery or {}).get(WORDS) or [])
 
@@ -109,30 +103,15 @@ def spoken_on(row: WorkTask) -> list[str]:
     return list(dict.fromkeys(said["code"] for said in _said(row)))
 
 
-def on_itself(row: WorkTask, user_id: uuid.UUID) -> bool:
-    """他存着的话都是对这件事本身说的（见 `say_on`），没有说在子任务上的。"""
-    return all(said.get("on") for said in _said(row) if said["user_id"] == str(user_id))
+def words(row: WorkTask, user_id: uuid.UUID) -> str:
+    return "\n".join(said["text"] for said in _said(row) if said["user_id"] == str(user_id))
 
 
-def edits(row: WorkTask, user_id: uuid.UUID) -> set[bool]:
-    """他存着的里面有哪几种：改了要求、传了附件（真），说的话（假）。"""
-    return {bool(said.get("edited")) for said in _said(row) if said["user_id"] == str(user_id)}
-
-
-def _his(said: dict[str, Any], user_id: uuid.UUID, edited: bool | None) -> bool:
-    return said["user_id"] == str(user_id) and edited in (None, bool(said.get("edited")))
-
-
-def words(row: WorkTask, user_id: uuid.UUID, *, edited: bool | None = None) -> str:
-    """`edited`：只要改了要求的（真）或说的话（假）；不给就是全部。"""
-    return "\n".join(said["text"] for said in _said(row) if _his(said, user_id, edited))
-
-
-def told(row: WorkTask, user_id: uuid.UUID, *, edited: bool | None = None) -> list[dict[str, Any]]:
+def told(row: WorkTask, user_id: uuid.UUID) -> list[dict[str, Any]]:
     """他说的这几句交出去了：不再存着，返回它们，记在带着它们的那一轮上（见 `turns.SAID_KEY`）。"""
     said = _said(row)
-    _write(row, WORDS, [item for item in said if not _his(item, user_id, edited)])
-    return [item for item in said if _his(item, user_id, edited)]
+    _write(row, WORDS, [item for item in said if item["user_id"] != str(user_id)])
+    return [item for item in said if item["user_id"] == str(user_id)]
 
 
 def put_back(row: WorkTask, turn: Task, *, own: bool = False) -> bool:
