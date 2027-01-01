@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import tasks
 from coreman.core.bus.tasks import NewTask
+from coreman.core.chat import solo_group
 from coreman.core.cloud_proxy import resume
 from coreman.core.db.models import (
     ChatLog,
@@ -330,3 +331,15 @@ async def test_cron_resume_reuses_the_relay_session_and_prompt(
     assert run.status == "success" and run.trigger_kind == "approval"
     await db_session.refresh(job)
     assert job.running_task_id is None
+
+
+async def test_a_resume_is_as_private_as_the_turn_that_asked(db_session: AsyncSession) -> None:
+    _, _, task, row = await _decided(db_session)
+    queued = await db_session.get(Task, row.resume_task_id)
+    assert queued is not None and not solo_group.kept_private(queued)
+    task.payload = {**task.payload, solo_group.PAYLOAD_KEY: True}
+    await db_session.delete(queued)
+    row.resume_task_id = None
+    await db_session.commit()
+    again = await resume.start(db_session, row)
+    assert again is not None and solo_group.kept_private(again) and not solo_group.marked(again)

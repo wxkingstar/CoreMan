@@ -190,6 +190,9 @@ async def test_a_stale_mark_is_cleared_when_the_turn_is_not_eligible(
     result = await solo.apply(db_session, build_ctx(db_engine, task), intake)
     assert not result.solo and fake.asked == []
     assert solo_group.PAYLOAD_KEY not in await payload_of(db_session, task)
+    # 能力收回了，已经按私聊做过的内容仍只给本人看。
+    assert solo_group.kept_private(task) and not result.private
+    assert (await payload_of(db_session, task))[solo_group.PRIVATE_LOG_KEY] is True
 
 
 @pytest.mark.parametrize("case", ["private", "observe", "dispatch", "assistant", "work", "unknown"])

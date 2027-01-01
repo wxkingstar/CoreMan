@@ -37,8 +37,8 @@ log = get_logger(__name__)
 
 # 任务 payload 上的标记：只有 worker 写，严格为 True 才算。
 PAYLOAD_KEY = "solo_group"
-# 接着只给本人看的一轮往下做的轮次（求助后的续接、答完选择题、替他回答的 AI 员工那一轮）：对话
-# 记录同样只给本人看。只管记录给谁看，不放开任何个人工具。
+# 接着只给本人看的一轮往下做的轮次（求助后的续接、答完选择题、替他回答的 AI 员工那一轮），或者
+# 做到一半、等确认时群里进了人：对话记录同样只给本人看。只管记录给谁看，不放开任何个人工具。
 PRIVATE_LOG_KEY = "private_log"
 # 两次查询合计的上限：查不到就按普通群，不能拖住这一轮。
 TIMEOUT_SECONDS = 5.0
@@ -81,6 +81,11 @@ async def source_private(session: AsyncSession, task_id: int | None) -> bool:
         select(ChatLog.id).where(ChatLog.task_id == task_id, ChatLog.private.is_(True)).limit(1)
     )
     return found is not None
+
+
+async def inherited(session: AsyncSession, task_id: int | None) -> dict[str, Any]:
+    """续接任务的 payload 里要带上的标记：来源那一轮只给本人看时才有。"""
+    return {PRIVATE_LOG_KEY: True} if await source_private(session, task_id) else {}
 
 
 async def keep_private(session: AsyncSession, task: Task) -> None:
