@@ -1,5 +1,115 @@
 [
   {
+    "date": "2027-01-01",
+    "title": "支持全局上下文原生压缩阈值（max_context_tokens） 等 13 项更新",
+    "items": [
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "支持全局上下文原生压缩阈值（max_context_tokens）",
+        "prs": [
+          927
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "assistant",
+        "text": "个人助理在回合开始前也能按阈值压缩上下文",
+        "prs": [
+          933
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "代表人固定的任务按说话人、答复人自己的身份执行",
+        "prs": [
+          934
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "暂停后继续、任务卡上写的话也按说话人的身份执行",
+        "prs": [
+          935
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "弱来源不再盖掉正式文档，查过知识库的转述不再当依据",
+        "prs": [
+          936
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "后续事项合成清单由人选，卡满一个工作日告诉提需求的人",
+        "prs": [
+          937
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "归并旧决策页时不再丢掉理由和条件",
+        "prs": [
+          938
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "编辑、撤回重发的群消息按发消息的人的身份执行",
+        "prs": [
+          939
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "止住开发模式员工工作目录的增长",
+        "prs": [
+          941
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "派活、改过的话、换人接着做都只用本人的身份和会话",
+        "prs": [
+          942
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "只给本人看的一轮，后续轮次和任务页也不外露",
+        "prs": [
+          943
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "read GitHub with per-repository short-lived tokens",
+        "prs": [
+          944
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "定时任务不读停更的主检出，部分克隆不做整理",
+        "prs": [
+          945
+        ]
+      }
+    ]
+  },
+  {
     "date": "2026-12-31",
     "title": "任务卡先给人看要定什么，核对用的收进详情 等 17 项更新",
     "items": [
