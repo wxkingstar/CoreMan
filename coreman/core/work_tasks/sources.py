@@ -11,6 +11,9 @@
   再回一遍：飞书在发出后一两秒内自己标的「已更新」（带图的富文本发出约 0.1 秒就被标上，人并没有
   编辑）；读回的文字和记下的只差 @、图片文件占位、空白（读回的版本 @ 是名字、不带图片占位）。
 
+代表人锁定的事（开发类任务固定技术负责人）：别人改过的、重发的话和他在群里说的一样，以他自己的身份
+做或只进讨论，不借代表人的身份（见 `_pass_on`）。
+
 飞书不给撤回时间：重发只认晚于「上一次看到原消息还在」的新消息，撤回之前就发出的不算。
 """
 
@@ -29,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat.collaboration_setup import credentials
+from coreman.core.chat.identity import resolve_speaker
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
@@ -44,6 +48,7 @@ from coreman.core.db.models import (
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import mention_names, render
+from coreman.core.prompting.system_prompt import Speaker
 from coreman.core.work_tasks import one_by_one, waits
 from coreman.core.work_tasks.service import add_event, clip, name_of
 
@@ -246,6 +251,7 @@ async def recalled(
         await session.delete(item)
     if not _root_open(root):
         return
+    turns.unsay(root, f"edited:{row.id}:")
     who = await _sender_name(session, row)
     # 停下的几轮留到继续之后，只去掉撤回的这一条自己的话（见 `turns.keep`）；已经暂停着的，之前
     # 留过的也去掉。
@@ -339,6 +345,89 @@ async def hand_back(
     return True
 
 
+async def _someone_else(
+    session: AsyncSession, root: WorkTask, row: WorkTaskMessage
+) -> Speaker | None:
+    """代表人锁定时，发这条消息的不是代表人：返回他是谁（认不出的没有 `user_id`）；别的返回空。"""
+    if not root.principal_pinned or root.principal_user_id is None:
+        return None
+    sender = await resolve_speaker(
+        session, platform="feishu", platform_user_id=row.sender_pid or ""
+    )
+    return sender if sender.user_id != root.principal_user_id else None
+
+
+async def _pass_on(
+    session: AsyncSession,
+    root: WorkTask,
+    sender: Speaker,
+    row: WorkTaskMessage,
+    event_id: int,
+    note: str,
+) -> None:
+    """代表人锁定时别人改过、重发的话，和他在群里说的一样交（见 `dispatch.record`）：需求负责人以
+    他自己的身份做，其他人的只进讨论。"""
+    from coreman.core.api_tasks.service import allowed_to_use
+    from coreman.core.chat.dispatch import hand_off, speaks_directly
+
+    bot = await session.get(Bot, root.assignee_bot_id) if root.assignee_bot_id else None
+    if bot is None:
+        return
+    user = await session.get(User, sender.user_id) if sender.user_id else None
+    direct = (
+        user is not None
+        and user.status == "active"
+        and speaks_directly(root, user.id)
+        and await allowed_to_use(session, bot, user.id)
+    )
+    await hand_off(
+        session,
+        root,
+        event_id=event_id,
+        requester_pid=row.sender_pid or "",
+        note=note,
+        dedupe=uuid.uuid4().hex,
+        discussion=None if direct else [str(user.id)] if user is not None else [],
+        act_as=(str(user.id), name_of(user)) if direct and user is not None else None,
+    )
+
+
+async def _go_on(session: AsyncSession, root: WorkTask, who: str) -> None:
+    """别人撤回后重发了：停下前代表人没做完的先接着做，仍以代表人的身份；重发的内容另外交。"""
+    from coreman.core.chat.dispatch import is_lead
+    from coreman.core.work_tasks import execute, github_hooks, progress, turns
+    from coreman.core.work_tasks.service import WorkTaskError
+
+    bot = await session.get(Bot, root.assignee_bot_id) if root.assignee_bot_id else None
+    if bot is None:
+        return
+    paused, before = root.waiting_on, root.delivery
+    root.waiting_on = waits.keep(root, {"kind": "queue", "human_text": "排队等下一轮开始"})
+    kept = github_hooks.take_wakes(root)
+    note = (
+        f"{who}撤回了一条消息，又重发了，这件事接着做。撤回的那条不再作数，重发的内容另外交给你，"
+        "这一轮只接着做停下前没做完的。"
+    )
+    try:
+        async with session.begin_nested():
+            await execute.start(
+                session,
+                root,
+                bot=bot,
+                trigger="patrol" if is_lead(root) else "retry",
+                triggered_by={"auto": RECALL_KIND},
+                note=note + kept,
+                original=None if is_lead(root) else kept.strip(),
+                silent=root.requester_bot_id is not None or progress.group_root(root),
+                said=turns.news(kept),
+            )
+    except WorkTaskError as exc:
+        # 代表人这时用不了它：留着的不丢，重发的内容仍然交。
+        await session.refresh(root)
+        root.waiting_on, root.delivery = paused, before
+        log.warning("work_task_resend_resume_failed", code=root.code, reason=exc.message)
+
+
 async def review(
     session: AsyncSession, root: WorkTask, row: WorkTaskMessage, base_url: str
 ) -> None:
@@ -358,9 +447,11 @@ async def review(
     if found:
         for event in found:
             await remember(session, root, event)
+        sender = await _someone_else(session, root, row)
+        who = "发起人" if sender is None else await _sender_name(session, row)
         new = "；".join(_plain((e.payload or {}).get("parts") or []) for e in found)
         note = clip(
-            f"发起人撤回了原来那条，重发了：旧「{row.content or '（内容未知）'}」→ 新「{new}」。"
+            f"{who}撤回了原来那条，重发了：旧「{row.content or '（内容未知）'}」→ 新「{new}」。"
             "按新内容重新判断怎么做（之前按旧内容做的，该改的改）。",
             1500,
         )
@@ -371,10 +462,19 @@ async def review(
             kind="comment",
             actor_type="system",
             actor_id=None,
-            human_text=clip(f"撤回后重发，按新内容接着做：{new}", 200),
+            human_text=clip(
+                f"撤回后重发，按新内容接着做：{new}"
+                if sender is None
+                else f"{who}撤回后重发：{new}",
+                200,
+            ),
             detail={"recalled": row.message_id, "resent": [e.platform_msg_id for e in found]},
         )
-        await hand_back(session, root, found[-1].id, note, kept=github_hooks.take_wakes(root))
+        if sender is None:
+            await hand_back(session, root, found[-1].id, note, kept=github_hooks.take_wakes(root))
+        else:
+            await _go_on(session, root, who)
+            await _pass_on(session, root, sender, row, found[-1].id, note)
         await progress.refresh(session, root, base_url=base_url)
         return
     row.state = "asked"
@@ -451,28 +551,41 @@ async def edited(
     session: AsyncSession, root: WorkTask, row: WorkTaskMessage, new: str, base_url: str
 ) -> None:
     """依据的消息改过：以这版为准，作为补充交回员工；暂停中、已结束的只记下新内容。"""
-    from coreman.core.work_tasks import progress
+    from coreman.core.work_tasks import progress, turns
 
     old, row.content = row.content, new
     if not _root_open(root):
         return
+    sender = await _someone_else(session, root, row)
+    who = "发起人" if sender is None else await _sender_name(session, row)
     add_event(
         session,
         root,
         kind="comment",
         actor_type="system",
         actor_id=None,
-        human_text=clip(f"发起人改过原消息，以这版为准：{new}", 200),
+        human_text=clip(
+            f"发起人改过原消息，以这版为准：{new}"
+            if sender is None
+            else f"{who}改过自己发的消息，改后是：{new}",
+            200,
+        ),
         detail={"edited": row.message_id},
     )
+    if progress.is_paused(root) and sender is not None and sender.user_id is not None:
+        # 代表人锁定：继续推进那一轮不按别人改后的做，请他继续后再说一次。
+        turns.say_later(root, f"edited:{row.id}:{uuid.uuid4().hex[:8]}", [str(sender.user_id)])
     if progress.is_paused(root) or row.event_id is None:
         return
     note = clip(
-        f"发起人改过这条消息，以这版为准：「{new}」（原来是「{old or '（内容未知）'}」）。"
+        f"{who}改过这条消息，以这版为准：「{new}」（原来是「{old or '（内容未知）'}」）。"
         "按改后的内容接着做，之前按旧内容做的该改的改。",
         1500,
     )
-    await hand_back(session, root, row.event_id, note)
+    if sender is None:
+        await hand_back(session, root, row.event_id, note)
+    else:
+        await _pass_on(session, root, sender, row, row.event_id, note)
     await progress.refresh(session, root, base_url=base_url)
 
 

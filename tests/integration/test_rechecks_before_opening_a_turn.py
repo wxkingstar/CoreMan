@@ -228,6 +228,20 @@ async def test_a_recalled_request_is_not_worked_on(
     assert row.status == "waiting" and row.waiting_on["by"] == sources.RECALL_KIND
 
 
+async def test_someone_elses_edit_is_not_followed_as_the_principal(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """代表人锁定、这一轮以代表人的身份做，挂着的消息是别人发的又改过：不叫员工照改后的做。"""
+    row, origin, _, task = await _work_turn(db_session)
+    row.principal_pinned = True
+    origin.sender_platform_user_id = "u2"
+    await db_session.commit()
+    _still_there(monkeypatch, updated=True)
+    done, relay = await run_turn(db_engine, db_session, task)
+    assert done.status == "succeeded"
+    assert "上上周" not in asked_with(relay) and "这一轮不要做" in asked_with(relay)
+
+
 @pytest.mark.parametrize("edited", [False, True])
 async def test_a_request_that_is_still_there_is_worked_on(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, edited: bool
