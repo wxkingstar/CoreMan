@@ -72,6 +72,9 @@ async def record(session: AsyncSession, ctx: TaskContext, intake: Intake, is_sol
         )
         ctx.task.payload = {**(ctx.task.payload or {}), solo_group.PAYLOAD_KEY: True}
     elif solo_group.PAYLOAD_KEY in (ctx.task.payload or {}):
+        # 开头或来源那一轮已经按私聊做过：能力按群规则收回，对话记录仍只给本人看。
+        if solo_group.marked(ctx.task):
+            await solo_group.keep_private(session, ctx.task)
         await session.execute(
             text("UPDATE tasks SET payload = payload - :key WHERE id = :id"),
             {"key": solo_group.PAYLOAD_KEY, "id": ctx.task.id},

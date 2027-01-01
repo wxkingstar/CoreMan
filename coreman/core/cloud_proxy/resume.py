@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox, tasks
 from coreman.core.bus.tasks import NewTask
+from coreman.core.chat import solo_group
 from coreman.core.db.models import (
     Bot,
     ChatSession,
@@ -177,6 +178,7 @@ async def _start_chat(session: AsyncSession, row: CloudPendingApproval) -> Task 
                 "serialize_session": True,
                 "bot_key": bot.bot_key,
                 "platform_user_id": identity.platform_user_id if identity else "",
+                **await solo_group.inherited(session, row.task_id),
             },
         ),
     )

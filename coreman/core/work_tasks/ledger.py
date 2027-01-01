@@ -5,7 +5,7 @@
 
 范围：新建镜像只看最近 7 天的原记录（更早的历史不回填）；已有镜像只要还没结束，不论多久都继续
 刷新，直到原记录结束。私聊里发起的（API 任务回到私聊、私聊或定时任务里向同事求助、人工求助——
-它总是私发给被问的人）只记谁找谁、状态，不复制内容：任务页所有成员都能看，私聊内容不该因此外露。
+它总是私发给被问的人；单人群里的求助也按私聊算）只记谁找谁、状态，不复制内容：任务页所有成员都能看，私聊内容不该因此外露。
 见 docs/superpowers/specs/2026-11-25-company-task-platform.md §7。
 """
 
@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import groups
-from coreman.core.chat import bot_collaboration
+from coreman.core.chat import bot_collaboration, solo_group
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     ApiClient,
@@ -241,6 +241,8 @@ async def _bot_help(session: AsyncSession, now: datetime) -> int:
     async def one(help_row: BotCollaboration) -> bool:
         ref = f"bot_help:{help_row.id}"
         mirror = mirrors.get(ref)
+        # AI 员工互相求助只发生在群里，问题照录；单人群按私聊，只记谁找谁。
+        private = await solo_group.source_private(session, help_row.source_task_id)
         created = False
         if mirror is None:
             route = await session.get(BotCollaborationRoute, help_row.route_id)
@@ -249,11 +251,12 @@ async def _bot_help(session: AsyncSession, now: datetime) -> int:
             source = await session.get(Bot, route.source_bot_id)
             helper = await session.get(Bot, route.target_bot_id)
             parent = await _parent_of(session, help_row.source_task_id)
-            # AI 员工互相求助只发生在群里：问题照录。
             mirror = _mirror(
                 ref=ref,
-                title=_title(help_row.question, "求助："),
-                brief=help_row.question,
+                title=f"向{helper.name if helper else 'AI 员工'}求助"
+                if private
+                else _title(help_row.question, "求助："),
+                brief="" if private else help_row.question,
                 source="collaboration",
                 parent=parent,
                 summary="",
@@ -272,18 +275,19 @@ async def _bot_help(session: AsyncSession, now: datetime) -> int:
                 session,
                 mirror,
                 f"{source.name if source else ''}向{helper.name if helper else ''}求助",
-                {"question": help_row.question},
+                {} if private else {"question": help_row.question},
             )
             created = True
+        answer = "" if private else (help_row.response or "")
         if help_row.status in bot_collaboration.ACTIVE:
             target, summary = "running", ""
         elif help_row.status == "completed":
-            target, summary = "done", help_row.response or "已答复"
+            target, summary = "done", answer or "已答复"
         else:
             target, summary = "cancelled", f"没完成：{help_row.error or help_row.status}"
         changed = _apply(mirror, target, now, summary)
-        if changed and target == "done" and help_row.response:
-            mirror.digest = help_row.response[:BRIEF_MAX]
+        if changed and target == "done" and answer:
+            mirror.digest = answer[:BRIEF_MAX]
         return changed or created
 
     return await _each(session, rows, one)
@@ -296,8 +300,12 @@ async def _human_help(session: AsyncSession, now: datetime) -> int:
         ref = f"human_help:{help_row.id}"
         mirror = mirrors.get(ref)
         helper = await session.get(User, help_row.helper_user_id)
-        # 私聊、定时任务里的求助：只记谁问谁，不复制问题和答复。
-        private = help_row.origin_chat_type != "group" or help_row.origin_kind == "cron"
+        # 私聊、单人群、定时任务里的求助：只记谁问谁，不复制问题和答复。
+        private = (
+            help_row.origin_chat_type != "group"
+            or help_row.origin_kind == "cron"
+            or await solo_group.source_private(session, help_row.source_task_id)
+        )
         created = False
         if mirror is None:
             bot = await session.get(Bot, help_row.bot_id)

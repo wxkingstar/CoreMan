@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox, tasks
-from coreman.core.chat import interactions, sessions
+from coreman.core.chat import interactions, sessions, solo_group
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import Bot, InteractionState, RelayServer
 from coreman.core.i18n.messages import msg
@@ -121,6 +121,8 @@ class ChoiceSubmitHandler(ChatTaskHandler):
             )
             return None
         self._snapshots[ctx.task.id] = _Snapshot(st.id, context)
+        if context.get("private") is True:
+            await solo_group.keep_private(session, ctx.task)
         speaker = await resolve_speaker(
             session,
             platform=bot.platform,

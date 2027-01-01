@@ -219,6 +219,39 @@ async def test_failed_workspace_allows_instruction_repair(client, db_session, ag
     ).status_code == 200
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".relay_uploads",
+        ".relay_uploads/s1/a.png",
+        "./.Relay_Uploads/s1/a.png",
+        "docs/../.relay_uploads/s1",
+    ],
+)
+async def test_files_people_sent_in_chat_are_not_served(client, db_session, agent, path):
+    _, url = await setup(client, db_session)
+    for target in ("/files", "/file", "/git/diff"):
+        assert (await client.get(url + target, params={"path": path})).status_code == 403
+    body = {"path": path, "content": "x", "expected_hash": None}
+    assert (await client.put(url + "/file", json=body)).status_code == 403
+    agent.assert_not_called()
+
+
+async def test_the_folder_of_chat_files_is_not_listed(client, db_session, agent):
+    _, url = await setup(client, db_session)
+    entries = [
+        {"name": ".relay_uploads", "path": ".relay_uploads", "type": "directory", "size": 1},
+        {"name": "a.md", "path": "a.md", "type": "file", "size": 1},
+    ]
+    agent.return_value = {"workspace_protocol": 1, "entries": entries, "truncated": False}
+    listed = (await client.get(url + "/files")).json()["data"]
+    assert [e["path"] for e in listed["entries"]] == ["a.md"] and listed["truncated"] is False
+    files = [{"path": ".relay_uploads/", "status": "??"}, {"path": "a.md", "status": " M"}]
+    agent.return_value = {"workspace_protocol": 1, "initialized": True, "files": files}
+    changed = (await client.get(url + "/git/status")).json()["data"]
+    assert [e["path"] for e in changed["files"]] == ["a.md"]
+
+
 async def test_git_view_is_read_only(client, db_session, agent):
     bot, url = await setup(client, db_session)
     agent.return_value = {"success": True, "workspace_protocol": 1, "path": "a.md", "diff": "+x"}

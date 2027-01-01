@@ -2,6 +2,7 @@
 
 import uuid
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -122,6 +123,25 @@ async def _run(engine, task, relay, timing=FAST):  # type: ignore[no-untyped-def
     await ChoiceSubmitHandler(timing=timing).run(ctx)
     await ctx.chat_logs.drain(5)
     return ctx
+
+
+@pytest.mark.parametrize("private", [None, False, True])
+async def test_the_answering_round_is_as_private_as_the_asking_one(
+    db_engine: AsyncEngine, db_session: AsyncSession, private: bool | None
+) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    st, _ = await _submitted_state(db_session, bot, relay)
+    if private is not None:
+        context = {**st.state["context"], "private": private}
+        st.state = {**st.state, "context": context}
+        await db_session.commit()
+    t = await _submit_task(db_session, bot, st)
+    await _run(db_engine, t, FakeRelay("nested_ask_user"))
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == t.id))
+    assert log is not None and log.private is bool(private)
+    # 它又问了一题：再答完的那一轮也跟着。
+    nested = await db_session.scalar(select(InteractionState).where(InteractionState.id != st.id))
+    assert nested is not None and nested.state["context"]["private"] is bool(private)
 
 
 async def test_submit_round_continues_the_session_and_pushes_segments(

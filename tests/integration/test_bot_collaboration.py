@@ -290,6 +290,33 @@ async def test_fail_closed(db_session, failure):
     assert len(notices) == 1
 
 
+@pytest.mark.parametrize("private", [False, True])
+async def test_help_rounds_are_as_private_as_the_asking_one(db_engine, db_session, private):
+    from coreman.core.chat import solo_group
+    from coreman.runtime.worker.chat.collaboration import resolve
+    from coreman.runtime.worker.chat.records import log_entry
+    from tests.integration.worker_helpers import build_ctx
+
+    a, b, actor, route, task, row = await setup(db_session)
+    if private:
+        task.payload = {**task.payload, solo_group.PAYLOAD_KEY: True}
+    await service.send_message(db_session, row, route)
+    item = await db_session.get(OutboxItem, row.request_outbox_id)
+    item.payload = {**item.payload, "_feishu_message_id": "request"}
+    item.status = "sent"
+    await receipt(db_session, b, mid="request", union="ua")
+    await db_session.flush()
+    await service.tick(db_session, datetime.now(UTC))
+    helper = await db_session.get(Task, row.helper_task_id)
+    ctx = build_ctx(db_engine, helper)
+    intake, _, _ = await resolve(db_session, ctx)
+    assert log_entry(ctx, intake, status="success").private is private
+    # 记在任务上：这一轮再往下续的也跟着；但它不算私聊，个人工具照样不挂。
+    stored = await db_session.get(Task, helper.id, populate_existing=True)
+    assert solo_group.kept_private(stored) is private
+    assert not solo_group.marked(stored) and not intake.private
+
+
 @pytest.mark.parametrize("feedback_status", ["completed", "blocked"])
 async def test_worker_uses_origin_human_and_resumes_original_session(
     db_engine, db_session, feedback_status

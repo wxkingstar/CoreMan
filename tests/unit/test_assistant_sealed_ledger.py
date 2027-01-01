@@ -300,6 +300,8 @@ RAW_STATEMENTS = {
     "coreman/runtime/worker/chat/feishu_docs.py": 1,  # `payload || …` 追加明文键 doc_links
     # `payload || …` / `payload - …` 加减明文键 solo_group；只对普通员工（个人助理不判断）
     "coreman/runtime/worker/chat/solo.py": 2,
+    # `payload || …` 追加明文键 private_log：对话记录跟着来源那一轮只给本人看
+    "coreman/core/chat/solo_group.py": 1,
     "coreman/runtime/worker/credential_cards.py": 2,  # `#-` 之后对助理的行再经 ORM 删一次
 }
 # 文件 → insert / update / 构造这些模型的语句条数：内容列都经过 sealed.seal_values，或只写元数据。

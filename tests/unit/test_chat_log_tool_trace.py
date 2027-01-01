@@ -26,7 +26,7 @@ def _entry(kind: str, trace: list[dict[str, str]] | None, *, personal: bool = Fa
         text="跑一下测试",
     )
     ctx: Any = SimpleNamespace(
-        task=SimpleNamespace(id=1, claimed_at=None),
+        task=SimpleNamespace(id=1, claimed_at=None, payload={}),
         stream_id=None,
         private_turn=False,
         personal_tools_turn=personal,

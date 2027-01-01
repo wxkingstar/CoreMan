@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, streams, tasks
 from coreman.core.bus.tasks import NewTask
-from coreman.core.chat import background_runs
+from coreman.core.chat import background_runs, solo_group
 from coreman.core.db.models import (
     BackgroundRun,
     Bot,
@@ -368,6 +368,30 @@ async def test_owner_message_joins_the_live_process_without_issuing_tokens(
     assert current is not None and current.payload["live_join"]
     # 接进去的一轮不新建后台阶段。
     assert await db_session.scalar(select(func.count()).select_from(BackgroundRun)) == 1
+
+
+@pytest.mark.parametrize("private", [False, True])
+async def test_background_follows_a_private_message_written_into_it(
+    db_engine: AsyncEngine, db_session: AsyncSession, private: bool
+) -> None:
+    """开工那一轮没认出单人群，后来并进去的一轮认出来了：后台续出的记录也只给本人看。"""
+    bot, _ = await feishu_bot(db_session)
+    first = LiveRelay(chats=[main_turn_with_background()])
+    await run_chat(db_engine, await feishu_task(db_session, bot, "开工", chat_type="group"), first)
+    run = await db_session.scalar(select(BackgroundRun))
+    assert run is not None
+    opened_by = run.origin_task_id
+    assert not await solo_group.source_private(db_session, opened_by)
+    joined = LiveRelay(
+        chats=[[runtime({"live_joined": {"tasks": [bg_task("a")]}}), *plain_turn("还在跑")]]
+    )
+    t = await feishu_task(db_session, bot, "现在什么进展", chat_type="group")
+    if private:
+        t.payload = {**t.payload, solo_group.PRIVATE_LOG_KEY: True}
+        await db_session.commit()
+    await run_chat(db_engine, t, joined)
+    db_session.expire_all()
+    assert await solo_group.source_private(db_session, opened_by) is private
 
 
 async def test_joined_reply_without_text_still_says_background_is_running(

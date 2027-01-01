@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
 from coreman.core.chat import bot_collaboration as service
-from coreman.core.chat import sessions
+from coreman.core.chat import sessions, solo_group
 from coreman.core.db.models import (
     Bot,
     BotCollaboration,
@@ -121,6 +121,8 @@ async def resolve(
     assert source is not None
     origin = await session.get(InboundEvent, source.inbound_event_id)
     assert origin is not None
+    if await solo_group.source_private(session, row.source_task_id):
+        await solo_group.keep_private(session, ctx.task)
     event = await session.get(InboundEvent, ctx.task.inbound_event_id)
     assert event is not None
     if phase == "helper":

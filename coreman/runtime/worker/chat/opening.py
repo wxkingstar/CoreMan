@@ -24,7 +24,7 @@ from coreman.core.auth.private_mcp_turn import attest_private_turn, deletion_rep
 from coreman.core.auth.system_access import build_system_access, mcp_runtime_supported
 from coreman.core.auth.token_issues import record_issues
 from coreman.core.bus import tasks
-from coreman.core.chat import alert_sources, chat_logs, sessions
+from coreman.core.chat import alert_sources, chat_logs, sessions, solo_group
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.chat.redaction import collect_secrets
 from coreman.core.cloud_proxy import confirm as cloud_confirm
@@ -731,6 +731,11 @@ class OpenStage(ChatStageBase):
             live_origin = _question(await background_runs.origin_text(session, live.run))
             current_task.payload = {**current_task.payload, "live_join": live.run.id}
             ctx.task.payload = {**ctx.task.payload, "live_join": live.run.id}
+            # 后台续出的记录看开工那一轮：只给本人看的一轮并进去之后，续出的也只给本人看。
+            if solo_group.kept_private(ctx.task):
+                opened_by = await session.get(Task, live.run.origin_task_id)
+                if opened_by is not None:
+                    await solo_group.keep_private(session, opened_by)
         # An alert turn is started by external text with nobody watching, so read-only is enforced
         # by withholding the means to write: bot and skill env, the cloud proxy, the catalog MCP.
         alert_turn = ctx.task.payload.get("origin") == alert_sources.ORIGIN

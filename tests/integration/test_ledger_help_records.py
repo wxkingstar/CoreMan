@@ -12,6 +12,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import client_session_key
+from coreman.core.chat import chat_logs
+from coreman.core.chat.chat_logs import ChatLogEntry
 from coreman.core.db.models import (
     ApiClient,
     ApiTask,
@@ -254,6 +256,57 @@ async def test_private_questions_to_a_colleague_are_recorded_without_their_words
     mirror = await _synced(db_session, ref)
     assert mirror is not None and mirror.status == "done" and mirror.summary == "已答复"
     await everyone_sees()
+
+
+@pytest.mark.parametrize("mark", ["solo_group", "private_log", "chat_log"])
+async def test_help_asked_where_only_the_asker_is_present_is_recorded_without_words(
+    db_session: AsyncSession, mark: str
+) -> None:
+    """单人群按私聊：向同事、向 AI 员工求助都只记谁找谁，任务页上看不到问题和答复。"""
+    bot, alice, bob = await _people(db_session)
+    route = await _route(db_session, bot)
+    row = await _ask_person(
+        db_session, bot, alice, bob, origin_chat_type="group", origin_chat_id=GROUP
+    )
+    asked = await _turn(db_session, bot, GROUP)
+    for task_id in (row.source_task_id, asked.id):
+        if mark == "chat_log":
+            entry = ChatLogEntry(
+                bot_id=bot.id,
+                bot_key=bot.bot_key,
+                platform="feishu",
+                chat_type="group",
+                message_type="text",
+                status="success",
+                request_at=datetime.now(UTC),
+                task_id=task_id,
+                private=True,
+            )
+            assert await chat_logs.insert_turn(db_session, entry)
+        else:
+            source = await db_session.get(Task, task_id)
+            assert source is not None
+            source.payload = {mark: True}
+    peer = _bot_help(route, asked, alice.id, question=row.question)
+    db_session.add(peer)
+    await db_session.flush()
+    refs = {f"human_help:{row.id}": "向鲍勃求助", f"bot_help:{peer.id}": "向数据助手求助"}
+
+    async def check(status: str) -> None:
+        for ref, title in refs.items():
+            mirror = await _synced(db_session, ref)
+            assert mirror is not None and (mirror.title, mirror.status) == (title, status)
+            assert not mirror.digest
+            shown = json.dumps(
+                await view.detail(db_session, mirror, None), ensure_ascii=False, default=str
+            )
+            assert "薪资" not in shown and "社保" not in shown and "公积金" not in shown
+
+    for ref in refs:
+        assert await _synced(db_session, ref) is not None
+    row.status, row.response = "answered", "是公积金补缴"
+    peer.status, peer.response = "completed", "是公积金补缴"
+    await check("done")
 
 
 # 答复到了，还没接着往下做、正在接着做、做完了，都算答复了。

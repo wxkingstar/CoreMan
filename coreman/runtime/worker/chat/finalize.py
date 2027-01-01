@@ -17,7 +17,7 @@ from coreman.core.api_tasks.service import SILENT_KEY
 from coreman.core.bots import auto_switch
 from coreman.core.bots.permissions import can_switch_relay
 from coreman.core.bus import outbox, streams, tasks
-from coreman.core.chat import chat_logs, interactions, liveness, sessions
+from coreman.core.chat import chat_logs, interactions, liveness, sessions, solo_group
 from coreman.core.chat.chat_logs import ChatLogEntry
 from coreman.core.chat.rate_limit import (
     RATE_LIMITED_CODE,
@@ -1265,6 +1265,8 @@ class FinalizeStage(ChatStageBase):
             "sse_timeout_seconds": intake.bot.sse_timeout_seconds,
             "verbosity_level": intake.bot.verbosity_level,
             "effort_level": pre.request.effort,
+            # 提问这一轮只给本人看的，答完接着做的那一轮也一样。
+            "private": ctx.private_turn or solo_group.kept_private(ctx.task),
         }
         state = {
             "questions": questions,

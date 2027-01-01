@@ -33,7 +33,7 @@ from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import leases, outbox, streams, tasks
 from coreman.core.bus.notify import notify
 from coreman.core.bus.tasks import ACTIVE
-from coreman.core.chat import chat_logs, group_observe, interactions, liveness
+from coreman.core.chat import chat_logs, group_observe, interactions, liveness, solo_group
 from coreman.core.chat.chat_logs import ChatLogEntry, ChatLogWriter
 from coreman.core.config import get_settings
 from coreman.core.db import outage
@@ -493,7 +493,7 @@ def _lost_entry(
         error_code=LOST_ERROR_CODE,
         error_message=LOST_ERROR_MESSAGE,
         latency_ms=int((now - request_at).total_seconds() * 1000),
-        private=dispatched,
+        private=dispatched or solo_group.kept_private(task),
         # 一律不算触达：带着 user_id 的任务都是平台建的（任务平台开工、API、各种续接），不是这个
         # 人刚发来的私聊消息；载荷里也多半没有那条消息，会话号是拿会话键兜底的，可能只是占位
         # （`work:<任务编号>`），不是一个能推送的会话。

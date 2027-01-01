@@ -24,6 +24,7 @@ from coreman.core.audit import record_audit
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.bus import outbox, tasks
 from coreman.core.bus.tasks import NewTask
+from coreman.core.chat import solo_group
 from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import (
     Bot,
@@ -1280,6 +1281,7 @@ async def _resume(session: AsyncSession, row: CredentialRequest, bot: Bot, user:
                 "serialize_session": True,
                 "bot_key": bot.bot_key,
                 "platform_user_id": identity.platform_user_id if identity else "",
+                **await solo_group.inherited(session, row.origin_task_id),
             },
         ),
     )

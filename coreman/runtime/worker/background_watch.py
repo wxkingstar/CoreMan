@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from coreman.core.bus import outbox, tasks
-from coreman.core.chat import background_runs, chat_logs
+from coreman.core.chat import background_runs, chat_logs, solo_group
 from coreman.core.chat.chat_logs import ChatLogEntry
 from coreman.core.db.models import BackgroundRun, Bot, RelayServer, RuntimeNode
 from coreman.core.i18n.messages import msg
@@ -418,6 +418,8 @@ class _Watch:
             # 后台续出的回合不是本人发来的私聊，不算触达；不出声的一轮会话号还是占位的
             # （`work:<任务编号>`），记下来之后他的私聊通知都会发到一个不存在的会话。
             reach=False,
+            # 开工那一轮只给本人看的，后台续出的同样。
+            private=await solo_group.source_private(session, run.origin_task_id),
         )
         await chat_logs.insert_turn(session, entry)
         self.delivered, self.usage = [], _Usage()

@@ -9,6 +9,7 @@ from sqlalchemy.exc import ProgrammingError
 
 from coreman.core.bus import tasks
 from coreman.core.bus.tasks import NewTask
+from coreman.core.chat import solo_group
 from coreman.core.db.models import (
     CredentialRequest,
     InboundEvent,
@@ -82,12 +83,19 @@ async def _sealed_left(session, ev, click) -> bool:
     return "sealed" in ev_row.payload["card_action"] or "sealed" in task_row.payload["card_action"]
 
 
-async def test_owner_submit_saves_resumes_and_wipes(db_session, db_engine):
+@pytest.mark.parametrize("private", [False, True])
+async def test_owner_submit_saves_resumes_and_wipes(db_session, db_engine, private):
     bot, user, cipher, row = await _prepared(db_session)
+    if private:
+        origin = await db_session.get(Task, row.origin_task_id)
+        origin.payload = {**origin.payload, solo_group.PAYLOAD_KEY: True}
+        await db_session.commit()
     ev, click = await _click(db_session, cipher, bot, row.id, VALUES)
     await CardActionHandler().run(build_ctx(db_engine, click))
     await db_session.refresh(row)
     assert row.status == "submitted" and row.resume_task_id is not None
+    resumed = await db_session.get(Task, row.resume_task_id)
+    assert solo_group.kept_private(resumed) is private and not solo_group.marked(resumed)
     done = await db_session.get(Task, click.id, populate_existing=True)
     assert done.result == {"card": "saved"}
     assert not await _sealed_left(db_session, ev, click)
