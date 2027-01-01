@@ -18,6 +18,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskRun,
 )
+from coreman.core.personal_credentials import service as credentials
 from coreman.core.systems_catalog import work_writes
 from coreman.core.work_tasks import (
     agent_tools,
@@ -534,7 +535,7 @@ async def test_a_failed_continue_keeps_what_was_said(db_session, monkeypatch):
 
 
 async def test_words_kept_for_another_employee_are_stored_as_hers(db_session, monkeypatch):
-    """暂停之后换了员工：原来那一轮不能照原样再排，当成她说的话存着，不进代表人那一轮。"""
+    """暂停之后换了员工：原来那一轮不能照原样再排，当成她说的话另排，不进代表人那一轮。"""
     s = await _ready(db_session, monkeypatch)
     child = await _child(s)
     await _stopped(s, child)
@@ -543,10 +544,11 @@ async def test_words_kept_for_another_employee_are_stored_as_hers(db_session, mo
     await _pause(s, child)
     child.assignee_bot_id = s.lead.id
     await s.db.commit()
-    turns_now = [t for t in await _continue(s, child) if t.bot_id == s.lead.id]
-    assert all(SAID not in t.payload["work_note"] for t in turns_now)
-    assert results.speakers(child) == [s.carol.id]
-    assert SAID in results.words(child, s.carol.id)
+    his, hers = [t for t in await _continue(s, child) if t.bot_id == s.lead.id]
+    assert his.user_id == s.bob.id and SAID not in his.payload["work_note"]
+    assert hers.user_id == s.carol.id and SAID in hers.payload["work_note"]
+    assert await work_writes.refused(s.db, child, s.carol.id, hers.payload)
+    assert not results.speakers(child)
 
 
 async def test_an_edit_made_while_paused_runs_as_who_made_it(db_session, monkeypatch):
@@ -557,10 +559,8 @@ async def test_an_edit_made_while_paused_runs_as_who_made_it(db_session, monkeyp
     await _pause(s, child)
     await people._tell(s.db, child, s.carol, "carol在任务页改了这件事：改成三步")
     await s.db.commit()
-    (his,) = await _continue(s, child)
+    his, hers = await _continue(s, child)
     assert his.user_id == s.bob.id and "改成三步" not in his.payload["work_note"]
-    await _ends(s, his, "看过了。")
-    (hers,) = await _turns(s.db, child)
     assert hers.user_id == s.carol.id and "改成三步" in hers.payload["work_note"]
     assert hers.payload["work_trigger"] == "edited" and not results.speakers(child)
 
@@ -913,7 +913,7 @@ async def test_a_lost_turn_is_awaited_even_if_the_last_one_fails(db_session, mon
 
 
 async def test_an_open_form_still_holds_the_delivery(db_session, monkeypatch):
-    """代表人那一轮发了凭证表单、只回了一句：他在别人那一轮跑着时填完，也等续接的那一轮做完。"""
+    """代表人那一轮发了凭证表单、只回了一句：他在别人那一轮跑着时填完，轮到时以他的身份接着做完。"""
     s = await _ready(db_session, monkeypatch)
     child, his, first, second = await _two_waiting(s)
     form = CredentialRequest(
@@ -924,6 +924,7 @@ async def test_an_open_form_still_holds_the_delivery(db_session, monkeypatch):
         origin_chat_id=f"work:{child.code}",
         origin_chat_type="single",
         fields=[{"key": "API_KEY", "label": "k", "secret": True}],
+        save=True,
         expires_at=now() + timedelta(hours=1),
     )
     s.db.add(form)
@@ -931,12 +932,40 @@ async def test_an_open_form_still_holds_the_delivery(db_session, monkeypatch):
     await _ends(s, his, "请先填一下表单。")
     assert child.delivery["unsettled"]["waiting"]
     await _opens(s, first, s.alice)
-    form.status = "submitted"
+    filled = await credentials.submit(
+        s.db, s.cipher, form.id, actor_id=s.bob.id, values={"API_KEY": "k-778899"}
+    )
+    assert filled.status == "saved"
     await s.db.commit()
     await _ends(s, first, "不客气。")
     await _opens(s, second, s.carol)
     await _ends(s, second, "不客气。")
-    assert child.status == "waiting"
+    (resumed,) = [t for t in await _left(s, child) if t.id not in (his.id, first.id, second.id)]
+    assert resumed.user_id == s.bob.id and "API_KEY" in resumed.payload["work_note"]
+    await _opens(s, resumed)
+    await _ends(s, resumed, f"{child.code} 完成：接好了")
+    assert (child.status, child.summary) == ("done", "接好了")
+
+
+@pytest.mark.parametrize("ending", ["error", "stuck"])
+async def test_an_edit_does_not_cover_his_failure(db_session, monkeypatch, ending):
+    """只有暂停期间 carol 改了要求：代表人那一轮没做成，她那一轮随口一句也不算交付。"""
+    s = await _ready(db_session, monkeypatch)
+    child = await _child(s)
+    child.reviewer_user_id = s.carol.id
+    await _stopped(s, child)
+    await _pause(s, child)
+    await people._tell(s.db, child, s.carol, "carol把要求改成三步")
+    await s.db.commit()
+    his, hers = await _continue(s, child)
+    assert hers.user_id == s.carol.id and "三步" in hers.payload["work_note"]
+    if ending == "error":
+        await _ends(s, his, "缺权限", "error", error_code="claude_error")
+    else:
+        await _ends(s, his, f"{child.code} 卡住：缺权限")
+    await _opens(s, hers, s.carol)
+    await _ends(s, hers, "不客气。")
+    assert child.status == "waiting" and "缺权限" in child.waiting_on["human_text"]
 
 
 async def test_an_edit_during_the_pause_does_not_undo_the_delivery(db_session, monkeypatch):
@@ -950,12 +979,11 @@ async def test_an_edit_during_the_pause_does_not_undo_the_delivery(db_session, m
     await _pause(s, child)
     await people._tell(s.db, child, s.carol, "carol把要求改成三步")
     await s.db.commit()
-    his, hers = await _continue(s, child)
+    his, hers, last = await _continue(s, child)
     await _ends(s, his, f"{child.code} 完成：两步")
     await _opens(s, hers, s.alice)
     await _ends(s, hers, f"{child.code} 完成：按钮也改成蓝色了")
     assert child.status == "waiting"
-    (last,) = [t for t in await _left(s, child) if t.id not in (his.id, hers.id)]
     assert last.user_id == s.carol.id and "三步" in last.payload["work_note"]
     await _opens(s, last, s.carol)
     await _ends(s, last, "已经是三步了。")

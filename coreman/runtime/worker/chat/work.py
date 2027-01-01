@@ -1220,6 +1220,11 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
         # 批准的先留着：这时排出去，别人随口一句会抢在子任务的结果、他的答复前面算成交付。牵头的
         # 只回一句不算交付，不用留。
         await turns.apart(session, row)
+        if row.status == "in_progress" and row.principal_pinned and not results.leads(row):
+            # 停着时别人改的要求也这时排：等收尾再排的话，这一轮没做成就没有它的结论可留了。
+            for user_id in results.speakers(row):
+                if user_id != row.principal_user_id and results.on_itself(row, user_id):
+                    await execute.pass_words(session, row, user_id)
         if row.status == "in_progress" and await turns.apart_behind(session, row, ctx.task.id):
             # 这几轮没做完之前都算在排队：前一位交付的留着，不被后一位随口一句顶掉。
             waits.queue(row, intake.bot.name)
@@ -2634,7 +2639,9 @@ async def _settle_kept(
         before_ask, before_status = row.ask, row.status
         _stop_on(row, waiting)
         said = str(waiting["human_text"])
-        return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
+        line = await _parked(session, row, run, before_ask, before_status, said, now, base_url)
+        resumed = await wakeups.form_filled(session, row, last["turn"])
+        return await state_line(session, row) if resumed else line
     if run is not None:
         run.status = "failed" if failed else "waiting"
         run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now

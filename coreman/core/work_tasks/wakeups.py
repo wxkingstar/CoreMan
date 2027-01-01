@@ -1007,6 +1007,38 @@ async def wait_for_form(session: AsyncSession, row: WorkTask, form: CredentialRe
     return str(waiting["human_text"])
 
 
+async def form_filled(session: AsyncSession, row: WorkTask, chat_task_id: int) -> bool:
+    """留着的那一轮（`chat_task_id`）发了凭证表单，轮到照它停下等人时他已经填了，原会话又没续接
+    （中间有别人的一轮，见 personal_credentials 的 `newer_turn_by_other`）：以他的身份接着做。"""
+    if "credential" not in (row.waiting_on or {}):
+        return False
+    form = await session.scalar(
+        select(CredentialRequest)
+        .where(CredentialRequest.origin_task_id == chat_task_id)
+        .order_by(CredentialRequest.created_at)
+        .limit(1)
+    )
+    if form is None or form.status != "submitted" or form.resume_task_id is not None:
+        return False
+    user = await session.get(User, form.user_id)
+    if user is None or form.deliver is not None:
+        return False
+    keys = sorted(str(f.get("key")) for f in form.fields)
+    said = (
+        f"{name_of(user)}已保存凭证 {'、'.join(keys)}（这一轮起可用）。"
+        if form.save
+        else f"{name_of(user)}填过 {'、'.join(keys)}，但没能交给你：还要用就重新请他填。"
+    )
+    return await _restart(
+        session,
+        row,
+        trigger="credential",
+        note=said + NOTE_CONTINUE,
+        user=user,
+        detail={"keys": keys},
+    )
+
+
 def _wants(row: WorkTask, user_id: uuid.UUID, keys: set[str]) -> bool:
     waiting = row.waiting_on or {}
     marker = waiting.get("credential")
