@@ -48,6 +48,8 @@ from coreman.core.work_tasks.service import (
 
 DETAIL_LIMIT = 6000
 NOTE_LIMIT = 20000
+# 调度员记成完成（`resolve_task`）时，在等的那位在那一轮里真的说了话：他的 id。
+SPOKE = "spoke"
 # 没在等的结果交回牵头的调度员时，前后各说一句：怎么来的、接下来怎么办。
 UNWAITED = (
     "这件子任务有了结果，但你没在等它（多半是上一轮发出去后对方马上就答了），那一轮看不到",
@@ -367,7 +369,10 @@ async def _held_note(session: AsyncSession, rows: list[WorkTask]) -> str:
 
 
 async def _answered_by(session: AsyncSession, child: WorkTask) -> uuid.UUID | None:
-    """这件事是谁答的；不是人答的（AI 员工做的、取消的）返回空。"""
+    """这件事是谁答的；不是人答的（AI 员工做的、取消的）返回空。
+
+    只认真的开口的人：在卡片、任务页上点的人（代答的是代答的人），或调度员记成完成的那一轮里说了话
+    的（见 `agent_tools.resolve_task` 的 `SPOKE`）。在等谁、派给谁，不等于他答了。"""
     if child.status != "done" or child.assignee_user_id is None:
         return None
     last = await session.scalar(
@@ -381,8 +386,8 @@ async def _answered_by(session: AsyncSession, child: WorkTask) -> uuid.UUID | No
     )
     if last is None:
         return None
-    by = (last.agent_detail or {}).get("by") if last.kind == "answer" else None
-    return uuid.UUID(by) if by else child.assignee_user_id
+    by = last.actor_id if last.actor_type == "human" else (last.agent_detail or {}).get(SPOKE)
+    return uuid.UUID(by) if by else None
 
 
 async def _answerer(
@@ -390,7 +395,7 @@ async def _answerer(
 ) -> User | None:
     """代表人锁定的事（开发类任务群）：问的人答复后，以答复人的身份交回调度员推进。
 
-    答复人是在卡片上点的人（含代答的人），或调度员按群里的话记成完成时那件事在等的人。
+    答复人见 `_answered_by`：点的人（含代答的人），或调度员按他说的话记成完成的那位。
     这一批里只有一位不是代表人的答复人时以他的身份做；没有、或有好几位时仍以代表人的身份做
     （别人的话要动手，由调度员请技术负责人确认）。
     """

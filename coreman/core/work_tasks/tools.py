@@ -409,15 +409,22 @@ async def start_task(
             results.append({"code": code, "started": False, "reason": refusal})
             continue
         # 还没开工的谁都能叫（见 start_refusal）；做到一半叫它接着做的，和补话一样看权限。
-        borrowed = {} if cron or row.claimed_at is None else await borrows(session, row, actor)
+        again = not cron and row.claimed_at is not None
+        borrowed = await borrows(session, row, actor) if again else {}
         try:
             async with session.begin_nested():
-                if not cron:
-                    # 人工开工、接着做：以叫的人的身份做（见 start_refusal）。
-                    drive(row, actor.id)
-                elif row.requester_user_id is not None:
-                    # 定时领取是自动开工：以创建人的身份做；AI 员工建的沿用任务链上的代表人。
-                    drive(row, row.requester_user_id)
+                # 人工开工、接着做：以叫的人的身份做（见 start_refusal）。定时领取是自动开工：
+                # 以创建人的身份做；AI 员工建的沿用任务链上的代表人。
+                by: User | None = actor
+                if cron:
+                    by = (
+                        await session.get(User, row.requester_user_id)
+                        if row.requester_user_id
+                        else None
+                    )
+                if by is not None:
+                    await execute.lasting(session, row, bot, by)
+                    drive(row, by.id)
                 if row.assignee_bot_id != bot.id:
                     # 创建人叫了别的员工：被叫的那位接手。
                     before = row.assignee_bot_id
@@ -438,11 +445,17 @@ async def start_task(
                     trigger=capability.kind,
                     triggered_by={**triggered_by, **borrowed},
                     note=str(args.get("note") or "")[:NOTE_LIMIT],
+                    as_user=execute.own_name(row, by) if by is not None else None,
+                    # 做到一半来叫的，说明里是他补的话。
+                    words_of=actor if again else None,
                 )
         except WorkTaskError as exc:
             results.append({"code": code, "started": False, "reason": exc.message})
             continue
-        results.append({"code": code, "started": True, "title": row.title})
+        done: dict[str, Any] = {"code": code, "started": True, "title": row.title}
+        if again and await execute.only_discusses(session, row, bot, actor):
+            done["note"] = "只当作讨论交给了它：要动手的，由它请需求负责人或技术负责人确认"
+        results.append(done)
     return {"results": results}
 
 

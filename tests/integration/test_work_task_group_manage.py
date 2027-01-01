@@ -12,7 +12,14 @@ from urllib.parse import quote
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import InboundEvent, InteractionState, OutboxItem, Setting, WorkTask
+from coreman.core.db.models import (
+    InboundEvent,
+    InteractionState,
+    OutboxItem,
+    Setting,
+    Task,
+    WorkTask,
+)
 from coreman.core.platforms.feishu import FeishuError
 from coreman.core.work_tasks import agent_tools, flow, group_create, group_manage, tools
 from coreman.runtime.worker import work_task_group_cards
@@ -81,6 +88,13 @@ async def _group(db_session, monkeypatch):
         selected={"bots": [], "people": [str(bob.id)]},
     )
     row = await db_session.scalar(select(WorkTask))
+    # 第一轮以叫开工的 alice 的身份做（见 test_work_task_own_identity）；用例都从以代表人 bob 的
+    # 身份做的一轮开始。
+    first = await db_session.scalar(select(Task).where(Task.session_key == f"work:{row.code}"))
+    first.user_id = bob.id
+    by = {k: v for k, v in first.payload["work_triggered_by"].items() if "act_as" not in k}
+    first.payload = {**first.payload, "platform_user_id": "ou_bob", "work_triggered_by": by}
+    await db_session.commit()
     fake.calls.clear()
     return lead, cipher, alice, bob, staff, turn, fake, row
 

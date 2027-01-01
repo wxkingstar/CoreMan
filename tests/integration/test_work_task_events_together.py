@@ -349,7 +349,9 @@ async def test_words_of_different_people_never_share_a_turn(db_session, monkeypa
             assert (turn.user_id, by["user_id"]) == (s.alice.id, str(s.alice.id))
         if BLUE in note:
             assert by["user_id"] == str(s.bob.id)
-            assert turn.user_id == (s.alice.id if pinned else s.bob.id)
+            # 代表人锁定也不借他的身份。
+            assert turn.user_id == s.bob.id
+            assert child.principal_user_id == (s.alice.id if pinned else s.bob.id)
     seen = await _drain(s)
     assert [seen.count(text) for text in (REMARK, NEW, BLUE)] == [1, 1, 1], seen
 

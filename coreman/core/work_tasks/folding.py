@@ -20,7 +20,7 @@ from coreman.core.chat import steering
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import Task, User, WorkTask
 from coreman.core.work_tasks import turns
-from coreman.core.work_tasks.service import now
+from coreman.core.work_tasks.service import BORROWED, now
 
 # 并进去的几段：谁说的话、平台说的事分开记，说明太长时只省平台的（见 `render`）。
 PARTS_KEY = "work_parts"
@@ -64,6 +64,14 @@ def _speaker(payload: dict[str, Any]) -> str | None:
     if by.get("user_id"):
         return str(by["user_id"])
     return "group" if payload.get("work_trigger") == "dispatch" else None
+
+
+def _asked_turn(payload: dict[str, Any], triggered_by: dict[str, Any]) -> bool:
+    """一轮是他答了问他的，能写业务系统；另一轮是他自己补的、没有这个权限：各排各的。"""
+    by = payload.get("work_triggered_by") or {}
+    return (BORROWED in triggered_by and "act_as" in by and BORROWED not in by) or (
+        BORROWED in by and "act_as" in triggered_by and BORROWED not in triggered_by
+    )
 
 
 def _parts(turn: Task) -> list[dict[str, Any]]:
@@ -115,10 +123,11 @@ async def fold(
     quiet: bool,
     priority: int = 0,
     run_after: datetime | None = None,
+    discussion: bool = False,
 ) -> Task | None:
     """把新来的一轮并进排着的，返回并进了哪一轮，没并返回空。`told`：`turns.with_left_over`
     给的载荷键；`said`：里面有谁在子任务上说的话（见 `turns.SAID_KEY`）；`run_after`：还等着他把话
-    说全，到这时才开始。
+    说全，到这时才开始；`discussion`：新来的只是讨论，只并进同样的一轮。
     """
     if run_after is None:
         await hurry(session, row)
@@ -131,7 +140,9 @@ async def fold(
         if (
             payload.get("platform_user_id") != platform_user_id
             or payload.get("work_trigger") in ("approved", "approval")
-            or turns.limited(turn)
+            or turns.limited(turn) != discussion
+            or payload.get("work_readonly")
+            or _asked_turn(payload, triggered_by)
             or payload.get(_QUIET)
             # 正在往跑着的那一轮里送，送出去的话不能再变（见 lead_note）。
             or payload.get(steering.STEER_KEY)

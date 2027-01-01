@@ -17,11 +17,11 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
-from coreman.core.api_tasks.service import feishu_user_id
+from coreman.core.api_tasks.service import allowed_to_use, feishu_user_id
 from coreman.core.assistants import sealed
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import steering
-from coreman.core.chat.dispatch import is_lead, work_session_key
+from coreman.core.chat.dispatch import DISCUSSION, is_lead, speaks_directly, work_session_key
 from coreman.core.db.models import (
     Bot,
     InboundEvent,
@@ -108,6 +108,33 @@ _RESTART = (
 _SPOKEN = ("chat", "web", "comment", "credential")
 
 
+def own_name(row: WorkTask, user: User) -> User | None:
+    """代表人锁定时，别人叫它做的这一轮以他自己的身份做，给 `start` 的 as_user；没锁定的由
+    `service.drive` 换代表人，不用另写。"""
+    return user if row.principal_pinned and row.principal_user_id != user.id else None
+
+
+async def lasting(session: AsyncSession, row: WorkTask, bot: Bot, user: User) -> None:
+    """代表人锁定的事第一次开工：这一轮以叫的人的身份做，之后平台叫的、拆出去的都以代表人的身份做，
+    代表人用不了这位员工就先别开。用不了时抛 `WorkTaskError`。"""
+    if row.claimed_at is None and row.principal_user_id and own_name(row, user) is not None:
+        await usable_bot(session, bot.id, row.principal_user_id)
+
+
+async def only_discusses(session: AsyncSession, row: WorkTask, bot: Bot, user: User) -> bool:
+    """代表人锁定的牵头任务上，他补的话只进讨论：不是代表人，也不是能用这位员工的需求负责人。
+
+    和群里说的一样（见 dispatch.DISCUSSION）。拆出去的子任务以代表人的身份做：直接照他的话派活，
+    等于借代表人的身份做事。
+    """
+    return (
+        own_name(row, user) is not None
+        and is_lead(row)
+        and row.parent_id is None
+        and not (speaks_directly(row, user.id) and await allowed_to_use(session, bot, user.id))
+    )
+
+
 async def start(
     session: AsyncSession,
     row: WorkTask,
@@ -120,6 +147,7 @@ async def start(
     silent: bool = False,
     quiet: bool = False,
     as_user: User | None = None,
+    words_of: User | None = None,
     wake: bool = False,
     said: list[dict[str, Any]] | None = None,
     run_after: datetime | None = None,
@@ -140,6 +168,9 @@ async def start(
 
     `as_user`：这一轮以他的身份做，不以代表人（问的人答复后交回、以答复人身份推进时用，
     见 flow.resume_parent）；代表人不变。
+
+    `words_of`：说明里是他补的话。代表人锁定时不借代表人的身份办：牵头任务上只进讨论（见
+    `only_discusses`），其余以他自己的身份做。
 
     `original`：说明里除了平台写的开头，这一轮真正要办的事（见 `turns.ORIGINAL_KEY`）；不传
     表示说明本身就是。
@@ -186,9 +217,15 @@ async def start(
     principal = await session.get(User, row.principal_user_id)
     if principal is None or principal.status != "active":
         raise WorkTaskError(409, f"{row.code} 的代表人已停用")
-    actor = as_user or principal
-    await usable_bot(session, bot.id, actor.id)
+    discussion = words_of is not None and await only_discusses(session, row, bot, words_of)
+    if words_of is not None and not discussion:
+        as_user = own_name(row, words_of)
+    actor = words_of if words_of is not None and discussion else as_user or principal
+    # 讨论汇总不以谁的身份做事，不看说话的人能不能用它（和群里一样）。
+    await usable_bot(session, bot.id, principal.id if discussion else actor.id)
     pid = await feishu_user_id(session, actor.id)
+    if not pid and discussion:
+        pid = await feishu_user_id(session, principal.id)  # 只用来排这一轮，不以谁的身份做
     if not pid:
         raise WorkTaskError(409, f"{name_of(actor)}没有飞书身份，没法以他的身份去做")
     if as_user is not None:
@@ -203,7 +240,7 @@ async def start(
         # 之前存的 chat_id 是代表人的私聊，不是任务群，清掉。
         row.dispatcher_bot_id, row.platform, row.chat_id = bot.id, "feishu", None
     given = original is not None
-    if trigger != "github":
+    if trigger != "github" and not discussion:
         # GitHub 的动静之前没能叫起它、一直留着的，和这一轮一起交；这一轮又断了也不能丢。
         missed = await github_hooks.with_missed(session, row, "")
         note += missed
@@ -218,13 +255,17 @@ async def start(
             row,
             platform_user_id=pid,
             silent=silent or quiet,
+            plain=not discussion,
             spoken="user_id" in triggered_by,
         )
         said = [*lost, *(said or [])]
     said = list(said or [])
-    if not quiet:
+    if not quiet and not discussion:
         # 它忙着、停着时存下的子任务结果和话，和这一轮一起交；这一轮又断了也不能丢。
         alone = trigger == "approved" or triggered_by.get("user_id") not in (None, str(actor.id))
+        if as_user is not None and service.BORROWED not in triggered_by:
+            # 他答了问他的，这一轮能写业务系统；他自己补的话没有这个权限，另排一轮。
+            alone = alone or bool(await service.borrows(session, row, as_user))
         news, by, more = await flow.with_stored(session, row, actor, words=not alone)
         said += more
         if news:
@@ -266,6 +307,7 @@ async def start(
             silent=silent,
             quiet=quiet,
             run_after=run_after,
+            discussion=discussion,
         )
     )
     event_id = (
@@ -287,7 +329,8 @@ async def start(
         row.claimed_at = now()
         await aftercare.due_from_start(session, row)
     row.closed_at = None
-    if (trigger in _SPOKEN and waits.answered_by(row, triggered_by.get("user_id"))) or (
+    said_it = trigger in _SPOKEN and not discussion
+    if (said_it and waits.answered_by(row, triggered_by.get("user_id"))) or (
         trigger == "runtime" and "auto" in (row.waiting_on or {})
     ):
         row.ask = None  # 他自己开口了，或卡上说的缺的命令现在有了：不用再点
@@ -337,6 +380,8 @@ async def start(
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None and trigger != "approved":
         line += f"，以{name_of(as_user)}的身份做"
+    if discussion:
+        line = f"{who}补充的话按讨论交给{bot.name}，要动手的由它请负责人确认"
     add_event(
         session,
         row,
@@ -357,7 +402,10 @@ async def start(
         await woke(session, row, folded, happened_at=happened_at)
         return
     if chat_type == "single" and not silent:
-        await _announce(session, row, bot, chat_id, principal, pid, event_id, line)
+        # 说在代表人的私聊里：以别人的身份做的一轮，收的人也是代表人。
+        to = pid if actor.id == principal.id else await feishu_user_id(session, principal.id)
+        if to:
+            await _announce(session, row, bot, chat_id, principal, to, event_id, line)
     turn = await tasks.enqueue(
         session,
         tasks.NewTask(
@@ -378,6 +426,11 @@ async def start(
                 **({QUIET_KEY: True} if quiet else {}),
                 **({steering.STEER_KEY: steer} if steer else {}),
                 "work_triggered_by": triggered_by,
+                **(
+                    {"work_mode": DISCUSSION, "work_speakers": [str(actor.id)]}
+                    if discussion
+                    else {}
+                ),
                 "bot_key": bot.bot_key,
                 "platform_user_id": pid,
                 "serialize_session": True,
@@ -481,6 +534,7 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
         )
     note = await waiting_note(session, row, f"{name_of(user)}在任务页叫你看一下。") if wake else ""
     borrowed = await service.borrows(session, row, user) if row.claimed_at is not None else {}
+    await lasting(session, row, bot, user)
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id
     service.drive(row, user.id)
@@ -493,6 +547,7 @@ async def drive_start(session: AsyncSession, row: WorkTask, user: User) -> None:
                 trigger="web",
                 triggered_by={"user_id": str(user.id), "name": name_of(user), **borrowed},
                 note=note,
+                as_user=own_name(row, user),
                 wake=wake,
             )
     except WorkTaskError:
@@ -745,6 +800,7 @@ async def answer(
                     trigger=trigger,
                     triggered_by={"user_id": str(user.id), "name": name_of(user)},
                     note=note + instead,
+                    as_user=None if instead else own_name(row, user),
                 )
         except WorkTaskError as exc:
             # 交不回去（例如代表人没私聊过它）：退回照样生效，改成等人叫它开工。
@@ -910,7 +966,10 @@ async def _hand_back(
                 note=note,
                 silent=silent,
                 wake=True,  # 能不能叫上面已经核对过
-                as_user=user if his and row.principal_user_id != user.id else None,
+                # 答的是问他的卡：以他的身份做；自己补的话看 words_of，他用不了这位员工就叫不起来，
+                # 不退回代表人的身份。
+                as_user=own_name(row, user) if (his or answered) and not instead else None,
+                words_of=None if his or answered else user,
                 said=turns.news(kept),
             )
     except WorkTaskError:
@@ -955,12 +1014,18 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
     note = await waiting_note(session, parent, results.words(parent, user_id))
     # 能管上级任务的人才换成以他的身份做；否则仍以上级的代表人身份，话照样带过去。
     # 他起不来这一轮的也一样（见 stand_in）。
-    before = parent.principal_user_id
-    if service.can_manage(parent, user):
-        if instead := await stand_in.needed(session, parent, bot, user):
-            note += instead
-        else:
+    # 代表人锁定的不借代表人的身份：以他自己的身份做，或只进讨论（见 start 的 words_of）。
+    before, pinned = parent.principal_user_id, parent.principal_pinned
+    borrowed = await service.borrows(session, parent, user) if pinned else {}
+    instead = ""
+    if pinned:
+        if not await only_discusses(session, parent, bot, user):
+            instead = await stand_in.needed(session, parent, bot, user)
+    elif service.can_manage(parent, user):
+        instead = await stand_in.needed(session, parent, bot, user)
+        if not instead:
             service.drive(parent, user.id)
+    note += instead
     try:
         async with session.begin_nested():
             said = results.told(parent, user_id)
@@ -969,8 +1034,9 @@ async def pass_words(session: AsyncSession, parent: WorkTask, user_id: uuid.UUID
                 parent,
                 bot=bot,
                 trigger="child_comment",
-                triggered_by={"user_id": str(user.id), "name": name_of(user)},
+                triggered_by={"user_id": str(user.id), "name": name_of(user), **borrowed},
                 note=note,
+                words_of=user if pinned and not instead else None,
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
                 wake=True,
                 said=said,

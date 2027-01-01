@@ -278,7 +278,7 @@ async def test_a_delivery_does_not_borrow_someone_elses_answer(db_session, monke
 
 async def _long_then_words(s, size: int) -> None:
     s.children[0].report = REPORT + "长" * size
-    s.children[1].principal_user_id = s.alice.id
+    s.children[1].principal_user_id = s.bob.id
     await s.db.commit()
     await _call(s, "wait_for")
     await _finish_runs(s.db, s.row)
@@ -290,7 +290,7 @@ async def test_pausing_keeps_what_came_after_a_long_result(db_session, monkeypat
     s = await _ready(db_session, monkeypatch, "A", "B")
     await _long_then_words(s, 11000)
     if more == "words":
-        assert await execute.tell_parent(s.db, s.children[1], s.alice, WORDS)
+        assert await execute.tell_parent(s.db, s.children[1], s.bob, WORDS)
         await s.db.commit()
     else:
         s.children[1].report = B_REPORT
@@ -316,7 +316,7 @@ async def test_words_after_a_long_result_survive_more_than_one_break(db_session,
         queued = await _turns(s.db, s.row)
         turn = queued[0] if queued else await _redone(s, timedelta(hours=1))
         if WORDS not in turn.payload["work_note"]:
-            assert await execute.tell_parent(s.db, s.children[1], s.alice, WORDS)
+            assert await execute.tell_parent(s.db, s.children[1], s.bob, WORDS)
             await s.db.commit()
             (turn,) = await _turns(s.db, s.row)
         assert WORDS in turn.payload["work_note"]
@@ -394,7 +394,7 @@ async def test_stopping_does_not_drop_what_someone_else_said(db_session, monkeyp
     s = await _ready(db_session, monkeypatch, "A", "B")
     a = s.children[0]
     s.row.principal_user_id, s.row.requester_user_id = s.alice.id, s.alice.id
-    s.row.owners, a.principal_user_id = {}, s.bob.id
+    s.row.owners, a.principal_user_id, s.row.principal_pinned = {}, s.bob.id, False
     await _call(s, "wait_for")
     await _finish_runs(s.db, s.row)
     assert not service.can_manage(s.row, s.bob)

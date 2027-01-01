@@ -1069,22 +1069,26 @@ async def credential_saved(
     return woke
 
 
-async def _last_actor(session: AsyncSession, row: WorkTask) -> User | None:
-    """上一轮以谁的身份做（答复人身份交回的那种）：接着做仍以他的身份。"""
+async def _last_actor(session: AsyncSession, row: WorkTask) -> tuple[User | None, dict[str, str]]:
+    """上一轮以谁的身份做（答复人身份交回的那种）：接着做仍以他的身份。
+
+    后一项是他没有权限推进这件事的记号（见 `service.borrows`），接着带上。"""
     run = await session.scalar(
         select(WorkTaskRun)
         .where(WorkTaskRun.work_task_id == row.id)
         .order_by(WorkTaskRun.id.desc())
         .limit(1)
     )
-    raw = (run.triggered_by or {}).get("act_as") if run is not None else None
-    if not raw:
-        return None
+    by = (run.triggered_by or {}) if run is not None else {}
+    if not (raw := by.get("act_as")):
+        return None, {}
     try:
         user = await session.get(User, uuid.UUID(str(raw)))
     except ValueError:
-        return None
-    return user if user is not None and user.status == "active" else None
+        return None, {}
+    if user is None or user.status != "active":
+        return None, {}
+    return user, {k: v for k, v in by.items() if k == service.BORROWED}
 
 
 async def _restart(
@@ -1108,12 +1112,15 @@ async def _restart(
     waiting, code = dict(row.waiting_on or {}), row.code
     before = row.principal_user_id
     as_user: User | None = None
+    last, borrowed = await _last_actor(session, row)
     if user is not None:
         # 人存的凭证：以他的身份做（代表人锁定的不换代表人，这一轮以他的身份做）。
         service.drive(row, user.id)
         as_user = user if row.principal_user_id != user.id else None
+        # 上一轮是他自己补的话、没有权限推进：点了授权、存了凭证也还是那句话。
+        borrowed = borrowed if last is not None and last.id == user.id else {}
     else:
-        as_user = await _last_actor(session, row)
+        as_user = last
     # 调度员交来的、群里发起的：本来就不出声，结果由平台交回上级或进展卡。
     unheard = row.requester_bot_id is not None or progress.group_root(row)
     try:
@@ -1126,6 +1133,7 @@ async def _restart(
                 triggered_by={
                     "auto": trigger,
                     **(detail or {}),
+                    **borrowed,
                     **({"user_id": str(user.id), "name": name_of(user)} if user else {}),
                 },
                 note=note,

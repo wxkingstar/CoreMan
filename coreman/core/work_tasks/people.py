@@ -30,6 +30,7 @@ from coreman.core.work_tasks import (
     progress,
     results,
     service,
+    stand_in,
     turns,
     unsettled,
     view,
@@ -232,6 +233,11 @@ async def _tell(
         note = await execute.waiting_note(session, row, said)
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id
+    # 管不了这件事、只是传了要的附件的，和他补一句话一样（见 execute.start 的 words_of）。
+    borrowed = await service.borrows(session, row, user) if row.principal_pinned else {}
+    # 能管这件事的人改了要求，他自己用不了这位员工：要求已经改了，以代表人的身份告诉员工。
+    pinned = row.principal_pinned and not borrowed
+    instead = await stand_in.needed(session, row, bot, user) if pinned else ""
     service.drive(row, user.id)
     try:
         async with session.begin_nested():
@@ -245,8 +251,11 @@ async def _tell(
                     "name": name_of(user),
                     folding.SINCE: now().isoformat(),
                     **({folding.FILES: True} if files else {}),
+                    **borrowed,
                 },
-                note=note,
+                note=note + instead,
+                as_user=None if instead else execute.own_name(row, user),
+                words_of=user if borrowed else None,
                 silent=row.requester_bot_id is not None or progress.group_root(row),
                 wake=True,
                 run_after=now() + folding.GATHER,
@@ -273,7 +282,7 @@ def _gathered_by(user: User) -> tuple[Any, ...]:
         Task.status == "queued",
         Task.cancel_requested_at.is_(None),
         or_(Task.payload["work_trigger"].astext == TRIGGER, by["joined"].contains([TRIGGER])),
-        # 按谁动的手认，不按以谁的身份做认：代表人锁定时每个人的都以代表人的身份做。
+        # 按谁动的手认。
         by["user_id"].astext == str(user.id),
         # 断了排在以后重来的不算：到时间才能做，并进去、提前了都不对。
         ~Task.payload.has_key(tasks.REDO_KEY),
@@ -308,6 +317,7 @@ async def reopened(session: AsyncSession, row: WorkTask, user: User, reason: str
                     trigger="web",
                     triggered_by={"user_id": str(user.id), "name": name_of(user)},
                     note=note,
+                    as_user=execute.own_name(row, user),
                     silent=row.requester_bot_id is not None,
                 )
         except WorkTaskError as exc:

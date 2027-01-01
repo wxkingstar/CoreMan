@@ -39,7 +39,7 @@ from coreman.core.feishu_docs import resume as feishu_resume
 from coreman.core.personal_credentials.cards import delivered_resume_text
 from coreman.core.personal_credentials.service import RESUME_KIND as CREDENTIAL_KIND
 from coreman.core.systems_catalog import confirm as systems_confirm
-from coreman.core.work_tasks.service import name_of, now
+from coreman.core.work_tasks.service import BORROWED, name_of, now
 
 # 重来的一轮，说明开头固定是这句：做过的写操作可能已经生效，先核对再动手。
 INTERRUPTED = "上一轮中断了，先核对上次做到哪，再接着做。"
@@ -342,9 +342,12 @@ async def _folds(
     speaker = (turn.payload or {}).get("platform_user_id") or (
         event.sender_platform_user_id if event is not None else None
     )
+    by = (turn.payload or {}).get("work_triggered_by") or {}
     return (
         speaker == platform_user_id
         and plain
+        # 他自己补的、没有权限写业务系统的（见 service.borrows），不并进他答了问他的那一轮。
+        and not ("act_as" in by and BORROWED in by)
         and not limited(turn)
         and not (silent and not (turn.payload or {}).get("work_silent"))
         and not (event is not None and _attached(event))
