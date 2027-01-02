@@ -184,6 +184,7 @@ async def list_work_tasks(
     scope: Literal["top", "all"] = "top",
     records: bool = False,
     unfinished: bool = False,
+    local: bool = False,
     q: str | None = Query(default=None, max_length=100),
     before_id: int | None = None,
     limit: int = Query(default=50, ge=1, le=200),
@@ -211,6 +212,9 @@ async def list_work_tasks(
         conditions.append(service.created_by(user.id))
     elif view == "watching":
         conditions.append(service.watched_by(user.id))
+    if local:
+        # 我接到自己电脑上做的（含说改好了、还没结束的）：本机的 Agent 靠它找任务编号。
+        conditions += takeover.held_by(user.id)
     if chat_id:
         conditions.append(WorkTask.chat_id == chat_id)
     if assignee_bot_id:

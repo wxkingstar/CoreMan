@@ -10,6 +10,7 @@ import LoadState from '@/components/LoadState.vue'
 import WorkTaskActor from '@/components/workTasks/WorkTaskActor.vue'
 import WorkTaskAsk from '@/components/workTasks/WorkTaskAsk.vue'
 import WorkTaskCreateDialog from '@/components/workTasks/WorkTaskCreateDialog.vue'
+import WorkTaskPriorityIcon from '@/components/workTasks/WorkTaskPriorityIcon.vue'
 import WorkTaskStatusIcon from '@/components/workTasks/WorkTaskStatusIcon.vue'
 import { workTasks, type WorkTask, type WorkTaskDetail, type WorkTaskSameCause, type WorkTaskStats, type WorkTaskView } from '@/api/workTasks'
 import { usePageMemory } from '@/composables/usePageMemory'
@@ -423,6 +424,7 @@ function show(row: WorkTask, _column?: unknown, event?: Event): void {
           >
             <template #default="{ row }">
               <div class="title-line">
+                <WorkTaskPriorityIcon :priority="row.priority" />
                 <strong>{{ row.title }}</strong>
                 <el-tag
                   v-if="startTag(row)"
@@ -439,14 +441,6 @@ function show(row: WorkTask, _column?: unknown, event?: Event): void {
                   effect="plain"
                 >
                   {{ t(`workTasks.sources.${row.source}`, row.source) }}
-                </el-tag>
-                <el-tag
-                  v-if="row.priority !== 'normal'"
-                  size="small"
-                  type="danger"
-                  effect="plain"
-                >
-                  {{ t(`workTasks.priorities.${row.priority}`) }}
                 </el-tag>
               </div>
               <div class="muted now-line">

@@ -110,6 +110,7 @@ description: {_TAKEOVER_DESCRIPTION}
 
 - 分支名或 PR 标题写上任务编号，例如分支 `t123-fix-back`、标题「修复返回（T-123）」。
   开 PR、合并、部署的结果平台会自动记到任务上，不用再写评论同步。
+- 不记得编号时，`coreman tasks list --view local` 列出用户接到本地做的任务。
 - 开工前、提 PR 前各跑一次 `coreman tasks show T-123`，看有没有新的反馈。
 - 合并和发布照仓库自己的规矩和用户的要求来，接手不等于同意合并、发正式。
 

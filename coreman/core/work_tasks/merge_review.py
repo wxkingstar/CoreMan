@@ -69,6 +69,8 @@ class PullRequest:
     merged_at: str = ""
     # 谁合并的（GitHub 登录名）。
     merged_by: str = ""
+    # 从哪个分支开的。
+    branch: str = ""
 
     @property
     def into(self) -> str:
@@ -190,6 +192,7 @@ def pull_request(pr: dict[str, Any]) -> PullRequest:
         default=str((base.get("repo") or {}).get("default_branch") or ""),
         merged_at=str(pr.get("merged_at") or ""),
         merged_by=str((pr.get("merged_by") or {}).get("login") or ""),
+        branch=str((pr.get("head") or {}).get("ref") or ""),
     )
 
 
