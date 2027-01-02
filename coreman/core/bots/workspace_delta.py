@@ -7,7 +7,8 @@
 分两遍：第一遍（`presync`）在隔离之前做，员工照常干活，只增不删；第二遍（`sync_fenced`）在隔离、
 等手上这一轮结束之后做，补第一遍之后的变化并删掉源上已经没有的，所以隔离多久只看这段时间改了
 多少。第一遍只在管理台发起的切换里做：额度引发的切换（限流卡片、自动切换）时员工已经干不了活，
-不隔离只会让新来的消息再撞一次限或者没有回音，它们只做第二遍。
+不隔离只会让新来的消息再撞一次限或者没有回音，它们一开始就隔离；隔离之后还要等手上这一轮时，
+趁等的工夫把第一遍做了（`drain_and_sync`）。
 
 设置项 `workspace_delta_sync` 为 `on`、两端节点 `ping` 都报 `workspace_delta`、目标目录里已经
 有本员工的副本，三样都满足才走这条路；否则、或者中途任何一步没做成，照旧整包复制
@@ -42,6 +43,7 @@ from coreman.core.bots.workspace import reserve_workspace
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BotSkill, RelayServer, Setting, Skill
 from coreman.core.errors import ApiError
+from coreman.core.knowledge import memory_transfer
 from coreman.core.knowledge.skill_policy import mcp_server_name
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay.agent_client import MAX_DEADLINE, AgentError
@@ -352,6 +354,45 @@ async def discard_stage(
             )
 
 
+async def first_pass_pings(
+    bot: Bot, source: RelayServer, target: RelayServer, directory: str, cipher: Cipher | None
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """第一遍做不做得成：两端节点都支持、目标上有本员工的副本、而且不是同一份目录（共享盘）。
+    做得成返回两端的 ping，否则返回 None。不碰数据库会话。"""
+    source_ping = await transfer.node_call(source, cipher, "ping")
+    target_ping = await transfer.node_call(target, cipher, "ping")
+    if not supported(source_ping, target_ping):
+        return None
+    info = await transfer.node_call(
+        target, cipher, "workspace-info", {"working_dir": directory, "bot_id": str(bot.id)}
+    )
+    if not info.get("exists") or info.get("empty") or not info.get("owned"):
+        return None
+    if await transfer.shared_directory(bot, source, target, directory, cipher):
+        return None
+    return source_ping, target_ping
+
+
+def log_presynced(bot: Bot, result: Pass, *, while_waiting: bool) -> None:
+    log.info(
+        "workspace_presynced",
+        bot_id=str(bot.id),
+        while_waiting=while_waiting,
+        route=result.route,
+        raw_pack=result.raw_pack,
+        files=result.files,
+        size=result.size,
+        skipped=result.skipped,
+        seconds=round(result.seconds, 1),
+        export_s=round(result.export_s, 1),
+        plan_s=round(result.plan_s, 1),
+        pack_s=round(result.pack_s, 1),
+        fetch_s=round(result.fetch_s, 1),
+        unpack_s=round(result.unpack_s, 1),
+        apply_s=round(result.apply_s, 1),
+    )
+
+
 async def presync(
     session: AsyncSession,
     bot: Bot,
@@ -389,17 +430,10 @@ async def presync(
 
     async def first_pass() -> Pass | None:
         nonlocal transfer_id
-        source_ping = await transfer.node_call(source, cipher, "ping")
-        target_ping = await transfer.node_call(target, cipher, "ping")
-        if not supported(source_ping, target_ping):
+        pings = await first_pass_pings(bot, source, target, directory, cipher)
+        if pings is None:
             return None
-        info = await transfer.node_call(
-            target, cipher, "workspace-info", {"working_dir": directory, "bot_id": str(bot.id)}
-        )
-        if not info.get("exists") or info.get("empty") or not info.get("owned"):
-            return None
-        if await transfer.shared_directory(bot, source, target, directory, cipher):
-            return None
+        source_ping, target_ping = pings
         started.append(True)
 
         async def one(carry: Sequence[str], limit: float) -> Pass:
@@ -508,23 +542,120 @@ async def presync(
     # 提交时放掉了目标目录的占用检查锁：重新占上，和没做预同步时进入隔离的状态一样。
     await reserve_workspace(session, target.id, directory, bot_id=bot.id, moving=True)
     if result is not None:
-        log.info(
-            "workspace_presynced",
-            bot_id=str(bot.id),
-            route=result.route,
-            raw_pack=result.raw_pack,
-            files=result.files,
-            size=result.size,
-            skipped=result.skipped,
-            seconds=round(result.seconds, 1),
-            export_s=round(result.export_s, 1),
-            plan_s=round(result.plan_s, 1),
-            pack_s=round(result.pack_s, 1),
-            fetch_s=round(result.fetch_s, 1),
-            unpack_s=round(result.unpack_s, 1),
-            apply_s=round(result.apply_s, 1),
-        )
+        log_presynced(bot, result, while_waiting=False)
     return result
+
+
+async def drain_and_sync(
+    session: AsyncSession,
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    *,
+    cancelled: asyncio.Event | None = None,
+) -> tuple[Pass | None, bool]:
+    """隔离之后等手上这一轮结束（`memory_transfer.drain`），趁等的工夫先同步一遍文件。
+
+    没做过预同步的切换（自动切换、限流卡片）用。手上没有活、开关关着、是个人助理时只等，什么都
+    不传。这一遍与预同步一样：只增不删，不带会话状态镜像，途中变了的文件留给 `sync_fenced`；也
+    不带依赖目录（它们在隔离之内另有上限，不能为它们多等）。它不碰数据库会话，会话归 `drain` 用。
+
+    手上的活先结束时：还没开始传（在出清单、比对）就放弃，直接做 `sync_fenced`，不让员工多等一次
+    扫描；已经在传就等它传完，最多再等 DELTA_BUDGET，丢掉等于从头再传。
+
+    返回（这一遍的结果，是不是等到了时限）。等到了时限的，增量在隔离之内同样做不完，调用方直接
+    整包复制，隔离不比没有这一遍时更久。别的失败只记日志，由 `sync_fenced` 照常补齐。取消时抛
+    409，与 `drain` 相同。
+    """
+    if (
+        is_assistant(bot)
+        or not await enabled(session)
+        or not await memory_transfer.active_counts(session, bot.id)
+    ):
+        await memory_transfer.drain(session, bot, cancelled=cancelled)
+        return None, False
+    transfer_id = str(uuid.uuid4())
+    until = clock() + PRESYNC_TIMEOUT
+    started = asyncio.Event()
+    moving = asyncio.Event()
+
+    async def planned(size: int, count: int) -> None:
+        moving.set()
+
+    async def first_pass() -> Pass | None:
+        async with asyncio.timeout(PRESYNC_TIMEOUT):
+            pings = await first_pass_pings(bot, source, target, directory, cipher)
+            if pings is None:
+                return None
+            started.set()
+            return await steady_pass(
+                bot,
+                source,
+                target,
+                directory,
+                cipher,
+                transfer_id=transfer_id,
+                source_ping=pings[0],
+                target_ping=pings[1],
+                final=False,
+                with_state=False,
+                planned=planned,
+                until=until,
+            )
+
+    waited = False
+    work = asyncio.ensure_future(first_pass())
+    waiter = asyncio.ensure_future(cancelled.wait()) if cancelled is not None else None
+
+    async def stop() -> None:
+        for pending in (work, waiter):
+            if pending is not None and not pending.done():
+                pending.cancel()
+        await asyncio.gather(work, *([waiter] if waiter else []), return_exceptions=True)
+
+    try:
+        await memory_transfer.drain(session, bot, cancelled=cancelled)
+        if moving.is_set() and not work.done():
+            waited = True
+            bot.workspace_phase = "同步改动的文件（等任务结束时已经开始）"
+            bot.workspace_deadline = utcnow() + transfer.FENCE_WINDOW
+            await session.commit()
+            await asyncio.wait(
+                {work} if waiter is None else {work, waiter},
+                timeout=DELTA_BUDGET,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancelled is not None and cancelled.is_set():
+                raise ApiError(409, 409, "切换已取消，原绑定已保留")
+    except ApiError:
+        await stop()
+        if started.is_set():
+            await discard_stage(bot, target, directory, cipher, transfer_id)
+        raise
+    finally:
+        await stop()
+    late = waited and (work.cancelled() or clock() >= until)
+    if not work.cancelled():
+        exc = work.exception()
+        if exc is None:
+            result = work.result()
+            if result is not None:
+                log_presynced(bot, result, while_waiting=True)
+                return result, False
+        else:
+            # 与预同步一样只是省时间：出什么错都照常往下换。
+            log.warning(
+                "workspace_presync_failed",
+                bot_id=str(bot.id),
+                error=type(exc).__name__,
+                detail=getattr(exc, "detail", None),
+                exc_info=exc,
+            )
+    if started.is_set():
+        await discard_stage(bot, target, directory, cipher, transfer_id)
+    return None, late
 
 
 async def sync_fenced(
