@@ -827,7 +827,12 @@ async def test_reset_closes_the_background_phase_first(
     control = (
         await db_session.execute(select(Task).where(Task.kind == background_runs.CONTROL_KIND))
     ).scalar_one()
-    assert control.payload == {"run_id": run.id, "action": "close", "reason": "reset"}
+    assert control.payload == {
+        "run_id": run.id,
+        "action": "close",
+        "reason": "reset",
+        "during_switch": True,
+    }
 
 
 async def test_clear_bot_paths_close_every_running_phase(db_session: AsyncSession) -> None:
