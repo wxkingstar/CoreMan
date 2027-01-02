@@ -118,13 +118,13 @@ _CARRIED = (
 )
 
 
-def _handed(turn: Task) -> bool:
+def handed(turn: Task) -> bool:
     return turn.kind == "chat" and "work_task_id" in (turn.payload or {})
 
 
 def from_platform(turn: Task) -> bool:
     """平台交给它的一轮（开工、交回结果、转达补充、续接），不是有人在群里直接 @ 它。"""
-    return _handed(turn) or continues(turn)
+    return handed(turn) or continues(turn)
 
 
 def continues(turn: Task) -> bool:
@@ -436,7 +436,7 @@ async def merge(
         .execution_options(populate_existing=True)
     )
     for later in waiting:
-        if not _handed(later) or not await _folds_into(session, turn, later, several=True):
+        if not handed(later) or not await _folds_into(session, turn, later, several=True):
             continue
         original = _passed_on(row, await original_note(session, turn))
         if original:
@@ -469,7 +469,7 @@ async def again(
     """照原样再排一次：同一条消息、同一个身份，说明换成 `head` 接上原来要办的事（`before` 是并给
     它的、更早断掉的，`said` 见 `said_in`）。一轮最多再排一次，返回这次排了没有。"""
     payload = {k: v for k, v in (turn.payload or {}).items() if k in _CARRIED}
-    if not _handed(turn):
+    if not handed(turn):
         # 直接找它说的、点完卡续接的：再排的是平台交给它的一轮，仍以原来那个人的身份做。
         payload["work_trigger"] = "retry"
         if turn.user_id and not continues(turn):
@@ -532,7 +532,7 @@ async def regroup(
 async def replays(session: AsyncSession, turn: Task) -> bool:
     """重来时只能照原样再排一次，不能当成代表人的一轮新叫：讨论汇总、只读排查，挂着群里一条消息
     的（原话、附件都在那条消息上），点完卡、存好凭证续接的（要以他的身份做）。"""
-    return limited(turn) or not _handed(turn) or await _message(session, turn) is not None
+    return limited(turn) or not handed(turn) or await _message(session, turn) is not None
 
 
 # ---- 暂停 ---------------------
