@@ -182,6 +182,10 @@ def link_shared(repo: Path, tree: Path) -> None:
         source, target = repo / relative, tree / relative
         if not (source.exists() or source.is_symlink()):
             continue
+        if target.is_dir() and not target.is_symlink():
+            # 仓库自己提交了一部分技能：目录已经在，只补主检出里没进仓库的那些。
+            linked += link_skills(repo, tree, relative)
+            continue
         if target.exists() or target.is_symlink():
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -189,6 +193,44 @@ def link_shared(repo: Path, tree: Path) -> None:
         linked.append("/" + relative)
     if linked:
         exclude(repo, linked)
+
+
+def link_skills(repo: Path, tree: Path, relative: str) -> list[str]:
+    """主检出里没被跟踪的技能逐个链接进 worktree 已有的技能目录，返回要列入本地排除的路径。
+
+    被跟踪的不链接：这个 worktree 里没有，是它那个版本就没有。主检出里卸载了的，链接去掉。"""
+    source, target = repo / relative, tree / relative
+    for entry in target.iterdir():
+        if shared_link(tree, f"{relative}/{entry.name}") and not entry.exists():
+            entry.unlink()
+    if not source.is_dir():
+        return []
+    tracked = {
+        Path(name).relative_to(relative).parts[0]
+        for name in git(repo, "ls-files", "-z", "--", f"{relative}/").split("\0")
+        if name
+    }
+    linked = []
+    for skill in sorted(source.iterdir()):
+        entry = target / skill.name
+        if skill.name in tracked or not (skill / "SKILL.md").is_file():
+            continue
+        if not os.path.lexists(entry):
+            entry.symlink_to(os.path.relpath(skill, target))
+        if shared_link(tree, f"{relative}/{skill.name}"):
+            linked.append(f"/{relative}/{skill.name}")
+    return linked
+
+
+def shared_link(tree: Path, name: str) -> bool:
+    """worktree 里的这一项是不是 link_shared 建的：整个目录，或单个技能指向主检出的链接。"""
+    if name in SHARED:
+        return True
+    path = tree / name
+    if path.parent.relative_to(tree).as_posix() not in SHARED or not path.is_symlink():
+        return False
+    repo = tree.parent.parent
+    return os.readlink(path) == os.path.relpath(repo / name, path.parent)
 
 
 def ensure(
@@ -458,7 +500,7 @@ def hand_over(repo: Path, peer: Path, tree: Path) -> bool:
     branch = git(peer, "branch", "--show-current")
     generated, other = parking.split_ignored(peer)
     names = [path.relative_to(peer).as_posix() for path in other]
-    names = [name for name in names if name not in SHARED]
+    names = [name for name in names if not shared_link(peer, name)]
     record = f"{HANDED_REF}/{peer.name}/{int(now)}/{branch or 'HEAD'}"
     created = ""
     try:

@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import shutil
 import subprocess
 import time
 
@@ -103,6 +104,60 @@ def test_untracked_skills_and_mcp_are_linked_and_excluded(repo):
     assert (tree / ".agents/skills/query/SKILL.md").read_text() == "skill"
     assert (tree / ".mcp.json").is_symlink()
     assert git(tree, "status", "--porcelain") == ""
+
+
+def test_skills_missing_from_a_repository_with_its_own_are_linked_one_by_one(repo, remote):
+    """仓库自己提交了一部分技能时，主检出里另装的也要看得到，仓库自己的不动。"""
+    seed, _ = remote
+    (seed / ".agents/skills/own").mkdir(parents=True)
+    push_upstream(remote, "own", ".agents/skills/own/SKILL.md")
+    git(repo, "pull", "-q")
+    for name in ("query", "files"):
+        (repo / ".agents/skills" / name).mkdir()
+        (repo / ".agents/skills" / name / "SKILL.md").write_text(name)
+    (repo / ".claude/skills").mkdir(parents=True)
+    (repo / ".claude/skills/query").symlink_to("../../.agents/skills/query")
+    tree = worktree.ensure(repo, "s1")
+    skills = tree / ".agents/skills"
+    assert (skills / "query/SKILL.md").read_text() == "query"
+    assert (tree / ".claude/skills/query/SKILL.md").read_text() == "query"
+    assert not (skills / "own").is_symlink()
+    assert git(tree, "status", "--porcelain") == ""
+
+    # 主检出里卸载了一个、又装了一个：下一轮跟着变。
+    shutil.rmtree(repo / ".agents/skills/files")
+    (repo / ".agents/skills/cron").mkdir()
+    (repo / ".agents/skills/cron/SKILL.md").write_text("cron")
+    worktree.ensure(repo, "s1")
+    assert sorted(path.name for path in skills.iterdir()) == ["cron", "own", "query"]
+    assert git(tree, "status", "--porcelain") == ""
+    # 收起、移交时不算会话自己的文件。
+    kept = {p.relative_to(tree).as_posix() for p in parking.split_ignored(tree)[1]}
+    assert {".agents/skills/cron", ".agents/skills/query"} <= kept
+    assert worktree.shared_link(tree, ".agents/skills/query")
+    assert not worktree.shared_link(tree, ".agents/skills/own")
+
+
+def test_skills_tracked_by_the_main_checkout_or_made_by_the_session_are_left_alone(repo, remote):
+    """主检出停在别的版本：那个版本里的技能不带过来；会话自己建的同名技能不覆盖。"""
+    seed, _ = remote
+    (seed / ".agents/skills/own").mkdir(parents=True)
+    push_upstream(remote, "own", ".agents/skills/own/SKILL.md")
+    tree = worktree.ensure(repo, "s1")
+    (repo / ".agents/skills/local").mkdir(parents=True)
+    (repo / ".agents/skills/local/SKILL.md").write_text("tracked")
+    git(repo, "add", ".agents")
+    git(repo, "commit", "-q", "-m", "local")
+    for name in ("mine", "broken"):
+        (repo / ".agents/skills" / name).mkdir()
+    (repo / ".agents/skills/mine/SKILL.md").write_text("platform")
+    (tree / ".agents/skills/mine").mkdir()
+    (tree / ".agents/skills/mine/SKILL.md").write_text("session")
+    worktree.ensure(repo, "s1")
+    assert (tree / ".agents/skills/mine/SKILL.md").read_text() == "session"
+    assert sorted(p.name for p in (tree / ".agents/skills").iterdir()) == ["mine", "own"]
+    # 会话自己的文件照样算没提交的改动，不能被排除藏起来。
+    assert "mine" in git(tree, "status", "--porcelain", "--untracked-files=all")
 
 
 def test_removed_worktree_is_rebuilt_from_its_branch(repo):
