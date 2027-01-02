@@ -9,7 +9,7 @@ import asyncio
 import pytest
 from sqlalchemy import update
 
-from coreman.core.bots import workspace_delta, workspace_transfer
+from coreman.core.bots import switch_relay, workspace_delta, workspace_transfer
 from coreman.core.db.models import Task
 from coreman.core.db.session import make_session_factory
 from coreman.core.errors import ApiError
@@ -157,11 +157,11 @@ async def test_a_failed_pass_leaves_the_work_to_the_fenced_one(db_session, scene
     assert (scene.moved / "changed.txt").read_text() == "新内容"
 
 
-async def test_a_pass_that_runs_out_of_time_goes_straight_to_the_full_copy(
+async def test_a_transfer_that_outlasts_the_whole_switch_keeps_the_binding(
     db_session, scene, monkeypatch
 ):
-    """那一轮结束之后又等满了增量的时限还没传完：再做一遍增量也做不完，直接整包复制。"""
-    monkeypatch.setattr(workspace_delta, "DELTA_BUDGET", 0.3)
+    """那一轮结束之后等满了整次切换的时限还没传完：切换作废，不再从头整包重传一遍。"""
+    monkeypatch.setattr(workspace_transfer, "SWITCH_TIMEOUT", 0.3)
     never = asyncio.Event()
 
     async def packing():
@@ -169,13 +169,58 @@ async def test_a_pass_that_runs_out_of_time_goes_straight_to_the_full_copy(
         await never.wait()
 
     scene.on[("workspace-pack", "create")] = packing
-    await switch(db_session, scene)
+    with pytest.raises(switch_relay.SwitchError, match="超过时限"):
+        await switch(db_session, scene)
     assert scene.passes() == [False]
     steps = _workspace_steps(scene.seen)
-    assert ("workspace-delta", "abort") in steps and ("workspace-finish", None) in steps
-    assert (scene.moved / "changed.txt").read_text() == "新内容"
+    assert ("workspace-delta", "abort") in steps and ("workspace-import", None) not in steps
+    await db_session.refresh(scene.bot)
+    assert scene.bot.workspace_state == "ready" and scene.bot.relay_server_id == scene.old.id
+
+
+@pytest.mark.parametrize("turn", ["running", "idle"])
+async def test_a_slow_transfer_is_not_cut_off_at_the_delta_budget(
+    db_session, scene, monkeypatch, turn
+):
+    """文件传得比增量的时限久：接着传完，不丢掉改成整包重传。"""
+    monkeypatch.setattr(workspace_delta, "DELTA_BUDGET", 2.0)
+    if turn == "idle":
+        await scene.finish_turn()
+
+    async def packing():
+        if turn == "running":
+            await scene.finish_turn()
+        await asyncio.sleep(2.5)
+
+    scene.on[("workspace-pack", "create")] = packing
+    await switch(db_session, scene)
+    assert scene.passes() == ([False, True] if turn == "running" else [True])
+    assert scene.packed() == [["added.txt", "changed.txt"]]
+    steps = _workspace_steps(scene.seen)
+    assert ("workspace-import", None) not in steps and ("workspace-delta", "abort") not in steps
     await db_session.refresh(scene.bot)
     assert scene.bot.relay_server_id == scene.target.id
+
+
+async def test_a_fenced_transfer_still_ends_with_the_switch(db_session, scene, monkeypatch):
+    """隔离之内那一遍开始传之后重新拿到完整的时限；到了还没传完，切换作废，绑定不变。"""
+    monkeypatch.setattr(workspace_transfer, "SWITCH_TIMEOUT", 5.0)
+    await scene.finish_turn()
+    never = asyncio.Event()
+    began = []
+
+    async def packing():
+        began.append(asyncio.get_running_loop().time())
+        await never.wait()
+
+    scene.on[("workspace-pack", "create")] = packing
+    with pytest.raises(switch_relay.SwitchError):
+        await switch(db_session, scene)
+    assert asyncio.get_running_loop().time() - began[0] >= 4.5
+    assert scene.passes() == [True]
+    assert ("workspace-import", None) not in _workspace_steps(scene.seen)
+    await db_session.refresh(scene.bot)
+    assert scene.bot.workspace_state == "ready" and scene.bot.relay_server_id == scene.old.id
 
 
 @pytest.mark.parametrize("turn", ["running", "ended"])
