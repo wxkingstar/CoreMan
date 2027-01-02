@@ -95,6 +95,7 @@ ENTITY_SELECTS = {
     "coreman/core/cloud_proxy/resume.py": 1,  # 定时来源的续跑：助理没有定时任务
     "coreman/core/cloud_proxy/service.py": 1,  # 只读状态与编号
     "coreman/core/chat/busy_choice.py": 1,  # 只读状态与时间
+    "coreman/core/chat/switch_notice.py": 1,  # 显式还原；换运行时期间排着的消息
     "coreman/core/chat/topics.py": 1,  # 话题只在群里，助理不收群消息；session.scalar
     "coreman/core/chat/collaboration_setup.py": 1,  # 群协作
     "coreman/core/chat/human_collaboration.py": 2,  # session.scalar，自动还原
