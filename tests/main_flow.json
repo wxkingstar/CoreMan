@@ -711,7 +711,7 @@
   "go": []
  },
  {
-  "step": "换运行时期间来的消息照常排队，只提示一次",
+  "step": "换运行时期间来的消息照常排队，并说明换好后自动处理",
   "where": "coreman/runtime/gateway_common/inbound.py _enqueue_task、_notice_migrating",
   "py": [
    "tests/integration/test_busy_choice.py::test_messages_sent_while_switching_runtimes_get_one_notice_and_no_busy_card"

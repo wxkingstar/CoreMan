@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import math
 import uuid
 from typing import Any, Protocol
 
@@ -16,8 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import sealed
 from coreman.core.bus import outbox
-from coreman.core.bus.tasks import NewTask, enqueue
-from coreman.core.chat import steering, topics
+from coreman.core.bus.tasks import DURING_SWITCH, NewTask, enqueue
+from coreman.core.chat import steering, switch_notice, topics
 from coreman.core.chat.commands import (
     GATEWAY_COMMANDS,
     asks_progress,
@@ -27,7 +26,6 @@ from coreman.core.chat.commands import (
 from coreman.core.db.models import InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
-from coreman.core.timeutils import utcnow
 from coreman.core.wecom.messages import InboundMessage, text_of
 
 __all__ = ["InboundBot", "InboundMessage", "enqueue_inbound"]
@@ -140,7 +138,7 @@ async def _ingest(
         return await _enqueue_task(session, bot, message, payload, event_id)
     if message.kind == "card_action" and message.card_action:
         # 卡片点击要在平台的回调窗口内更新卡片，所以走快车道，不排在长对话后面。
-        return await enqueue(
+        task = await enqueue(
             session,
             NewTask(
                 bot_id=bot.id,
@@ -152,12 +150,26 @@ async def _ingest(
                     "platform_user_id": message.sender.platform_user_id,
                     "chat_type": message.chat_type,
                     "chat_id": message.chat_id,
+                    **(
+                        {DURING_SWITCH: True}
+                        if switch_notice.works_during_switch(card_action=message.card_action)
+                        else {}
+                    ),
                 },
                 session_key=message.chat_id,
                 inbound_event_id=event_id,
                 dedupe_key=f"inbound:{event_id}",
             ),
         )
+        if (
+            task is not None
+            and message.platform == "wecom"
+            and await switch_notice.holds(session, task)
+            and (migration := await switch_notice.migration(session, bot.id)) is not None
+        ):
+            # 飞书在回调应答里说（见 gateway_feishu/reply_buttons.admit），企微的应答带不了提示。
+            await _notice_migrating(session, bot, message, message.chat_id, migration)
+        return task
     if message.kind == "feedback":
         # 点赞/点踩本期只留一条日志：没有任务要建，但运营要能数出来（目前只有企微会回调它）。
         fb = _obj(_obj(_obj(message.raw, "body"), "event"), "feedback_event")
@@ -199,37 +211,6 @@ async def _plain_request(session: AsyncSession, bot: InboundBot, message: Inboun
     )
 
 
-async def _migrating(session: AsyncSession, bot_id: uuid.UUID) -> uuid.UUID | None:
-    """员工正在换运行时：返回这次迁移的操作号（提示按它去重），不在迁移中返回 None。"""
-    from sqlalchemy import select
-
-    from coreman.core.db.models import Bot
-
-    row = (
-        await session.execute(
-            select(Bot.workspace_state, Bot.workspace_operation_id).where(Bot.id == bot_id)
-        )
-    ).one_or_none()
-    if row is None or row.workspace_state != "migrating":
-        return None
-    return row.workspace_operation_id or uuid.UUID(int=0)
-
-
-async def _switch_seconds(session: AsyncSession, bot_id: uuid.UUID) -> int | None:
-    """这次换运行时估计还要多少秒（按 5 秒向上取整）；没有估计、或估的时间已经到了返回 None。"""
-    from sqlalchemy import select
-
-    from coreman.core.db.models import Bot
-
-    eta = await session.scalar(
-        select(Bot.workspace_eta).where(Bot.id == bot_id, Bot.workspace_state == "migrating")
-    )
-    if eta is None:
-        return None
-    left = (eta - utcnow()).total_seconds()
-    return None if left <= 0 else max(5, math.ceil(left / 5) * 5)
-
-
 async def _notice_migrating(
     session: AsyncSession,
     bot: InboundBot,
@@ -237,29 +218,14 @@ async def _notice_migrating(
     session_key: str | None,
     migration: uuid.UUID,
 ) -> None:
-    """换运行时期间来的消息：每个会话每次迁移只说一次「换好后自动处理」。估得出还要多久时
-    （增量同步的第二遍开始之后）说「预计还要大约 N 秒」：是估计，不是保证。"""
-    seconds = await _switch_seconds(session, bot.id)
-    text = (
-        msg("switch_in_progress")
-        if seconds is None
-        else msg("switch_in_progress_eta", seconds=seconds)
-    )
-    target: dict[str, Any] = {"chat_id": message.chat_id}
-    payload: dict[str, Any] = {"markdown": text}
-    message_id = message.reply_context.get("message_id")
-    if message.platform == "feishu" and message_id:
-        # 飞书引用回复读的是 text，不读 markdown。
-        target["message_id"] = message_id
-        payload = {"text": text, "_reply": True}
-    await outbox.add(
+    await switch_notice.tell(
         session,
         bot_id=bot.id,
         platform=message.platform,
-        kind="send",
-        dedupe_key=f"migrating:{bot.id}:{migration}:{session_key}",
-        target=target,
-        payload=payload,
+        chat_id=message.chat_id,
+        message_id=message.reply_context.get("message_id"),
+        session_key=session_key,
+        operation=migration,
     )
 
 
@@ -324,7 +290,15 @@ async def _enqueue_task(
             bot_id=bot.id,
             kind="command",
             lane="fast",
-            payload={"command": command, **base},
+            payload={
+                "command": command,
+                **base,
+                **(
+                    {DURING_SWITCH: True}
+                    if switch_notice.works_during_switch(command=command)
+                    else {}
+                ),
+            },
             session_key=key,
             inbound_event_id=event_id,
             dedupe_key=f"inbound:{event_id}",
@@ -377,9 +351,11 @@ async def _enqueue_task(
             new.run_after = topics.hold_until()
             topic_offer = True
     migration = (
-        await _migrating(session, bot.id) if new.kind == "chat" and not helper_reply else None
+        await switch_notice.migration(session, bot.id)
+        if not helper_reply and not new.payload.get(DURING_SWITCH)
+        else None
     )
-    if migration is not None:
+    if migration is not None and new.kind == "chat":
         # 等的是换运行时：收尾时不按「等太久」再问一次要不要处理。
         new.payload["queued_migrating"] = True
     background_offer = (

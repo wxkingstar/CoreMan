@@ -30,6 +30,7 @@ from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import Bot, BotMember, RelayServer, Task, User
 from coreman.core.i18n.messages import msg
 from coreman.core.work_tasks import wakeups
+from coreman.runtime.worker import switch_watch
 from coreman.runtime.worker.context import TaskContext
 
 
@@ -132,30 +133,32 @@ class RelaySwitchHandler:
                     if place is None:
                         raise auto_switch_act.Superseded("目标上已经没有他的工作目录了")
                 # 不要求员工空闲：隔离后等已在跑的这一轮结束（用户定：默认等它跑完）。
-                result = await switch_relay(
-                    session,
-                    bot=bot,
-                    target=target,
-                    model=p.get("model") if admin or dispatching else None,
-                    actor=user,
-                    member_ids=member_ids,
-                    ip=p.get("ip") if admin or evacuating else None,
-                    cipher=ctx.cipher,
-                    workspace_mode=p.get("workspace_mode") or "copy",
-                    target_directory=p.get("target_directory") if admin else None,
-                    allow_stored_memory=failing_over
-                    or (bool(p.get("allow_stored_memory")) and admin),
-                    drain=True,
-                    cancelled=ctx.cancel_event,
-                    automatic=auto,
-                    # 管理台发起的切换、迁出时账号还能用的员工：员工还在正常干活，隔离之前先同步
-                    # 一遍文件。额度引发的（限流卡片、自动切换）不做：那时员工已经干不了活，一开始
-                    # 就隔离。
-                    presync=admin or working,
-                    # 迁出是为了让原节点可以停：不走只改绑定那条把轮次和会话留在原节点上的路。
-                    allow_rebind=not evacuating,
-                    place=place,
-                )
+                # 切换期间告诉排着消息的人换到哪一步了。
+                async with switch_watch.telling(ctx):
+                    result = await switch_relay(
+                        session,
+                        bot=bot,
+                        target=target,
+                        model=p.get("model") if admin or dispatching else None,
+                        actor=user,
+                        member_ids=member_ids,
+                        ip=p.get("ip") if admin or evacuating else None,
+                        cipher=ctx.cipher,
+                        workspace_mode=p.get("workspace_mode") or "copy",
+                        target_directory=p.get("target_directory") if admin else None,
+                        allow_stored_memory=failing_over
+                        or (bool(p.get("allow_stored_memory")) and admin),
+                        drain=True,
+                        cancelled=ctx.cancel_event,
+                        automatic=auto,
+                        # 管理台发起的切换、迁出时账号还能用的员工：员工还在正常干活，隔离之前先同步
+                        # 一遍文件。额度引发的（限流卡片、自动切换）不做：那时员工已经干不了活，
+                        # 一开始就隔离。
+                        presync=admin or working,
+                        # 迁出是为了让原节点可以停：不走只改绑定那条把轮次和会话留在原节点上的路。
+                        allow_rebind=not evacuating,
+                        place=place,
+                    )
             except SwitchError as exc:
                 outcome = {
                     "ok": False,

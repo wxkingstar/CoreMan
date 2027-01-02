@@ -203,7 +203,7 @@ async def test_changing_the_model_closes_background_processes(
     assert (run.state, run.close_reason) == ("stopped", "reset")
     # 节点上的旧进程靠这条指令关掉。
     assert (await db_session.scalars(controls)).all() == [
-        {"run_id": run.id, "action": "close", "reason": "reset"}
+        {"run_id": run.id, "action": "close", "reason": "reset", "during_switch": True}
     ]
     # 别的员工在后台跑的活不受影响。
     await db_session.refresh(other_run)

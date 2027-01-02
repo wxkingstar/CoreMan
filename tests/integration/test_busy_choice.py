@@ -607,9 +607,9 @@ async def test_migration_notice_says_how_long_when_an_estimate_exists(
     seconds: int | None,
     expected: int | None,
 ) -> None:
-    from coreman.runtime.gateway_common import inbound
+    from coreman.core.chat import switch_notice
 
-    monkeypatch.setattr(inbound, "utcnow", lambda: NOON, raising=False)
+    monkeypatch.setattr(switch_notice, "utcnow", lambda: NOON)
     bot, _, _ = await seed_bot(db_session)
     bot.workspace_state, bot.workspace_operation_id = "migrating", uuid.uuid4()
     if seconds is not None:
@@ -634,9 +634,10 @@ async def test_migration_notice_says_how_long_when_an_estimate_exists(
 async def test_migration_notice_with_an_estimate_on_feishu_quotes_with_text(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from coreman.core.chat import switch_notice
     from coreman.runtime.gateway_common import inbound
 
-    monkeypatch.setattr(inbound, "utcnow", lambda: NOON, raising=False)
+    monkeypatch.setattr(switch_notice, "utcnow", lambda: NOON)
     bot, _, _ = await seed_bot(db_session)
     bot.workspace_state = "migrating"
     bot.workspace_eta = NOON + timedelta(seconds=18)
@@ -659,16 +660,16 @@ async def test_estimate_left_over_from_an_earlier_switch_is_not_used(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """估计时间只在迁移中才看：上一次留下的（员工已经回到 ready）不会被说出去。"""
-    from coreman.runtime.gateway_common import inbound
+    from coreman.core.chat import switch_notice
 
-    monkeypatch.setattr(inbound, "utcnow", lambda: NOON, raising=False)
+    monkeypatch.setattr(switch_notice, "utcnow", lambda: NOON)
     bot, _, _ = await seed_bot(db_session)
     bot.workspace_eta = NOON + timedelta(seconds=60)
     await db_session.commit()
-    assert await inbound._switch_seconds(db_session, bot.id) is None
+    assert await switch_notice.seconds_left(db_session, bot.id) is None
     bot.workspace_state = "migrating"
     await db_session.commit()
-    assert await inbound._switch_seconds(db_session, bot.id) == 60
+    assert await switch_notice.seconds_left(db_session, bot.id) == 60
 
 
 def test_estimate_wording_exists_in_both_languages() -> None:

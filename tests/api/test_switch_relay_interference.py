@@ -93,7 +93,12 @@ async def test_a_switch_stops_background_work_and_tells_who_asked_for_it(
         select(Task).where(Task.bot_id == stage.bot.id, Task.kind == background_runs.CONTROL_KIND)
     )
     assert close.status == "queued"
-    assert close.payload == {"run_id": run.id, "action": "close", "reason": "reset"}
+    assert close.payload == {
+        "run_id": run.id,
+        "action": "close",
+        "reason": "reset",
+        "during_switch": True,
+    }
     notice = await db_session.scalar(
         select(OutboxItem).where(OutboxItem.dedupe_key == f"bg-end:{run.id}")
     )

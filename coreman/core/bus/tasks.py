@@ -42,11 +42,16 @@ QUOTA_WAIT_KEY = "quota_wait_since"
 REDO_KEY = "work_redo"
 # reaper 把处理进程没了的任务收走时记的错误码。
 LOST_ERROR_CODE = "worker_lost"
+# 换运行时期间照常认领的任务（「停止」命令和卡片上的停止），入队时标上。
+DURING_SWITCH = "during_switch"
 
 # 能不能认领的两个条件：认领语句与积压告警（`long_waiting`）共用，改一处两边一起变。
 # 工作目录未就绪的员工不认领任务；切换作业例外，它本身就是让员工离开未就绪状态的途径（初始化失败、
 # 未分配运行时），被别的迁移占着时它自己会拒绝。
-_WORKSPACE_READY = "(workspace_bot.workspace_state='ready' OR candidate.kind='relay_switch')"
+# 「停止」也例外：只改库里的状态，员工换运行时期间照常处理（不然等着他停的那一轮停不下来）。
+_WORKSPACE_READY = f"""(workspace_bot.workspace_state='ready' OR candidate.kind='relay_switch'
+                 OR (workspace_bot.workspace_state='migrating'
+                     AND candidate.payload->>'{DURING_SWITCH}'='true'))"""
 # 要按顺序处理的消息：同一对话里有任务在跑，或有更早的在排队，就还轮不到它。
 _SESSION_FREE = """(candidate.kind='command'
                  OR candidate.payload->>'serialize_session' IS DISTINCT FROM 'true'

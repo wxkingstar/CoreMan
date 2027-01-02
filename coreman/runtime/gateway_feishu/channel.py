@@ -109,6 +109,7 @@ TOASTS: dict[str, dict[str, str]] = {
     "choice_answered": {"type": "info", "content": msg("choice_answered_toast")},
     "switch_runtime": {"type": "info", "content": "正在切换运行时…"},
     "switch_wait": {"type": "info", "content": "好的，继续等额度恢复"},
+    "switch_held": {"type": "info", "content": msg("switch_held_toast")},
     "not_initiator": {"type": "warning", "content": "只有发起人可以确认"},
     "write_lapsed": {
         "type": "warning",

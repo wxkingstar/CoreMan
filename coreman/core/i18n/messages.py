@@ -356,6 +356,15 @@ MESSAGES: dict[str, dict[str, str]] = {
         "switch_in_progress_eta": (
             "正在换运行时，预计还要大约 {seconds} 秒，换好后自动处理这条消息，不用重发。"
         ),
+        "switch_in_progress_stage": (
+            "正在换运行时，现在{stage}，换好后自动处理这条消息，不用重发。"
+        ),
+        "switch_still": ("还在换运行时，已经 {m} 分钟了，现在{stage}。换好后自动处理，不用重发。"),
+        "switch_stage_drain": "在等手上的活做完",
+        "switch_stage_files": "在搬工作文件",
+        "switch_stage_sessions": "在搬对话记录",
+        "switch_stage_check": "在做准备和核对",
+        "switch_held_toast": "正在换运行时，换好后自动处理这次点击，不用再点",
         # 额度用完时自动换运行时（全平台自动切换为「开」时）。
         "auto_switch_continuing": "额度用完了，正在换一个运行时接着做",
         "auto_switch_model_changed": "额度原因，已改用 {model} 接着处理",
@@ -1043,6 +1052,19 @@ MESSAGES: dict[str, dict[str, str]] = {
             "ランタイムを切り替え中です。あと約 {seconds} 秒の見込みです。"
             "完了後にこのメッセージを自動で処理しますので、再送は不要です。"
         ),
+        "switch_in_progress_stage": (
+            "ランタイムを切り替え中です（{stage}）。"
+            "完了後にこのメッセージを自動で処理しますので、再送は不要です。"
+        ),
+        "switch_still": (
+            "まだランタイムを切り替え中です（{m} 分経過、{stage}）。"
+            "完了後に自動で処理しますので、再送は不要です。"
+        ),
+        "switch_stage_drain": "実行中の作業の完了待ち",
+        "switch_stage_files": "作業ファイルを移動中",
+        "switch_stage_sessions": "会話の記録を移動中",
+        "switch_stage_check": "準備と確認中",
+        "switch_held_toast": "ランタイムを切り替え中です。完了後に自動で処理します",
         "auto_switch_continuing": "利用枠を使い切りました。別のランタイムに切り替えて続けます",
         "auto_switch_model_changed": "利用枠の都合により、{model} に切り替えて続けています",
         "auto_switch_waiting_at": (
