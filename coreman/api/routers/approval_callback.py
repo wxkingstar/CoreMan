@@ -5,6 +5,9 @@ AI 员工替人在外部系统提了申请（开权限、发布门禁、变更�
 当场把那件事的复查提前到现在（调度器 5 秒看一次）。回调只是提醒：批没批由员工复查那一轮实时
 确认，所以伪造的回调最多让员工多查一次。
 
+带 `token_id` 的是写操作确认单（外部系统执行前要本人确认一次）：按令牌查回是哪一轮发起的，在原对话里
+叫员工回来接着做（core/cloud_proxy/outside.py）；那一轮在做任务的，照等审批的任务处理。
+
 签名与 Tower 回调同一套：`X-Approval-Signature` = HMAC-SHA256(密钥, 时间戳 + "\\n" + 报文)，
 时间戳在 `X-Approval-Timestamp`（秒，±5 分钟）。只有验签失败与报文畸形返回非 2xx。
 """
@@ -24,9 +27,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import get_session
 from coreman.api.routers.tower_callback import sign
+from coreman.core.cloud_proxy import outside
 from coreman.core.db.models import AuthNonce
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import wakeups
+from coreman.core.work_tasks import turns, wakeups
 
 router = APIRouter(tags=["approval-callback"])
 log = get_logger(__name__)
@@ -36,6 +40,8 @@ WINDOW_SECONDS = 300
 NONCE_KIND = "approval_callback"
 SOURCE_MAX = 64
 REQUESTER_MAX = 256
+TOKEN_ID_MAX = 256
+TITLE_MAX = 1000
 
 
 def _error(status: int, code: str) -> JSONResponse:
@@ -81,8 +87,18 @@ async def approval_callback(request: Request, session: AsyncSession = Depends(ge
     source = _field(data, "source", SOURCE_MAX)
     ref = _field(data, "ref", wakeups.REF_MAX)
     requester = _field(data, "requester", REQUESTER_MAX)
+    token_id = _field(data, "token_id", TOKEN_ID_MAX)
+    title = _field(data, "title", TITLE_MAX)
     status = data.get("status")
-    if source is None or ref is None or requester is None or not (ref or requester):
+    if (
+        source is None
+        or ref is None
+        or requester is None
+        or token_id is None
+        or title is None
+        or not (ref or requester)
+        or (token_id and not ref)
+    ):
         log.warning("approval_callback_malformed")
         return _error(400, "bad_body")
     if status not in wakeups.APPROVAL_DECISIONS:
@@ -96,9 +112,18 @@ async def approval_callback(request: Request, session: AsyncSession = Depends(ge
     )
     if not fresh:
         return {"duplicate": True}
-    woke = await wakeups.decided(
-        session, ref=ref, requester=requester, status=status, now=datetime.now(UTC)
-    )
+    now = datetime.now(UTC)
+    turn = await outside.origin_turn(session, token_id) if token_id else None
+    if token_id and turn is None:
+        woke = 0
+    elif turn is not None and not turns.handed(turn):
+        woke = int(
+            await outside.decided(
+                session, turn, source=source, ref=ref, title=title, status=status, now=now
+            )
+        )
+    else:
+        woke = await wakeups.decided(session, ref=ref, requester=requester, status=status, now=now)
     await session.commit()
     log.info("approval_callback", source=source, status=status, woke=woke)
     return {"ok": True, "woke": woke}

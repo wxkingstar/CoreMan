@@ -30,6 +30,8 @@ from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
 RESUME_KIND = "approval_resume"
+# 挂起单的 product 写这个：外部系统的写操作确认（见 outside.py），action 是那个操作的说明
+CONFIRM = "confirm"
 # 会触发续接的 Tower 决定；withdrawn 是发起方自己撤的，不需要再叫醒谁
 RESUME_STATUSES = ("approved", "rejected", "expired")
 # 理由来自审批人，进提示前只截长度、废掉标签定界符
@@ -50,6 +52,8 @@ def clean_reason(reason: str) -> str:
 
 def resume_text(*, approval_id: str, status: str, product: str, action: str, reason: str) -> str:
     """续接那一轮的用户消息：系统写好的成品文本，拒绝理由按不可信文本单独标注。"""
+    if product == CONFIRM:
+        return _confirm_text(status, action)
     target = f"aliyun-{product} {action}"
     if status == "approved":
         return (
@@ -69,6 +73,24 @@ def resume_text(*, approval_id: str, status: str, product: str, action: str, rea
     return (
         f"Tower 审批 {approval_id}（{target}）已过期，这个操作没有执行。"
         "请告诉用户审批已过期；如果仍然需要，可以重新提交审批。"
+    )
+
+
+def _confirm_text(status: str, action: str) -> str:
+    if status == "approved":
+        return (
+            f"平台通知：{action}已由他本人确认，但还没有执行。"
+            "用和当时完全相同的参数再调用一次原来那个工具，它才会执行；"
+            "这次对话里已经执行过的不要再做。做完核对结果，接着做完他原来要你办的事。"
+        )
+    if status == "rejected":
+        return (
+            f"平台通知：{action}被他本人拒绝，没有执行。"
+            "不要重新发起，也不要换别的方式做同一件事；说明停在哪一步，问他接下来怎么办。"
+        )
+    return (
+        f"平台通知：{action}过期了，他没有确认，没有执行。"
+        "告诉他确认单已过期；他还要做的话，再重新发起。"
     )
 
 
@@ -101,6 +123,10 @@ async def skipped_notice(
     if not chat_id or not row.approval_id:
         return
     word = DECISION_WORDS.get(row.status, "已有结果")
+    if row.product == CONFIRM:
+        what = f"你要确认的操作：{row.action}"
+    else:
+        what = f"Tower 审批 {row.approval_id}（aliyun-{row.product} {row.action}）"
     await outbox.add(
         session,
         bot_id=bot.id,
@@ -109,8 +135,7 @@ async def skipped_notice(
         dedupe_key=f"approval:{row.approval_id}:resume-skipped",
         target={"chat_id": chat_id},
         payload={
-            "markdown": f"Tower 审批 {row.approval_id}（aliyun-{row.product} {row.action}）"
-            f"{word}，但对话已经变化，没有自动继续；需要时请让 AI 员工重新处理。"
+            "markdown": f"{what}{word}，但对话已经变化，没有自动继续；需要时请让 AI 员工重新处理。"
         },
     )
 

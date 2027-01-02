@@ -370,6 +370,8 @@ WRITE_STATEMENTS = {
     "coreman/core/cloud_proxy/service.py": 2,
     # 个人助理云服务写操作确认：经 ORM 新建与修改，flush 钩子用所有者的数据密钥封存暂存的请求
     "coreman/core/cloud_proxy/confirm.py": 1,
+    # 外部系统的写操作确认：新建挂起单，没有理由；说明是明文列，个人助理的不写进去
+    "coreman/core/cloud_proxy/outside.py": 1,
     "coreman/core/feishu_docs/confirm.py": 1,  # 群聊写入确认：经 ORM 新建，flush 钩子封存
     "coreman/core/work_tasks/chat_create.py": 1,  # 私聊建任务确认：经 ORM 新建，flush 钩子封存
     # 调度员建任务群确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
