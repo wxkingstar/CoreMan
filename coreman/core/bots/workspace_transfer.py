@@ -1434,7 +1434,8 @@ async def prepare_switch(
     workspace_env.Outcome.left；都带到了是 None），调用方随绑定一起存到员工身上。
 
     `presync=True`（管理台发起的后台切换）：隔离之前先增量同步一遍，员工照常工作（见
-    workspace_delta.presync）。额度引发的切换不传它：那时员工已经干不了活，一开始就隔离。
+    workspace_delta.presync）。额度引发的切换不传它：那时员工已经干不了活，一开始就隔离，改在等
+    手上这一轮结束时先同步一遍（见 workspace_delta.drain_and_sync）。
 
     `place`：原节点断了、接着用目标上他现成的一份目录时给（见 workspace_restore）。就是共享盘上
     正在用的那一份的（`place.live`）：当共享存储办，不探测（原节点连不上），也不部署平台存的记忆
@@ -1457,7 +1458,10 @@ async def prepare_switch(
         old and old.runtime_node_id == target.runtime_node_id and directory == bot.working_dir
     )
     presynced = None
-    if presync and drain and old is not None and not same_directory and mode == "copy":
+    # 等手上这一轮时那一遍同步等到了时限：隔离之内不再做增量，直接整包复制。
+    late = False
+    moves_files = drain and old is not None and not same_directory and mode == "copy"
+    if presync and moves_files and old is not None:
         # 增量同步的第一遍：隔离之前做，员工照常工作（用不上时什么都不做，见 workspace_delta）。
         presynced = await workspace_delta.presync(
             session, bot, old, target, directory, cipher, cancelled=cancelled
@@ -1473,7 +1477,12 @@ async def prepare_switch(
     copy_commits: list[asyncio.Future[None]] = []
     try:
         if drain:
-            await memory_transfer.drain(session, bot, cancelled=cancelled)
+            if moves_files and old is not None and not presync:
+                presynced, late = await workspace_delta.drain_and_sync(
+                    session, bot, old, target, directory, cipher, cancelled=cancelled
+                )
+            else:
+                await memory_transfer.drain(session, bot, cancelled=cancelled)
             bot.workspace_phase = "检查目标目录"
             bot.workspace_deadline = utcnow() + FENCE_WINDOW
             await session.commit()
@@ -1600,7 +1609,7 @@ async def prepare_switch(
                     cipher,
                     operation_id,
                     capability=capability,
-                    baseline=occupied and bool(info.get("owned")),
+                    baseline=occupied and bool(info.get("owned")) and not late,
                     presynced=presynced,
                     with_state=mirroring,
                     # 做过一遍又没做成：整包复制重新拿到完整的时限，不被那一遍用掉的时间饿着。
