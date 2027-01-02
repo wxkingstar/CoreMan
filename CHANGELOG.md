@@ -123,6 +123,7 @@ From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with t
 
 ### Fixed
 
+- After a write operation in an external system was confirmed, the AI employee did not come back to conversations that a person had started with a message; only scheduled runs went on by themselves. No migration.
 - In development mode, an AI employee now sees all its installed skills even when the repository ships some skills of its own. Previously a repository that tracks `.agents/skills` hid every other installed skill from the session worktree. Skills are linked one by one and the repository's own are left alone; upgrade the runtime nodes to get it.
 - The `coreman` command line works on computers that use a SOCKS proxy (`ALL_PROXY=socks5://…`). It used to stop with "Using SOCKS proxy, but the 'socksio' package is not installed" on every command that talks to the server; the package is now a default dependency.
 - Personal assistants on Claude now honor the context compaction threshold before a turn, and show the "正在压缩上下文" notice, like other AI employees. Each of their turns starts with only the conversation transcript, so the size of the conversation was unknown and it was compacted only in the middle of a turn. The driver now reads the size from the transcript, and the compaction runs under the same restrictions as the turn. Runtime nodes need an upgrade. No database migration.

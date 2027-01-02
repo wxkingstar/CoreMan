@@ -53,13 +53,14 @@ async def _asked(session: AsyncSession) -> tuple[Any, Any, Task]:
     """员工在对话里发起了一次写操作，没等到确认就结束了。"""
     bot, user, task, _ = await owner(session, platform="wecom")
     await seed_chat_session(session, bot, task)
-    task.user_id = user.id
+    assert task.user_id is None  # 和线上一样：人发消息开的轮次，任务行上没有用户
     session.add(
         ChatLog(
             task_id=task.id,
             bot_id=bot.id,
             bot_key=bot.bot_key,
             platform=bot.platform,
+            user_id=user.id,
             platform_user_id="owner_pid",
             session_key=task.session_key,
             relay_session_id=DEMO_RELAY_SESSION,
