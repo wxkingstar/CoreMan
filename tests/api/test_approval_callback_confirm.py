@@ -13,10 +13,15 @@ from coreman.core.auth.token_issues import IssuedRecord, record_issues
 from coreman.core.bus import tasks
 from coreman.core.cloud_proxy import resume
 from coreman.core.db.models import ChatLog, ChatSession, OutboxItem, Task
+from coreman.core.db.session import make_session_factory
+from coreman.runtime.scheduler.cron import run_tick
 from coreman.runtime.worker.approval_resume import ApprovalResumeHandler
+from coreman.runtime.worker.cron_handler import CronRunHandler
 from tests.api.test_approval_callback import post, secured  # noqa: F401
 from tests.fakes.fake_relay import FakeRelay
 from tests.integration.credential_helpers import DEMO_RELAY_SESSION, owner, seed_chat_session
+from tests.integration.test_cron_handler import claim
+from tests.integration.test_cron_scheduler import job as seed_job
 from tests.integration.test_work_task_stuck import _fresh, _started
 from tests.integration.test_work_task_wakeups import _await_approval
 from tests.integration.worker_helpers import build_ctx, user_input
@@ -116,6 +121,33 @@ async def test_a_reset_conversation_only_tells_the_person(
     assert told.payload["markdown"].startswith(
         "你要确认的操作：合并 demo/web#12（确认单 #65）已批准"
     )
+
+
+async def test_a_scheduled_run_goes_on_in_its_own_session(
+    client: Any,
+    secured: None,  # noqa: F811
+    db_engine: Any,
+    db_session: AsyncSession,
+) -> None:
+    now = datetime.now(UTC)
+    await seed_job(db_session, now)
+    await run_tick(make_session_factory(db_engine), now)
+    first = await claim(db_session)
+    fake = FakeRelay("normal")
+    ctx = build_ctx(db_engine, first, relay_client_factory=lambda _r: fake.client())
+    await CronRunHandler().run(ctx)
+    await ctx.chat_logs.drain(5)
+    await _issued(db_session, first)
+    assert (await post(client, **CONFIRMED, status="approved")).json() == {"ok": True, "woke": 1}
+    follow = await claim(db_session)
+    assert follow.id != first.id and follow.kind == "cron_run"
+    again = FakeRelay("normal")
+    await CronRunHandler().run(
+        build_ctx(db_engine, follow, relay_client_factory=lambda _r: again.client())
+    )
+    body = again.requests[0]
+    assert body["session_id"] == fake.requests[0]["session_id"]
+    assert "完全相同的参数再调用一次" in user_input(body)
 
 
 async def test_a_token_that_belongs_to_no_turn_wakes_nobody(
