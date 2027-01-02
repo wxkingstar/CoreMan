@@ -13,12 +13,14 @@ from coreman.core.auth.token_issues import IssuedRecord, record_issues
 from coreman.core.bus import tasks
 from coreman.core.cloud_proxy import resume
 from coreman.core.db.models import ChatLog, ChatSession, OutboxItem, Task
+from coreman.core.db.models.cloud_proxy import CloudPendingApproval
 from coreman.core.db.session import make_session_factory
 from coreman.runtime.scheduler.cron import run_tick
 from coreman.runtime.worker.approval_resume import ApprovalResumeHandler
 from coreman.runtime.worker.cron_handler import CronRunHandler
 from tests.api.test_approval_callback import post, secured  # noqa: F401
 from tests.fakes.fake_relay import FakeRelay
+from tests.integration.assistant_helpers import seed_assistant
 from tests.integration.credential_helpers import DEMO_RELAY_SESSION, owner, seed_chat_session
 from tests.integration.test_cron_handler import claim
 from tests.integration.test_cron_scheduler import job as seed_job
@@ -148,6 +150,22 @@ async def test_a_scheduled_run_goes_on_in_its_own_session(
     body = again.requests[0]
     assert body["session_id"] == fake.requests[0]["session_id"]
     assert "完全相同的参数再调用一次" in user_input(body)
+
+
+async def test_what_an_assistant_was_doing_is_not_kept_in_the_clear(
+    client: Any,
+    secured: None,  # noqa: F811
+    assistant_master: None,
+    db_session: AsyncSession,
+) -> None:
+    bot, _ = await seed_assistant(db_session)
+    turn = Task(bot_id=bot.id, kind="chat", payload={}, status="succeeded")
+    db_session.add(turn)
+    await db_session.flush()
+    await _issued(db_session, turn)
+    assert (await post(client, **CONFIRMED, status="approved")).status_code == 200
+    (kept,) = await db_session.scalars(select(CloudPendingApproval))
+    assert kept.action == "写操作（确认单 #65）"
 
 
 async def test_a_token_that_belongs_to_no_turn_wakes_nobody(

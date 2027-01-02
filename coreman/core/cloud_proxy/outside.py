@@ -13,9 +13,10 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.assistants.records import is_assistant
 from coreman.core.chat.background_runs import OWNER_KINDS
 from coreman.core.cloud_proxy import resume
-from coreman.core.db.models import BusinessTokenIssue, ChatLog, Task
+from coreman.core.db.models import Bot, BusinessTokenIssue, ChatLog, Task
 from coreman.core.db.models.cloud_proxy import CloudPendingApproval
 
 TITLE_LIMIT = 200
@@ -54,6 +55,9 @@ async def decided(
         .order_by(ChatLog.id.desc())
         .limit(1)
     )
+    bot = await session.get(Bot, turn.bot_id)
+    # 个人助理的内容不以明文落库，说明这一列不封存：只留编号，要做什么它的对话里有。
+    what = "" if bot is None or is_assistant(bot) else resume.clean_reason(title)[:TITLE_LIMIT]
     number = f"{source}-{ref}"
     row = CloudPendingApproval(
         external_id=number,
@@ -65,7 +69,7 @@ async def decided(
         origin_event_id=turn.inbound_event_id,
         origin_relay_session_id=str(relay_session_id) if relay_session_id else None,
         product=resume.CONFIRM,
-        action=f"{resume.clean_reason(title)[:TITLE_LIMIT] or '写操作'}（确认单 #{ref}）",
+        action=f"{what or '写操作'}（确认单 #{ref}）",
         request_hash="",
         status=status,
         decided_at=now,
