@@ -58,8 +58,11 @@ RUNTIME_CAPABILITY = "workspace_delta_v1"
 # 预同步期间员工不隔离，工作目录面板上显示这一句。
 PRESYNC_PHASE = "预同步文件（员工照常工作）"
 PRESYNC_TIMEOUT = 20 * 60
-# 隔离之后那一遍自己的时限：到点就当没做成，改走整包复制（整包复制另有完整的时限）。
+# 隔离之后那一遍开始传文件之前（出清单、比对）的时限：到点就当没做成，改走整包复制（整包复制
+# 另有完整的时限）。已经在传就不再按它掐断：丢掉等于从头再传一遍更多的东西，改按 SWITCH_TIMEOUT 算。
 DELTA_BUDGET = 600.0
+# 等手上的活时做的那一遍，从开始传文件起最多这么久：活还没做完时传多久都不耽误谁。
+MOVING_LIMIT = 2 * transfer.SWITCH_TIMEOUT
 # 丢掉目标暂存目录（abort）最多等这么久：等不到也不要紧，节点会把过期的暂存目录扫掉。
 ABORT_TIMEOUT = 30.0
 # 带着依赖目录的那一遍最多用掉所在时限（DELTA_BUDGET、PRESYNC_TIMEOUT）的这一部分，没做成就
@@ -152,7 +155,7 @@ async def run_pass(
     target_ping: dict[str, Any],
     final: bool,
     with_state: bool,
-    planned: Callable[[int, int], Awaitable[None]] | None = None,
+    planned: Callable[[int, int], Awaitable[float | None]] | None = None,
     progress: Callable[[str], Awaitable[None]] | None = None,
     until: float | None = None,
     carry: Sequence[str] = (),
@@ -162,7 +165,8 @@ async def run_pass(
     `final=False` 是预同步：员工还在改文件，打包途中变了的跳过不算失败。`final=True` 是隔离之后
     那一遍：打包途中变了的文件重取一份（两端都报 workspace_resume 时），仍对不上就失败，做完目标
     写标记、整理指令文件、修好 worktree 的路径。
-    `planned(字节数, 项数)` 在算出要传多少之后、开始传之前调用。
+    `planned(字节数, 项数)` 在算出要传多少之后、开始传之前调用；返回一个时刻时，从这里往后改用它
+    作时限（见 `until`）。
 
     会话状态镜像只随最后一遍走（那时手上的轮次都结束了，没有谁还会改它），而且要两端都报
     `workspace_state`：这一遍的每一步都带 `state_mirror`，源节点照整包复制的规矩挑会话镜像。
@@ -245,7 +249,9 @@ async def run_pass(
         raise ApiError(502, 502, "目标节点的比对结果无效")
     size = sum(int(entry["size"]) for entry in need if "link" not in entry)
     if planned is not None:
-        await planned(size, len(need))
+        later = await planned(size, len(need))
+        if later is not None:
+            until = later
     raw_pack = bool(
         route is not None
         and source_ping.get("workspace_pack_raw") == 1
@@ -555,7 +561,7 @@ async def drain_and_sync(
     cipher: Cipher | None,
     *,
     cancelled: asyncio.Event | None = None,
-) -> tuple[Pass | None, bool]:
+) -> Pass | None:
     """隔离之后等手上这一轮结束（`memory_transfer.drain`），趁等的工夫先同步一遍文件。
 
     没做过预同步的切换（自动切换、限流卡片）用。手上没有活、开关关着、是个人助理时只等，什么都
@@ -563,11 +569,11 @@ async def drain_and_sync(
     不带依赖目录（它们在隔离之内另有上限，不能为它们多等）。它不碰数据库会话，会话归 `drain` 用。
 
     手上的活先结束时：还没开始传（在出清单、比对）就放弃，直接做 `sync_fenced`，不让员工多等一次
-    扫描；已经在传就等它传完，最多再等 DELTA_BUDGET，丢掉等于从头再传。
+    扫描；已经在传就等它传完，丢掉等于从头再传。最多再等 SWITCH_TIMEOUT，还没传完就抛 504，这次
+    切换作废（与整包复制到了时限一样）。
 
-    返回（这一遍的结果，是不是等到了时限）。等到了时限的，增量在隔离之内同样做不完，调用方直接
-    整包复制，隔离不比没有这一遍时更久。别的失败只记日志，由 `sync_fenced` 照常补齐。取消时抛
-    409，与 `drain` 相同。
+    返回这一遍的结果，没做成是 None：失败只记日志，由 `sync_fenced` 照常补齐。取消时抛 409，与
+    `drain` 相同。
     """
     if (
         is_assistant(bot)
@@ -575,17 +581,20 @@ async def drain_and_sync(
         or not await memory_transfer.active_counts(session, bot.id)
     ):
         await memory_transfer.drain(session, bot, cancelled=cancelled)
-        return None, False
+        return None
     transfer_id = str(uuid.uuid4())
-    until = clock() + PRESYNC_TIMEOUT
     started = asyncio.Event()
     moving = asyncio.Event()
 
-    async def planned(size: int, count: int) -> None:
-        moving.set()
-
     async def first_pass() -> Pass | None:
-        async with asyncio.timeout(PRESYNC_TIMEOUT):
+        async with asyncio.timeout(PRESYNC_TIMEOUT) as limit:
+
+            async def planned(size: int, count: int) -> float:
+                # 开始传了：时限放宽到够「手上的活做完之后再等 SWITCH_TIMEOUT」。
+                moving.set()
+                limit.reschedule(asyncio.get_running_loop().time() + MOVING_LIMIT)
+                return clock() + MOVING_LIMIT
+
             pings = await first_pass_pings(bot, source, target, directory, cipher)
             if pings is None:
                 return None
@@ -602,10 +611,9 @@ async def drain_and_sync(
                 final=False,
                 with_state=False,
                 planned=planned,
-                until=until,
+                until=clock() + PRESYNC_TIMEOUT,
             )
 
-    waited = False
     work = asyncio.ensure_future(first_pass())
     waiter = asyncio.ensure_future(cancelled.wait()) if cancelled is not None else None
 
@@ -618,17 +626,18 @@ async def drain_and_sync(
     try:
         await memory_transfer.drain(session, bot, cancelled=cancelled)
         if moving.is_set() and not work.done():
-            waited = True
             bot.workspace_phase = "同步改动的文件（等任务结束时已经开始）"
             bot.workspace_deadline = utcnow() + transfer.FENCE_WINDOW
             await session.commit()
             await asyncio.wait(
                 {work} if waiter is None else {work, waiter},
-                timeout=DELTA_BUDGET,
+                timeout=transfer.SWITCH_TIMEOUT,
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if cancelled is not None and cancelled.is_set():
                 raise ApiError(409, 409, "切换已取消，原绑定已保留")
+            if not work.done():
+                raise ApiError(504, 504, "传输工作文件超过时限，原绑定已保留")
     except ApiError:
         await stop()
         if started.is_set():
@@ -636,14 +645,13 @@ async def drain_and_sync(
         raise
     finally:
         await stop()
-    late = waited and (work.cancelled() or clock() >= until)
     if not work.cancelled():
         exc = work.exception()
         if exc is None:
             result = work.result()
             if result is not None:
                 log_presynced(bot, result, while_waiting=True)
-                return result, False
+                return result
         else:
             # 与预同步一样只是省时间：出什么错都照常往下换。
             log.warning(
@@ -655,7 +663,7 @@ async def drain_and_sync(
             )
     if started.is_set():
         await discard_stage(bot, target, directory, cipher, transfer_id)
-    return None, late
+    return None
 
 
 async def sync_fenced(
@@ -683,9 +691,13 @@ async def sync_fenced(
     `baseline`：目标目录里已经有本员工的副本。`presynced` 是预同步的结果，用来估这一遍要多久。
     带着镜像的一遍因为源文件途中变了没做成时，不带镜像再做一遍（与整包复制同一条规则）。
 
-    这一遍有自己的时限 DELTA_BUDGET（不与整包复制共用调用方的时限）：到点、或任何一步没做成，
-    丢掉目标的暂存目录，把提示改回整包复制的第一步，调用 `restart()`（调用方据此让整包复制重新
-    拿到完整的时限），返回 None。
+    开始传文件之前有自己的时限 DELTA_BUDGET（不与整包复制共用调用方的时限）：到点、或任何一步没
+    做成，丢掉目标的暂存目录，把提示改回整包复制的第一步，调用 `restart()`（调用方据此让整包复制
+    重新拿到完整的时限），返回 None。
+
+    一开始传就不再按 DELTA_BUDGET 掐断（传了一半丢掉、再整包重传只会更久）：同样调用一次
+    `restart()`，从这时起传输与落位共用调用方的完整时限，到点由调用方按整次切换超时处理。带着
+    依赖目录的那一遍除外，它仍按下面说的时间窗停下。
 
     `carry`：这一遍原样带走的依赖目录（见 workspace_env.sync_fenced，它包着这个函数）。带着它们的
     一遍没做成、或用掉了时限的 `CARRY_SHARE` 还没做完，就不带再做一遍（只这一次）；不带的那一遍
@@ -722,14 +734,22 @@ async def sync_fenced(
             commits.append(commit)
             await asyncio.shield(commit)
 
-        async def planned(size: int, count: int) -> None:
+        async def planned(size: int, count: int) -> float | None:
+            later: float | None = None
+            if budget is not None and not using:
+                budget.reschedule(None)
+                if restart is not None:
+                    restart()
+                bot.workspace_deadline = utcnow() + transfer.FENCE_WINDOW
+                later = clock() + transfer.SWITCH_TIMEOUT
             seconds = estimate_seconds(size, presynced)
-            if seconds is None:
-                return
-            # 网关据此在「正在换运行时」的提示里说大约还要多久。
-            bot.workspace_eta = utcnow() + timedelta(seconds=seconds)
-            bot.workspace_phase = f"同步改动的文件（{count} 项，预计 {seconds} 秒）"
-            await commit_phase()
+            if seconds is not None:
+                # 网关据此在「正在换运行时」的提示里说大约还要多久。
+                bot.workspace_eta = utcnow() + timedelta(seconds=seconds)
+                bot.workspace_phase = f"同步改动的文件（{count} 项，预计 {seconds} 秒）"
+            if later is not None or seconds is not None:
+                await commit_phase()
+            return later
 
         async def stage_progress(detail: str) -> None:
             bot.workspace_phase = f"同步改动的文件：{detail}"
@@ -737,10 +757,11 @@ async def sync_fenced(
 
         result: Pass | None = None
         budget: asyncio.Timeout | None = None
+        using: tuple[str, ...] = tuple(carry)
         try:
             async with asyncio.timeout(DELTA_BUDGET) as budget:
                 until = clock() + DELTA_BUDGET
-                state, using = with_state, tuple(carry)
+                state = with_state
                 # 带着依赖目录的时间窗只算一次（终点固定）：不管重来几遍，带着它们的总共只用这个
                 # 时限的 CARRY_SHARE；不带的那一遍另有完整的时限（见 fresh）。
                 carry_until = until - DELTA_BUDGET * (1 - CARRY_SHARE)

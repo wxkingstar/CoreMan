@@ -66,7 +66,8 @@ DIRECT_MAX_FILES = 200000
 DIRECT_POLL_SECONDS = 1.0
 DIRECT_STALL_SECONDS = 120
 SESSION_COPY_TIMEOUT = 5 * 60
-# 换运行时从开始准备目标到收尾的总时限；增量同步没做成改走整包复制时，整包复制重新拿到这么多。
+# 换运行时从开始准备目标到收尾的总时限；增量同步开始传文件时、没做成改走整包复制时，都重新拿到
+# 这么多。
 SWITCH_TIMEOUT = 25 * 60
 # 隔离的期限：每进一步（隔离、等手上的一轮结束、增量没做成改走整包复制）从当时起往后算这么久。
 FENCE_WINDOW = timedelta(minutes=30)
@@ -1458,8 +1459,6 @@ async def prepare_switch(
         old and old.runtime_node_id == target.runtime_node_id and directory == bot.working_dir
     )
     presynced = None
-    # 等手上这一轮时那一遍同步等到了时限：隔离之内不再做增量，直接整包复制。
-    late = False
     moves_files = drain and old is not None and not same_directory and mode == "copy"
     if presync and moves_files and old is not None:
         # 增量同步的第一遍：隔离之前做，员工照常工作（用不上时什么都不做，见 workspace_delta）。
@@ -1478,7 +1477,7 @@ async def prepare_switch(
     try:
         if drain:
             if moves_files and old is not None and not presync:
-                presynced, late = await workspace_delta.drain_and_sync(
+                presynced = await workspace_delta.drain_and_sync(
                     session, bot, old, target, directory, cipher, cancelled=cancelled
                 )
             else:
@@ -1609,10 +1608,11 @@ async def prepare_switch(
                     cipher,
                     operation_id,
                     capability=capability,
-                    baseline=occupied and bool(info.get("owned")) and not late,
+                    baseline=occupied and bool(info.get("owned")),
                     presynced=presynced,
                     with_state=mirroring,
-                    # 做过一遍又没做成：整包复制重新拿到完整的时限，不被那一遍用掉的时间饿着。
+                    # 增量开始传文件、或没做成改走整包复制：重新拿到完整的时限，不被前面用掉的
+                    # 时间饿着。
                     restart=lambda: budget.reschedule(
                         asyncio.get_running_loop().time() + SWITCH_TIMEOUT
                     ),

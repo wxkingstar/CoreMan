@@ -4905,9 +4905,13 @@ async def test_every_delta_call_carries_a_shrinking_deadline(
         if op in ("workspace-export", "workspace-delta", "workspace-pack", "workspace-unpack")
     ]
     assert calls and all(type(p.get("deadline")) is int and p["deadline"] >= 1 for _, p in calls)
-    deadlines = [p["deadline"] for _, p in calls]
-    assert deadlines == sorted(deadlines, reverse=True) and deadlines[0] > deadlines[-1]
-    assert deadlines[0] <= workspace_delta.DELTA_BUDGET
+    # 出清单、比对共用 DELTA_BUDGET；开始传之后改按整次切换的时限，单条命令仍不超过 MAX_DEADLINE。
+    before = [p["deadline"] for _, p in calls[:2]]
+    assert [op for op, _ in calls[:2]] == ["workspace-export", "workspace-delta"]
+    assert workspace_delta.DELTA_BUDGET >= before[0] > before[1]
+    after = [p["deadline"] for _, p in calls[2:]]
+    assert after == sorted(after, reverse=True)
+    assert after[0] == workspace_delta.MAX_DEADLINE
 
 
 async def test_full_copy_after_a_failed_delta_pass_shows_its_own_first_step(
@@ -5045,7 +5049,8 @@ async def test_budget_expiring_during_the_estimate_commit_lets_the_commit_finish
         with_state=False,
         restart=lambda: restarted.append(True),
     )
-    assert result is None and restarted == [True]
+    # 开始传时一次、改走整包复制时一次。
+    assert result is None and restarted == [True, True]
     assert finished == [True]
     await db_session.refresh(bot)
     assert bot.workspace_phase == workspace_transfer.COPY_PHASE
