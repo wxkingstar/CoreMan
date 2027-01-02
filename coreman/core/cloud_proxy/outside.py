@@ -49,12 +49,15 @@ async def decided(
         or turn.kind not in OWNER_KINDS | {"cron_run"}
     ):
         return False
-    relay_session_id = await session.scalar(
-        select(ChatLog.relay_session_id)
-        .where(ChatLog.task_id == turn.id)
-        .order_by(ChatLog.id.desc())
-        .limit(1)
-    )
+    # 人发消息开的轮次，任务行上没有用户（认人在开轮时），以对话记录为准
+    relay_session_id, user_id = (
+        await session.execute(
+            select(ChatLog.relay_session_id, ChatLog.user_id)
+            .where(ChatLog.task_id == turn.id)
+            .order_by(ChatLog.id.desc())
+            .limit(1)
+        )
+    ).one_or_none() or (None, None)
     bot = await session.get(Bot, turn.bot_id)
     # 个人助理的内容不以明文落库，说明这一列不封存：只留编号，要做什么它的对话里有。
     what = "" if bot is None or is_assistant(bot) else resume.clean_reason(title)[:TITLE_LIMIT]
@@ -64,7 +67,7 @@ async def decided(
         approval_id=number,
         task_id=turn.id,
         bot_id=turn.bot_id,
-        user_id=turn.user_id,
+        user_id=turn.user_id or user_id,
         session_key=turn.session_key or "",
         origin_event_id=turn.inbound_event_id,
         origin_relay_session_id=str(relay_session_id) if relay_session_id else None,
