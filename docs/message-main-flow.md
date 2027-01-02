@@ -154,7 +154,7 @@ uv run python scripts/main-flow.py go            # Go 驱动
 | 72 | 群里别人的事没做完：新消息排后面，不打断 | coreman/runtime/gateway_common/inbound.py _queue_behind_others | 群里一个人 @ 它，另一个人正在等的回答被中断 |
 | 73 | 能不能插进正在跑的那一轮：只有同一个人的普通消息才行 | coreman/runtime/gateway_common/inbound.py _steers | 别人的话混进这个人的一轮，答案串人；或带附件的话并进去后丢了附件 |
 | 74 | 话题里第一次找它：先问要不要带群里的上下文，再来一条就放行 | coreman/runtime/gateway_common/inbound.py _enqueue_task | 话题里首次提问不等选择就开跑、缺上下文；或一直挂着不答 |
-| 75 | 换运行时期间来的消息照常排队，只提示一次 | coreman/runtime/gateway_common/inbound.py _enqueue_task、_notice_migrating | 切换期间发消息没有任何提示，或既收到切换提示又收到一张没用的选择卡 |
+| 75 | 换运行时期间来的消息照常排队，并说明换好后自动处理 | coreman/runtime/gateway_common/inbound.py _enqueue_task、_notice_migrating | 切换期间发消息没有任何提示，或既收到切换提示又收到一张没用的选择卡 |
 | 76 | 任务入队后随事务提交通知 worker，两条车道都叫醒 | coreman/core/bus/tasks.py enqueue；coreman/runtime/worker/service.py _queued_loop | 任务没入队就没有回答；通知丢了则每条消息多等一次兜底轮询 |
 
 ### 五、worker 认领

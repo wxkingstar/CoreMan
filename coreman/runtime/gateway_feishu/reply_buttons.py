@@ -24,7 +24,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
-from coreman.core.chat import busy_choice, interactions, quiet_notice, stream_stop
+from coreman.core.chat import (
+    busy_choice,
+    interactions,
+    quiet_notice,
+    stream_stop,
+    switch_notice,
+)
 from coreman.core.chat.card_replies import REPLY_BUTTON, clicked
 from coreman.core.chat.reachability import private_chat_of
 from coreman.core.db.models import (
@@ -126,6 +132,8 @@ Outcome = Literal[
     "card_stale",
     # 交付结果卡上的「按选的办」：点的人管不了这件事。
     "follow_denied",
+    # 员工正在换运行时：点击收下了，换好之后才处理。
+    "switch_held",
     # 批量写操作结果卡上的「重试失败的 N 项」。
     "batch_retry",
 ]
@@ -476,6 +484,32 @@ async def _background_click(
     return "background_stop"
 
 
+# 点了不算数的：换运行时期间也照原样说明原因。
+_REFUSED = frozenset({"not_requester", "not_initiator", "write_lapsed", "choice_answered"})
+
+
+async def _click_outcome(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage
+) -> Outcome | None:
+    outcome = (
+        _busy_click(message)
+        or _card_click(message)
+        or await _stop_click(session, bot.id, message)
+        or await _background_click(session, bot.id, message)
+    )
+    if outcome in _INITIATOR_ONLY:
+        initiator = await _initiator_clicked(session, bot.id, message)
+        if initiator is None:
+            return None  # 认不出发起人：不说「已确认」，只回兜底的「已收到」
+        if not initiator:
+            return "not_initiator"
+        if await _write_lapsed(session, message):
+            return "write_lapsed"
+    if outcome in _REQUESTER_ONLY:
+        return await _requester_click(session, bot.id, message) or outcome
+    return outcome
+
+
 async def admit(
     session: AsyncSession,
     bot: InboundBot,
@@ -511,22 +545,15 @@ async def admit(
         # 入队成功：私聊、群里 @ 它的消息马上在原消息上打「处理中」表情，不等开流。
         await received(session, bot.id, message, task)
     if not is_reply_click(message):
-        outcome = (
-            _busy_click(message)
-            or _card_click(message)
-            or await _stop_click(session, bot.id, message)
-            or await _background_click(session, bot.id, message)
-        )
-        if outcome in _INITIATOR_ONLY:
-            initiator = await _initiator_clicked(session, bot.id, message)
-            if initiator is None:
-                return None  # 认不出发起人：不说「已确认」，只回兜底的「已收到」
-            if not initiator:
-                return "not_initiator"
-            if await _write_lapsed(session, message):
-                return "write_lapsed"
-        if outcome in _REQUESTER_ONLY:
-            return await _requester_click(session, bot.id, message) or outcome
+        outcome = await _click_outcome(session, bot, message)
+        if (
+            task is not None
+            and task.kind == "card_action"
+            and outcome not in _REFUSED
+            and await switch_notice.holds(session, task)
+        ):
+            # 换好运行时才会处理：不能说「已确认，正在执行」。
+            return "switch_held"
         return outcome
     return "queued" if task is not None else "duplicate"
 

@@ -122,6 +122,7 @@ Kind = JsonSpec | Whole | Text | Blob
 TASK_PLAIN = frozenset(
     {
         "serialize_session",
+        "during_switch",
         "stale_hold",
         "platform_user_id",
         "origin",

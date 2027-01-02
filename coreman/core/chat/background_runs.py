@@ -276,7 +276,12 @@ async def request_close(session: AsyncSession, run: BackgroundRun, reason: str) 
             bot_id=run.bot_id,
             kind=CONTROL_KIND,
             lane="fast",
-            payload={"run_id": run.id, "action": "close", "reason": reason},
+            payload={
+                "run_id": run.id,
+                "action": "close",
+                "reason": reason,
+                tasks.DURING_SWITCH: True,
+            },
             dedupe_key=f"bg-close:{run.id}",
         ),
     )
@@ -295,7 +300,12 @@ async def request_stop_task(session: AsyncSession, run: BackgroundRun, task_id: 
             bot_id=run.bot_id,
             kind=CONTROL_KIND,
             lane="fast",
-            payload={"run_id": run.id, "action": "stop_task", "task_id": task_id},
+            payload={
+                "run_id": run.id,
+                "action": "stop_task",
+                "task_id": task_id,
+                tasks.DURING_SWITCH: True,
+            },
             dedupe_key=f"bg-stop:{run.id}:{task_id}",
         ),
     )

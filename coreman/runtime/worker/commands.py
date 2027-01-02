@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox, tasks
-from coreman.core.chat import interactions, sessions, stream_stop, topics
+from coreman.core.chat import interactions, sessions, stream_stop, switch_notice, topics
 from coreman.core.chat.announcements import find_announcement
 from coreman.core.chat.identity import resolve_feishu_event_speaker, resolve_speaker
 from coreman.core.cloud_proxy.resume import RESUME_KIND as APPROVAL_RESUME_KIND
@@ -177,6 +177,17 @@ async def do_stop(
             kept += int(t.cancel_requested_at is None)
         elif await tasks.request_cancel(session, t.id, "user_stop"):
             stopped += 1
+    if await switch_notice.migration(session, bot_id) is not None:
+        # 换运行时期间消息都排着还没开始：他说停止，指的就是这几条。
+        for t in await tasks.open_for_session(session, bot_id, session_key, "chat"):
+            if t.id > ctx.task.id or not own(t):
+                continue
+            status = await session.scalar(
+                select(Task.status).where(Task.id == t.id).with_for_update()
+            )
+            if status == "queued":
+                await tasks.finish(session, t.id, status="cancelled", error_code="user_stop")
+                stopped += 1
     from coreman.core.chat import background_runs
 
     # 「停止」同样停掉这个会话的后台任务（停下回答的那一轮本来也会连带停掉它们）。
